@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+backend/.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.pyright/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+pnpm-debug.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Runtime data and generated output
+*.log
+artifacts/*
+!artifacts/README.md
+!artifacts/*/
+!artifacts/*/.gitkeep
+experiments/runs/*
+!experiments/runs/*/
+!experiments/runs/*/.gitkeep
+data/raw/
+data/processed/
+data/cache/
+data/**/*.parquet
+data/**/*.csv
+data/**/*.jsonl
+!data/fixtures/**/*.csv
+!data/fixtures/**/*.jsonl
+!data/manifests/**/*.json
+
+# Tool and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/settings.json
+
+# Local reference/rendering material; never ship nested repositories or temp docs
+_source_dataplatforms/
+_tmp_bao/
+tmp_bao_cao_render/
+_qa_bao_cao/
+
+# Local compose volumes
+.docker-data/

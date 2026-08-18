@@ -1,0 +1,11 @@
+{
+  "name": "finagent-workspace",
+  "private": true,
+  "packageManager": "pnpm@11.0.0",
+  "scripts": {
+    "dev:web": "pnpm --dir frontend dev",
+    "build:web": "pnpm --dir frontend build",
+    "test:web": "pnpm --dir frontend test",
+    "lint:web": "pnpm --dir frontend lint"
+  }
+}

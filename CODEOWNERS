@@ -1,0 +1,10 @@
+# Default review ownership. Update GitHub handles if the team changes.
+* @trungtada123 @DaoTienSang
+/backend/app/contexts/market/ @trungtada123
+/backend/app/contexts/portfolio/ @trungtada123
+/backend/app/contexts/backtesting/ @trungtada123
+/backend/app/contexts/financial/ @DaoTienSang
+/backend/app/contexts/news/ @DaoTienSang
+/frontend/ @DaoTienSang
+/contracts/ @trungtada123 @DaoTienSang
+/docs/ @trungtada123 @DaoTienSang

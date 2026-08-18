@@ -1,0 +1,1 @@
+"""Immutable dataset snapshot context."""

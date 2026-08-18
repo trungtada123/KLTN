@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "finagent-backend"
+version = "0.1.0"
+description = "Evidence-grounded financial analysis backend for FinAgent."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.141,<0.142",
+  "uvicorn[standard]>=0.52,<0.53",
+  "pydantic>=2.13,<2.14",
+  "pydantic-settings>=2.10,<3",
+  "sqlalchemy>=2.0,<2.1",
+  "psycopg[binary]>=3.3,<3.4",
+  "alembic>=1.19,<1.20",
+]
+
+[project.optional-dependencies]
+worker = [
+  "redis[hiredis]>=5.3,<6",
+  "arq>=0.28,<0.29",
+]
+ingestion = [
+  "httpx>=0.28,<0.29",
+  "pymupdf>=1.28,<1.29",
+  "polars>=1.43,<1.44",
+  "pandera>=0.32,<0.33",
+]
+research = [
+  "qdrant-client>=1.15,<2",
+  "sentence-transformers>=5.7,<5.8",
+]
+dev = [
+  "pytest>=9.1,<9.2",
+  "pytest-asyncio>=1.2,<2",
+  "ruff>=0.16,<0.17",
+  "pyright>=1.1,<1.2",
+  "httpx>=0.28,<0.29",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pyright]
+include = ["app", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
