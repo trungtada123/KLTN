@@ -15,7 +15,6 @@ Repository đã hoàn thành nền tảng đầu tiên để ingest báo cáo t�
 | Lưu raw bất biến | Hoàn thành cho P0a | `FilesystemRawArtifactStore` lưu PDF theo content-addressed key `raw/financial/ssc/<sha256>.pdf`. |
 | Import SSC manifest | Hoàn thành | Kiểm tra path trong workspace, định dạng PDF, kích thước và checksum trước khi lưu. |
 | Ranh giới Financial | Hoàn thành | Artifact đã xác minh được map sang `SourceDocument` và `FinancialReport`, không đi thẳng vào evidence, snapshot hay backtest. |
-| Khung parser PDF baseline | Đã tạo khung, chưa nghiệm thu | `PyMuPDFReportParser` đã có mã khung để lấy text theo từng trang, nhưng chưa được kiểm thử trên PDF thật và chưa trích xuất bảng có cấu trúc. |
 | Regression test offline | Đã đạt | `pytest`: 5 test pass; `ruff`: pass ngày 2026-09-05. |
 
 ## Chưa hiện thực
@@ -25,7 +24,7 @@ Repository đã hoàn thành nền tảng đầu tiên để ingest báo cáo t�
 | API/worker chạy SSC collection | P0b | Adapter đã có, nhưng orchestration cần ghi `ingestion_runs` và xử lý đúng `complete`/`partial`/`failed`. |
 | PostgreSQL và Alembic persistence | P0b | Chưa có metadata database hoặc migration đầu tiên được review. |
 | MinIO object store | P0b | P0a dùng filesystem port; MinIO sẽ thay implementation này trong profile `full`. |
-| Financial tables, rows, columns, cells | P0b | Parser PyMuPDF hiện chỉ là baseline page text. |
+| Parser PDF và financial tables, rows, columns, cells | P0b | Chưa có mã parser trong milestone hiện tại. Sẽ bắt đầu bằng PyMuPDF sau khi hoàn tất ingestion orchestration và migration. |
 | Qdrant, embeddings và retrieval | P1 | Cần parser output và evaluation data đã freeze. |
 | Publish dataset snapshot | P0b | Cần data-quality gate và reference bất biến tới database/object store. |
 | Dùng BCTC cho backtest | Chưa đủ policy | Artifact SSC chưa có `available_at` được xác minh, nên chưa thể làm input PIT chính. |
@@ -38,7 +37,7 @@ SSC adapter hoặc SSC manifest
 -> filesystem artifact store theo content-addressed key
 -> RawArtifact
 -> SourceDocument và FinancialReport
--> (P0b kế tiếp) PyMuPDF parse text theo trang
+-> (P0b kế tiếp) triển khai và nghiệm thu parser PDF
 ```
 
 Các liên kết sau cố ý chưa có trước P0b: financial facts, evidence spans, dataset snapshots, vector indexes và backtest inputs.
@@ -67,5 +66,5 @@ Smoke test ngày 2026-09-05 dùng `max_pages=1` và chỉ tải một báo cáo.
 
 1. Thêm `ingestion_runs`, events và worker ghi đúng `complete`, `partial`, `failed`.
 2. Thêm migration Alembic đầu tiên cho `source_documents` và `financial_reports`.
-3. Lưu parse PyMuPDF theo kiểu append-only và thêm test page/unit/parser với fixture nhỏ có license.
+3. Triển khai parser PDF PyMuPDF, kiểm thử trên fixture có license và lưu parse theo kiểu append-only.
 4. Thêm MinIO trong profile `full`, sau đó tạo dataset manifest và snapshot bất biến.
