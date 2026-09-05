@@ -1,0 +1,129 @@
+"""Import only artifacts that the SSC adapter has already verified."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Iterable
+from datetime import datetime
+from pathlib import Path
+
+from app.contexts.ingestion.application.ports import RawArtifactStore
+from app.contexts.ingestion.domain.artifacts import ArtifactValidationError, RawArtifact
+
+
+class ManifestImportError(ValueError):
+    """Raised when an SSC manifest record is unsafe or incomplete."""
+
+
+def import_ssc_manifest(
+    manifest_path: Path,
+    workspace_root: Path,
+    artifact_store: RawArtifactStore,
+) -> list[RawArtifact]:
+    """Copy verified SSC PDFs into FinAgent's content-addressed store."""
+    artifacts: list[RawArtifact] = []
+    for record in _read_jsonl(manifest_path):
+        artifact = _to_artifact(record)
+        source_path = _resolve_source_path(record, workspace_root)
+        _verify_source(source_path, artifact)
+        artifacts.append(artifact_store.put_verified_pdf(source_path, artifact))
+    return artifacts
+
+
+def _read_jsonl(path: Path) -> Iterable[dict[str, object]]:
+    if not path.is_file():
+        raise ManifestImportError(f"manifest does not exist: {path}")
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ManifestImportError(f"invalid JSON at {path}:{number}") from exc
+        if not isinstance(record, dict):
+            raise ManifestImportError(f"manifest record {number} must be an object")
+        yield record
+
+
+def _to_artifact(record: dict[str, object]) -> RawArtifact:
+    try:
+        published_value = _optional_text(record, "published_at")
+        return RawArtifact(
+            source="ssc",
+            source_identity=_required_text(record, "source_identity"),
+            sha256=_required_text(record, "sha256"),
+            content_type="application/pdf",
+            file_size=_required_int(record, "file_size"),
+            storage_key=f"raw/financial/ssc/{_required_text(record, 'sha256')}.pdf",
+            retrieved_at=_parse_datetime(_required_text(record, "retrieved_at"), "retrieved_at"),
+            canonical_url=_optional_text(record, "source_page_url"),
+            published_at=(
+                _parse_datetime(published_value, "published_at") if published_value else None
+            ),
+            ticker=_optional_text(record, "ticker"),
+            report_frequency=_optional_text(record, "report_frequency"),
+            fiscal_year=_optional_int(record, "fiscal_year"),
+            fiscal_quarter=_optional_int(record, "fiscal_quarter"),
+            availability_status="needs_policy",
+        )
+    except (ArtifactValidationError, TypeError, ValueError) as exc:
+        raise ManifestImportError(f"invalid SSC manifest record: {exc}") from exc
+
+
+def _resolve_source_path(record: dict[str, object], workspace_root: Path) -> Path:
+    local_path = Path(_required_text(record, "local_path"))
+    candidate = local_path if local_path.is_absolute() else workspace_root / local_path
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(workspace_root.resolve())
+    except ValueError as exc:
+        raise ManifestImportError("artifact path escapes workspace root") from exc
+    return resolved
+
+
+def _verify_source(source_path: Path, artifact: RawArtifact) -> None:
+    if not source_path.is_file():
+        raise ManifestImportError(f"artifact does not exist: {source_path}")
+    payload = source_path.read_bytes()
+    if not payload.startswith(b"%PDF-") or b"%%EOF" not in payload[-2048:]:
+        raise ManifestImportError(f"artifact is not a complete PDF: {source_path}")
+    if len(payload) != artifact.file_size:
+        raise ManifestImportError(f"artifact size mismatch: {source_path}")
+    if hashlib.sha256(payload).hexdigest() != artifact.sha256:
+        raise ManifestImportError(f"artifact checksum mismatch: {source_path}")
+
+
+def _required_text(record: dict[str, object], key: str) -> str:
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} is required")
+    return value.strip()
+
+
+def _optional_text(record: dict[str, object], key: str) -> str | None:
+    value = record.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be text")
+    return value.strip() or None
+
+
+def _required_int(record: dict[str, object], key: str) -> int:
+    value = record.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer")
+    return value
+
+
+def _optional_int(record: dict[str, object], key: str) -> int | None:
+    value = record.get(key)
+    return None if value is None else _required_int(record, key)
+
+
+def _parse_datetime(value: str, key: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{key} must be ISO-8601") from exc
