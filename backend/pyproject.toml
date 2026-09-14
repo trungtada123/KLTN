@@ -15,6 +15,9 @@ dependencies = [
   "sqlalchemy>=2.0,<2.1",
   "psycopg[binary]>=3.3,<3.4",
   "alembic>=1.19,<1.20",
+  "cryptography>=46,<47",
+  "httpx>=0.28,<0.29",
+  "websockets>=17,<18",
 ]
 
 [project.optional-dependencies]

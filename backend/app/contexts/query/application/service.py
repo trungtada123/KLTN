@@ -1,17 +1,172 @@
+import re
 from uuid import uuid4
+
+from app.contexts.market.application.service import MarketService
+from app.contexts.market.infrastructure.fixture_provider import (
+    UNIVERSE,
+    FixtureMarketDataProvider,
+)
+
+_TICKER_RE = re.compile(r"\b[A-Z]{2,5}\b")
+_KNOWN_TICKERS = {row[0] for row in UNIVERSE}
 
 
 class QueryService:
-    """Deterministic vertical slice used before provider integrations exist."""
+    """Deterministic rule router for structured market questions in P0."""
 
-    def answer(self, request: object) -> dict[str, object]:
-        question = request.question  # type: ignore[attr-defined]
-        snapshot_id = request.dataset_snapshot_id or "fixture-core-v0"  # type: ignore[attr-defined]
+    def __init__(self, market_service: MarketService | None = None) -> None:
+        self.market = market_service or MarketService(FixtureMarketDataProvider())
+        self._traces: dict[str, dict[str, object]] = {}
+
+    @staticmethod
+    def _ticker(question: str, requested: str | None) -> str | None:
+        if requested:
+            candidate = requested.upper()
+            return candidate if candidate in _KNOWN_TICKERS else None
+        return next(
+            (
+                candidate
+                for candidate in _TICKER_RE.findall(question.upper())
+                if candidate in _KNOWN_TICKERS
+            ),
+            None,
+        )
+
+    def _answer(self, request: object) -> dict[str, object]:
+        trace_id = f"tr_{uuid4().hex[:12]}"
+        question = request.question.strip()  # type: ignore[attr-defined]
+        context = request.context  # type: ignore[attr-defined]
+        active_snapshot = getattr(self.market.provider, "snapshot_id", None) or "fixture-core-v0"
+        requested_snapshot = request.dataset_snapshot_id  # type: ignore[attr-defined]
+        if requested_snapshot is not None and requested_snapshot != active_snapshot:
+            return {
+                "trace_id": trace_id,
+                "status": "insufficient_evidence",
+                "answer": (
+                    "Snapshot được yêu cầu không trùng với snapshot đang được provider phục vụ."
+                ),
+                "claims": [],
+                "warnings": ["snapshot_scope_mismatch", "rule_router"],
+                "dataset_snapshot_id": active_snapshot,
+            }
+        snapshot_id = active_snapshot
+        ticker = self._ticker(question, context.ticker)
+        if ticker is None:
+            return {
+                "trace_id": trace_id,
+                "status": "insufficient_evidence",
+                "answer": "Chưa xác định được mã cổ phiếu thuộc universe hiện tại.",
+                "claims": [],
+                "warnings": ["rule_router", "ticker_required", "fixture_mode"],
+                "dataset_snapshot_id": snapshot_id,
+            }
+        try:
+            detail = self.market.detail(ticker, as_of=context.as_of)
+        except (KeyError, LookupError, IndexError):
+            return {
+                "trace_id": trace_id,
+                "status": "insufficient_evidence",
+                "answer": f"Chưa có dữ liệu đủ để trả lời cho mã {ticker}.",
+                "claims": [],
+                "warnings": ["rule_router", "market_data_missing"],
+                "dataset_snapshot_id": snapshot_id,
+            }
+        lowered = question.lower()
+        latest = detail["latest"]
+        technicals = detail["technicals"]
+        fundamentals = detail["fundamentals"]
+        if (
+            "p/e" in lowered or "pe" in lowered or "p/b" in lowered or "pb" in lowered
+        ) and fundamentals is None:
+            return {
+                "trace_id": trace_id,
+                "status": "insufficient_evidence",
+                "answer": (
+                    f"Chưa có snapshot fundamentals hợp lệ tại thời điểm yêu cầu cho {ticker}."
+                ),
+                "claims": [],
+                "warnings": ["rule_router", "fundamentals_not_available_at_as_of"],
+                "dataset_snapshot_id": snapshot_id,
+            }
+        if "rsi" in lowered:
+            metric, value, answer = (
+                "RSI14",
+                technicals.rsi14,
+                f"RSI14 của {ticker} là {technicals.rsi14}.",
+            )
+        elif "macd" in lowered:
+            metric, value, answer = (
+                "MACD",
+                technicals.macd,
+                f"MACD của {ticker} là {technicals.macd}.",
+            )
+        elif "sma20" in lowered or "ma20" in lowered:
+            metric, value, answer = (
+                "SMA20",
+                technicals.sma20,
+                f"SMA20 của {ticker} là {technicals.sma20}.",
+            )
+        elif "p/b" in lowered or "pb" in lowered:
+            metric, value, answer = (
+                "P/B",
+                fundamentals.pb,
+                f"{ticker} có P/B là {fundamentals.pb} lần.",
+            )
+        elif "p/e" in lowered or "pe" in lowered:
+            metric, value, answer = (
+                "P/E",
+                fundamentals.pe,
+                f"{ticker} có P/E là {fundamentals.pe} lần.",
+            )
+        elif "khối lượng" in lowered or "volume" in lowered:
+            metric, value, answer = (
+                "volume",
+                latest.volume,
+                f"Khối lượng gần nhất của {ticker} là {latest.volume} cổ phiếu.",
+            )
+        else:
+            metric, value, answer = (
+                "close",
+                latest.close,
+                f"Giá đóng cửa gần nhất của {ticker} là {latest.close} VND.",
+            )
         return {
-            "trace_id": f"tr_{uuid4().hex[:12]}",
+            "trace_id": trace_id,
             "status": "success",
-            "answer": f"Fixture mode: received '{question}'. Domain agents are being wired.",
-            "claims": [],
-            "warnings": ["fixture_mode", "no_provider_called"],
+            "answer": answer,
+            "claims": [
+                {
+                    "id": f"cl_{trace_id}",
+                    "ticker": ticker,
+                    "metric": metric,
+                    "value": value,
+                    "available_at": latest.available_at.isoformat(),
+                    "dataset_snapshot_id": snapshot_id,
+                    "source": self.market.provider.provider_name,
+                }
+            ],
+            "warnings": (
+                ["rule_router", "fixture_mode", "no_provider_called"]
+                if context.as_of is None
+                else [
+                    "rule_router",
+                    "fixture_mode",
+                    "no_provider_called",
+                    "fundamentals_as_of_limited",
+                ]
+            ),
             "dataset_snapshot_id": snapshot_id,
         }
+
+    def answer(self, request: object) -> dict[str, object]:
+        result = self._answer(request)
+        # Fixture mode keeps a bounded in-process trace index. Production can
+        # replace this with the SQL trace repository without changing the API.
+        self._traces[str(result["trace_id"])] = result
+        if len(self._traces) > 1000:
+            oldest = next(iter(self._traces))
+            del self._traces[oldest]
+        return result
+
+    def trace(self, trace_id: str) -> dict[str, object] | None:
+        return self._traces.get(trace_id)

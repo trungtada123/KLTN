@@ -1,19 +1,27 @@
 import { FormEvent, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { queryApi } from "../../api/queryApi";
 
 export function ChatPage() {
+  const gemini = useQuery({ queryKey: ["gemini-status"], queryFn: queryApi.geminiStatus, staleTime: 60_000 });
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState<string | null>(null);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof queryApi.ask>> | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!question.trim()) return;
     setBusy(true);
+    setError(null);
     try {
       const response = await queryApi.ask(question.trim());
       setAnswer(response.answer);
+      setResult(response);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Không thể gọi API query");
     } finally {
       setBusy(false);
     }
@@ -24,7 +32,9 @@ export function ChatPage() {
       <section className="hero-copy">
         <p className="eyebrow">Evidence-grounded financial analysis</p>
         <h1>Ask the market with traceable evidence.</h1>
-        <p className="muted">Fixture mode is available while data connectors are being implemented.</p>
+        <p className="muted">Agent hiện có: Market (giá, lịch sử, technical). Gemini chỉ bật khi backend đã cấu hình key; dữ liệu gốc vẫn được kiểm chứng từ SSI.</p>
+        <div className="agent-chips" aria-label="Các khả năng của FinAgent"><span>Giá realtime</span><span>Lịch sử OHLCV</span><span>Technical</span><span>Evidence trace</span></div>
+        <p className="notice">{gemini.data?.enabled ? `Gemini ${gemini.data.model} · giới hạn ${gemini.data.requests_per_minute}/phút, ${gemini.data.requests_per_day}/ngày` : "Gemini đang tắt · Chat dùng đường truy vấn an toàn"}</p>
       </section>
       <form className="query-form" onSubmit={submit}>
         <label htmlFor="question">Question</label>
@@ -39,10 +49,18 @@ export function ChatPage() {
           {busy ? "Đang xử lý..." : "Hỏi FinAgent"}
         </button>
       </form>
+      {error && <p className="error-banner" role="alert">{error}</p>}
       {answer && (
         <section className="answer-panel" aria-live="polite">
           <p className="eyebrow">Answer</p>
           <p>{answer}</p>
+          <div className="trace-meta">
+            <span className={`status-pill ${result?.status === "success" ? "" : "warning"}`}>{result?.status}</span>
+            <span className="muted">Snapshot: {result?.dataset_snapshot_id}</span>
+            <span className="muted">Trace: {result?.trace_id}</span>
+          </div>
+          {result?.claims.length ? <div className="claim-list"><p className="eyebrow">Evidence</p>{result.claims.map((claim) => <article className="claim-card" key={claim.id ?? `${claim.ticker}-${claim.metric}`}><strong>{claim.ticker} · {claim.metric}</strong><span>Giá trị: {String(claim.value)}</span><small>Nguồn: {claim.source} · available_at: {claim.available_at}</small></article>)}</div> : <p className="muted">Chưa có claim đủ điều kiện để hiển thị.</p>}
+          {!!result?.warnings.length && <small className="muted">Cảnh báo: {result.warnings.join(" · ")}</small>}
         </section>
       )}
     </main>

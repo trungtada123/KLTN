@@ -607,7 +607,7 @@ erDiagram
 |---|---|---|
 | users | id, email, display_name, role, status, created_at | email unique; MVP cho phép anonymous |
 | sessions | id, user_id, expires_at, created_at | index user/expiry |
-| portfolios | id, user_id, name, base_currency, created_at | unique user/name |
+| portfolios | id, user_id, name, provider_account_no, base_currency, created_at | unique user/name; account provider lưu một lần ở portfolio, không lặp trên từng snapshot/holding |
 | conversations | id, user_id, channel, created_at | channel: web/telegram |
 | messages | id, conversation_id, role, content, trace_id, created_at | index conversation/time |
 | telegram_accounts | id, user_id, chat_id, username, verified_at | chat_id unique; không lưu bot token |
