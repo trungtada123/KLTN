@@ -1,7 +1,18 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, type ReactNode, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { queryApi } from "../../api/queryApi";
+
+function MarkdownAnswer({ text }: { text: string }) {
+  const renderInline = (value: string) => value.split(/(\*\*[^*]+\*\*)/g).map((part, index) => part.startsWith("**") && part.endsWith("**") ? <strong key={index}>{part.slice(2, -2)}</strong> : part);
+  const lines = text.split(/\r?\n/);
+  const nodes: ReactNode[] = [];
+  let bullets: ReactNode[] = [];
+  const flush = () => { if (bullets.length) { nodes.push(<ul key={`list-${nodes.length}`}>{bullets}</ul>); bullets = []; } };
+  lines.forEach((line, index) => { const trimmed = line.trim(); if (!trimmed) { flush(); return; } if (/^[-*]\s+/.test(trimmed)) { bullets.push(<li key={index}>{renderInline(trimmed.replace(/^[-*]\s+/, ""))}</li>); } else { flush(); nodes.push(<p key={index}>{renderInline(trimmed)}</p>); } });
+  flush();
+  return <div className="markdown-answer">{nodes}</div>;
+}
 
 export function ChatPage() {
   const gemini = useQuery({ queryKey: ["gemini-status"], queryFn: queryApi.geminiStatus, staleTime: 60_000 });
@@ -53,7 +64,7 @@ export function ChatPage() {
       {answer && (
         <section className="answer-panel" aria-live="polite">
           <div className="answer-title"><div><p className="eyebrow">FinAgent · Market insight</p><h2>Kết quả phân tích</h2></div><span className={`status-pill ${result?.status === "success" ? "" : "warning"}`}>{result?.status}</span></div>
-          <p className="answer-copy">{answer}</p>
+          <MarkdownAnswer text={answer} />
           {(() => { const value = result?.claims?.[0]?.value; if (!value || typeof value !== "object" || Array.isArray(value)) return null; const data = value as Record<string, unknown>; const labels: Record<string, string> = { from: "Từ ngày", to: "Đến ngày", start_close: "Giá đầu kỳ", latest_close: "Giá hiện tại", change_pct: "Biến động", high: "Cao nhất", low: "Thấp nhất", bars: "Số phiên" }; return <div className="insight-grid">{Object.entries(labels).filter(([key]) => data[key] !== undefined).map(([key, label]) => <div className="insight-item" key={key}><span>{label}</span><strong>{key === "change_pct" ? `${Number(data[key]).toFixed(2)}%` : key === "bars" ? String(data[key]) : typeof data[key] === "number" ? Number(data[key]).toLocaleString("vi-VN") : String(data[key])}</strong></div>)}</div>; })()}
           <div className="trace-meta">
             <span className="muted">Snapshot: {result?.dataset_snapshot_id}</span>

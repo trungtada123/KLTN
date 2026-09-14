@@ -11,7 +11,6 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -117,9 +116,11 @@ class GeminiTextToSql:
         del user_id
         return await self._generate(
             "Bạn là agent market của FinAgent. Trả lời tiếng Việt ngắn gọn, "
-            "dựa duy nhất trên kết quả SQL. Không bịa số liệu; nêu rõ thời điểm "
-            f"UTC {datetime.now(UTC).isoformat()}. Câu hỏi: {question}\nSQL: {sql}\n"
-            f"Kết quả: {rows}"
+            "dựa duy nhất trên kết quả SQL. Không bịa số liệu. Khi cần nêu thời gian, "
+            "chỉ dùng ngày dd/mm/yyyy hoặc giờ Việt Nam HH:mm, không dùng UTC, ISO "
+            "timestamp, giây hay hậu tố +00:00. Trình bày bằng Markdown tự nhiên, "
+            "dùng bullet và in đậm các con số quan trọng. "
+            f"Câu hỏi: {question}\nSQL: {sql}\nKết quả: {rows}"
         )
 
 
