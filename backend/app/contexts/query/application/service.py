@@ -73,6 +73,7 @@ class QueryService:
             }
         lowered = question.lower()
         latest = detail["latest"]
+        bars = self.market.provider.history(ticker, end=context.as_of)
         technicals = detail["technicals"]
         fundamentals = detail["fundamentals"]
         if (
@@ -88,7 +89,20 @@ class QueryService:
                 "warnings": ["rule_router", "fundamentals_not_available_at_as_of"],
                 "dataset_snapshot_id": snapshot_id,
             }
-        if "rsi" in lowered:
+        if any(term in lowered for term in ("lịch sử", "lich su", "history")):
+            first, last = bars[0], bars[-1]
+            metric, value, answer = (
+                "history",
+                {"from": first.timestamp.date().isoformat(), "to": last.timestamp.date().isoformat(), "bars": len(bars)},
+                f"{ticker} có {len(bars)} phiên dữ liệu, từ {first.timestamp.date().isoformat()} đến {last.timestamp.date().isoformat()}.",
+            )
+        elif any(term in lowered for term in ("mở cửa", "open")):
+            metric, value, answer = "open", latest.open, f"Giá mở cửa gần nhất của {ticker} là {latest.open} VND."
+        elif any(term in lowered for term in ("cao nhất", "high")):
+            metric, value, answer = "high", latest.high, f"Giá cao nhất gần nhất của {ticker} là {latest.high} VND."
+        elif any(term in lowered for term in ("thấp nhất", "low")):
+            metric, value, answer = "low", latest.low, f"Giá thấp nhất gần nhất của {ticker} là {latest.low} VND."
+        elif "rsi" in lowered:
             metric, value, answer = (
                 "RSI14",
                 technicals.rsi14,

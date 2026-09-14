@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from app.contexts.market.domain.models import FundamentalSnapshot, Instrument, PriceBar, QuoteEvent
 from app.contexts.market.domain.popular_symbols import POPULAR_SYMBOLS
@@ -78,6 +80,24 @@ UNIVERSE: tuple[tuple[str, str, str, str], ...] = tuple(
     (ticker, *_metadata[ticker]) for ticker in POPULAR_SYMBOLS if ticker in _metadata
 )
 
+_REAL_CACHE_PATH = (
+    Path(__file__).resolve().parents[5] / "data" / "fixtures" / "market" / "real_chat_symbols.json"
+)
+
+
+def _load_real_cache() -> tuple[dict[str, list[dict[str, object]]], datetime | None]:
+    try:
+        payload = json.loads(_REAL_CACHE_PATH.read_text(encoding="utf-8"))
+        symbols = payload.get("symbols", {})
+        raw_as_of = payload.get("as_of")
+        as_of = datetime.fromisoformat(str(raw_as_of)) if raw_as_of else None
+        return (symbols if isinstance(symbols, dict) else {}), as_of
+    except (OSError, ValueError):
+        return {}, None
+
+
+_REAL_CHAT_CACHE, _REAL_CHAT_CACHE_AS_OF = _load_real_cache()
+
 
 class FixtureMarketDataProvider:
     provider_name = "fixture"
@@ -98,6 +118,36 @@ class FixtureMarketDataProvider:
         requested_start = (start or end_at - timedelta(days=420)).replace(
             hour=8, minute=0, second=0, microsecond=0
         )
+        cached = _REAL_CHAT_CACHE.get(ticker)
+        if cached:
+            if end is None and _REAL_CHAT_CACHE_AS_OF is not None:
+                end_at = _REAL_CHAT_CACHE_AS_OF.replace(hour=23, minute=59, second=59, microsecond=0)
+            # For the real pilot cache, an omitted start means full available
+            # coverage so Chat can answer "từ đầu tới hiện tại" questions.
+            if start is None:
+                requested_start = datetime.min.replace(tzinfo=UTC)
+            bars: list[PriceBar] = []
+            for row in cached:
+                try:
+                    timestamp = datetime.strptime(str(row["trading_date"]), "%Y/%m/%d").replace(tzinfo=UTC)
+                    if not (requested_start <= timestamp <= end_at):
+                        continue
+                    bars.append(
+                        PriceBar(
+                            ticker=ticker,
+                            timestamp=timestamp,
+                            open=Decimal(str(row.get("open", 0))),
+                            high=Decimal(str(row.get("high", 0))),
+                            low=Decimal(str(row.get("low", 0))),
+                            close=Decimal(str(row.get("close", 0))),
+                            volume=int(Decimal(str(row.get("volume", 0)))),
+                            available_at=self.as_of,
+                        )
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if bars:
+                return bars
         generation_start = datetime(2025, 1, 2, 8, tzinfo=UTC)
         seed = int(hashlib.sha256(ticker.encode("ascii")).hexdigest()[:12], 16)
         rng = random.Random(seed)
