@@ -105,6 +105,9 @@ class FixtureMarketDataProvider:
     def __init__(self, as_of: datetime | None = None) -> None:
         self.as_of = as_of or datetime(2026, 9, 9, 8, tzinfo=UTC)
 
+    def source_name(self, ticker: str) -> str:
+        return "ssi-fcdata-cache" if ticker.upper() in _REAL_CHAT_CACHE else self.provider_name
+
     def list_instruments(self) -> list[Instrument]:
         return [Instrument(*row) for row in UNIVERSE]
 
@@ -141,7 +144,7 @@ class FixtureMarketDataProvider:
                             low=Decimal(str(row.get("low", 0))),
                             close=Decimal(str(row.get("close", 0))),
                             volume=int(Decimal(str(row.get("volume", 0)))),
-                            available_at=self.as_of,
+                            available_at=_REAL_CHAT_CACHE_AS_OF or self.as_of,
                         )
                     )
                 except (KeyError, TypeError, ValueError):

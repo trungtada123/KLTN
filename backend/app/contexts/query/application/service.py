@@ -89,7 +89,23 @@ class QueryService:
                 "warnings": ["rule_router", "fundamentals_not_available_at_as_of"],
                 "dataset_snapshot_id": snapshot_id,
             }
-        if any(term in lowered for term in ("lịch sử", "lich su", "history")):
+        period_terms = ("từ đầu tháng", "đầu tháng đến nay", "trong tháng", "this month", "month to date")
+        if any(term in lowered for term in period_terms):
+            month_bars = [bar for bar in bars if bar.timestamp.year == latest.timestamp.year and bar.timestamp.month == latest.timestamp.month]
+            if len(month_bars) >= 2:
+                first, last = month_bars[0], month_bars[-1]
+                change_pct = (last.close / first.close - 1) * 100
+                high = max(bar.high for bar in month_bars)
+                low = min(bar.low for bar in month_bars if bar.low > 0)
+                direction = "tăng" if change_pct > 0 else "giảm" if change_pct < 0 else "đi ngang"
+                metric, value, answer = (
+                    "month_to_date",
+                    {"from": first.timestamp.date().isoformat(), "to": last.timestamp.date().isoformat(), "start_close": first.close, "latest_close": last.close, "change_pct": change_pct, "high": high, "low": low, "bars": len(month_bars)},
+                    f"{ticker} từ {first.timestamp.date().isoformat()} đến {last.timestamp.date().isoformat()}: giá đóng cửa từ {first.close:,.0f} lên {last.close:,.0f} VND, {direction} {abs(change_pct):.2f}%. Biên độ trong kỳ {low:,.0f}–{high:,.0f} VND qua {len(month_bars)} phiên.",
+                )
+            else:
+                metric, value, answer = "month_to_date", {}, f"Chưa đủ dữ liệu trong tháng hiện tại để tính biến động của {ticker}."
+        elif any(term in lowered for term in ("lịch sử", "lich su", "history")):
             first, last = bars[0], bars[-1]
             metric, value, answer = (
                 "history",
@@ -156,11 +172,11 @@ class QueryService:
                     "value": value,
                     "available_at": latest.available_at.isoformat(),
                     "dataset_snapshot_id": snapshot_id,
-                    "source": self.market.provider.provider_name,
+                    "source": (self.market.provider.source_name(ticker) if hasattr(self.market.provider, "source_name") else self.market.provider.provider_name),
                 }
             ],
             "warnings": (
-                ["rule_router", "fixture_mode", "no_provider_called"]
+                ["rule_router", ("cache_mode" if hasattr(self.market.provider, "source_name") and self.market.provider.source_name(ticker) == "ssi-fcdata-cache" else "fixture_mode"), "no_provider_called"]
                 if context.as_of is None
                 else [
                     "rule_router",

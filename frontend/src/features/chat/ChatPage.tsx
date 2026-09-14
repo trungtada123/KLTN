@@ -52,10 +52,10 @@ export function ChatPage() {
       {error && <p className="error-banner" role="alert">{error}</p>}
       {answer && (
         <section className="answer-panel" aria-live="polite">
-          <p className="eyebrow">Answer</p>
-          <p>{answer}</p>
+          <div className="answer-title"><div><p className="eyebrow">FinAgent · Market insight</p><h2>Kết quả phân tích</h2></div><span className={`status-pill ${result?.status === "success" ? "" : "warning"}`}>{result?.status}</span></div>
+          <p className="answer-copy">{answer}</p>
+          {(() => { const value = result?.claims?.[0]?.value; if (!value || typeof value !== "object" || Array.isArray(value)) return null; const data = value as Record<string, unknown>; const labels: Record<string, string> = { from: "Từ ngày", to: "Đến ngày", start_close: "Giá đầu kỳ", latest_close: "Giá hiện tại", change_pct: "Biến động", high: "Cao nhất", low: "Thấp nhất", bars: "Số phiên" }; return <div className="insight-grid">{Object.entries(labels).filter(([key]) => data[key] !== undefined).map(([key, label]) => <div className="insight-item" key={key}><span>{label}</span><strong>{key === "change_pct" ? `${Number(data[key]).toFixed(2)}%` : key === "bars" ? String(data[key]) : typeof data[key] === "number" ? Number(data[key]).toLocaleString("vi-VN") : String(data[key])}</strong></div>)}</div>; })()}
           <div className="trace-meta">
-            <span className={`status-pill ${result?.status === "success" ? "" : "warning"}`}>{result?.status}</span>
             <span className="muted">Snapshot: {result?.dataset_snapshot_id}</span>
             <span className="muted">Trace: {result?.trace_id}</span>
           </div>
