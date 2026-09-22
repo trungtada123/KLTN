@@ -2785,3 +2785,172 @@ body {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Signal Atlas: open financial planes and a lighter architectural shell. */
+:root {
+  --atlas-canvas: #f5f7f5;
+  --atlas-surface: #fcfdfc;
+  --atlas-raised: #ffffff;
+  --atlas-ink: #101c24;
+  --atlas-secondary: #45535b;
+  --atlas-muted: #748087;
+  --atlas-border: #dde3e0;
+  --atlas-deep: #102a35;
+  --atlas-nav: #edf2f0;
+  --astro-brand: #168c80;
+  --astro-brand-hover: #11786e;
+  --astro-brand-soft: #e5f2ef;
+  --astro-evidence: #b98b46;
+  --astro-positive: #168255;
+  --astro-negative: #c24d58;
+  --astro-reference: #a67824;
+  --ink: var(--atlas-ink);
+  --ink-secondary: var(--atlas-secondary);
+  --muted: var(--atlas-muted);
+  --canvas: var(--atlas-canvas);
+  --paper: var(--atlas-canvas);
+  --surface: var(--atlas-raised);
+  --line: var(--atlas-border);
+  --line-subtle: #edf1ef;
+  --teal: var(--astro-brand);
+  --teal-dark: var(--astro-brand-hover);
+  --teal-soft: var(--astro-brand-soft);
+  --brand: var(--astro-brand);
+  --price-up: var(--astro-positive);
+  --price-down: var(--astro-negative);
+  --price-ref: var(--astro-reference);
+  --rail-ink: var(--atlas-nav);
+  --rail-ink-soft: var(--atlas-muted);
+}
+
+html, body { background: var(--atlas-canvas); }
+body { color: var(--atlas-ink); background-image: none; }
+.app-frame { grid-template-columns: 224px minmax(0, 1fr); }
+.side-rail {
+  background: var(--atlas-nav);
+  border-right: 1px solid var(--atlas-border);
+}
+.side-rail .brand { color: var(--atlas-deep); }
+.side-rail .brand-logo-badge { color: var(--astro-brand); background: transparent; border: 0; }
+.brand-logo-badge {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 0;
+  color: var(--astro-brand);
+}
+.brand-logo-badge svg { width: 22px; height: 22px; }
+.rail-edition { color: var(--atlas-muted); font-size: .72rem; }
+.rail-rule { background: var(--atlas-border); margin: 22px 8px 18px; }
+.rail-section-label { color: var(--atlas-muted); font-size: .7rem; font-weight: 600; }
+.rail-nav a {
+  color: var(--atlas-secondary);
+  border-radius: 0;
+  border-left: 2px solid transparent;
+  padding: 9px 12px;
+}
+.side-rail .rail-nav a { color: var(--atlas-secondary); background: transparent; }
+.rail-nav a:hover { color: var(--atlas-ink); background: rgba(255,255,255,.5); }
+.side-rail .rail-nav a.active {
+  color: var(--atlas-ink);
+  background: rgba(255,255,255,.72);
+  border-left-color: var(--astro-brand);
+  border-radius: 0;
+}
+.side-rail .rail-nav a.active svg { color: var(--astro-brand); }
+.rail-bottom { border-top-color: var(--atlas-border); }
+.rail-source-mark, .rail-live-status { color: var(--atlas-secondary); }
+.rail-live-status .pulsing-dot { background: var(--astro-brand); }
+.topbar {
+  min-height: 52px;
+  padding: 8px clamp(18px, 3vw, 36px);
+  background: rgba(245,247,245,.96);
+  border-bottom: 1px solid var(--atlas-border);
+  box-shadow: none;
+}
+.topbar-context, .topbar-date { font-size: .76rem; }
+.live-indicator-pill {
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--atlas-secondary);
+  font-weight: 500;
+}
+.live-indicator-pill .pulsing-dot { width: 6px; height: 6px; background: var(--astro-brand); }
+.page-shell { padding-top: 30px; }
+.page-heading h1 { font-size: clamp(1.85rem, 3vw, 2.15rem); font-weight: 600; }
+.panel { background: transparent; border: 0; padding: 0; }
+.panel-heading { margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--atlas-border); }
+.panel-heading h2 { font-size: 1.12rem; font-weight: 600; }
+.overview-card, .metric, .fundamental-card {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--atlas-border);
+  border-radius: 0;
+  padding-left: 0;
+  padding-right: 14px;
+}
+.overview-card:hover, .metric:hover, .fundamental-card:hover { background: transparent; border-color: var(--atlas-border); }
+.market-overview { gap: 24px; border-top: 1px solid var(--atlas-border); border-bottom: 1px solid var(--atlas-border); padding: 20px 0 4px; }
+.market-overview .overview-card.overview-primary { border-left: 0; border-bottom: 2px solid var(--astro-brand); }
+.dashboard-page .market-overview .overview-card { min-height: 112px; }
+.dashboard-page .market-overview .overview-card.overview-primary { min-height: 130px; }
+.price-pill { background: transparent !important; border: 0 !important; border-radius: 0; padding: 2px 0; font-family: var(--font-sans); }
+.price-pill.up { color: var(--astro-positive); }
+.price-pill.down { color: var(--astro-negative); }
+.price-pill.ref { color: var(--astro-reference); }
+.table-wrap { border: 0; border-radius: 0; background: transparent; }
+.table-wrap table { border-collapse: collapse; min-width: 760px; }
+.table-wrap thead tr { border-bottom: 1px solid var(--atlas-border); }
+.table-wrap th { padding: 10px 12px; background: transparent; font-size: .72rem; font-weight: 600; }
+.table-wrap td { padding: 12px; border-bottom: 1px solid var(--line-subtle); }
+.table-wrap tbody tr:hover { background: rgba(229,242,239,.38); }
+.ticker-link { font-family: var(--font-mono); font-weight: 600; color: var(--atlas-deep); }
+.section-kicker { display: inline-flex; align-items: center; gap: 7px; color: var(--astro-brand-hover); }
+.section-kicker::after { content: ''; width: 26px; margin-left: 3px; border-top: 1px solid var(--astro-evidence); position: relative; }
+.section-kicker svg { flex: 0 0 auto; }
+.market-controls { margin-top: 28px; padding-bottom: 12px; border-bottom: 1px solid var(--atlas-border); }
+.toolbar-section { margin-top: 12px; }
+.sector-tabs { border-bottom: 0; }
+.sector-tab-btn { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: 9px 10px; color: var(--atlas-muted); }
+.sector-tab-btn:hover { color: var(--atlas-ink); background: transparent; }
+.sector-tab-btn.active { color: var(--atlas-ink); border-bottom-color: var(--astro-brand); background: transparent; }
+.search-field-modern { border: 1px solid var(--atlas-border); border-radius: 7px; background: var(--atlas-raised); }
+.search-field-modern:focus-within { border-color: var(--astro-brand); box-shadow: 0 0 0 2px var(--astro-brand-soft); }
+
+/* Portfolio uses a publication-like data plane instead of a card around a table. */
+.portfolio-page > .market-overview { border-top: 0; padding-top: 0; }
+.portfolio-page > .market-overview .overview-card { padding-top: 4px; }
+.portfolio-page > .panel,
+.portfolio-page > .allocation-plane,
+.portfolio-page > .holdings-plane { background: transparent; }
+.portfolio-page > .panel { margin-bottom: 30px !important; }
+.portfolio-page > .import-form { background: var(--atlas-surface); padding: 20px 22px; border-bottom: 1px solid var(--atlas-border); }
+.portfolio-page .compact-metrics { border-top: 1px solid var(--atlas-border); padding-top: 10px; }
+.portfolio-page .compact-metrics .overview-card { min-height: 74px; padding: 10px 14px 12px 0; }
+.allocation-plane { border-top: 1px solid var(--atlas-border); padding-top: 20px; }
+.holdings-plane { border-top: 1px solid var(--atlas-border); padding-top: 20px; }
+.holdings-plane > .table-wrap { border-top: 1px solid var(--atlas-border); border-bottom: 1px solid var(--atlas-border); }
+.holdings-plane .price-pill { font-size: .9rem; font-weight: 600; }
+.holdings-plane details { color: var(--atlas-secondary); }
+.read-only-strip { border-radius: 0; background: transparent; }
+.state-panel { min-width: 0; }
+.state-panel h2, .state-panel p { overflow-wrap: anywhere; }
+
+/* Do not let financial values or routine metadata inherit terminal styling. */
+.overview-card strong, .metric strong, .quote-display strong, .fundamental-card strong,
+.allocation-value, .table-wrap td.number, .price-pill { font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
+code, .field-code { font-family: var(--font-mono); font-size: .82em; }
+
+@media (max-width: 768px) {
+  .app-frame { display: block; }
+  .side-rail { display: none; }
+  .page-shell { padding: 24px 16px 42px; }
+  .market-overview { gap: 16px; padding-top: 16px; }
+  .portfolio-page > .market-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 480px) {
+  .portfolio-page > .market-overview { grid-template-columns: 1fr; }
+  .market-overview { gap: 12px; }
+  .table-wrap td { padding: 11px 10px; }
+}

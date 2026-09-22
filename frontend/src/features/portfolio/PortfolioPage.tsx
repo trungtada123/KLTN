@@ -27,6 +27,15 @@ const optionalSum = (...values: Array<number | null | undefined>) =>
     ? "Không được SSI cung cấp"
     : money.format(values.reduce<number>((total, value) => total + (value ?? 0), 0));
 
+function formatProviderWarning(warning: string): string {
+  if (warning === "ssi_latest_close_used_for_market_value") return "Giá trị danh mục được tính theo giá đóng cửa gần nhất";
+  if (warning === "market_value_and_pnl_exclude_positions_without_price") return "Một số vị thế chưa có giá thị trường nên chưa tính vào giá trị và PnL";
+  if (warning === "ssi_ppmmr_unavailable") return "SSI chưa cung cấp dữ liệu sức mua và margin nâng cao";
+  if (warning.startsWith("ssi_latest_close_unavailable:")) return "Chưa có giá đóng cửa gần nhất cho một số mã trong danh mục";
+  if (warning === "ssi_capture_storage_unavailable") return "Chưa lưu được bản đối soát cục bộ";
+  return "Có cảnh báo đối soát từ SSI cần được kiểm tra";
+}
+
 export function PortfolioPage() {
   const queryClient = useQueryClient();
   const [sessionId, setSessionId] = useState(() =>
@@ -208,7 +217,7 @@ export function PortfolioPage() {
         <div className="overview-card">
           <span><Layers size={15} /> Tổng tài sản SSI</span>
           <strong>{optionalMoney(snapshot.total_assets)}</strong>
-          <em>ppmmrAccount.totalAssets (đã hợp nhất)</em>
+          <em>Tổng tài sản theo SSI</em>
         </div>
 
         <div className="overview-card">
@@ -263,7 +272,7 @@ export function PortfolioPage() {
           </div>
           <details style={{ marginTop: 16 }}>
             <summary>
-              Trường accountBalance: {accountBalanceProvidedCount}/{accountBalanceFields.length} trường được SSI cung cấp
+              Chi tiết số dư: {accountBalanceProvidedCount}/{accountBalanceFields.length} trường SSI cung cấp
             </summary>
             <div className="table-wrap compact" style={{ marginTop: 8 }}>
               <table>
@@ -292,16 +301,16 @@ export function PortfolioPage() {
           {liveMutation.data?.provider_fields?.ppmmr === false && (
             <div className="notice warning" style={{ marginTop: 12 }}>
               <AlertCircle size={16} />
-              <span>SSI không trả dữ liệu ppmmrAccount cho tiểu khoản này. Các chỉ số margin và sức mua nâng cao không được suy đoán thành 0.</span>
+              <span>SSI không trả dữ liệu sức mua nâng cao cho tiểu khoản này. Các chỉ số margin không được suy đoán thành 0.</span>
             </div>
           )}
           {ppmmrEntries.length > 0 && (
             <details style={{ marginTop: 16 }}>
               <summary>
-                Trường dữ liệu ppmmrAccount: {ppmmrProvidedCount}/{ppmmrEntries.length} trường được SSI cung cấp
+                Chi tiết sức mua và margin: {ppmmrProvidedCount}/{ppmmrEntries.length} trường SSI cung cấp
               </summary>
               <p className="muted" style={{ marginTop: 8 }}>
-                Tên trường giữ nguyên theo hợp đồng SSI FastConnect v3; các giá trị thiếu được hiển thị rõ, không chuyển thành 0.
+                Các giá trị thiếu được hiển thị rõ, không chuyển thành 0.
               </p>
               <div className="table-wrap compact">
                 <table>
@@ -446,7 +455,7 @@ export function PortfolioPage() {
       </form>
 
       {/* Phân bổ danh mục */}
-      <section className="panel" style={{ marginBottom: 24 }}>
+      <section className="allocation-plane" style={{ marginBottom: 32 }}>
         <div className="panel-heading">
           <h2>
             <PieChart size={18} color="var(--brand)" /> Phân bổ tỷ trọng Danh mục
@@ -475,10 +484,10 @@ export function PortfolioPage() {
       </section>
 
       {/* Chi tiết vị thế */}
-      <section className="panel">
+      <section className="holdings-plane">
         <div className="panel-heading">
           <h2>
-            <Layers size={18} color="var(--brand)" /> Chi tiết từng Vị thế (Holdings)
+            <Layers size={18} color="var(--brand)" /> Vị thế đang nắm giữ
           </h2>
           <span className="muted" style={{ fontSize: "0.82rem" }}>
             Dữ liệu vị thế trực tiếp từ SSI Trading
@@ -544,7 +553,7 @@ export function PortfolioPage() {
         </div>
         {snapshot.holdings.length > 0 && (
           <details style={{ marginTop: 16 }}>
-            <summary>Trường vị thế mở rộng từ SSI position</summary>
+            <summary>Thông tin vị thế bổ sung</summary>
             <div className="table-wrap compact" style={{ marginTop: 8 }}>
               <table>
                 <thead>
@@ -578,9 +587,9 @@ export function PortfolioPage() {
       <p className="notice" style={{ marginTop: 24 }}>
         <ShieldCheck size={16} />
         <span>
-          {liveMutation.data
-            ? liveMutation.data.warnings?.join(". ") || "Đang đối soát trực tiếp với SSI Trading API."
-            : query.data!.warnings.join(". ") || "Dữ liệu được bảo mật và phân quyền nghiêm ngặt."}
+          {(liveMutation.data?.warnings ?? query.data!.warnings).length > 0
+            ? (liveMutation.data?.warnings ?? query.data!.warnings).map(formatProviderWarning).join(". ")
+            : "Đang đối soát trực tiếp với SSI Trading."}
         </span>
       </p>
     </main>
