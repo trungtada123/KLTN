@@ -41,7 +41,7 @@ class GeminiTextToSql:
         settings = get_settings()
         return bool(settings.llm_enabled and settings.gemini_api_key.strip())
 
-    def _allow(self, user_id: str) -> None:
+    def _allow(self, user_id: str, calls: int = 3) -> None:
         settings = get_settings()
         state = self._states.setdefault(user_id, _RateState(deque(), deque()))
         now = time.monotonic()
@@ -49,13 +49,16 @@ class GeminiTextToSql:
             state.minute.popleft()
         while state.day and now - state.day[0] >= 86400:
             state.day.popleft()
-        # One question uses three calls: route, SQL plan, and final answer.
-        if len(state.minute) + 3 > settings.gemini_requests_per_minute:
+        if calls < 1:
+            raise ValueError("calls must be positive")
+        # The legacy route/plan flow reserves three calls; the current Chat
+        # flow passes calls=1 because routing and data selection are local.
+        if len(state.minute) + calls > settings.gemini_requests_per_minute:
             raise GeminiRateLimitError("Gemini rate limit: tối đa 15 request/phút")
-        if len(state.day) + 3 > settings.gemini_requests_per_day:
+        if len(state.day) + calls > settings.gemini_requests_per_day:
             raise GeminiRateLimitError("Gemini rate limit: tối đa 500 request/ngày")
-        state.minute.extend((now, now, now))
-        state.day.extend((now, now, now))
+        state.minute.extend([now] * calls)
+        state.day.extend([now] * calls)
 
     def reset_for_tests(self) -> None:
         """Clear in-memory counters for tests or an administrative restart."""
@@ -68,15 +71,31 @@ class GeminiTextToSql:
             f"{settings.gemini_model}:generateContent"
         )
         body = {"contents": [{"parts": [{"text": prompt}]}]}
-        try:
-            async with httpx.AsyncClient(timeout=25) as client:
-                response = await client.post(
-                    url, params={"key": settings.gemini_api_key}, json=body
-                )
-                response.raise_for_status()
-                payload: Any = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise GeminiUnavailable("Gemini provider unavailable") from exc
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=25) as client:
+                    response = await client.post(
+                        url, params={"key": settings.gemini_api_key}, json=body
+                    )
+                    if response.status_code == 429:
+                        raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời")
+                    if response.status_code >= 500 and attempt < 2:
+                        await __import__("asyncio").sleep(0.5 * (2**attempt))
+                        continue
+                    response.raise_for_status()
+                    payload: Any = response.json()
+                    break
+            except GeminiRateLimitError:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    await __import__("asyncio").sleep(0.5 * (2**attempt))
+                    continue
+                raise GeminiUnavailable("Gemini provider unavailable") from exc
+        else:
+            raise GeminiUnavailable("Gemini provider unavailable") from last_error
         try:
             return str(payload["candidates"][0]["content"]["parts"][0]["text"]).strip()
         except (KeyError, IndexError, TypeError) as exc:
@@ -113,15 +132,21 @@ class GeminiTextToSql:
     ) -> str:
         # route() reserves the complete per-question budget; this method is the
         # final call and is intentionally private to the query route.
-        del user_id
-        return await self._generate(
+        self._allow(user_id, calls=1)
+        answer = await self._generate(
             "Bạn là agent market của FinAgent. Trả lời tiếng Việt ngắn gọn, "
             "dựa duy nhất trên kết quả SQL. Không bịa số liệu. Khi cần nêu thời gian, "
             "chỉ dùng ngày dd/mm/yyyy hoặc giờ Việt Nam HH:mm, không dùng UTC, ISO "
             "timestamp, giây hay hậu tố +00:00. Trình bày bằng Markdown tự nhiên, "
-            "dùng bullet và in đậm các con số quan trọng. "
+            "dùng bullet và in đậm các con số quan trọng. Khi viết Tăng/Giảm thì "
+            "không lặp dấu + hoặc - sau từ đó; giữ nguyên giá trị và phần trăm trong kết quả. "
             f"Câu hỏi: {question}\nSQL: {sql}\nKết quả: {rows}"
         )
+        # Keep the public prose natural even when the model repeats a sign
+        # after an already directional word ("Giảm -0,23%").
+        answer = re.sub(r"(Giảm\s+(?:\*\*)?)-", r"\1", answer, flags=re.IGNORECASE)
+        answer = re.sub(r"(Tăng\s+(?:\*\*)?)\+", r"\1", answer, flags=re.IGNORECASE)
+        return answer
 
 
 gemini_text_to_sql = GeminiTextToSql()

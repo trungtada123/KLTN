@@ -8,7 +8,15 @@ def test_health() -> None:
     assert response.json() == {"status": "ok"}
 
 
-def test_fixture_query_is_provider_independent() -> None:
+def test_fixture_query_is_provider_independent(monkeypatch) -> None:
+    # The repository .env is used for live development. Keep this contract
+    # test deterministic and provider-independent even when that profile is
+    # enabled on the developer machine.
+    monkeypatch.setenv("SSI_LIVE_ENABLED", "false")
+    monkeypatch.setenv("LLM_ENABLED", "false")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
     response = TestClient(app).post(
         "/api/v1/query",
         json={"question": "Giá FPT hôm nay là bao nhiêu?", "channel": "web"},
@@ -18,6 +26,8 @@ def test_fixture_query_is_provider_independent() -> None:
     assert body["status"] == "success"
     assert body["dataset_snapshot_id"] == "fixture-core-v0"
     assert "no_provider_called" in body["warnings"]
+    monkeypatch.undo()
+    get_settings.cache_clear()
 
 
 def test_fixture_ready_reports_its_explicit_snapshot() -> None:

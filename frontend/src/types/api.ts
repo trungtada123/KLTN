@@ -52,7 +52,10 @@ export type SsiAssetResponse = {
   provider: string;
   ticker: string;
   history: Array<{ symbol: string; trading_date: string; open?: string; high?: string; low?: string; close?: string; volume?: string }>;
-  technicals: { sma20: number | null; sma50: number | null; sma200: number | null; return_period: number };
+  technicals: { sma20: number | null; sma50: number | null; sma200: number | null; rsi14: number | null; macd: number | null; signal: number | null; return_1d: number | null; volatility20: number | null; return_period: number | null };
+  latest?: MarketBar;
+  change?: number | null;
+  change_pct?: number | null;
   fundamentals: null;
   coverage: { price_history: string; realtime_quote: string; technicals: string; fundamentals: string; advanced: string };
   fundamentals_note: string;
@@ -84,12 +87,35 @@ export type AssetDetail = {
   fundamentals: { ticker: string; as_of: string; market_cap: number; pe: number; pb: number; eps: number; roe: number; dividend_yield: number };
 };
 
-export type Holding = { ticker: string; quantity: number; average_cost: number; market_price: number; market_value: number; unrealized_pnl: number; weight: number };
+export type Holding = {
+  ticker: string;
+  quantity: number;
+  average_cost: number;
+  market_price: number | null;
+  market_value: number;
+  unrealized_pnl: number | null;
+  weight: number;
+  block_quantity?: number | null;
+  dividend_quantity?: number | null;
+  buying_quantity?: number | null;
+  bought_quantity?: number | null;
+  selling_quantity?: number | null;
+  sold_quantity?: number | null;
+  t1_sell_quantity?: number | null;
+  t2_sell_quantity?: number | null;
+  sellable_quantity?: number | null;
+  restricted_quantity?: number | null;
+  mortgage_quantity?: number | null;
+};
 
 export type PortfolioOverview = {
   provider: string;
   account: string;
-  snapshot: { as_of: string; cash: number; market_value: number; total_value: number; realized_pnl: number; unrealized_pnl: number; hhi: number; holdings: Holding[] };
+  requested_account?: string;
+  resolved_account?: string | null;
+  data_state?: "positions_available" | "empty_account";
+  provider_fields?: { account_balance: boolean; positions: boolean; ppmmr: boolean };
+  snapshot: { as_of: string; cash: number; investment_asset?: number | null; total_assets?: number | null; total_equity?: number | null; withdrawable?: number | null; total_debt?: number | null; on_hold_cash?: number | null; buy_t0?: number | null; buy_t1?: number | null; buy_t2?: number | null; sell_t0?: number | null; sell_t1?: number | null; sell_t2?: number | null; interest_loan?: number | null; overdue_fee_loan?: number | null; sell_unmatched?: number | null; buy_unmatched?: number | null; advanced_cash_t0?: number | null; advanced_cash_t1?: number | null; hold_subscription?: number | null; dividend?: number | null; bank_balance?: number | null; collateral_asset?: number | null; equity?: number | null; purchasing_power?: number | null; margin_ratio?: number | null; fees?: number | null; interest_ssi?: number | null; interest_spv?: number | null; loan_value?: number | null; liability_ssi?: number | null; ee?: number | null; ee_cash?: number | null; lmv_non_marginable?: number | null; ppmmr?: Record<string, number | string | null>; market_value: number; total_value: number; realized_pnl: number; unrealized_pnl: number; pnl_complete?: boolean; hhi: number; holdings: Holding[] };
   warnings: string[];
 };
 

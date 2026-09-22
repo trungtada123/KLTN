@@ -38,6 +38,30 @@ def test_ssi_auth_error_preserves_provider_code_without_credentials() -> None:
     assert "secret-value" not in str(error.detail)
 
 
+def test_ssi_auth_error_explains_known_otp_failure_without_exposing_tokens() -> None:
+    request = httpx.Request("POST", "https://api.ssi.com.vn/api/v3/auth/token")
+    response = httpx.Response(401, request=request, json={"code": 401100, "msg": "invalid"})
+    error = credentials_api._ssi_auth_error(
+        httpx.HTTPStatusError("unauthorized", request=request, response=response),
+        "SSI authentication failed",
+    )
+    assert error.status_code == 502
+    assert "401100" in str(error.detail)
+    assert "không đúng hoặc đã hết hạn" in str(error.detail)
+
+
+def test_ssi_connect_timeout_returns_safe_retryable_error() -> None:
+    request = httpx.Request("POST", "https://api.ssi.com.vn/api/v3/auth/token")
+    error = credentials_api._ssi_auth_error(
+        httpx.ConnectTimeout("timed out", request=request),
+        "SSI OTP challenge failed",
+    )
+
+    assert error.status_code == 503
+    assert "thử lại sau" in str(error.detail)
+    assert "api.ssi.com.vn" not in str(error.detail)
+
+
 def test_credentials_are_encrypted_and_not_returned_as_plaintext() -> None:
     vault = _vault()
     creds = SsiCredentials("id", "secret", "public", "private")
@@ -57,6 +81,34 @@ def test_trading_session_requires_otp_and_expires() -> None:
     session.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     with pytest.raises(ValueError, match="expired"):
         vault.verify_otp(session.id, "user", "1234")
+
+
+def test_otp_retries_are_bounded_and_lock_the_session() -> None:
+    vault = _vault()
+    vault.save("user", ProviderService.TRADING, SsiCredentials("id", "secret", "public", "private"))
+    session = vault.start_trading_session("user")
+
+    for _ in range(5):
+        with pytest.raises(ValueError, match="invalid OTP"):
+            vault.verify_otp(session.id, "user", "bad")
+
+    assert session.otp_attempts == 5
+    assert session.status == "otp_required"
+    with pytest.raises(ValueError, match="too many OTP attempts"):
+        vault.verify_otp(session.id, "user", "123456")
+    assert session.status == "locked"
+
+
+def test_live_otp_attempt_never_creates_a_fixture_token() -> None:
+    vault = _vault()
+    vault.save("user", ProviderService.TRADING, SsiCredentials("id", "secret", "public", "private"))
+    session = vault.start_trading_session("user")
+
+    pending = vault.verify_otp(session.id, "user", "123456", fixture_mode=False)
+
+    assert pending.status == "otp_required"
+    assert pending.otp_attempts == 1
+    assert pending.access_token_ciphertext is None
 
 
 def test_live_session_encrypts_access_and_refresh_tokens() -> None:
@@ -240,3 +292,20 @@ def test_global_fcdata_credentials_reject_partial_configuration(monkeypatch) -> 
 
     with pytest.raises(SsiContractError, match="incomplete"):
         credentials_api._global_fcdata_credentials()
+
+
+def test_system_trading_credentials_keep_consumer_id_separate_from_api_pair(monkeypatch) -> None:
+    monkeypatch.setenv("SSI_FCDATA_CONSUMER_ID", "consumer-id")
+    monkeypatch.setenv("SSI_FCDATA_CONSUMER_SECRET", "consumer-secret")
+    monkeypatch.setenv("SSI_FCDATA_API_KEY", "api-key")
+    monkeypatch.setenv("SSI_FCDATA_API_SECRET", "api-secret")
+    monkeypatch.setenv("SSI_FCDATA_PUBLIC_KEY", "public")
+    monkeypatch.setenv("SSI_FCDATA_PRIVATE_KEY", "private")
+
+    credentials = credentials_api._system_trading_credentials()
+
+    assert credentials is not None
+    assert credentials.consumer_id == "consumer-id"
+    assert credentials.consumer_secret == "consumer-secret"
+    assert credentials.api_key == "api-key"
+    assert credentials.api_secret == "api-secret"

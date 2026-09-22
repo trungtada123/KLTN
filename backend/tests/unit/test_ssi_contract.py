@@ -9,6 +9,7 @@ from app.contexts.market.infrastructure.realtime import SsiRealtimeClient
 from app.contexts.market.infrastructure.ssi_client import (
     CredentialField,
     SsiApiCredentialMapping,
+    SsiAuthClient,
     SsiContractError,
     SsiEndpointMap,
     SsiFcDataClient,
@@ -118,6 +119,53 @@ def test_optional_otp_transaction_parser_accepts_sms_response() -> None:
     assert extract_optional_otp_transaction_id(
         {"data": {"transactionId": "txn-1"}}
     ) == "txn-1"
+
+
+@pytest.mark.asyncio
+async def test_auth_client_uses_documented_challenge_token_and_refresh_payloads() -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    class RecordingAuth(SsiAuthClient):
+        async def _post(self, path: str, payload: dict[str, str]):
+            calls.append((path, payload))
+            return {"data": {"transactionId": "txn-1"}}
+
+    credentials = SsiCredentials(
+        "consumer-id",
+        "consumer-secret",
+        "public-key",
+        "private-key",
+        api_key="api-key",
+        api_secret="api-secret",
+    )
+    mapping = SsiApiCredentialMapping.documented_contract()
+    client = RecordingAuth()
+
+    await client.request_otp(credentials, mapping=mapping)
+    await client.issue_token(
+        credentials,
+        mapping=mapping,
+        otp="123456",
+        transaction_id="txn-1",
+    )
+    await client.refresh_token("refresh-1")
+
+    assert calls == [
+        (
+            "/api/v3/auth/requestOtp",
+            {"apiKey": "api-key", "apiSecret": "api-secret"},
+        ),
+        (
+            "/api/v3/auth/token",
+            {
+                "apiKey": "api-key",
+                "apiSecret": "api-secret",
+                "otp": "123456",
+                "transactionId": "txn-1",
+            },
+        ),
+        ("/api/v3/auth/refresh", {"refreshToken": "refresh-1"}),
+    ]
 
 
 def test_token_expiry_parser_supports_iso_and_seconds() -> None:

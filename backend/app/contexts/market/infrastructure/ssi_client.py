@@ -8,7 +8,7 @@ has been verified against SSI's sandbox/production entitlement.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -173,7 +173,12 @@ class SsiApiCredentialMapping:
 class SsiEndpointMap:
     """Verified SSI v3 endpoint names; unverified Trading paths stay unset."""
 
-    api_base_url: str = os.getenv("SSI_API_BASE_URL", "https://api.ssi.com.vn")
+    # Resolve environment at instance creation time.  The previous class
+    # default was evaluated when this module was imported, so values loaded
+    # from .env (or injected by a service restart) could be silently ignored.
+    api_base_url: str = field(
+        default_factory=lambda: os.getenv("SSI_API_BASE_URL", "https://api.ssi.com.vn")
+    )
     auth_token_path: str = "/api/v3/auth/token"
     auth_refresh_path: str = "/api/v3/auth/refresh"
     auth_request_otp_path: str = "/api/v3/auth/requestOtp"
@@ -185,7 +190,9 @@ class SsiEndpointMap:
     ohlc_path: str = "/api/v3/data/ohlc"
     # The Developer Portal documents the stream host; deployments may override
     # this with the SDK's versioned path when SSI provisions that endpoint.
-    stream_url: str = os.getenv("SSI_STREAM_URL", "wss://stream.ssi.com.vn")
+    stream_url: str = field(
+        default_factory=lambda: os.getenv("SSI_STREAM_URL", "wss://stream.ssi.com.vn")
+    )
     account_info_path: str = "/api/v3/account/info"
     balance_path: str | None = "/api/v3/trading/accountBalance"
     # Verified in the SSI Developer Portal. Balance and order paths remain
@@ -211,19 +218,54 @@ class _SsiHttpClient:
             "Accept-Language": "vi",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.get(self.endpoints.url(path), params=params, headers=headers)
-            response.raise_for_status()
-            return response.json()
+        # SSI endpoints must be reached directly. Inherited desktop proxy
+        # variables frequently cause httpx.ConnectError before any HTTP
+        # response (especially on Windows), so do not route API auth through
+        # an ambient proxy.
+        return await self._request("GET", path, headers=headers, params=params)
+
+    async def _request(self, method: str, path: str, *, headers: dict[str, str], **kwargs: Any) -> Any:
+        """Call SSI with a direct route, then one OS-proxy retry.
+
+        Windows desktops frequently have stale proxy variables; conversely
+        some networks require them. Retry only transport failures and never
+        retry an HTTP 4xx/5xx response (those are real SSI errors).
+        """
+        last_error: Exception | None = None
+        # A desktop may require its HTTPS proxy while another network blocks
+        # that proxy. Try both routes, with a short second attempt to absorb
+        # transient DNS/TLS failures. Never retry an HTTP response: SSI errors
+        # (401/403/429/etc.) are actionable provider responses.
+        for trust_env in (False, True):
+            for attempt in range(2):
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(self.timeout, connect=min(self.timeout, 12.0)),
+                        trust_env=trust_env,
+                        follow_redirects=True,
+                        http2=False,
+                    ) as client:
+                        response = await client.request(
+                            method, self.endpoints.url(path), headers=headers, **kwargs
+                        )
+                        response.raise_for_status()
+                        return response.json()
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+                    last_error = exc
+                    if attempt == 0:
+                        continue
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("SSI request failed")
 
 
 class SsiAuthClient(_SsiHttpClient):
     async def _post(self, path: str, payload: dict[str, str]) -> dict[str, Any]:
         headers = {"Accept-Language": "vi", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(self.endpoints.url(path), json=payload, headers=headers)
-            response.raise_for_status()
-            return response.json()
+        result = await self._request("POST", path, headers=headers, json=payload)
+        if not isinstance(result, dict):
+            raise SsiContractError("SSI auth response has an invalid shape")
+        return result
 
     async def request_otp(
         self, credentials: SsiCredentials, *, mapping: SsiApiCredentialMapping

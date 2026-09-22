@@ -187,3 +187,8 @@ def test_rejects_malformed_ohlc_instead_of_persisting_partial_data() -> None:
             {"data": [{"time": "2026-09-12T01:00:00Z", "open": 1, "low": 1, "close": 1}]},
             ticker="FPT",
         )
+
+
+def test_rejects_empty_ohlc_payload_instead_of_returning_fake_data() -> None:
+    with pytest.raises(SsiPayloadError, match="no rows"):
+        normalize_ohlc({"data": {"ohlc": []}}, ticker="FPT")

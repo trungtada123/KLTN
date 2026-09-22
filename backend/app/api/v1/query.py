@@ -1,5 +1,6 @@
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -7,7 +8,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.v1.market import provider as market_provider
+from app.api.v1.credentials import Vault, request_vault, start_fcdata_session
+from app.contexts.identity.application.credential_vault import ProviderService
 from app.contexts.market.application.service import MarketService
+from app.contexts.market.infrastructure.ssi_client import SsiFcDataClient
+from app.contexts.market.infrastructure.ssi_normalizers import normalize_daily_summary
 from app.contexts.query.application.service import QueryService
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
@@ -22,6 +27,31 @@ from app.db.session import get_db
 
 router = APIRouter(prefix="/query", tags=["query"])
 service = QueryService(MarketService(market_provider))
+_chat_sessions: dict[str, str] = {}
+
+
+async def _live_rows(question: str, user_id: str, vault: object) -> tuple[str, list[dict[str, object]]]:
+    ticker = service.ticker_for(question)
+    if ticker is None:
+        raise LookupError("ticker_required")
+    session_id = _chat_sessions.get(user_id)
+    token = vault.access_token(session_id, user_id, ProviderService.FCDATA) if session_id else None  # type: ignore[attr-defined]
+    if token is None:
+        session = await start_fcdata_session(vault, user_id)  # type: ignore[arg-type]
+        session_id = session.session_id
+        _chat_sessions[user_id] = session_id
+        token = vault.access_token(session_id, user_id, ProviderService.FCDATA)  # type: ignore[attr-defined]
+    if not token:
+        raise LookupError("fcdata_session_unavailable")
+    end = datetime.now(UTC)
+    start = end - timedelta(days=1000)
+    # securitiesSummary accepts a bounded page and, unlike the OHLC contract,
+    # is available for every equity in the FCData entitlement. The first
+    # 1000-row page contains the current sessions; normalize and sort below.
+    payload = await SsiFcDataClient(token).securities_summary(
+        ticker, start, end, page_index=1, page_size=1000
+    )
+    return ticker, normalize_daily_summary(payload, ticker=ticker)
 
 
 @router.get("/gemini/status")
@@ -67,35 +97,33 @@ class QueryResponse(BaseModel):
 @router.post("", response_model=QueryResponse)
 async def query(
     request: QueryRequest,
+    vault: Annotated[Vault, Depends(request_vault)],  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
     x_user_id: str | None = Header(default=None),
 ) -> QueryResponse:
-    result = service.answer(request)
+    user_id = x_user_id or "demo-user"
+    if get_settings().ssi_live_enabled:
+        try:
+            ticker, rows = await _live_rows(request.question, user_id, vault)
+            result = service.answer_from_live_rows(request, rows, ticker)
+        except LookupError as exc:
+            if str(exc) == "ticker_required":
+                result = service.answer(request)
+            else:
+                result = service.live_unavailable(request.question, None)
+        except Exception:
+            # Live mode must never silently substitute fixture data.
+            result = service.live_unavailable(request.question, service.ticker_for(request.question))
+    else:
+        result = service.answer(request)
     if gemini_text_to_sql.enabled():
         try:
-            route_text = await gemini_text_to_sql.route(
-                request.question, user_id=x_user_id or "demo-user"
+            result["answer"] = await gemini_text_to_sql.answer(
+                request.question,
+                "ssi_fcdata_securities_summary" if get_settings().ssi_live_enabled else "deterministic_market_service",
+                result.get("claims", []),
+                user_id=user_id,
             )
-            # Keep the deterministic MarketService as the source of truth. The
-            # model classifies the agent, while no model-generated SQL is
-            # executed until a read-only DB adapter is explicitly enabled.
-            route = json.loads(route_text)
-            if isinstance(route, dict) and route.get("agent") not in (None, "market"):
-                result["warnings"].append("Gemini định tuyến sang agent chưa được bật")
-            else:
-                sql = "deterministic_market_service"
-                claims = result.get("claims", [])
-                if __import__("os").getenv("MARKET_DATA_MODE", "fixture").lower() == "database":
-                    plan = await gemini_text_to_sql.plan_sql(request.question)
-                    sql = validate_readonly_select(plan["sql"])
-                    rows = execute_readonly_sql(db, sql)
-                    claims = rows
-                result["answer"] = await gemini_text_to_sql.answer(
-                    request.question,
-                    sql,
-                    claims,
-                    user_id=x_user_id or "demo-user",
-                )
         except (
             GeminiRateLimitError,
             GeminiUnavailable,

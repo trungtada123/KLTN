@@ -214,7 +214,14 @@ class InMemoryCredentialVault:
         self._sessions[session.id] = session
         return session
 
-    def verify_otp(self, session_id: str, user_id: str, otp: str) -> TradingSession:
+    def verify_otp(
+        self,
+        session_id: str,
+        user_id: str,
+        otp: str,
+        *,
+        fixture_mode: bool = True,
+    ) -> TradingSession:
         session = self._sessions.get(session_id)
         if (
             session is None
@@ -232,7 +239,12 @@ class InMemoryCredentialVault:
         if len(otp.strip()) < 4 or len(otp.strip()) > 8 or not otp.strip().isdigit():
             session.status = "otp_required"
             raise ValueError("invalid OTP format")
-        # Real adapter exchanges OTP with SSI and stores only an encrypted token.
+        # In live mode this method only validates/counts the attempt. The
+        # session becomes authenticated exclusively after SSI returns a real
+        # access token; never place a fixture token in a live session.
+        if not fixture_mode:
+            session.status = "otp_required"
+            return session
         session.status = "authenticated_fixture"
         if self._cipher is None:
             raise RuntimeError("credential encryption is not configured")
@@ -504,7 +516,14 @@ class SqlAlchemyCredentialVault:
         self.db.commit()
         return self._session(record)
 
-    def verify_otp(self, session_id: str, user_id: str, otp: str) -> TradingSession:
+    def verify_otp(
+        self,
+        session_id: str,
+        user_id: str,
+        otp: str,
+        *,
+        fixture_mode: bool = True,
+    ) -> TradingSession:
         record = self.db.scalar(
             select(ProviderAuthSessionRecord).where(
                 ProviderAuthSessionRecord.id == session_id,
@@ -528,6 +547,10 @@ class SqlAlchemyCredentialVault:
         if len(clean_otp) < 4 or len(clean_otp) > 8 or not clean_otp.isdigit():
             self.db.commit()
             raise ValueError("invalid OTP format")
+        if not fixture_mode:
+            record.status = "otp_required"
+            self.db.commit()
+            return self._session(record)
         record.status = "authenticated_fixture"
         record.access_token_ciphertext = self._cipher.encrypt(
             "fixture-token-" + secrets.token_urlsafe(12)

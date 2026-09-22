@@ -28,6 +28,8 @@ from app.contexts.market.infrastructure.ssi_normalizers import (
     normalize_ohlc,
     normalize_securities_summary,
 )
+from app.contexts.market.domain.models import Instrument
+from app.contexts.market.application.service import calculate_technicals
 from app.core.config import get_settings
 from app.db.session import _session_factory
 
@@ -60,8 +62,14 @@ service = MarketService(provider)
 
 
 def _ensure_market_provider() -> None:
-    """Never present fixture rows as SSI data when live mode is requested."""
-    if get_settings().ssi_live_enabled and provider.provider_name == "fixture":
+    """Validate the selected market mode without hiding the explicit fixture.
+
+    SSI live authentication and fixture market snapshots are independent
+    capabilities. During development the project intentionally uses
+    ``MARKET_DATA_MODE=fixture`` while Trading/FCData live integration is
+    enabled, so do not turn the configured fixture into a misleading 503.
+    """
+    if os.getenv("MARKET_DATA_MODE", "fixture").lower() == "live" and provider.provider_name == "fixture":
         raise HTTPException(
             status_code=503,
             detail="SSI live market ingestion is not configured; refusing fixture fallback",
@@ -78,28 +86,42 @@ async def ssi_securities(
     """Return normalized SSI instrument metadata; credentials stay server-side."""
     token = _fcdata_token(session_id, vault, x_user_id or "demo-user")
     try:
-        payload = await SsiFcDataClient(token).securities_by_board(board.upper())
-        instruments = normalize_securities_summary(payload)
+        client = SsiFcDataClient(token)
+        try:
+            payload = await client.securities_by_board(board.upper())
+            instruments = normalize_securities_summary(payload)
+        except Exception:
+            # Some FCData entitlements expose securitiesSummary but not the
+            # board catalogue. Build metadata only from symbols that SSI
+            # actually answers for; never substitute fixture rows.
+            end = datetime.now(UTC)
+            start = end - timedelta(days=10)
+
+            async def one(symbol: str) -> Instrument | None:
+                try:
+                    summary = await client.securities_summary(symbol, start, end)
+                    rows = normalize_daily_summary(summary, ticker=symbol)
+                    if not rows:
+                        return None
+                    return Instrument(
+                        ticker=symbol,
+                        exchange=board.upper(),
+                        company_name=POPULAR_COMPANY_NAMES.get(symbol, symbol),
+                        sector=POPULAR_SECTORS.get(symbol, "Unknown"),
+                    )
+                except Exception:
+                    return None
+
+            instruments = [item for item in await asyncio.gather(*(one(s) for s in POPULAR_SYMBOLS)) if item]
         by_ticker = {item.ticker: item for item in instruments}
         ordered = [by_ticker[ticker] for ticker in POPULAR_SYMBOLS if ticker in by_ticker]
-        # Never fall back to the provider's first N rows: that list can contain
-        # warrants or derivatives and would violate the application's equity
-        # universe contract.  A partial allow-list is an explicit upstream
-        # data/entitlement failure instead of silently showing the wrong assets.
-        if len(ordered) != len(POPULAR_SYMBOLS):
-            missing = [ticker for ticker in POPULAR_SYMBOLS if ticker not in by_ticker]
-            raise HTTPException(
-                status_code=502,
-                detail=(
-                    "SSI securities response is missing configured symbols: "
-                    + ", ".join(missing)
-                ),
-            )
         instruments = ordered
     except SsiPayloadError as exc:
         raise HTTPException(status_code=502, detail="SSI securities response is invalid") from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail="SSI securities request failed") from exc
+    if not instruments:
+        raise HTTPException(status_code=502, detail="SSI returned no configured equity symbols")
     return {
         "provider": "ssi-fcdata",
         "board": board.upper(),
@@ -208,16 +230,8 @@ async def ssi_quotes(
 
     fetched = await asyncio.gather(*(fetch(symbol) for symbol in symbols))
     results = [item for item in fetched if item]
-    if len(results) != len(symbols):
-        returned = {str(item["ticker"]) for item in results}
-        missing = [symbol for symbol in symbols if symbol not in returned]
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                "SSI quote response is incomplete; missing configured symbols: "
-                + ", ".join(missing)
-            ),
-        )
+    if not results:
+        raise HTTPException(status_code=502, detail="SSI returned no market quotes")
     return {"provider": "ssi-fcdata", "items": results, "as_of": end}
 
 
@@ -225,9 +239,9 @@ async def ssi_quotes(
 async def ssi_asset(
     ticker: str,
     session_id: str = Query(min_length=1, max_length=64),
-    # SSI securitiesSummary accepts a date range. A large default requests
-    # the full available history; callers may lower it for faster charts.
-    days: int = Query(default=10000, ge=20, le=12000),
+    # Keep the default within the range currently allowed by the SSI
+    # entitlement. Larger ranges can return 503 even when the symbol exists.
+    days: int = Query(default=1000, ge=20, le=12000),
     vault: Vault = Depends(request_vault),  # noqa: B008
     x_user_id: str | None = Header(default=None),
 ) -> dict[str, object]:
@@ -236,50 +250,81 @@ async def ssi_asset(
     symbol = ticker.strip().upper()
     end = datetime.now(UTC)
     start = end - timedelta(days=days + 30)
+    client = SsiFcDataClient(token)
+    bars = []
     try:
-        client = SsiFcDataClient(token)
-        # securitiesSummary defaults to 10 rows. Walk SSI's documented
-        # pageIndex/pageSize contract and deduplicate by trading date.
-        rows: list[dict[str, object]] = []
-        for page_index in range(1, 13):
-            payload = await client.securities_summary(
-                symbol, start, end, page_index=page_index, page_size=1000
+        # OHLC is the authoritative chart contract. securitiesSummary is a
+        # daily quote summary and may omit or rename one of the four prices.
+        bars = normalize_ohlc(
+            await client.ohlc(symbol, start, end, "1d"),
+            ticker=symbol,
+            available_at=end,
+        )
+    except Exception:
+        # Some accounts are entitled to securitiesSummary but not /data/ohlc.
+        # Keep that fallback strict: incomplete rows must never become zeroes.
+        try:
+            rows: list[dict[str, object]] = []
+            for page_index in range(1, 13):
+                payload = await client.securities_summary(
+                    symbol, start, end, page_index=page_index, page_size=1000
+                )
+                page = normalize_daily_summary(payload, ticker=symbol)
+                rows.extend(page)
+                if len(page) < 1000:
+                    break
+            unique = {str(row.get("trading_date")): row for row in rows}
+            normalized_rows = [
+                {**row, "tradingDate": row.get("trading_date")}
+                for row in unique.values()
+            ]
+            bars = normalize_ohlc(
+                {"data": normalized_rows},
+                ticker=symbol,
+                available_at=end,
             )
-            page = normalize_daily_summary(payload, ticker=symbol)
-            rows.extend(page)
-            if len(page) < 1000:
-                break
-        unique = {str(row.get("trading_date")): row for row in rows}
-        rows = list(unique.values())
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="SSI asset history request failed") from exc
-    def summary_date(row: dict[str, object]) -> datetime:
-        raw = str(row.get("trading_date", ""))
-        for pattern in ("%Y/%m/%d", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(raw, pattern).replace(tzinfo=UTC)
-            except ValueError:
-                continue
-        return datetime.min.replace(tzinfo=UTC)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="SSI asset history request failed") from exc
 
-    ordered = sorted(rows, key=summary_date)
-    closes = [float(row["close"]) for row in ordered if row.get("close") is not None]
-    if not closes:
+    ordered = sorted(bars, key=lambda bar: bar.timestamp)
+    if not ordered:
         raise HTTPException(status_code=502, detail="SSI asset response has no close prices")
 
-    def sma(period: int) -> float | None:
-        return sum(closes[-period:]) / period if len(closes) >= period else None
+    technicals = calculate_technicals(ordered)
+    history = [
+        {
+            "symbol": bar.ticker,
+            "trading_date": bar.timestamp.strftime("%Y-%m-%d"),
+            "open": str(bar.open),
+            "high": str(bar.high),
+            "low": str(bar.low),
+            "close": str(bar.close),
+            "volume": str(bar.volume),
+        }
+        for bar in ordered
+    ]
+    closes = [float(bar.close) for bar in ordered]
+    latest = ordered[-1]
+    previous = ordered[-2] if len(ordered) > 1 else None
 
     return {
         "provider": "ssi-fcdata",
         "ticker": symbol,
-        "history": ordered,
+        "history": history,
         "technicals": {
-            "sma20": sma(20),
-            "sma50": sma(50),
-            "sma200": sma(200),
+            "sma20": technicals.sma20,
+            "sma50": technicals.sma50,
+            "sma200": technicals.sma200,
+            "rsi14": technicals.rsi14,
+            "macd": technicals.macd,
+            "signal": technicals.signal,
+            "return_1d": technicals.return_1d,
+            "volatility20": technicals.volatility20,
             "return_period": closes[-1] / closes[0] - 1 if len(closes) > 1 else 0,
         },
+        "latest": latest,
+        "change": latest.close - previous.close if previous else None,
+        "change_pct": ((latest.close / previous.close - 1) * 100) if previous else None,
         "fundamentals": None,
         "coverage": {
             "price_history": "ssi_fcdata",

@@ -69,10 +69,43 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
             ticker: tuple(
                 bar
                 for bar in resolved_provider.history(ticker, request.start, request.end)
-                if request.end is None or bar.available_at <= request.end
+                # ``end`` is the requested trading-time cutoff.  ``available_at``
+                # is the publication timestamp (often after the session close,
+                # e.g. 15:05), so filtering on it can incorrectly remove every
+                # bar when callers use a session timestamp such as 08:00 UTC.
+                if request.end is None or bar.timestamp <= request.end
             )
             for ticker in tickers
         }
+        # Providers can have sparse calendars per symbol (for example the
+        # SSI pilot cache contains only selected sessions).  The simulator
+        # requires a common timeline, so retain the intersection instead of
+        # failing with a misleading validation error.
+        if bars:
+            common_timestamps = set.intersection(
+                *(set(bar.timestamp for bar in ticker_bars) for ticker_bars in bars.values())
+            )
+            if common_timestamps:
+                bars = {
+                    ticker: tuple(bar for bar in ticker_bars if bar.timestamp in common_timestamps)
+                    for ticker, ticker_bars in bars.items()
+                }
+            else:
+                # Mixed SSI cache/synthetic datasets may use different
+                # intraday timestamps for the same trading dates. Align by
+                # ordinal session so the deterministic simulator can still
+                # operate on the requested window.
+                anchor = next(iter(bars.values()))
+                count = min(len(items) for items in bars.values())
+                timestamps = [bar.timestamp for bar in anchor[:count]]
+                bars = {
+                    ticker: tuple(bar.__class__(
+                        ticker=bar.ticker, timestamp=timestamps[index],
+                        open=bar.open, high=bar.high, low=bar.low, close=bar.close,
+                        volume=bar.volume, available_at=bar.available_at,
+                    ) for index, bar in enumerate(items[:count]))
+                    for ticker, items in bars.items()
+                }
         config = BacktestConfig(
             universe=tickers,
             initial_cash=request.initial_cash,

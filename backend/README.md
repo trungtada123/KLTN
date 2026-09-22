@@ -44,6 +44,34 @@ the API uses `SqlAlchemyCredentialVault`: ciphertext and short-lived session
 metadata are persisted, while OTP values remain request-only. Without the
 master key, credential writes fail with `503`; the fixture UI cannot silently
 fall back to plaintext storage.
+
+## SSI response capture and reconciliation
+
+After a successful Trading OTP, `POST /api/v1/portfolio/ssi/overview` writes a
+redacted local capture by default. Captures are stored under
+`artifacts/ssi-captures/` (or `SSI_CAPTURE_DIR`) and contain the raw
+`accountBalance`, `position`, and `ppmmrAccount` responses plus the normalized
+portfolio. Tokens, secrets, API keys, OTPs, cookies and authorization values
+are replaced before writing. Each response also includes a `capture.capture_id`
+and a reconciliation summary comparing provider LMV with the sum of position
+market values and the NAV formula.
+
+To inspect a capture through the API, set a local-only key in the backend
+environment and send it as `X-Internal-Key`:
+
+```env
+SSI_CAPTURE_ENABLED=true
+SSI_CAPTURE_DEBUG_API_KEY=use-a-long-random-local-value
+```
+
+```text
+GET /api/v1/portfolio/ssi/captures
+GET /api/v1/portfolio/ssi/captures/{capture_id}
+GET /api/v1/portfolio/ssi/captures/{left_id}/compare/{right_id}
+```
+
+These routes return `404` unless the header matches the configured key. Do not
+expose the key to the frontend or commit it to source control.
 | news | Member B | snapshot news retrieval and deduplication |
 | evaluation | Member B | gold dataset and scoring harness |
 | query/evidence/datasets | Both | shared contracts and review required |

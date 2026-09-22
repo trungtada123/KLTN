@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     minio_endpoint: str = "localhost:9000"
     minio_bucket: str = "finagent"
     frontend_origin: str = "http://localhost:5173"
+    # Comma-separated browser origins/hosts. Keep production values explicit;
+    # do not use wildcard CORS or wildcard trusted hosts.
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://app.trungai.io.vn"
+    allowed_hosts: str = "localhost,127.0.0.1,app.trungai.io.vn,testserver"
     llm_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
@@ -33,6 +37,7 @@ class Settings(BaseSettings):
     ssi_fcdata_api_secret: str = ""
     ssi_fcdata_public_key: str = ""
     ssi_fcdata_private_key: str = ""
+    ssi_stream_url: str = "wss://stream.ssi.com.vn"
     ssi_api_key_field: str = ""
     ssi_api_secret_field: str = ""
     credential_encryption_key: str = ""
@@ -48,3 +53,8 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def split_csv(value: str) -> list[str]:
+    """Return normalized comma-separated settings without accepting wildcards."""
+    return [item.strip() for item in value.split(",") if item.strip() and item.strip() != "*"]

@@ -32,6 +32,119 @@ class QueryService:
             None,
         )
 
+    def ticker_for(self, question: str, requested: str | None = None) -> str | None:
+        """Resolve a supported ticker without exposing the router internals."""
+        return self._ticker(question, requested)
+
+    @staticmethod
+    def live_unavailable(question: str, ticker: str | None, snapshot_id: str = "ssi-fcdata-live") -> dict[str, object]:
+        trace_id = f"tr_{uuid4().hex[:12]}"
+        target = f" cho mã {ticker}" if ticker else ""
+        return {
+            "trace_id": trace_id,
+            "status": "insufficient_evidence",
+            "answer": (
+                f"Hiện chưa đọc được dữ liệu SSI trực tiếp{target}. "
+                "Bạn thử lại sau ít phút hoặc kiểm tra phiên SSI FCData đã xác thực."
+            ),
+            "claims": [],
+            "warnings": ["live_data_unavailable"],
+            "dataset_snapshot_id": snapshot_id,
+        }
+
+    @staticmethod
+    def answer_from_live_rows(request: object, rows: list[dict[str, object]], ticker: str) -> dict[str, object]:
+        """Build a user-facing market answer from normalized SSI rows."""
+        trace_id = f"tr_{uuid4().hex[:12]}"
+        question = request.question.strip()  # type: ignore[attr-defined]
+        lowered = question.lower()
+        parsed: list[dict[str, object]] = []
+        from datetime import datetime
+
+        for row in rows:
+            raw_date = str(row.get("trading_date") or "")
+            try:
+                date = datetime.strptime(raw_date.replace("-", "/"), "%Y/%m/%d").date()
+                close = float(row.get("close") or 0)
+                high = float(row.get("high") or 0)
+                low = float(row.get("low") or 0)
+                volume = float(row.get("volume") or 0)
+            except (TypeError, ValueError):
+                continue
+            if close > 0:
+                parsed.append({"date": date, "close": close, "high": high, "low": low, "volume": volume})
+        parsed.sort(key=lambda item: item["date"])
+        if not parsed:
+            return QueryService.live_unavailable(question, ticker)
+        first_all, latest = parsed[0], parsed[-1]
+        period_terms = ("từ đầu tháng", "đầu tháng đến nay", "trong tháng", "month to date")
+        one_month_terms = ("1 tháng", "một tháng", "30 ngày", "1 month")
+        one_week_terms = (
+            "1 tuần", "một tuần", "7 ngày", "1 week", "tuần vừa qua", "tuần qua",
+        )
+        selected = parsed
+        metric = "close"
+        if any(term in lowered for term in period_terms):
+            selected = [item for item in parsed if item["date"].year == latest["date"].year and item["date"].month == latest["date"].month]
+            metric = "month_to_date"
+        elif any(term in lowered for term in one_month_terms):
+            selected = parsed[-23:] if len(parsed) >= 23 else parsed
+            metric = "month"
+        elif any(term in lowered for term in one_week_terms):
+            # A Vietnamese trading week normally contains five sessions. Keep
+            # the last five available SSI sessions rather than inventing
+            # weekend prices or treating the request as a single quote.
+            selected = parsed[-5:] if len(parsed) >= 5 else parsed
+            metric = "week"
+        elif any(term in lowered for term in ("lịch sử", "lich su", "history")):
+            metric = "history"
+        elif "khối lượng" in lowered or "volume" in lowered:
+            metric = "volume"
+        elif "cao nhất" in lowered or "high" in lowered:
+            metric = "high"
+        elif "thấp nhất" in lowered or "low" in lowered:
+            metric = "low"
+        selected = selected or parsed
+        start, end = selected[0], selected[-1]
+        change_pct = (end["close"] / start["close"] - 1) * 100 if start["close"] else 0
+        direction = "tăng" if change_pct > 0 else "giảm" if change_pct < 0 else "đi ngang"
+        def vn_date(value: object) -> str:
+            return value.strftime("%d/%m/%Y")
+        def vn_money(value: object) -> str:
+            return f"{float(value):,.0f}".replace(",", ".")
+        if metric in {"month_to_date", "month", "week"} and len(selected) >= 2:
+            value = {
+                "from": vn_date(start["date"]), "to": vn_date(end["date"]),
+                "start_close": start["close"], "latest_close": end["close"],
+                "change_pct": change_pct, "high": max(item["high"] for item in selected),
+                "low": min(item["low"] for item in selected if item["low"] > 0), "bars": len(selected),
+            }
+            answer = (
+                f"### Biến động {ticker}\n\n"
+                f"Trong khoảng **{vn_date(start['date'])} – {vn_date(end['date'])}**, giá đóng cửa "
+                f"đi từ **{vn_money(start['close'])} VND** lên **{vn_money(end['close'])} VND**. "
+                f"Cổ phiếu **{direction} {abs(change_pct):.2f}%**.\n\n"
+                f"- **Cao nhất:** {vn_money(value['high'])} VND\n"
+                f"- **Thấp nhất:** {vn_money(value['low'])} VND\n"
+                f"- **Số phiên:** {len(selected)}"
+            )
+        elif metric == "history":
+            value = {"from": vn_date(first_all["date"]), "to": vn_date(latest["date"]), "bars": len(parsed)}
+            answer = f"SSI có dữ liệu **{len(parsed)} phiên** của {ticker}, từ **{vn_date(first_all['date'])}** đến **{vn_date(latest['date'])}**."
+        else:
+            item = latest
+            value_key = metric if metric in {"high", "low", "volume"} else "close"
+            value_number = item[value_key]
+            label = {"close": "Giá đóng cửa gần nhất", "high": "Giá cao nhất gần nhất", "low": "Giá thấp nhất gần nhất", "volume": "Khối lượng gần nhất"}[value_key]
+            value = {value_key: value_number, "date": vn_date(item["date"])}
+            suffix = " cổ phiếu" if value_key == "volume" else " VND"
+            answer = f"**{label} của {ticker}:** {vn_money(value_number)}{suffix} (phiên **{vn_date(item['date'])}**)."
+        return {
+            "trace_id": trace_id, "status": "success", "answer": answer,
+            "claims": [{"id": f"cl_{trace_id}", "ticker": ticker, "metric": metric, "value": value, "source": "SSI FCData"}],
+            "warnings": [], "dataset_snapshot_id": "ssi-fcdata-live",
+        }
+
     def _answer(self, request: object) -> dict[str, object]:
         trace_id = f"tr_{uuid4().hex[:12]}"
         question = request.question.strip()  # type: ignore[attr-defined]
