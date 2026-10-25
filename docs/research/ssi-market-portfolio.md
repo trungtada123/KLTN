@@ -130,6 +130,8 @@ portfolios 1--n portfolio_snapshots 1--n holding_snapshots
 
 ## Bao mat va van hanh
 
+Cap nhat doi soat 2026-10-04: xem [bao cao SSI thuc te](portfolio-ssi-contract-audit.md) va [runbook Danh muc](../runbooks/portfolio-data-accuracy.md). Capture debug hien luu financial/account data rieng tu (chi loai credential/token), khong phai full payload da an danh. Cash/Margin khong duoc gop ngầm; PPMMR co `clientId` tuy chon va cac tong quan sat khac nhau theo tieu khoan.
+
 - Browser chi gui credential qua HTTPS toi backend; backend xoa credential khoi object request sau khi encrypt.
 - Production dung KMS/secret manager cho master key. Local phai co `CREDENTIAL_ENCRYPTION_KEY` ngoai repository; neu thieu thi endpoint luu credential bi tu choi.
 - Khong log header Authorization, request body co secret, OTP, token hay full portfolio.

@@ -8,9 +8,10 @@ class ApiRequestError extends Error {
   }
 }
 
-async function get<T>(path: string): Promise<T> {
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
     headers: { "X-User-ID": "demo-user" },
+    signal,
   });
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))) as { detail?: string };
@@ -22,7 +23,7 @@ async function get<T>(path: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function withTradingRefresh<T>(sessionId: string, request: () => Promise<T>): Promise<T> {
+async function withTradingRefresh<T>(sessionId: string, request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
     return await request();
   } catch (error) {
@@ -30,6 +31,7 @@ async function withTradingRefresh<T>(sessionId: string, request: () => Promise<T
     await post<SsiSession>(
       `/connections/ssi/trading/sessions/${encodeURIComponent(sessionId)}/refresh`,
       {},
+      signal,
     );
     return request();
   }
@@ -65,12 +67,14 @@ export const marketApi = {
       { session_id: sessionId, account_no: accountNo },
     ),
   ),
-  ssiOverview: (sessionId: string, accountNo: string) => withTradingRefresh(
+  ssiOverview: (sessionId: string, accountNo: string, signal?: AbortSignal) => withTradingRefresh(
     sessionId,
     () => post<PortfolioOverview>(
       "/portfolio/ssi/overview",
       { session_id: sessionId, account_no: accountNo },
+      signal,
     ),
+    signal,
   ),
   backtest: (body: { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; initial_cash: number }) =>
     post<BacktestResult>("/backtests", body),
@@ -91,11 +95,12 @@ function ssiAsset(ticker: string, sessionId: string, days = 1000): Promise<SsiAs
   return fcdataGet(sessionId, (id) => `/market/ssi/asset/${encodeURIComponent(ticker)}?session_id=${encodeURIComponent(id)}&days=${days}`);
 }
 
-async function post<T>(path: string, body: unknown): Promise<T> {
+async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-User-ID": "demo-user" },
     body: JSON.stringify(body),
+    signal,
   });
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))) as { detail?: string };

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -13,78 +14,17 @@ from app.contexts.market.infrastructure.ssi_client import (
     extract_token_response,
 )
 from app.contexts.portfolio.domain.provider_models import (
-    ProviderPosition,
     ProviderPortfolio,
+    ProviderPosition,
     normalize_trading_portfolio,
-    normalize_ppmmr,
 )
 
 
 def merge_provider_portfolios(portfolios: list[ProviderPortfolio]) -> ProviderPortfolio:
-    """Combine SSI Cash/Margin snapshots while preserving provider fields."""
+    """Reject account aggregation until SSI documents sibling-account semantics."""
     if len(portfolios) == 1:
         return portfolios[0]
-    positions: dict[str, ProviderPosition] = {}
-    for portfolio in portfolios:
-        for position in portfolio.positions:
-            previous = positions.get(position.ticker)
-            if previous is None:
-                positions[position.ticker] = position
-                continue
-            quantity = previous.quantity + position.quantity
-            cost = previous.average_cost * previous.quantity + position.average_cost * position.quantity
-            positions[position.ticker] = ProviderPosition(
-                ticker=position.ticker,
-                quantity=quantity,
-                average_cost=cost / quantity if quantity else Decimal("0"),
-                market_price=position.market_price or previous.market_price,
-                market_value=(previous.market_value or Decimal("0")) + (position.market_value or Decimal("0")) or None,
-                block_quantity=(previous.block_quantity or Decimal("0")) + (position.block_quantity or Decimal("0")),
-                dividend_quantity=(previous.dividend_quantity or Decimal("0")) + (position.dividend_quantity or Decimal("0")),
-                buying_quantity=(previous.buying_quantity or Decimal("0")) + (position.buying_quantity or Decimal("0")),
-                bought_quantity=(previous.bought_quantity or Decimal("0")) + (position.bought_quantity or Decimal("0")),
-                selling_quantity=(previous.selling_quantity or Decimal("0")) + (position.selling_quantity or Decimal("0")),
-                sold_quantity=(previous.sold_quantity or Decimal("0")) + (position.sold_quantity or Decimal("0")),
-                t1_sell_quantity=(previous.t1_sell_quantity or Decimal("0")) + (position.t1_sell_quantity or Decimal("0")),
-                t2_sell_quantity=(previous.t2_sell_quantity or Decimal("0")) + (position.t2_sell_quantity or Decimal("0")),
-                sellable_quantity=(previous.sellable_quantity or Decimal("0")) + (position.sellable_quantity or Decimal("0")),
-                restricted_quantity=(previous.restricted_quantity or Decimal("0")) + (position.restricted_quantity or Decimal("0")),
-                mortgage_quantity=(previous.mortgage_quantity or Decimal("0")) + (position.mortgage_quantity or Decimal("0")),
-            )
-    def total(name: str) -> Decimal | None:
-        values = [getattr(item, name) for item in portfolios if getattr(item, name) is not None]
-        return sum(values, Decimal("0")) if values else None
-    def consolidated(name: str) -> Decimal | None:
-        values = [getattr(item, name) for item in portfolios if getattr(item, name) is not None]
-        return max(values) if values else None
-    merged_ppmmr = {}
-    for item in portfolios:
-        if item.ppmmr:
-            merged_ppmmr.update(item.ppmmr)
-    return ProviderPortfolio(
-        account=portfolios[0].account,
-        cash=sum((item.cash for item in portfolios), Decimal("0")),
-        positions=tuple(positions.values()),
-        source=portfolios[0].source,
-        withdrawable=total("withdrawable"), total_debt=total("total_debt"), on_hold_cash=total("on_hold_cash"),
-        buy_t0=total("buy_t0"), buy_t1=total("buy_t1"), buy_t2=total("buy_t2"),
-        sell_t0=total("sell_t0"), sell_t1=total("sell_t1"), sell_t2=total("sell_t2"),
-        interest_loan=total("interest_loan"), overdue_fee_loan=total("overdue_fee_loan"),
-        sell_unmatched=total("sell_unmatched"), buy_unmatched=total("buy_unmatched"),
-        advanced_cash_t0=total("advanced_cash_t0"), advanced_cash_t1=total("advanced_cash_t1"),
-        hold_subscription=total("hold_subscription"), dividend=total("dividend"),
-        # ppmmrAccount totals are account-level consolidated figures and are
-        # repeated on Cash/Margin siblings; never double-count them.
-        investment_asset=consolidated("investment_asset"), total_assets=consolidated("total_assets"), total_equity=consolidated("total_equity"),
-        bank_balance=consolidated("bank_balance"), collateral_asset=consolidated("collateral_asset"),
-        equity=consolidated("equity"), purchasing_power=consolidated("purchasing_power"),
-        margin_ratio=consolidated("margin_ratio"), fees=total("fees"),
-        interest_ssi=total("interest_ssi"), interest_spv=total("interest_spv"),
-        loan_value=total("loan_value"), liability_ssi=total("liability_ssi"),
-        ee=consolidated("ee"), ee_cash=consolidated("ee_cash"),
-        lmv_non_marginable=consolidated("lmv_non_marginable"),
-        ppmmr=merged_ppmmr or None,
-    )
+    raise ValueError("SSI sibling account snapshots must be valued separately")
 
 
 async def fetch_ssi_portfolio(
@@ -147,112 +87,246 @@ async def _read_account(
     return balance_payload, positions_payload
 
 
+def _combine_duplicate_positions(positions: tuple[ProviderPosition, ...]) -> list[ProviderPosition]:
+    grouped: dict[str, list[ProviderPosition]] = {}
+    for position in positions:
+        grouped.setdefault(position.ticker.strip().upper(), []).append(position)
+
+    combined: list[ProviderPosition] = []
+    fact_fields = (
+        "quantity",
+        "average_cost",
+        "market_price",
+        "provider_market_value",
+        "block_quantity",
+        "dividend_quantity",
+        "buying_quantity",
+        "bought_quantity",
+        "selling_quantity",
+        "sold_quantity",
+        "t1_sell_quantity",
+        "t2_sell_quantity",
+        "sellable_quantity",
+        "restricted_quantity",
+        "mortgage_quantity",
+    )
+    for rows in grouped.values():
+        if len(rows) == 1:
+            combined.append(rows[0])
+            continue
+        first_signature = tuple(getattr(rows[0], field) for field in fact_fields)
+        if any(
+            tuple(getattr(row, field) for field in fact_fields) != first_signature
+            for row in rows[1:]
+        ):
+            raise ValueError("SSI position rows contain conflicting duplicate ticker entries")
+        first = rows[0]
+        warnings = [warning for row in rows for warning in row.warnings]
+        warnings.append("duplicate_identical_position_row_deduplicated")
+        combined.append(replace(first, warnings=tuple(dict.fromkeys(warnings))))
+    return combined
+
+
+def _as_finite_decimal(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = value if isinstance(value, Decimal) else Decimal(str(value))
+    except Exception:
+        return None
+    return result if result.is_finite() else None
+
+
 def enrich_provider_portfolio(
-    portfolio: ProviderPortfolio, market: MarketDataProvider,
+    portfolio: ProviderPortfolio,
+    market: MarketDataProvider | None,
     price_overrides: dict[str, Decimal] | None = None,
     *,
     allow_market_fallback: bool = True,
     pnl_overrides: dict[str, Decimal] | None = None,
+    quote_metadata: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Produce the UI contract without mutating the provider snapshot."""
+    """Return SSI-reported facts separately from complete derived valuation."""
+    positions = _combine_duplicate_positions(portfolio.positions)
     rows: list[dict[str, object]] = []
-    market_value = Decimal("0")
-    for position in portfolio.positions:
-        # Position marketPrice is a snapshot and may lag FCData. Always try
-        # the market provider first, then fall back to SSI's stored price.
-        price = (price_overrides or {}).get(position.ticker)
-        # A live SSI snapshot must never be silently valued with the local
-        # fixture provider.  That creates plausible-looking but false NAV and
-        # PnL numbers when the provider quote request fails.
-        if price is None and allow_market_fallback:
+    known_values: list[Decimal] = []
+    valuation_complete = portfolio.positions_available
+    pnl_complete = portfolio.positions_available
+    unrealized_total = Decimal("0")
+    warnings = list(portfolio.warnings)
+    prices = {str(key).strip().upper(): value for key, value in (price_overrides or {}).items()}
+    metadata_by_ticker = {
+        str(key).strip().upper(): value for key, value in (quote_metadata or {}).items()
+    }
+
+    for position in positions:
+        ticker = position.ticker
+        raw_price = prices.get(ticker)
+        metadata = metadata_by_ticker.get(ticker, {})
+        if raw_price is None and allow_market_fallback and market is not None:
             try:
-                price = market.latest(position.ticker).price
+                raw_price = market.latest(ticker).price
+                metadata = {
+                    **metadata,
+                    "price_source": metadata.get("price_source") or "market_provider",
+                }
             except Exception:
-                price = None
-        # ``position`` does not document a market-price field. In live mode,
-        # never trust an accidental/fixture-shaped value carried by an
-        # adapter; only an explicit SSI quote override may value the holding.
-        if price is None and allow_market_fallback:
-            price = position.market_price
-        # Some Trading entitlements return position marketValue but omit the
-        # quote field. Preserve that provider valuation rather than replacing
-        # it with zero; derive a display price only when it is mathematically
-        # possible.
-        provider_value = position.market_value
-        if price is None and provider_value is not None and position.quantity:
-            price = provider_value / position.quantity
-        value = position.quantity * price if price is not None else provider_value or Decimal("0")
-        pnl_override = (pnl_overrides or {}).get(position.ticker)
-        pnl = (
-            pnl_override
-            if pnl_override is not None
-            else ((price - position.average_cost) * position.quantity if price is not None else None)
+                raw_price = None
+        price = _as_finite_decimal(raw_price)
+        if price is not None and price <= 0:
+            price = None
+            warnings.append(f"invalid_quote:{ticker}")
+
+        quantity = position.quantity
+        average_cost = position.average_cost
+        zero_quantity = quantity == 0
+        row_value = (
+            Decimal("0")
+            if zero_quantity
+            else quantity * price
+            if quantity is not None and price is not None
+            else None
         )
-        market_value += value
-        rows.append(
-            {
-                "ticker": position.ticker,
-                "quantity": position.quantity,
-                "average_cost": position.average_cost,
-                "market_price": price,
-                "market_value": value,
-                "unrealized_pnl": pnl,
-                "block_quantity": position.block_quantity,
-                "dividend_quantity": position.dividend_quantity,
-                "buying_quantity": position.buying_quantity,
-                "bought_quantity": position.bought_quantity,
-                "selling_quantity": position.selling_quantity,
-                "sold_quantity": position.sold_quantity,
-                "t1_sell_quantity": position.t1_sell_quantity,
-                "t2_sell_quantity": position.t2_sell_quantity,
-                "sellable_quantity": position.sellable_quantity,
-                "restricted_quantity": position.restricted_quantity,
-                "mortgage_quantity": position.mortgage_quantity,
-            }
+        if row_value is None:
+            valuation_complete = False
+        else:
+            known_values.append(row_value)
+
+        row_pnl = (
+            Decimal("0")
+            if zero_quantity
+            else (price - average_cost) * quantity
+            if price is not None and average_cost is not None and quantity is not None
+            else None
         )
-    # SSI ppmmrAccount.totalAssets is the investment/overnight asset balance.
-    # ``lmv`` is SSI's consolidated market value of listed positions.  It is
-    # authoritative for NAV even when the position endpoint does not include
-    # a current quote for every row (using a stale fixture price here was the
-    # source of the inflated 199m stock value).
-    # In SSI v3, totalAssets is the consolidated amount (LMV + cash), not an
-    # additional overnight bucket. Only an explicit investmentAsset field is
-    # separate. Derive that bucket from totalAssets only when it exceeds the
-    # known LMV+cash components.
-    provider_market_value = None
-    if portfolio.ppmmr:
-        raw_lmv = portfolio.ppmmr.get("lmv")
-        if isinstance(raw_lmv, Decimal) and raw_lmv >= 0:
-            provider_market_value = raw_lmv
-    nav_market_value = provider_market_value if provider_market_value is not None else market_value
-    explicit_investment = (
-        portfolio.ppmmr.get("investmentAsset") if portfolio.ppmmr else None
-    )
-    investment_asset = explicit_investment if isinstance(explicit_investment, Decimal) else Decimal("0")
-    if investment_asset == 0 and portfolio.total_assets is not None:
-        residual = portfolio.total_assets - nav_market_value - portfolio.cash
-        if residual > 0:
-            investment_asset = residual
-    provider_equity = portfolio.total_equity
+        if row_pnl is None:
+            pnl_complete = False
+        else:
+            unrealized_total += row_pnl
+        provider_pnl = _as_finite_decimal((pnl_overrides or {}).get(ticker))
+
+        row: dict[str, object] = {
+            "ticker": ticker,
+            "quantity": quantity,
+            "average_cost": average_cost,
+            "market_price": price,
+            "market_value": row_value,
+            "provider_market_value": position.provider_market_value,
+            "unrealized_pnl": row_pnl,
+            "provider_unrealized_pnl": provider_pnl,
+            "block_quantity": position.block_quantity,
+            "dividend_quantity": position.dividend_quantity,
+            "buying_quantity": position.buying_quantity,
+            "bought_quantity": position.bought_quantity,
+            "selling_quantity": position.selling_quantity,
+            "sold_quantity": position.sold_quantity,
+            "t1_sell_quantity": position.t1_sell_quantity,
+            "t2_sell_quantity": position.t2_sell_quantity,
+            "sellable_quantity": position.sellable_quantity,
+            "restricted_quantity": position.restricted_quantity,
+            "mortgage_quantity": position.mortgage_quantity,
+            "field_provenance": position.field_provenance or {},
+        }
+        for field in ("price_source", "price_as_of", "price_trading_date", "price_observed_at"):
+            row[field] = metadata.get(field)
+        rows.append(row)
+        warnings.extend(position.warnings)
+        if price is None and not zero_quantity:
+            warnings.append(f"quote_missing:{ticker}")
+        if average_cost is None and not zero_quantity:
+            warnings.append(f"cost_basis_missing:{ticker}")
+        if quantity is None:
+            warnings.append(f"quantity_missing:{ticker}")
+        if zero_quantity:
+            warnings.append(f"zero_quantity_no_current_exposure:{ticker}")
+
+    priced_market_value = sum(known_values, Decimal("0"))
+    market_value = priced_market_value if valuation_complete else None
+    calculated_net_value = None
+    if portfolio.cash is not None and portfolio.total_debt is not None and market_value is not None:
+        calculated_net_value = portfolio.cash + market_value - portfolio.total_debt
     total_value = (
-        provider_equity
-        if provider_equity is not None and investment_asset == 0
-        else investment_asset + portfolio.cash + nav_market_value - (portfolio.total_debt or Decimal("0"))
+        portfolio.total_equity if portfolio.total_equity is not None else calculated_net_value
     )
-    # SSI's consolidated LMV is the source of truth for allocation/NAV. When
-    # individual ticks are rounded or arrive from a different quote channel,
-    # scale the row valuations to that LMV so percentages and displayed
-    # allocation amounts reconcile exactly to SSI (without changing prices or
-    # PnL, which remain quote-derived).
-    if provider_market_value is not None and market_value > 0 and rows:
-        factor = provider_market_value / market_value
+    field_provenance = dict(portfolio.field_provenance or {})
+    if portfolio.total_equity is not None:
+        reported_equity_source = field_provenance.get("total_equity")
+        if reported_equity_source == "ppmmrAccount.totalEquity":
+            total_value_source = "ssi-ppmmr-total-equity"
+        elif reported_equity_source:
+            total_value_source = "ssi-account-balance-total-equity"
+        else:
+            total_value_source = "provider-total-equity"
+        field_provenance["total_value"] = reported_equity_source or "total_equity"
+    elif calculated_net_value is not None:
+        total_value_source = "calculated-net-value"
+        field_provenance["total_value"] = "cash+market_value-total_debt"
+    else:
+        total_value_source = None
+        field_provenance["total_value"] = "unavailable"
+
+    hhi: Decimal | None = None
+    allocation_denominator = market_value
+    has_negative_position_value = any(
+        isinstance(row["market_value"], Decimal) and row["market_value"] < 0 for row in rows
+    )
+    if valuation_complete and not rows:
+        hhi = None
+        warnings.append("allocation_undefined_no_equity_positions")
+    elif (
+        valuation_complete
+        and allocation_denominator is not None
+        and allocation_denominator > 0
+        and not has_negative_position_value
+    ):
         for row in rows:
-            row["market_value"] = row["market_value"] * factor  # type: ignore[operator]
-    allocation_denominator = nav_market_value if nav_market_value else market_value
-    for row in rows:
-        row["weight"] = row["market_value"] / allocation_denominator if allocation_denominator else Decimal("0")
-    hhi = sum((row["weight"] * row["weight"] for row in rows), Decimal("0"))
+            row_value = row["market_value"]
+            row["weight"] = (
+                row_value / allocation_denominator if isinstance(row_value, Decimal) else None
+            )
+        hhi = sum(
+            (row["weight"] * row["weight"] for row in rows if isinstance(row["weight"], Decimal)),
+            Decimal("0"),
+        )
+    else:
+        for row in rows:
+            row["weight"] = None
+        if rows:
+            warnings.append("allocation_denominator_unavailable")
+        if has_negative_position_value:
+            warnings.append("allocation_undefined_for_negative_position_value")
+
+    reported_market_value = portfolio.reported_market_value
+    calculated_minus_reported_market_value = (
+        market_value - reported_market_value
+        if market_value is not None and reported_market_value is not None
+        else None
+    )
+    calculated_minus_reported_total_equity = (
+        calculated_net_value - portfolio.total_equity
+        if calculated_net_value is not None and portfolio.total_equity is not None
+        else None
+    )
+    if calculated_minus_reported_market_value not in (None, Decimal("0")):
+        warnings.append("derived_market_value_differs_from_reported_lmv")
+    if calculated_minus_reported_total_equity not in (None, Decimal("0")):
+        warnings.append("calculated_net_value_differs_from_reported_total_equity")
+    if not valuation_complete:
+        warnings.append("valuation_incomplete")
+    if not pnl_complete:
+        warnings.append("pnl_incomplete")
+
     return {
+        "valuation_schema_version": "ssi-portfolio-v2",
+        # Complete inputs prove arithmetic coverage, not SSI's unit mapping
+        # or aggregate-accounting rules. Never promote estimates to a NAV.
+        "valuation_kind": "application_estimate",
+        "valuation_units_status": "unverified",
+        "valuation_assumptions": [
+            "quantity_is_stock_units",
+            "market_price_and_cost_price_share_scale",
+            "cash_debt_and_equity_share_scale",
+        ],
         "provider": portfolio.source,
         "account": portfolio.account,
         "cash": portfolio.cash,
@@ -273,7 +347,7 @@ def enrich_provider_portfolio(
         "advanced_cash_t1": portfolio.advanced_cash_t1,
         "hold_subscription": portfolio.hold_subscription,
         "dividend": portfolio.dividend,
-        "investment_asset": investment_asset,
+        "investment_asset": portfolio.investment_asset,
         "total_assets": portfolio.total_assets,
         "total_equity": portfolio.total_equity,
         "bank_balance": portfolio.bank_balance,
@@ -290,12 +364,22 @@ def enrich_provider_portfolio(
         "ee_cash": portfolio.ee_cash,
         "lmv_non_marginable": portfolio.lmv_non_marginable,
         "ppmmr": portfolio.ppmmr,
-        # Keep the provider's consolidated LMV as the canonical stock value;
-        # rows remain individually valued only when a live/daily SSI price is
-        # available for that symbol.
-        "market_value": nav_market_value,
-        "priced_market_value": market_value,
+        "field_provenance": field_provenance,
+        "market_value": market_value,
+        "priced_market_value": priced_market_value,
+        "reported_market_value": reported_market_value,
         "total_value": total_value,
+        "total_value_source": total_value_source,
+        "calculated_net_value": calculated_net_value,
+        "unrealized_pnl": unrealized_total if pnl_complete else None,
+        "pnl_complete": pnl_complete,
+        "valuation_complete": valuation_complete,
+        "weight_basis": "priced_equity_positions",
         "hhi": hhi,
+        "reconciliation": {
+            "calculated_minus_reported_market_value": calculated_minus_reported_market_value,
+            "calculated_minus_reported_total_equity": calculated_minus_reported_total_equity,
+        },
+        "warnings": list(dict.fromkeys(warnings)),
         "holdings": rows,
     }

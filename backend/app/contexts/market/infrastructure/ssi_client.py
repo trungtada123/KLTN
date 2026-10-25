@@ -8,10 +8,12 @@ has been verified against SSI's sandbox/production entitlement.
 from __future__ import annotations
 
 import os
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from app.contexts.identity.application.credential_vault import SsiCredentials
@@ -208,7 +210,7 @@ class SsiEndpointMap:
 
 
 class _SsiHttpClient:
-    def __init__(self, endpoints: SsiEndpointMap | None = None, timeout: float = 20.0) -> None:
+    def __init__(self, endpoints: SsiEndpointMap | None = None, timeout: float = 12.0) -> None:
         self.endpoints = endpoints or SsiEndpointMap()
         self.timeout = timeout
 
@@ -224,7 +226,9 @@ class _SsiHttpClient:
         # an ambient proxy.
         return await self._request("GET", path, headers=headers, params=params)
 
-    async def _request(self, method: str, path: str, *, headers: dict[str, str], **kwargs: Any) -> Any:
+    async def _request(
+        self, method: str, path: str, *, headers: dict[str, str], **kwargs: Any
+    ) -> Any:
         """Call SSI with a direct route, then one OS-proxy retry.
 
         Windows desktops frequently have stale proxy variables; conversely
@@ -233,27 +237,24 @@ class _SsiHttpClient:
         """
         last_error: Exception | None = None
         # A desktop may require its HTTPS proxy while another network blocks
-        # that proxy. Try both routes, with a short second attempt to absorb
-        # transient DNS/TLS failures. Never retry an HTTP response: SSI errors
+        # that proxy. Try each route once so a dead route cannot multiply the
+        # full request timeout. Never retry an HTTP response: SSI errors
         # (401/403/429/etc.) are actionable provider responses.
         for trust_env in (False, True):
-            for attempt in range(2):
-                try:
-                    async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(self.timeout, connect=min(self.timeout, 12.0)),
-                        trust_env=trust_env,
-                        follow_redirects=True,
-                        http2=False,
-                    ) as client:
-                        response = await client.request(
-                            method, self.endpoints.url(path), headers=headers, **kwargs
-                        )
-                        response.raise_for_status()
-                        return response.json()
-                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
-                    last_error = exc
-                    if attempt == 0:
-                        continue
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(self.timeout, connect=min(self.timeout, 5.0)),
+                    trust_env=trust_env,
+                    follow_redirects=True,
+                    http2=False,
+                ) as client:
+                    response = await client.request(
+                        method, self.endpoints.url(path), headers=headers, **kwargs
+                    )
+                    response.raise_for_status()
+                    return response.json()
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+                last_error = exc
         if last_error is not None:
             raise last_error
         raise RuntimeError("SSI request failed")
@@ -298,8 +299,20 @@ class SsiAuthClient(_SsiHttpClient):
 class SsiFcDataClient(_SsiHttpClient):
     _TIMEFRAMES = frozenset({"1m", "3m", "5m", "15m", "30m", "1h", "1d"})
 
+    def __new__(cls, token: str, endpoints: SsiEndpointMap | None = None, timeout: float = 12.0):
+        # Keep v3 deployments explicit while supporting the official FCData
+        # consumer profile. Trading remains on its separate v3 client.
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        if endpoints is None and settings.ssi_fcdata_protocol == "v2":
+            from app.contexts.market.infrastructure.ssi_v2_client import SsiV2FcDataClient
+
+            return SsiV2FcDataClient(token, base_url=settings.ssi_fcdata_base_url, timeout=timeout)
+        return super().__new__(cls)
+
     def __init__(
-        self, token: str, endpoints: SsiEndpointMap | None = None, timeout: float = 20.0
+        self, token: str, endpoints: SsiEndpointMap | None = None, timeout: float = 12.0
     ) -> None:
         super().__init__(endpoints, timeout)
         self.token = token
@@ -330,7 +343,12 @@ class SsiFcDataClient(_SsiHttpClient):
         return await self._get(self.endpoints.master_data_path, token=self.token, params=params)
 
     async def securities_summary(
-        self, symbol: str, start: datetime, end: datetime, *, page_index: int | None = None,
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+        *,
+        page_index: int | None = None,
         page_size: int | None = None,
     ) -> dict[str, Any]:
         params = {
@@ -371,19 +389,59 @@ class SsiFcDataClient(_SsiHttpClient):
     async def ohlc(
         self, ticker: str, start: datetime, end: datetime, timeframe: str = "1d"
     ) -> dict[str, Any]:
+        """Read complete bounded history, never silently return SSI's first page."""
         normalized_timeframe = timeframe.lower()
         if normalized_timeframe not in self._TIMEFRAMES:
             raise ValueError("SSI OHLC timeframe is not supported")
-        return await self._get(
-            self.endpoints.ohlc_path,
-            token=self.token,
-            params={
-                "symbol": ticker.upper(),
-                "from": start.strftime("%Y/%m/%d"),
-                "to": end.strftime("%Y/%m/%d"),
-                "timeFrame": normalized_timeframe,
-            },
-        )
+        # Production SSI rejects date-only OHLC bounds with 400213, including
+        # daily candles. Send explicit local datetimes for every timeframe.
+        market_zone = ZoneInfo("Asia/Ho_Chi_Minh")
+        wire_start = start.replace(tzinfo=market_zone) if start.tzinfo is None else start.astimezone(market_zone)
+        wire_end = end.replace(tzinfo=market_zone) if end.tzinfo is None else end.astimezone(market_zone)
+        if normalized_timeframe == "1d":
+            wire_start = wire_start.replace(hour=0, minute=0, second=0, microsecond=0)
+        date_format = "%Y/%m/%d %H:%M:%S"
+        page_size, max_pages = 1000, 20
+        rows: list[dict[str, Any]] = []
+        seen_pages: set[str] = set()
+        for page_index in range(1, max_pages + 1):
+            payload = await self._get(
+                self.endpoints.ohlc_path,
+                token=self.token,
+                params={
+                    "symbol": ticker.upper(),
+                    "from": wire_start.strftime(date_format),
+                    "to": wire_end.strftime(date_format),
+                    "timeFrame": normalized_timeframe,
+                    "pageIndex": page_index,
+                    "pageSize": page_size,
+                },
+            )
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise SsiContractError("SSI OHLC response did not contain data rows")
+            page = payload["data"]
+            if any(not isinstance(row, dict) for row in page):
+                raise SsiContractError("SSI OHLC response contained an invalid row")
+            pages_count = payload.get("pagesCount")
+            if pages_count is not None and (
+                isinstance(pages_count, bool) or not isinstance(pages_count, int)
+                or pages_count < 1 or pages_count > max_pages
+            ):
+                raise SsiContractError("SSI OHLC pagination exceeds the supported bound")
+            if page:
+                signature = json.dumps(page, sort_keys=True, separators=(",", ":"))
+                if signature in seen_pages:
+                    raise SsiContractError("SSI OHLC pagination repeated a page")
+                seen_pages.add(signature)
+                rows.extend(page)
+            if pages_count is not None:
+                if page_index >= pages_count:
+                    return {"data": rows}
+                if not page:
+                    raise SsiContractError("SSI OHLC pagination ended before the reported last page")
+            elif len(page) < page_size:
+                return {"data": rows}
+        raise SsiContractError("SSI OHLC pagination exceeds the supported bound")
 
 
 class SsiTradingClient(_SsiHttpClient, TradingProvider):

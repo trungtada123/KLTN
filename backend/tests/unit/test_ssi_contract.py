@@ -116,9 +116,7 @@ def test_otp_transaction_parser_accepts_data_wrapper_and_rejects_missing_id() ->
 
 def test_optional_otp_transaction_parser_accepts_sms_response() -> None:
     assert extract_optional_otp_transaction_id({"message": "Thành công"}) is None
-    assert extract_optional_otp_transaction_id(
-        {"data": {"transactionId": "txn-1"}}
-    ) == "txn-1"
+    assert extract_optional_otp_transaction_id({"data": {"transactionId": "txn-1"}}) == "txn-1"
 
 
 @pytest.mark.asyncio
@@ -403,6 +401,9 @@ async def _record(payload: dict[str, object], received: list[dict[str, object]])
 async def test_fcdata_queries_use_official_parameter_names_and_date_format() -> None:
     class RecordingClient(SsiFcDataClient):
         async def _get(self, path, *, token, params):
+            self.last_params = params
+            if path == self.endpoints.ohlc_path:
+                return {"data": []}
             return {"path": path, "token": token, "params": params}
 
     client = RecordingClient("server-only-token")
@@ -413,15 +414,51 @@ async def test_fcdata_queries_use_official_parameter_names_and_date_format() -> 
         "token": "server-only-token",
         "params": {"symbol": "SSI", "from": "2026/09/01", "to": "2026/09/12"},
     }
-    assert await client.ohlc("ssi", start, end, "1D") == {
-        "path": "/api/v3/data/ohlc",
-        "token": "server-only-token",
-        "params": {
-            "symbol": "SSI", "from": "2026/09/01", "to": "2026/09/12", "timeFrame": "1d"
-        },
+    assert await client.ohlc("ssi", start, end, "1D") == {"data": []}
+    assert client.last_params == {
+        "symbol": "SSI", "from": "2026/09/01 00:00:00", "to": "2026/09/12 19:00:00",
+        "timeFrame": "1d", "pageIndex": 1, "pageSize": 1000,
     }
     with pytest.raises(ValueError, match="timeframe"):
         await client.ohlc("ssi", start, end, "2h")
+
+
+@pytest.mark.asyncio
+async def test_ssi_http_uses_one_direct_attempt_then_one_proxy_fallback(monkeypatch) -> None:
+    attempts: list[bool] = []
+
+    class Response:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, str]:
+            return {"status": "ok"}
+
+    class Client:
+        def __init__(self, *, trust_env: bool, **_kwargs) -> None:
+            self.trust_env = trust_env
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def request(self, *_args, **_kwargs):
+            attempts.append(self.trust_env)
+            if not self.trust_env:
+                import httpx
+
+                raise httpx.ConnectError("direct route unavailable")
+            return Response()
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    result = await SsiFcDataClient("server-only-token")._request("GET", "/test", headers={})
+
+    assert result == {"status": "ok"}
+    assert attempts == [False, True]
 
 
 @pytest.mark.asyncio
@@ -445,3 +482,31 @@ async def test_fcdata_index_queries_use_documented_parameters() -> None:
         await client.index_summary()
     with pytest.raises(ValueError, match="exactly one"):
         await client.index_summary(index="VNINDEX", board="HOSE")
+
+
+@pytest.mark.asyncio
+async def test_v3_history_collects_following_page_without_pages_count():
+    calls = []
+
+    class PagedClient(SsiFcDataClient):
+        async def _get(self, path, *, token, params):
+            calls.append(params["pageIndex"])
+            if params["pageIndex"] == 1:
+                return {"data": [{"symbol": "SSI", "row": i} for i in range(1000)]}
+            return {"data": [{"symbol": "SSI", "row": 1000}]}
+
+    client = PagedClient("server-only-token", endpoints=SsiEndpointMap())
+    payload = await client.ohlc("SSI", datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 10, 1, tzinfo=UTC))
+    assert len(payload["data"]) == 1001
+    assert calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_v3_history_rejects_server_repeating_first_page():
+    class RepeatingClient(SsiFcDataClient):
+        async def _get(self, path, *, token, params):
+            return {"data": [{"symbol": "SSI", "row": i} for i in range(1000)]}
+
+    client = RepeatingClient("server-only-token", endpoints=SsiEndpointMap())
+    with pytest.raises(SsiContractError, match="repeated"):
+        await client.ohlc("SSI", datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 10, 1, tzinfo=UTC))

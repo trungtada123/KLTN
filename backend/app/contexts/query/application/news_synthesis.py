@@ -1,0 +1,1063 @@
+"""Final composition of News/Market evidence, with an optional grounded LLM editor.
+
+Canonical claims remain immutable. The final agent consumes those claims rather
+than handing publisher prose directly to the chat route. Cached edits are keyed
+by the question, complete evidence versions and interpretation context.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections import OrderedDict
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from app.contexts.news.application.service import (
+    _contains_prompt_injection,
+    _date_tokens,
+    _fold,
+    _number_tokens,
+    _safe_markdown_text,
+)
+from app.contexts.query.application.progress import report_progress
+from app.contexts.query.infrastructure.gemini_text_to_sql import (
+    MAX_NEWS_SYNTHESIS_FACTS,
+    MAX_NEWS_SYNTHESIS_INPUT_CHARS,
+    GeminiRateLimitError,
+    GeminiUnavailable,
+    news_synthesis_request_chars,
+)
+
+VN = ZoneInfo("Asia/Ho_Chi_Minh")
+PROMPT_VERSION = "news-final-v7"
+MAX_SYNTHESIS_FACTS = MAX_NEWS_SYNTHESIS_FACTS
+MAX_SYNTHESIS_INPUT_CHARS = MAX_NEWS_SYNTHESIS_INPUT_CHARS
+MAX_SYNTHESIS_PARAGRAPHS = 24
+MAX_SYNTHESIS_OUTPUT_CHARS = 9_000
+SYNTHESIS_CALL_TIMEOUT_SECONDS = 14
+_SYNTHESIS_ROLES = {"answer", "conditional_analysis"}
+_COMMON_ACRONYMS = {
+    "AI",
+    "CFO",
+    "CEO",
+    "CPI",
+    "ETF",
+    "EPS",
+    "GDP",
+    "HNX",
+    "HOSE",
+    "IPO",
+    "PB",
+    "PE",
+    "ROE",
+    "USD",
+    "VND",
+    "VNINDEX",
+    "VN30",
+}
+_UNSUPPORTED_CERTAINTY = (
+    "da xac nhan",
+    "chac chan",
+    "confirmed",
+    "guaranteed",
+    "nen mua",
+    "nen ban",
+    "se tang gia",
+    "se giam gia",
+)
+_PRICE_CAUSALITY = re.compile(
+    r"\b(?:nguyen nhan(?: chinh)?|khien gia|lam gia|day gia|caused? the price|"
+    r"price (?:rose|fell|increased|decreased) because)\b",
+    re.IGNORECASE,
+)
+_TICKER_TOKEN = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{1,5}(?![A-Za-z0-9])")
+_TEMPORAL_LOOKAHEAD = (
+    "hien nay",
+    "hien tai",
+    "den nay",
+    "toi nay",
+    "as of today",
+    "to date",
+    "currently",
+)
+_QUERY_PERIOD = re.compile(
+    r"(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:ngay|tuan|thang|nam|phien|"
+    r"days?|weeks?|months?|years?|sessions?)(?![a-z0-9])"
+)
+_ISO_DATE_NUMBER_SEQUENCE = re.compile(r"\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b")
+_SIGNED_NUMBER_TOKEN = re.compile(
+    r"(?<![a-z0-9])(?P<sign>[+\-−]?)(?P<number>\d[\d.,]*)"
+    r"(?:\s?(?P<unit>%|percent|billion|million|bn|mn|vnd|usd|ty|trieu))?"
+)
+_STAGES = {
+    "news_final_synthesis_rules",
+    "news_final_synthesis_llm",
+    "news_synthesis_cache_hit",
+    "news_final_synthesis_unavailable",
+    "news_final_synthesis_rejected",
+    "news_synthesis_budget",
+    "news_synthesis_rejected_numbers",
+    "news_synthesis_rejected_time",
+    "news_synthesis_rejected_entities",
+    "news_synthesis_rejected_status",
+    "news_synthesis_rejected_price_causality",
+    "news_synthesis_rejected_citation",
+    "news_synthesis_rejected_coverage",
+    "news_synthesis_rejected_market_coverage",
+    "news_synthesis_rejected_mandatory",
+    "news_synthesis_rejected_semantic_review",
+    "news_synthesis_rejected_format",
+}
+
+
+def _date(value: object) -> str:
+    try:
+        return (
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            .astimezone(VN)
+            .strftime("%d/%m/%Y")
+        )
+    except (ValueError, TypeError):
+        return "chưa rõ ngày đăng"
+
+
+def _is_market_metric(claim: dict) -> bool:
+    if claim.get("claim_type") == "market_metric":
+        return True
+    return bool(
+        not claim.get("evidence")
+        and claim.get("ticker")
+        and claim.get("metric")
+        and "value" in claim
+        and (claim.get("source") or claim.get("dataset_snapshot_id"))
+    )
+
+
+def _surface_lexemes(value: str) -> dict[str, list[str]]:
+    """Expose source-surface values to the editor so it can preserve formatting."""
+    return {
+        "number_lexemes": sorted(_number_tokens(value)),
+        "date_lexemes": sorted(_date_tokens(value)),
+    }
+
+
+def evidence_facts(result: dict, market_answer: str | None = None) -> list[dict]:
+    """Only include already selected/validated evidence, never the whole corpus."""
+    facts = []
+    claims = [claim for claim in result.get("claims", []) if isinstance(claim, dict)]
+    market_count = sum(_is_market_metric(claim) for claim in claims)
+    for claim in claims:
+        evidence = claim.get("evidence") or []
+        if evidence:
+            normalized_evidence = [
+                {
+                    key: item.get(key)
+                    for key in (
+                        "source_document_id",
+                        "source_hash",
+                        "source_content_hash",
+                        "source_url",
+                        "source",
+                        "quote",
+                        "char_start",
+                        "char_end",
+                        "published_at",
+                        "updated_at",
+                        "available_at",
+                        "annotation_known_at",
+                        "effective_from",
+                        "effective_to",
+                        "status",
+                        "event_id",
+                        "event_status",
+                        "event_status_quote",
+                    )
+                }
+                for item in evidence
+                if isinstance(item, dict)
+            ]
+            event_id = claim.get("event_id") or next(
+                (item.get("event_id") for item in normalized_evidence if item.get("event_id")),
+                None,
+            )
+            doc_ids = sorted(
+                {
+                    str(item["source_document_id"])
+                    for item in normalized_evidence
+                    if item.get("source_document_id")
+                }
+            )
+            event_status = claim.get("event_status", "unknown")
+            status_quote = claim.get("event_status_quote") or next(
+                (item.get("event_status_quote") for item in normalized_evidence
+                 if item.get("event_status_quote")),
+                None,
+            )
+            kind = claim.get("claim_type", "fact")
+            status = claim.get("support_status", claim.get("status", "reported"))
+            status_quote_fact = bool(
+                status_quote
+                and any(item.get("quote") == status_quote for item in normalized_evidence)
+            )
+            event_group_id = (
+                f"event:{event_id}"
+                if event_id
+                else f"document:{doc_ids[0] if doc_ids else 'unknown'}"
+            )
+            surface_text = " ".join(
+                [str(claim.get("statement") or "")]
+                + [str(item.get("quote") or "") for item in normalized_evidence]
+                + ([str(status_quote)] if status_quote else [])
+            )
+            facts.append(
+                {
+                    "id": f"f{len(facts)}",
+                    "statement": claim.get("statement", ""),
+                    "kind": kind,
+                    "status": status,
+                    "support_status": status,
+                    "claim_status": claim.get("status", status),
+                    "event_id": event_id,
+                    "event_group_id": event_group_id,
+                    "event_group_kind": "event" if event_id else "document",
+                    "event_status": event_status,
+                    "event_status_quote": status_quote,
+                    "is_status_quote": status_quote_fact,
+                    "ticker": claim.get("ticker"),
+                    "coverage_documents": doc_ids,
+                    "mandatory": bool(
+                        status == "disputed"
+                        or kind == "hypothesis"
+                        or status_quote_fact
+                        or event_status in {"cancelled", "retracted"}
+                    ),
+                    **_surface_lexemes(surface_text),
+                    "evidence": normalized_evidence,
+                }
+            )
+        elif _is_market_metric(claim):
+            metric = str(claim.get("metric") or "chỉ tiêu")
+            metric_label = {
+                "close": "giá đóng cửa",
+                "high": "giá cao nhất",
+                "low": "giá thấp nhất",
+                "volume": "khối lượng giao dịch",
+                "change_pct": "mức thay đổi",
+                "SMA20": "SMA20",
+                "SMA50": "SMA50",
+                "SMA200": "SMA200",
+                "RSI14": "RSI14",
+                "MACD": "MACD",
+            }.get(metric, metric)
+            value = claim.get("value")
+            unit = " VND" if metric in {"close", "high", "low"} else ""
+            if metric == "volume":
+                unit = " cổ phiếu"
+            available_at = claim.get("available_at")
+            market_statement = claim.get("statement")
+            if not market_statement and market_answer and market_count == 1:
+                market_statement = market_answer
+            if not market_statement:
+                market_statement = (
+                    f"{claim.get('source') or 'SSI'} ghi nhận {metric_label} "
+                    f"của {claim.get('ticker') or 'mã chưa rõ'} là "
+                    f"{json.dumps(value, ensure_ascii=False)}{unit}"
+                    + (f" trong phiên {_date(available_at)}" if available_at else "")
+                    + "."
+                )
+            surface_text = " ".join(
+                part for part in (str(market_statement), market_answer or "") if part
+            )
+            facts.append(
+                {
+                    "id": f"f{len(facts)}",
+                    "kind": "market_metric",
+                    "status": claim.get("support_status", "supported"),
+                    "event_group_id": (
+                        "market:"
+                        + ":".join(
+                            str(part or "")
+                            for part in (
+                                claim.get("ticker"),
+                                claim.get("metric"),
+                                claim.get("dataset_snapshot_id"),
+                            )
+                        )
+                    ),
+                    "event_group_kind": "market",
+                    "coverage_documents": [],
+                    "mandatory": True,
+                    **_surface_lexemes(surface_text),
+                    "statement": str(market_statement),
+                    "ticker": claim.get("ticker"),
+                    "metric": claim.get("metric"),
+                    "value": claim.get("value"),
+                    "source": claim.get("source"),
+                    "available_at": claim.get("available_at"),
+                    "dataset_snapshot_id": claim.get("dataset_snapshot_id"),
+                    # The query service's SSI sentence is a deterministic rendering of
+                    # this metric. It gives the model the actual unit/date wording while
+                    # the numeric value and snapshot above remain the canonical fields.
+                    "market_answer": market_answer,
+                }
+            )
+    return facts
+
+
+def _source_link(item: dict, ordinal: int) -> str:
+    source = _safe_markdown_text(str(item.get("source") or "Nguồn"))
+    return f"[{ordinal}. {source}, {_date(item.get('published_at'))}](<{item['source_url']}>)"
+
+
+def _assessment_notes(facts: list[dict]) -> list[str]:
+    """Explain the limits implied by the selected source wording, not price effects."""
+    text = _fold(" ".join(str(fact.get("statement") or "") for fact in facts))
+    notes = []
+    if "dang ky" in text and any(term in text for term in ("mua", "ban", "giao dich")):
+        notes.append(
+            "Giao dịch mới đăng ký chưa chứng minh đã thực hiện; cần báo cáo kết quả "
+            "trước khi kết luận dòng tiền nội bộ thực tế."
+        )
+    if any(term in text for term in ("co phieu thuong", "co tuc", "phat hanh")):
+        notes.append(
+            "Với thông tin quyền cổ đông/phát hành, cần đối chiếu ngày chốt quyền, "
+            "điều kiện thực hiện và các cập nhật sau công bố; bài gốc chưa đủ "
+            "xác nhận kế hoạch đã hoàn tất hoặc còn giữ nguyên."
+        )
+    if "hop dong" in text and any(term in text for term in ("doanh thu", "du kien")):
+        notes.append(
+            "Giá trị hợp đồng hoặc doanh thu dự kiến trong tin chưa chứng minh "
+            "doanh thu, lợi nhuận đã được ghi nhận; cần báo cáo thực hiện tương ứng."
+        )
+    if any(fact.get("kind") == "hypothesis" for fact in facts) or re.search(
+        r"\b(?:se|sap|will|du kien)\b", text
+    ):
+        notes.append(
+            "Các từ 'sẽ' và 'dự kiến' được hiểu tại ngày đăng bài, không tự xác nhận "
+            "sự kiện đã xảy ra hay ảnh hưởng còn tiếp diễn ở thời điểm hỏi."
+        )
+    return notes
+
+
+def _fact_group_id(fact: dict) -> str:
+    if fact.get("event_group_id"):
+        return str(fact["event_group_id"])
+    evidence = fact.get("evidence") or []
+    if evidence:
+        event_id = next((item.get("event_id") for item in evidence if item.get("event_id")), None)
+        if event_id:
+            return f"event:{event_id}"
+        return f"document:{evidence[0].get('source_document_id', 'unknown')}"
+    return str(fact.get("id") or "unlinked")
+
+
+def _fact_documents(fact: dict) -> set[str]:
+    values = set(str(item) for item in fact.get("coverage_documents", []) if item)
+    values.update(
+        str(item.get("source_document_id"))
+        for item in fact.get("evidence", [])
+        if item.get("source_document_id")
+    )
+    return values
+
+
+def _coverage_seed(facts: list[dict]) -> list[dict]:
+    """Choose a compact deterministic fallback without dropping a source/event."""
+    selected_ids = {str(fact["id"]) for fact in facts if fact.get("mandatory")}
+    covered_docs = {
+        document_id
+        for fact in facts
+        if str(fact["id"]) in selected_ids
+        for document_id in _fact_documents(fact)
+    }
+    for fact in facts:
+        documents = _fact_documents(fact)
+        if not documents or documents.issubset(covered_docs):
+            continue
+        selected_ids.add(str(fact["id"]))
+        covered_docs.update(documents)
+    selected = [fact for fact in facts if str(fact["id"]) in selected_ids]
+    return selected
+
+
+def _conditional_analysis(question: str, facts: list[dict]) -> list[str]:
+    """Offer bounded follow-up lenses, clearly separated from sourced claims."""
+    text = _fold(question + " " + " ".join(str(fact.get("statement") or "") for fact in facts))
+    notes: list[str] = []
+
+    if any(term in text for term in ("carbon", "carbon fee", "carbon tax", "phi carbon")):
+        notes.append(
+            "**Phí carbon — diễn giải có điều kiện:** Chi phí tuân thủ có thể gây áp lực "
+            "lên biên lợi nhuận của đơn vị chịu phí; chiều và mức ảnh hưởng còn tùy lượng "
+            "phát thải, mức phí, miễn trừ và khả năng chuyển chi phí. Theo dõi công bố "
+            "phát thải, chi phí tuân thủ và hướng dẫn áp dụng; các tin hiện có chưa tự "
+            "chứng minh mức chi phí của một doanh nghiệp cụ thể."
+        )
+    if any(term in text for term in ("metro", "tau dien", "toa tau", "rail", "train")):
+        notes.append(
+            "**Đơn hàng đường sắt — diễn giải có điều kiện:** Giá trị đơn hàng chưa đồng "
+            "nghĩa doanh thu hay lợi nhuận đã được ghi nhận. Để kiểm tra tác động, cần "
+            "theo dõi hợp đồng cuối cùng, mốc giao/nhận, nghiệm thu, thanh toán và lịch "
+            "ghi nhận doanh thu; corpus hiện chưa thay thế được các xác nhận đó."
+        )
+    if any(
+        term in text
+        for term in (
+            "award",
+            "awarded",
+            "honor",
+            "recognition",
+            "vinh danh",
+            "thuong hieu manh",
+            "giai thuong",
+        )
+    ):
+        notes.append(
+            "**Danh hiệu — diễn giải có điều kiện:** Việc được vinh danh là ghi nhận, "
+            "không tự chứng minh doanh thu, lợi nhuận hay thị phần tăng. Để kiểm tra "
+            "kết quả kinh doanh, cần đối chiếu báo cáo tài chính và số liệu hoạt động "
+            "theo kỳ."
+        )
+    if any(
+        term in text
+        for term in (
+            "stock price",
+            "share price",
+            "closing price",
+            "trading price",
+            "gia co phieu",
+            "gia dong cua",
+            "gia tham chieu",
+        )
+    ):
+        notes.append(
+            "**Mốc giá trong bài — diễn giải có điều kiện:** Giá hoặc mức tăng/giảm được "
+            "trích từ bài là dữ kiện tại thời điểm bài viết, không xác định xu hướng hiện "
+            "tại. Cần đối chiếu chuỗi giá thị trường theo đúng mã và thời điểm hỏi."
+        )
+    if any(term in text for term in ("index", "vnindex", "chi so", "rổ diamond", "ro diamond")):
+        notes.append(
+            "**Cơ cấu rổ chỉ số — diễn giải có điều kiện:** Dự báo thay đổi thành phần chưa "
+            "xác nhận giao dịch quỹ đã diễn ra; ảnh hưởng còn tùy kết quả rà soát, trọng số, "
+            "quy mô nắm giữ và thanh khoản. Cần đối chiếu danh sách cơ cấu cuối cùng và "
+            "dòng tiền thực tế trước khi quy kết áp lực giá."
+        )
+    elif "etf" in text or "basket" in text:
+        notes.append(
+            "**Dòng tiền quỹ — diễn giải có điều kiện:** Dự báo giao dịch của ETF chưa xác "
+            "nhận lệnh hay dòng tiền đã thực hiện; cần đối chiếu danh sách cơ cấu và số liệu "
+            "nắm giữ sau kỳ rà soát."
+        )
+    return notes
+
+
+def compose_rules(
+    result: dict,
+    facts: list[dict],
+    market_answer: str | None = None,
+    question: str = "",
+) -> str:
+    news_facts = [fact for fact in facts if fact.get("evidence")]
+    if not news_facts:
+        if any(fact.get("kind") == "market_metric" for fact in facts):
+            return str(
+                market_answer
+                or result.get("answer")
+                or "SSI có dữ liệu thị trường đã đối soát cho câu hỏi này."
+            )
+        return str(result.get("answer") or "Chưa có đủ bằng chứng tin tức để tổng hợp.")
+    chosen = _coverage_seed(facts)
+    grouped: OrderedDict[str, list[dict]] = OrderedDict()
+    for fact in chosen:
+        if fact.get("evidence"):
+            grouped.setdefault(_fact_group_id(fact), []).append(fact)
+    all_documents = {
+        item["source_document_id"]
+        for fact in news_facts
+        for item in fact.get("evidence", [])
+        if item.get("source_document_id")
+    }
+    sources = {
+        str(item.get("source") or "Nguồn chưa rõ")
+        for fact in news_facts
+        for item in fact.get("evidence", [])
+    }
+    dates = sorted(
+        str(item.get("published_at") or "")
+        for fact in news_facts
+        for item in fact.get("evidence", [])
+        if item.get("published_at")
+    )
+    lines = [
+        f"Đã đối chiếu **{len(all_documents)} bài từ {len(sources)} nguồn xuất bản** "
+        f"(ngày đăng {_date(dates[0])}–{_date(dates[-1])}). "
+        "Bài có cùng mã sự kiện được xếp cùng diễn biến; số nguồn không chứng minh tính độc lập.",
+        "\n### Diễn biến theo bằng chứng",
+    ]
+    source_ordinals: dict[str, int] = {}
+    for fact in news_facts:
+        for item in fact.get("evidence", []):
+            source_ordinals.setdefault(item["source_document_id"], len(source_ordinals) + 1)
+    for ordinal, (_group_id, group) in enumerate(grouped.items(), 1):
+        documents = {
+            item["source_document_id"]
+            for fact in group
+            for item in fact.get("evidence", [])
+            if item.get("source_document_id")
+        }
+        group_sources = {
+            str(item.get("source") or "Nguồn chưa rõ")
+            for fact in group
+            for item in fact.get("evidence", [])
+        }
+        event_group = any(fact.get("event_group_kind") == "event" for fact in group)
+        descriptor = "Cùng mã sự kiện" if event_group else "Bài chưa có mã sự kiện chung"
+        lines.append(
+            f"\n**{ordinal}. {descriptor}: {len(documents)} bài, "
+            f"{len(group_sources)} nguồn xuất bản.**"
+        )
+        if len(group_sources) == 1:
+            lines.append("Chỉ có một nguồn xuất bản trong nhóm; nội dung được giữ ở mức đưa tin.")
+        statement_groups: OrderedDict[str, list[dict]] = OrderedDict()
+        for fact in group:
+            statement = str(fact.get("statement") or "").strip()
+            if not statement:
+                continue
+            statement_groups.setdefault(statement, []).append(fact)
+        for statement, statement_facts in statement_groups.items():
+            links = list(
+                dict.fromkeys(
+                    _source_link(item, source_ordinals[item["source_document_id"]])
+                    for fact in statement_facts
+                    for item in fact.get("evidence", [])
+                    if item.get("source_document_id") in source_ordinals
+                )
+            )
+            statuses = {fact.get("status") for fact in statement_facts}
+            event_statuses = {fact.get("event_status") for fact in statement_facts}
+            kinds = {fact.get("kind") for fact in statement_facts}
+            if "disputed" in statuses:
+                label = "Thông tin còn mâu thuẫn"
+            elif "cancelled" in event_statuses:
+                label = "Nguồn trích dẫn sự kiện bị hủy"
+            elif "retracted" in event_statuses:
+                label = "Nguồn trích dẫn thông tin bị rút lại"
+            elif "hypothesis" in kinds:
+                label = "Dự báo hoặc ước tính của nguồn"
+            else:
+                label = "Nguồn đưa tin"
+            lines.append(
+                f"- **{label}:** “{_safe_markdown_text(statement)}” " + " ".join(links)
+            )
+    if market_answer:
+        lines.extend(["\n### Đối chiếu với dữ liệu thị trường", market_answer])
+    hypotheses = [
+        claim
+        for claim in result.get("claims", [])
+        if isinstance(claim, dict)
+        and claim.get("claim_type") == "hypothesis"
+        and not claim.get("evidence")
+    ]
+    if hypotheses:
+        lines.append("\n### Kênh tác động có điều kiện")
+        lines.extend(str(claim.get("statement") or "") for claim in hypotheses)
+        lines.append(
+            "Đây là giả thuyết có điều kiện, chưa xác nhận tác động thực tế hay mức biến động giá."
+        )
+    lines.append("\n### Đánh giá bằng chứng")
+    if any(fact.get("status") == "disputed" for fact in facts):
+        lines.append(
+            "Có bằng chứng mâu thuẫn hoặc đính chính. Chưa đủ căn cứ chọn một diễn giải là đúng."
+        )
+    else:
+        lines.append(
+            "Các nội dung trên được quy về từng nguồn và ngày đăng. Tin một nguồn đưa ra "
+            "được giữ ở mức nguồn đưa tin; chưa tự nâng thành thông tin đã xác nhận độc lập."
+        )
+    notes = _assessment_notes(facts)
+    if notes:
+        lines.append("\n### Giới hạn cần kiểm chứng")
+        lines.extend(f"- {note}" for note in notes)
+    analysis = _conditional_analysis(question, facts)
+    if analysis:
+        lines.append("\n### Cách đọc và điều cần theo dõi")
+        lines.extend(f"- {note}" for note in analysis)
+    if len(grouped) < 3:
+        lines.append("\n### Độ phủ")
+        lines.append(
+            "Độ phủ số diễn biến còn mỏng; không thêm bài ngoài chủ đề hoặc quá thời hạn "
+            "để làm đầy kết quả."
+        )
+    if "news_window_expanded_to_30_days" in result.get("warnings", []):
+        lines.append("Cửa sổ mặc định đã mở rộng từ 7 lên 30 ngày do thiếu bài phù hợp.")
+    lines.append(
+        "Các tin riêng lẻ chưa chứng minh nguyên nhân biến động giá hay khuyến nghị mua/bán."
+    )
+    return "\n\n".join(lines)
+
+
+def _support_text(fact: dict, market_answer: str | None) -> str:
+    parts = [str(fact.get("statement") or "")]
+    parts.extend(
+        str(item.get("quote") or "")
+        for item in fact.get("evidence", [])
+        if isinstance(item, dict)
+    )
+    if fact.get("event_status_quote"):
+        parts.append(str(fact["event_status_quote"]))
+    if fact.get("kind") == "market_metric":
+        if fact.get("source"):
+            parts.append(str(fact["source"]))
+        if fact.get("market_answer"):
+            parts.append(str(fact["market_answer"]))
+        elif market_answer:
+            parts.append(market_answer)
+    return " ".join(parts)
+
+
+def _synthesis_number_tokens(value: str) -> set[str]:
+    """Preserve negative values while ignoring date dashes and trailing punctuation."""
+    normalized: set[str] = set()
+    folded = _fold(value).replace("đ", "d")
+    folded = _ISO_DATE_NUMBER_SEQUENCE.sub(" ", folded)
+    for match in _SIGNED_NUMBER_TOKEN.finditer(folded):
+        number = re.sub(r"[.,]+$", "", match.group("number"))
+        if not number:
+            continue
+        sign = "-" if match.group("sign") in {"-", "−"} else ""
+        unit = match.group("unit") or ""
+        normalized.add(sign + number + (" " + unit if unit else ""))
+    return normalized
+
+
+def _fold_synthesis(value: str) -> str:
+    # The shared folding helper removes accents but preserves Vietnamese đ.
+    return _fold(value).replace("đ", "d")
+
+
+def _query_period_phrases(question: str) -> set[str]:
+    """Return only numeric duration phrases that frame the user's requested window."""
+    folded = _fold_synthesis(question)
+    return {match.group(0) for match in _QUERY_PERIOD.finditer(folded)}
+
+
+def _requires_impact_analysis(question: str) -> bool:
+    folded = _fold_synthesis(question)
+    return any(
+        term in folded
+        for term in (
+            "tac dong",
+            "anh huong",
+            "impact",
+            "price reaction",
+            "co y nghia gi",
+            "danh gia tin",
+            "co nen mua",
+            "co nen ban",
+        )
+    )
+
+
+def _validate_entities(text: str, source: str, facts: list[dict]) -> None:
+    allowed = set(_COMMON_ACRONYMS)
+    allowed.update(str(fact.get("ticker") or "") for fact in facts)
+    allowed.update(_TICKER_TOKEN.findall(source))
+    invented = set(_TICKER_TOKEN.findall(text)) - allowed
+    if invented:
+        raise ValueError("unsupported ticker or acronym")
+
+
+def _rejection_warning(exc: Exception) -> str:
+    message = str(exc)
+    categories = (
+        ("dropped mandatory evidence", "mandatory"),
+        ("dropped market evidence", "market_coverage"),
+        ("dropped source coverage", "coverage"),
+        ("number", "numbers"),
+        ("time", "time"),
+        ("ticker", "entities"),
+        ("acronym", "entities"),
+        ("status", "status"),
+        ("certainty", "status"),
+        ("price causality", "price_causality"),
+        ("citation", "citation"),
+        ("semantic", "semantic_review"),
+        ("mandatory", "mandatory"),
+        ("evidence", "coverage"),
+        ("source", "coverage"),
+    )
+    category = next((key for marker, key in categories if marker in message.casefold()), "format")
+    return f"news_synthesis_rejected_{category}"
+
+
+def _validate_edit(
+    value: object,
+    facts: list[dict],
+    *,
+    question: str = "",
+    market_answer: str | None = None,
+) -> list[dict]:
+    """Check the structured paraphrase before asking the Gateway for a semantic review.
+
+    These deterministic gates catch common unsupported changes. They do not prove
+    that a model paraphrase is true; the separate semantic review is a conservative
+    rejection step, not a truth oracle.
+    """
+    if not isinstance(value, dict) or set(value) != {"paragraphs"}:
+        raise ValueError("invalid synthesis structure")
+    paragraphs = value["paragraphs"]
+    if not isinstance(paragraphs, list) or not 1 <= len(paragraphs) <= MAX_SYNTHESIS_PARAGRAPHS:
+        raise ValueError("invalid synthesis length")
+    by_id = {str(fact["id"]): fact for fact in facts}
+    covered: set[str] = set()
+    output_size = 0
+    roles: set[str] = set()
+    for paragraph in paragraphs:
+        if not isinstance(paragraph, dict) or set(paragraph) != {"text", "fact_ids", "role"}:
+            raise ValueError("invalid paragraph")
+        text, ids, role = paragraph.get("text"), paragraph.get("fact_ids"), paragraph.get("role")
+        if (
+            not isinstance(text, str)
+            or not 12 <= len(text.strip()) <= 1800
+            or not isinstance(ids, list)
+            or not isinstance(role, str)
+            or role not in _SYNTHESIS_ROLES
+        ):
+            raise ValueError("invalid synthesis paragraph")
+        output_size += len(text)
+        roles.add(role)
+        if not ids or len(ids) > 12 or any(
+            not isinstance(key, str) or key not in by_id for key in ids
+        ) or len(set(ids)) != len(ids):
+            raise ValueError("uncited synthesis paragraph")
+        cited = [by_id[key] for key in ids]
+        source = " ".join(_support_text(fact, market_answer) for fact in cited)
+        folded_text = _fold_synthesis(text)
+        number_check_text = folded_text
+        for query_period in _query_period_phrases(question):
+            number_check_text = number_check_text.replace(query_period, " ")
+        if _contains_prompt_injection(text) or re.search(r"https?://|\]\(|<[^>]+>", text):
+            raise ValueError("unsafe generated citation")
+        if _synthesis_number_tokens(number_check_text) - _synthesis_number_tokens(source):
+            raise ValueError("invented number")
+        if _date_tokens(text) - _date_tokens(source):
+            raise ValueError("invented time")
+        _validate_entities(text, source, cited)
+        folded_source = _fold_synthesis(source)
+        if any(term in folded_text and term not in folded_source for term in _TEMPORAL_LOOKAHEAD):
+            raise ValueError("unsupported current-time claim")
+        if any(
+            term in folded_text and term not in folded_source
+            for term in _UNSUPPORTED_CERTAINTY
+        ):
+            raise ValueError("unsupported certainty or recommendation")
+        if _PRICE_CAUSALITY.search(folded_text):
+            raise ValueError("unsupported price causality")
+        if role == "conditional_analysis":
+            conditional_markers = (
+                "neu",
+                "co the",
+                "phu thuoc",
+                "con tuy",
+                "chi khi",
+                "trong truong hop",
+                "may",
+                "could",
+                "depends",
+            )
+            if not any(marker in folded_text for marker in conditional_markers):
+                raise ValueError("conditional analysis is not marked as conditional")
+            if any(
+                phrase in folded_text
+                for phrase in ("gia se tang", "gia se giam", "se tang gia", "se giam gia")
+            ):
+                raise ValueError("unsupported directional price prediction")
+        covered.update(ids)
+    if output_size > MAX_SYNTHESIS_OUTPUT_CHARS or "answer" not in roles:
+        raise ValueError("missing direct answer or synthesis exceeds output budget")
+    if _requires_impact_analysis(question) and facts and "conditional_analysis" not in roles:
+        raise ValueError("impact question requires a conditional analysis paragraph")
+
+    required_docs = {document_id for fact in facts for document_id in _fact_documents(fact)}
+    used_docs = {document_id for key in covered for document_id in _fact_documents(by_id[key])}
+    mandatory = {str(fact["id"]) for fact in facts if fact.get("mandatory")}
+    required_market = {
+        str(fact["id"]) for fact in facts if fact.get("kind") == "market_metric"
+    }
+    if not required_docs.issubset(used_docs):
+        raise ValueError("dropped source coverage")
+    if not mandatory.issubset(covered):
+        raise ValueError("dropped mandatory evidence")
+    if not required_market.issubset(covered):
+        raise ValueError("dropped market evidence")
+    return paragraphs
+
+
+def _fact_citations(fact: dict, source_ordinals: dict[str, int]) -> list[str]:
+    citations = [
+        _source_link(item, source_ordinals[item["source_document_id"]])
+        for item in fact.get("evidence", [])
+        if item.get("source_document_id") in source_ordinals
+    ]
+    if fact.get("kind") == "market_metric":
+        source = _safe_markdown_text(str(fact.get("source") or "SSI"))
+        citations.append(f"**{source}, {_date(fact.get('available_at'))}**")
+    return list(dict.fromkeys(citations))
+
+
+def _status_note(fact: dict) -> str | None:
+    if fact.get("status") == "disputed":
+        return "Nguồn đang có thông tin mâu thuẫn; chưa đủ căn cứ chọn một diễn giải là đúng."
+    if fact.get("event_status") == "cancelled":
+        return "Trạng thái được ghi nhận trong nguồn: sự kiện bị hủy."
+    if fact.get("event_status") == "retracted":
+        return "Trạng thái được ghi nhận trong nguồn: thông tin bị rút lại."
+    if fact.get("kind") == "hypothesis":
+        return "Đây là dự báo hoặc ước tính của nguồn."
+    if fact.get("kind") != "market_metric" and fact.get("event_status") in {
+        None,
+        "unknown",
+        "unknown_status",
+    }:
+        return "Bằng chứng hiện có chưa xác minh trạng thái tiếp theo của thông tin."
+    return None
+
+
+def _render_edit(
+    paragraphs: list[dict],
+    facts: list[dict],
+    baseline: str,
+    *,
+    question: str = "",
+) -> str:
+    by_id = {str(fact["id"]): fact for fact in facts}
+    source_ordinals: dict[str, int] = {}
+    for fact in facts:
+        for item in fact.get("evidence", []):
+            source_ordinals.setdefault(item["source_document_id"], len(source_ordinals) + 1)
+
+    has_news = any(fact.get("evidence") for fact in facts)
+    has_conditional_paragraph = any(
+        paragraph["role"] == "conditional_analysis" for paragraph in paragraphs
+    )
+    lines: list[str] = []
+    intro = baseline.split("\n\n", 1)[0]
+    if has_news and intro:
+        lines.append(intro)
+    lines.append("### Trả lời")
+    conditional_started = False
+    emitted_unknown_status_note = False
+    for paragraph in paragraphs:
+        if paragraph["role"] == "conditional_analysis" and not conditional_started:
+            lines.extend(["\n### Phân tích có điều kiện"])
+            conditional_started = True
+        cited = [by_id[key] for key in paragraph["fact_ids"]]
+        text = _safe_markdown_text(paragraph["text"].strip())
+        citations = list(
+            dict.fromkeys(
+                citation
+                for fact in cited
+                for citation in _fact_citations(fact, source_ordinals)
+            )
+        )
+        prefix = "" if paragraph["role"] == "answer" else "**Phân tích có điều kiện:** "
+        lines.append(prefix + text + (" " + " ".join(citations) if citations else ""))
+        notes = list(dict.fromkeys(note for fact in cited if (note := _status_note(fact))))
+        unknown_note = "Bằng chứng hiện có chưa xác minh trạng thái tiếp theo của thông tin."
+        if emitted_unknown_status_note:
+            notes = [note for note in notes if note != unknown_note]
+        elif unknown_note in notes:
+            emitted_unknown_status_note = True
+        lines.extend(f"- {note}" for note in notes)
+
+    # Retain deterministic evidence limits and coverage notes. The model's
+    # conditional analysis replaces generic templates when it supplied one.
+    tail_headings = [
+        "### Đánh giá bằng chứng",
+        "### Giới hạn cần kiểm chứng",
+        "### Cách đọc và điều cần theo dõi",
+        "### Độ phủ",
+    ]
+    if not has_conditional_paragraph:
+        tail_headings.insert(0, "### Kênh tác động có điều kiện")
+    for heading in tail_headings:
+        if heading in baseline:
+            tail = baseline.split(heading, 1)[1]
+            if "\n\n### " in tail:
+                tail = tail.split("\n\n### ", 1)[0]
+            lines.append(heading + tail)
+    price_caution = (
+        "Các tin riêng lẻ chưa chứng minh nguyên nhân biến động giá hay khuyến nghị mua/bán."
+    )
+    if has_news and price_caution not in baseline:
+        lines.append(price_caution)
+    return "\n\n".join(lines)
+
+
+def _validate_semantic_review(value: object, paragraph_count: int) -> None:
+    if not isinstance(value, dict) or set(value) != {"supported", "unsupported_indices"}:
+        raise ValueError("invalid semantic review structure")
+    unsupported = value.get("unsupported_indices")
+    if (
+        value.get("supported") is not True
+        or not isinstance(unsupported, list)
+        or unsupported
+        or any(
+            not isinstance(index, int) or index < 0 or index >= paragraph_count
+            for index in unsupported
+        )
+    ):
+        raise ValueError("semantic support review rejected synthesis")
+
+
+async def synthesize_news_result(
+    question: str,
+    result: dict,
+    gateway,
+    *,
+    user_id: str,
+    cache_root: Path | None = None,
+    market_answer: str | None = None,
+    interpretation_context: dict | None = None,
+) -> dict:
+    report_progress(
+        "synthesis",
+        "running",
+        "Agent tổng hợp đang kết nối các bằng chứng",
+        "Nhóm diễn biến, đối chiếu nguồn và giữ các giới hạn đã kiểm tra.",
+    )
+    facts = evidence_facts(result, market_answer)
+    baseline = compose_rules(result, facts, market_answer, question)
+    result["answer"] = baseline
+    warnings = [str(item) for item in result.get("warnings", []) if item not in _STAGES]
+    if not facts:
+        result["warnings"] = [*warnings, "news_final_synthesis_rules"]
+        report_progress(
+            "synthesis",
+            "completed",
+            "Chưa có claim để tổng hợp",
+            "Giữ nguyên câu trả lời hiện có vì không có claim tin tức hoặc SSI.",
+        )
+        return result
+    if not gateway.enabled():
+        result["warnings"] = [*warnings, "news_final_synthesis_rules"]
+        report_progress(
+            "synthesis",
+            "completed",
+            "Đã tổng hợp theo quy tắc",
+            "Mô hình LLM đang tắt; câu trả lời dùng bằng chứng đã kiểm tra.",
+        )
+        return result
+    payload = {
+        "version": PROMPT_VERSION,
+        "question": question,
+        "facts": facts,
+        "baseline": baseline,
+        "market_answer": market_answer,
+        "interpretation_context": interpretation_context or {},
+        "warnings": warnings,
+    }
+    serialized_payload = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    model_input_chars = news_synthesis_request_chars(
+        question,
+        facts,
+        market_answer=market_answer,
+        interpretation_context=interpretation_context,
+    )
+    if (
+        len(facts) > MAX_SYNTHESIS_FACTS
+        or model_input_chars > MAX_SYNTHESIS_INPUT_CHARS
+    ):
+        result["warnings"] = [*warnings, "news_final_synthesis_rules", "news_synthesis_budget"]
+        report_progress(
+            "synthesis",
+            "warning",
+            "Đã tổng hợp theo quy tắc",
+            "Khối bằng chứng vượt giới hạn của bước tổng hợp LLM.",
+        )
+        return result
+    key = sha256(serialized_payload.encode()).hexdigest()
+    path = cache_root / f"{key}.json" if cache_root else None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8")) if path and path.is_file() else None
+        paragraphs = (
+            _validate_edit(cached, facts, question=question, market_answer=market_answer)
+            if cached
+            else None
+        )
+    except (OSError, ValueError, TypeError):
+        paragraphs = None
+    cache_hit = paragraphs is not None
+    try:
+        if paragraphs is None:
+            edited = await asyncio.wait_for(
+                gateway.synthesize_news(
+                    question,
+                    facts,
+                    user_id=user_id,
+                    market_answer=market_answer,
+                    interpretation_context=interpretation_context,
+                ),
+                timeout=SYNTHESIS_CALL_TIMEOUT_SECONDS,
+            )
+            paragraphs = _validate_edit(
+                edited, facts, question=question, market_answer=market_answer
+            )
+            reviewer = getattr(gateway, "verify_news_synthesis", None)
+            if not callable(reviewer):
+                raise GeminiUnavailable("Semantic reviewer is unavailable")
+            review = await asyncio.wait_for(
+                reviewer(
+                    question,
+                    paragraphs,
+                    facts,
+                    user_id=user_id,
+                    market_answer=market_answer,
+                    interpretation_context=interpretation_context,
+                ),
+                timeout=SYNTHESIS_CALL_TIMEOUT_SECONDS,
+            )
+            _validate_semantic_review(review, len(paragraphs))
+            if path:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = path.with_suffix(f".{uuid4().hex}.tmp")
+                    temporary.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
+                    temporary.replace(path)
+                except OSError:
+                    warnings.append("news_synthesis_cache_unavailable")
+        result["answer"] = _render_edit(paragraphs, facts, baseline, question=question)
+        warnings.append("news_final_synthesis_llm")
+        if cache_hit:
+            warnings.append("news_synthesis_cache_hit")
+    except (TimeoutError, GeminiRateLimitError, GeminiUnavailable):
+        warnings.extend(["news_final_synthesis_rules", "news_final_synthesis_unavailable"])
+    except ValueError as exc:
+        warnings.extend(
+            ["news_final_synthesis_rules", "news_final_synthesis_rejected", _rejection_warning(exc)]
+        )
+    except (TypeError, KeyError):
+        warnings.extend(
+            [
+                "news_final_synthesis_rules",
+                "news_final_synthesis_rejected",
+                "news_synthesis_rejected_format",
+            ]
+        )
+    result["warnings"] = list(dict.fromkeys(warnings))
+    mode = "Đã tái sử dụng bản tổng hợp hợp lệ" if cache_hit else "Đã hoàn tất tổng hợp"
+    fallback = "news_final_synthesis_rules" in result["warnings"]
+    report_progress(
+        "synthesis",
+        "warning" if fallback else "completed",
+        mode,
+        "Dùng tổng hợp dự phòng theo quy tắc."
+        if fallback
+        else "Câu trả lời được đối chiếu với các bằng chứng đã chọn.",
+    )
+    return result

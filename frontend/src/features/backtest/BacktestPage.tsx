@@ -36,8 +36,8 @@ function EquityChart({ points }: { points: BacktestResult["equity_curve"] }) {
           smooth: true,
           showSymbol: false,
           data: points.map((point) => point.equity),
-          lineStyle: { color: "#1d8068", width: 2 },
-          areaStyle: { color: "rgba(29,128,104,.12)" },
+          lineStyle: { color: "#4f46e5", width: 2.2 },
+          areaStyle: { color: "rgba(79, 70, 229, 0.12)" },
         },
       ],
     });
@@ -79,22 +79,21 @@ export function BacktestPage() {
   }
 
   const isProfit = result ? result.total_return >= 0 : false;
+  const feeTotal = result?.trades.reduce((sum, trade) => sum + trade.fee, 0) ?? 0;
+  const taxTotal = result?.trades.reduce((sum, trade) => sum + trade.tax, 0) ?? 0;
 
   return (
-    <main className="page-shell backtest-page">
-      <div className="page-heading">
+    <main className="page-shell backtest-page concept-page concept-backtest-page">
+      <header className="concept-page-heading">
         <div>
-          <h1>Kiểm thử Chiến lược</h1>
-          <p className="muted">
-            Mô phỏng point-in-time không rò rỉ dữ liệu tương lai. Lệnh thực thi tại giá Open của phiên kế tiếp.
-          </p>
+          <p className="concept-eyebrow">Nghiên cứu định lượng</p>
+          <h1>Kiểm thử chiến lược</h1>
+          <p className="concept-page-subtitle">Mô phỏng theo dữ liệu lịch sử khả dụng tại từng thời điểm; lệnh được tính tại giá mở cửa phiên kế tiếp.</p>
         </div>
-        <span className="status-pill">
-          <span className="status-dot" /> Mô phỏng Tất định (Deterministic)
-        </span>
-      </div>
+        <span className="concept-evidence-status"><Activity size={15} /> Kết quả từ API backtest</span>
+      </header>
 
-      <form className="panel backtest-form" onSubmit={submit}>
+      <form className="panel backtest-form concept-backtest-form" onSubmit={submit}>
         <label>
           Chiến lược định lượng
           <select
@@ -113,15 +112,18 @@ export function BacktestPage() {
           Vốn đầu tư ban đầu (VND)
           <input
             inputMode="numeric"
-            value={cash}
-            onChange={(event) => setCash(event.target.value)}
+            value={Number(cash.replace(/\D/g, "") || 0).toLocaleString("vi-VN")}
+            onChange={(event) => {
+              const raw = event.target.value.replace(/\D/g, "");
+              setCash(raw || "0");
+            }}
           />
           <div className="capital-presets">
             {CAPITAL_PRESETS.map((preset) => (
               <button
                 type="button"
                 key={preset.value}
-                className="preset-chip"
+                className={`preset-chip ${cash === preset.value ? "active" : ""}`}
                 onClick={() => setCash(preset.value)}
               >
                 {preset.label}
@@ -130,7 +132,7 @@ export function BacktestPage() {
           </div>
         </label>
 
-        <button type="submit" disabled={pending} style={{ height: 42, alignSelf: "center" }}>
+        <button type="submit" disabled={pending} className="concept-backtest-submit" aria-live="polite">
           {pending ? (
             "Đang tính toán..."
           ) : (
@@ -144,38 +146,26 @@ export function BacktestPage() {
 
       {error && <div className="error-banner">{error}</div>}
 
+      {!result && !pending && !error && (
+        <section className="concept-backtest-empty" aria-live="polite">
+          <span className="concept-backtest-empty-mark"><Activity size={19} /></span>
+          <div>
+            <h2>Chưa có kết quả kiểm thử</h2>
+            <p>Chọn chiến lược và vốn ban đầu, rồi chạy kiểm thử để xem kết quả từ API.</p>
+          </div>
+        </section>
+      )}
+
       {result && (
         <>
-          <div className="market-overview">
-            <div className="overview-card overview-primary">
-              <span>Giá trị tài sản cuối kỳ</span>
-              <strong>{money.format(result.final_equity)} đ</strong>
-              <em>Vốn ban đầu: {money.format(Number(cash))} đ</em>
-            </div>
-
-            <div className="overview-card">
-              <span>Tổng tỷ suất lợi nhuận</span>
-              <strong className={isProfit ? "positive" : "negative"}>
-                {isProfit ? "+" : ""}
-                {(result.total_return * 100).toFixed(2)}%
-              </strong>
-              <em>Trong suốt chu kỳ kiểm thử</em>
-            </div>
-
-            <div className="overview-card">
-              <span>Mức sụt giảm tối đa</span>
-              <strong className="negative">
-                {(result.max_drawdown * 100).toFixed(2)}%
-              </strong>
-              <em>Max Drawdown rủi ro lớn nhất</em>
-            </div>
-
-            <div className="overview-card">
-              <span>Tổng số lệnh khớp</span>
-              <strong>{result.trades.length}</strong>
-              <em>Lệnh mua & bán được thực thi</em>
-            </div>
-          </div>
+          <dl className="concept-backtest-summary" aria-label="Kết quả kiểm thử">
+            <div><dt>Vốn ban đầu</dt><dd>{money.format(result.initial_cash)} đ</dd></div>
+            <div><dt>Giá trị cuối kỳ</dt><dd>{money.format(result.final_equity)} đ</dd></div>
+            <div><dt>Tỷ suất lợi nhuận</dt><dd className={isProfit ? "positive" : "negative"}>{isProfit ? "+" : ""}{(result.total_return * 100).toFixed(2)}%</dd></div>
+            <div><dt>Sụt giảm tối đa</dt><dd className="negative">{(result.max_drawdown * 100).toFixed(2)}%</dd></div>
+            <div><dt>Lệnh đã khớp</dt><dd>{result.trades.length}</dd></div>
+            <div><dt>Phí + thuế ghi nhận</dt><dd>{money.format(feeTotal + taxTotal)} đ</dd></div>
+          </dl>
 
           {result.benchmark && (
             <div className="notice" style={{ margin: "16px 0 24px" }}>
@@ -191,12 +181,12 @@ export function BacktestPage() {
           )}
 
           {/* Khung bọc biểu đồ - BẢO TOÀN NGUYÊN VẸN EQUITYCHART THEO YÊU CẦU */}
-          <section className="panel chart-panel">
+          <section className="panel chart-panel concept-backtest-chart">
             <div className="panel-heading">
               <h2>
                 <TrendingUp size={18} color="var(--brand)" /> Đường cong Tài sản (Equity Curve)
               </h2>
-              <span className="muted" style={{ fontSize: "0.82rem" }}>
+              <span className="muted">
                 Thời gian kiểm thử: {result.start_at.slice(0, 10)} → {result.end_at.slice(0, 10)}
               </span>
             </div>
@@ -204,13 +194,13 @@ export function BacktestPage() {
           </section>
 
           {/* Nhật ký lệnh giao dịch */}
-          <section className="panel" style={{ marginTop: 24 }}>
+          <section className="panel concept-backtest-trades">
             <div className="panel-heading">
               <h2>
                 <Layers size={18} color="var(--brand)" /> Nhật ký Lệnh giao dịch (Audit Log)
               </h2>
-              <span className="muted" style={{ fontSize: "0.82rem" }}>
-                Config Hash: <code>{result.config_hash.slice(0, 12)}…</code>
+              <span className="muted">
+                Phí {money.format(feeTotal)} đ · Thuế {money.format(taxTotal)} đ
               </span>
             </div>
             <div className="table-wrap compact">
@@ -230,16 +220,16 @@ export function BacktestPage() {
                     const isBuy = trade.side === "buy";
                     return (
                       <tr key={`${trade.timestamp}-${trade.ticker}-${index}`}>
-                        <td style={{ fontFamily: "var(--font-mono)", fontSize: "0.82rem" }}>
+                        <td style={{ fontFamily: "var(--font-mono)" }}>
                           {trade.timestamp.slice(0, 10)}
                         </td>
                         <td>
-                          <span className="ticker-link" style={{ fontSize: "0.82rem", padding: "2px 6px" }}>
+                          <span className="ticker-link" style={{ padding: "3px 8px" }}>
                             {trade.ticker}
                           </span>
                         </td>
                         <td>
-                          <span className={`price-pill ${isBuy ? "up" : "down"}`} style={{ fontSize: "0.74rem" }}>
+                          <span className={`price-pill ${isBuy ? "up" : "down"}`}>
                             {isBuy ? "MUA (BUY)" : "BÁN (SELL)"}
                           </span>
                         </td>
@@ -256,12 +246,21 @@ export function BacktestPage() {
             </div>
           </section>
 
-          <p className="notice" style={{ marginTop: 20 }}>
+          <p className="notice concept-backtest-snapshot">
             <CheckCircle2 size={16} />
             <span>
-              Snapshot ID: <code>{result.dataset_snapshot_id}</code>. Toàn bộ kết quả có thể kiểm chứng độc lập và tái lập 100% theo mã cấu hình.
+              Kết quả dùng snapshot dữ liệu và mã cấu hình được ghi dưới đây để đối chiếu.
             </span>
           </p>
+          <details className="concept-run-identifiers">
+            <summary>Thông tin cấu hình và snapshot</summary>
+            <dl>
+              <div><dt>Mã cấu hình</dt><dd><code>{result.config_hash}</code></dd></div>
+              <div><dt>Snapshot dữ liệu</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>
+              <div><dt>Chiến lược</dt><dd><code>{result.strategy_id}</code></dd></div>
+              <div><dt>Cửa sổ kiểm thử</dt><dd>{result.start_at.slice(0, 10)} → {result.end_at.slice(0, 10)}</dd></div>
+            </dl>
+          </details>
         </>
       )}
     </main>

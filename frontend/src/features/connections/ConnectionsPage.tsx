@@ -1,18 +1,16 @@
-import { FormEvent, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import {
-  ShieldCheck,
-  Lock,
   AlertCircle,
-  CheckCircle2,
-  Fingerprint,
   ArrowRight,
-  ShieldAlert,
-  MessageSquare,
-  ClipboardPaste
+  CheckCircle2,
+  Clock3,
+  RefreshCw,
+  ShieldCheck,
 } from "lucide-react";
 
 import { apiBase } from "../../api/apiBase";
+import { AccessibleDialog } from "../../components/AccessibleDialog";
 
 type Service = "fcdata" | "trading";
 type ConnectionStatus = {
@@ -34,10 +32,52 @@ type Session = {
   session_id: string;
   status: string;
   expires_at: string;
-  attempts_remaining: number;
+  attempts_remaining: number | null;
+};
+type Notice = { tone: "info" | "success" | "warning" | "error"; text: string };
+type RequestLoadState = "loading" | "loaded" | "error";
+type VerifyState = "idle" | "verifying" | "error" | "unknown";
+type PendingRequest = {
+  controller: AbortController;
+  timeoutId: number;
+  timedOut: boolean;
 };
 
-type VerifyState = "idle" | "verifying" | "success" | "error";
+const REQUEST_TIMEOUT_MS = 25_000;
+
+class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
+function beginRequest(): PendingRequest {
+  const controller = new AbortController();
+  const pending: PendingRequest = {
+    controller,
+    timeoutId: 0,
+    timedOut: false,
+  };
+  pending.timeoutId = window.setTimeout(() => {
+    pending.timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  return pending;
+}
+
+function finishRequest(ref: { current: PendingRequest | null }, pending: PendingRequest) {
+  window.clearTimeout(pending.timeoutId);
+  if (ref.current === pending) ref.current = null;
+}
+
+function cancelRequest(ref: { current: PendingRequest | null }) {
+  const pending = ref.current;
+  if (!pending) return;
+  window.clearTimeout(pending.timeoutId);
+  pending.controller.abort();
+  ref.current = null;
+}
 
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -45,302 +85,585 @@ async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   headers.set("X-User-ID", "demo-user");
   const response = await fetch(`${apiBase}${path}`, { ...init, headers });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? `Request failed (${response.status})`);
+    const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
+    const detail = typeof body?.detail === "string" ? body.detail : `Request failed (${response.status})`;
+    throw new ApiRequestError(detail, response.status);
   }
   return (response.status === 204 ? undefined : await response.json()) as T;
+}
+
+function formatDateTime(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "không đọc được thời hạn";
+  return date.toLocaleString("vi-VN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Ho_Chi_Minh" });
+}
+
+function credentialPresentation(
+  requestState: RequestLoadState,
+  status: ConnectionStatus | undefined,
+) {
+  if (status) {
+    return status.configured
+      ? { label: "Đã cấu hình", tone: "configured" }
+      : { label: "Chưa cấu hình", tone: "missing" };
+  }
+  if (requestState === "loading") return { label: "Đang tải", tone: "neutral" };
+  if (requestState === "error") return { label: "Không tải được", tone: "error" };
+  return { label: "Chưa có thông tin", tone: "neutral" };
+}
+
+function isAuthenticated(session: Session | null): boolean {
+  return session?.status === "authenticated" || session?.status === "authenticated_fixture";
+}
+
+function sessionPresentation(session: Session, verifyState: VerifyState) {
+  if (verifyState === "unknown") return { label: "Kết quả chưa rõ", tone: "warning" };
+  if (session.status === "otp_required") return { label: "Chờ nhập OTP", tone: "warning" };
+  if (session.status === "authenticated") return { label: "Đã xác thực SSI", tone: "success" };
+  if (session.status === "authenticated_fixture") return { label: "Phiên thử nghiệm", tone: "neutral" };
+  if (session.status === "expired") return { label: "Phiên hết hạn", tone: "warning" };
+  if (session.status === "locked") return { label: "Đã khóa lượt thử", tone: "error" };
+  return { label: "Phiên chưa xác nhận", tone: "neutral" };
 }
 
 export function ConnectionsPage() {
   const [statuses, setStatuses] = useState<Partial<Record<Service, ConnectionStatus>>>({});
   const [liveStatus, setLiveStatus] = useState<LiveStatus | null>(null);
-  const [message, setMessage] = useState("");
+  const [requestLoadState, setRequestLoadState] = useState<RequestLoadState>("loading");
+  const [requestLoadMessage, setRequestLoadMessage] = useState("");
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [sessionStarting, setSessionStarting] = useState(false);
+  const [otpDialogOpen, setOtpDialogOpen] = useState(false);
   const [otp, setOtp] = useState("");
   const [verifyState, setVerifyState] = useState<VerifyState>("idle");
-  // The orbit is a visual echo of the user's OTP, never decorative data.
-  const orbitDigits = otp.slice(0, 6).split("");
+  const [verifyMessage, setVerifyMessage] = useState("");
 
-  async function refresh() {
-    const results = await Promise.all(
-      (["fcdata", "trading"] as Service[]).map((service) =>
-        jsonRequest<ConnectionStatus>(`/connections/ssi/credentials/${service}`),
-      ),
-    );
-    setStatuses({ fcdata: results[0], trading: results[1] });
-    setLiveStatus(await jsonRequest<LiveStatus>("/connections/ssi/live-status"));
-  }
+  const otpInputRef = useRef<HTMLInputElement>(null);
+  const resumeOtpRef = useRef<HTMLButtonElement>(null);
+  const startSessionButtonRef = useRef<HTMLButtonElement>(null);
+  const refreshRequestRef = useRef<PendingRequest | null>(null);
+  const sessionRequestRef = useRef<PendingRequest | null>(null);
+  const verifyRequestRef = useRef<PendingRequest | null>(null);
+  const refreshGenerationRef = useRef(0);
+  const sessionGenerationRef = useRef(0);
+  const verifyGenerationRef = useRef(0);
+
+  const refresh = useCallback(async () => {
+    if (refreshRequestRef.current) return;
+    const pending = beginRequest();
+    refreshRequestRef.current = pending;
+    const generation = ++refreshGenerationRef.current;
+    setRequestLoadState("loading");
+    setRequestLoadMessage("");
+    try {
+      const [fcdata, trading, live] = await Promise.all([
+        jsonRequest<ConnectionStatus>("/connections/ssi/credentials/fcdata", { signal: pending.controller.signal }),
+        jsonRequest<ConnectionStatus>("/connections/ssi/credentials/trading", { signal: pending.controller.signal }),
+        jsonRequest<LiveStatus>("/connections/ssi/live-status", { signal: pending.controller.signal }),
+      ]);
+      if (pending.controller.signal.aborted || generation !== refreshGenerationRef.current) return;
+      setStatuses({ fcdata, trading });
+      setLiveStatus(live);
+      setRequestLoadState("loaded");
+    } catch {
+      if (generation !== refreshGenerationRef.current) return;
+      if (pending.controller.signal.aborted && !pending.timedOut) return;
+      setRequestLoadState("error");
+      setRequestLoadMessage(
+        pending.timedOut
+          ? "Quá thời gian chờ khi tải trạng thái SSI. Hãy thử tải lại."
+          : "Không thể tải trạng thái kết nối SSI. Hãy kiểm tra kết nối rồi thử lại.",
+      );
+    } finally {
+      finishRequest(refreshRequestRef, pending);
+    }
+  }, []);
 
   useEffect(() => {
     void refresh();
-  }, []);
+    return () => {
+      refreshGenerationRef.current += 1;
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(refreshRequestRef);
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+    };
+  }, [refresh]);
+
+  const pendingSessionId = session?.status === "otp_required" ? session.session_id : null;
+  const pendingSessionExpiry = session?.status === "otp_required" ? session.expires_at : null;
+  useEffect(() => {
+    if (!pendingSessionId || !pendingSessionExpiry) return;
+    const expiresAt = new Date(pendingSessionExpiry).getTime();
+    if (!Number.isFinite(expiresAt)) return;
+    const expireSession = () => {
+      verifyGenerationRef.current += 1;
+      cancelRequest(verifyRequestRef);
+      setSession((current) =>
+        current?.session_id === pendingSessionId && current.status === "otp_required"
+          ? { ...current, status: "expired", attempts_remaining: null }
+          : current,
+      );
+      setOtpDialogOpen(false);
+      setVerifyState("idle");
+      setOtp("");
+      setVerifyMessage("");
+      setNotice({ tone: "warning", text: "Phiên OTP đã đến thời hạn hết hiệu lực do SSI trả về." });
+    };
+    const remaining = expiresAt - Date.now();
+    if (remaining <= 0) {
+      expireSession();
+      return;
+    }
+    const timer = window.setTimeout(expireSession, remaining);
+    return () => window.clearTimeout(timer);
+  }, [pendingSessionId, pendingSessionExpiry]);
 
   async function startSession() {
-    setMessage("");
-    setVerifyState("idle");
+    if (sessionRequestRef.current || statuses.trading?.configured !== true) return;
+    const pending = beginRequest();
+    sessionRequestRef.current = pending;
+    const generation = ++sessionGenerationRef.current;
+    setSessionStarting(true);
+    setNotice(null);
     setOtp("");
+    setVerifyState("idle");
+    setVerifyMessage("");
     try {
-      setSession(await jsonRequest<Session>("/connections/ssi/trading/sessions", { method: "POST" }));
+      const result = await jsonRequest<Session>("/connections/ssi/trading/sessions", {
+        method: "POST",
+        signal: pending.controller.signal,
+      });
+      if (pending.controller.signal.aborted || generation !== sessionGenerationRef.current) return;
+      setSession(result);
+      setOtpDialogOpen(result.status === "otp_required");
+      if (result.status !== "otp_required") {
+        setNotice({
+          tone: "info",
+          text: `SSI trả về trạng thái “${result.status}”. Trạng thái cấu hình không xác nhận dữ liệu realtime đang chạy.`,
+        });
+      }
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Không thể bắt đầu phiên Trading");
+      if (generation !== sessionGenerationRef.current) return;
+      if (pending.controller.signal.aborted && !pending.timedOut) return;
+      setNotice({
+        tone: "error",
+        text: pending.timedOut
+          ? "Quá thời gian chờ khi mở phiên. SSI có thể vẫn đang xử lý yêu cầu; hãy kiểm tra trạng thái trước khi thử lại."
+          : error instanceof ApiRequestError
+            ? error.message
+            : "Không thể bắt đầu phiên Trading. Hãy thử lại sau.",
+      });
+    } finally {
+      if (generation === sessionGenerationRef.current) setSessionStarting(false);
+      finishRequest(sessionRequestRef, pending);
     }
   }
 
-  async function verifyOtp(event: FormEvent) {
+  function openOtpDialog() {
+    if (!session || session.status !== "otp_required" || verifyState === "unknown") return;
+    setNotice(null);
+    setOtpDialogOpen(true);
+  }
+
+  function closeOtpDialog() {
+    const wasVerifying = verifyState === "verifying";
+    const resultWasUnknown = verifyState === "unknown";
+    if (wasVerifying) {
+      verifyGenerationRef.current += 1;
+      cancelRequest(verifyRequestRef);
+      setVerifyState("unknown");
+      setSession((current) => current ? { ...current, attempts_remaining: null } : current);
+      setVerifyMessage("Đã dừng chờ trên trang này. SSI có thể vẫn xử lý yêu cầu đã gửi; không gửi lại mã trong phiên này.");
+      setNotice({
+        tone: "warning",
+        text: session
+          ? `SSI có thể vẫn xử lý lần xác thực đã gửi. Phiên hiện tại hết hạn lúc ${formatDateTime(session.expires_at)}; không thể xác nhận kết quả từ trang này.`
+          : "SSI có thể vẫn xử lý lần xác thực đã gửi; không thể xác nhận kết quả từ trang này.",
+      });
+    } else if (resultWasUnknown) {
+      setNotice({
+        tone: "warning",
+        text: session
+          ? `Kết quả xác thực vẫn chưa rõ. SSI có thể đã xử lý yêu cầu; phiên hết hạn lúc ${formatDateTime(session.expires_at)}.`
+          : "Kết quả xác thực vẫn chưa rõ. SSI có thể đã xử lý yêu cầu.",
+      });
+    } else {
+      setVerifyState("idle");
+      setVerifyMessage("");
+    }
+    setOtp("");
+    setOtpDialogOpen(false);
+  }
+
+  async function verifyOtp(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!session || verifyState === "verifying" || verifyState === "success") return;
+    if (!session || session.status !== "otp_required" || verifyRequestRef.current || verifyState === "unknown") return;
+    const code = otp;
+    if (!/^\d{4,8}$/.test(code)) {
+      setVerifyState("error");
+      setVerifyMessage("Nhập mã OTP gồm từ 4 đến 8 chữ số.");
+      return;
+    }
+    const currentSession = session;
+    const pending = beginRequest();
+    verifyRequestRef.current = pending;
+    const generation = ++verifyGenerationRef.current;
     setVerifyState("verifying");
-    setMessage("");
+    setVerifyMessage("");
+    setNotice(null);
     try {
       const result = await jsonRequest<Session>(
-        `/connections/ssi/trading/sessions/${session.session_id}/otp`,
-        { method: "POST", body: JSON.stringify({ otp }) },
+        `/connections/ssi/trading/sessions/${currentSession.session_id}/otp`,
+        {
+          method: "POST",
+          body: JSON.stringify({ otp: code }),
+          signal: pending.controller.signal,
+        },
       );
-      setVerifyState("success");
-      window.setTimeout(() => {
-        setSession(result);
-        if (typeof window !== "undefined") {
-          sessionStorage.setItem("ssiTradingSessionId", result.session_id);
+      if (pending.controller.signal.aborted || generation !== verifyGenerationRef.current) return;
+      setSession(result);
+      setOtp("");
+      if (result.status === "authenticated" || result.status === "authenticated_fixture") {
+        let sessionStored = true;
+        try {
+          window.sessionStorage.setItem("ssiTradingSessionId", result.session_id);
+        } catch {
+          sessionStored = false;
         }
-        setOtp("");
-        setMessage("Phiên SSI Trading Read-only đã được xác thực thành công.");
+        setOtpDialogOpen(false);
         setVerifyState("idle");
-      }, 850);
+        setVerifyMessage("");
+        if (result.status === "authenticated") {
+          setNotice({
+            tone: sessionStored ? "success" : "warning",
+            text: `SSI đã xác thực phiên Trading. Trạng thái này không xác nhận luồng dữ liệu realtime đang hoạt động.${sessionStored ? "" : " Trình duyệt không lưu được phiên để dùng khi mở Danh mục."}`,
+          });
+        } else {
+          setNotice({
+            tone: "info",
+            text: `Máy chủ đã mở phiên Trading thử nghiệm. Đây chưa phải phiên SSI live.${sessionStored ? "" : " Trình duyệt không lưu được phiên để dùng khi mở Danh mục."}`,
+          });
+        }
+      } else if (result.status === "otp_required") {
+        setVerifyState("error");
+        setVerifyMessage("SSI chưa xác nhận phiên. Hãy kiểm tra mã hiện tại rồi thử lại.");
+      } else {
+        setOtpDialogOpen(false);
+        setVerifyState("idle");
+        setVerifyMessage("");
+        setNotice({
+          tone: "warning",
+          text: `SSI trả về trạng thái “${result.status}”. Phiên hết hạn lúc ${formatDateTime(result.expires_at)}.`,
+        });
+      }
     } catch (error) {
+      if (generation !== verifyGenerationRef.current) return;
+      if (pending.timedOut) {
+        setVerifyState("unknown");
+        setSession((current) => current ? { ...current, attempts_remaining: null } : current);
+        setOtp("");
+        setVerifyMessage("SSI chưa trả kết quả trong 25 giây. Yêu cầu có thể vẫn được xử lý; trang chưa thể xác nhận phiên đã mở hay chưa.");
+        return;
+      }
+      if (pending.controller.signal.aborted) return;
       setVerifyState("error");
-      setMessage(error instanceof Error ? error.message : "OTP không hợp lệ hoặc đã hết hạn");
+      setOtp("");
+      setSession((current) => {
+        if (!current || current.session_id !== currentSession.session_id) return current;
+        const detail = error instanceof ApiRequestError ? error.message.toLowerCase() : "";
+        const status = detail.includes("expired")
+          ? "expired"
+          : detail.includes("too many otp")
+            ? "locked"
+            : current.status;
+        return { ...current, status, attempts_remaining: null };
+      });
+      setVerifyMessage(
+        error instanceof ApiRequestError
+          ? error.message
+          : "Không thể xác thực lúc này. Hãy kiểm tra kết nối rồi thử lại.",
+      );
+    } finally {
+      finishRequest(verifyRequestRef, pending);
     }
   }
 
-  const readiness = liveStatus?.ready_for_fcdata
-    ? "SSI live FCData sẵn sàng"
-    : liveStatus?.live_enabled
-    ? "SSI live chưa sẵn sàng"
-    : "Đang dùng fixture, SSI live đang tắt";
+  const fcdataCredential = credentialPresentation(requestLoadState, statuses.fcdata);
+  const tradingCredential = credentialPresentation(requestLoadState, statuses.trading);
+  const sessionStatus = session ? sessionPresentation(session, verifyState) : null;
+  const canStartSession = statuses.trading?.configured === true
+    && requestLoadState !== "loading"
+    && !sessionStarting
+    && !sessionRequestRef.current
+    && session?.status !== "otp_required";
 
   return (
-    <main className="page-shell connections-page">
-      <div className="page-heading">
+    <main className="page-shell connections-page" aria-labelledby="connections-page-title">
+      <header className="connections-header">
         <div>
-          <h1>Kết nối SSI Gateway</h1>
-          <p className="muted">
-            FCData sử dụng credential hệ thống. Credential SSI Trading được bảo vệ bởi lớp mã hóa Envelope RSA 2048-bit trên server.
+          <p className="section-kicker">Tài khoản &amp; dữ liệu</p>
+          <h1 id="connections-page-title">Kết nối SSI</h1>
+          <p className="connections-lede">
+            Dữ liệu giá FCData và quyền đọc tài khoản Trading có trạng thái riêng. Thông tin xác thực được cấu hình phía máy chủ; trang này không nhận khóa SSI.
           </p>
         </div>
-        <span className={`status-pill ${liveStatus?.ready_for_fcdata ? "" : "warning"}`}>
-          <span className="status-dot" />
-          {readiness}
-        </span>
-      </div>
+        <button
+          className="connections-refresh"
+          type="button"
+          onClick={() => void refresh()}
+          disabled={requestLoadState === "loading"}
+        >
+          <RefreshCw size={16} aria-hidden="true" />
+          {requestLoadState === "loading" ? "Đang tải" : "Làm mới trạng thái"}
+        </button>
+      </header>
 
+      {requestLoadState === "error" && (
+        <div className="connections-notice connections-notice-error" role="alert">
+          <AlertCircle size={18} aria-hidden="true" />
+          <span>{requestLoadMessage}{Object.keys(statuses).length > 0 ? " Thông tin hiện trên trang là lần tải trước." : ""}</span>
+          <button type="button" className="connections-inline-button" onClick={() => void refresh()}>
+            Thử lại
+          </button>
+        </div>
+      )}
+      {requestLoadState === "loading" && Object.keys(statuses).length === 0 && (
+        <p className="connections-loading" role="status">Đang đọc trạng thái cấu hình từ máy chủ…</p>
+      )}
+      {requestLoadState === "loading" && Object.keys(statuses).length > 0 && (
+        <p className="connections-loading" role="status">Đang cập nhật trạng thái; thông tin hiện tại là lần tải trước.</p>
+      )}
+      {notice && (
+        <div className={`connections-notice connections-notice-${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>
+          {notice.tone === "success" ? <CheckCircle2 size={18} aria-hidden="true" /> : <AlertCircle size={18} aria-hidden="true" />}
+          <span>{notice.text}</span>
+        </div>
+      )}
       {liveStatus?.mapping_error && (
-        <div className="error-banner" role="alert">
-          <ShieldAlert size={18} />
-          <span>Mapping SSI không hợp lệ: {liveStatus.mapping_error}</span>
+        <div className="connections-notice connections-notice-warning" role="status">
+          <AlertCircle size={18} aria-hidden="true" />
+          <span>Mapping kết nối SSI phía máy chủ chưa hợp lệ. Cấu hình live chưa đủ điều kiện.</span>
         </div>
       )}
 
-      <div className="connection-grid">
-        {(["trading"] as Service[]).map((service) => (
-          <form
-            className="panel credential-form"
-            key={service}
-          >
-            <div className="panel-heading">
+      <div className="connections-sections" aria-busy={requestLoadState === "loading"}>
+        <section className="connections-section" aria-labelledby="connections-market-title">
+          <div className="connections-section-header">
+            <div className="connections-section-title">
+              <span className="connections-section-icon" aria-hidden="true"><ActivityIcon /></span>
               <div>
-                <h2>SSI Trading API</h2>
+                <h2 id="connections-market-title">Dữ liệu thị trường · SSI FCData</h2>
+                <p>Dùng cho giá và thông tin chứng khoán qua API thị trường.</p>
               </div>
-              <span className={statuses[service]?.configured ? "connected" : "muted"}>
-                {statuses[service]?.configured ? (
-                  <>
-                    <CheckCircle2 size={15} /> Đã cấu hình
-                  </>
-                ) : (
-                  "Chưa cấu hình"
-                )}
-              </span>
             </div>
-
-            <p className="notice">Đang dùng cặp API của chủ hệ thống để kiểm thử luồng SSI. Không có ô nhập khóa ở chế độ này; token và private key chỉ được giữ phía server.</p>
-
-            {statuses[service]?.fingerprint && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: "0.78rem",
-                  color: "var(--muted)",
-                  fontFamily: "var(--font-mono)",
-                }}
-              >
-                <Fingerprint size={14} />
-                <span>Fingerprint: {statuses[service]?.fingerprint}</span>
-              </div>
-            )}
-
-            <button
-              className="secondary-button"
-              type="button"
-              disabled={!statuses.trading?.configured}
-              onClick={startSession}
-            >
-              <span>Bắt đầu phiên xác thực OTP</span>
-              <ArrowRight size={14} />
-            </button>
-          </form>
-        ))}
-
-        {/* Thẻ hướng dẫn bảo mật */}
-        <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div className="panel-heading">
-            <h2>
-              <ShieldCheck size={18} color="var(--brand)" /> Tiêu chuẩn An toàn Dữ liệu
-            </h2>
+            <span className={`connections-status connections-status-${fcdataCredential.tone}`}>
+              {fcdataCredential.label}
+            </span>
           </div>
-          <p className="muted">
-            Hệ thống tuân thủ nguyên tắc Least Privilege (Quyền hạn tối thiểu):
-          </p>
-          <ul style={{ paddingLeft: 20, margin: 0, color: "var(--ink-secondary)", fontSize: "0.88rem", lineHeight: 1.7 }}>
-            <li><strong>Chỉ đọc (Read-only):</strong> Astro Fi chỉ truy vấn số dư và vị thế danh mục; tuyệt đối không đặt lệnh mua/bán tiền thật.</li>
-            <li><strong>Không lưu OTP:</strong> Mã xác thực OTP chỉ gửi 1 lần qua HTTPS để lấy session token có thời hạn ngắn.</li>
-            <li><strong>Mã hóa cục bộ:</strong> Private Key được bảo vệ bởi server vault độc lập.</li>
-          </ul>
 
-          {session?.status === "authenticated" && (
-            <div className="notice" style={{ marginTop: "auto" }}>
-              <CheckCircle2 size={16} />
+          <dl className="connections-facts">
+            <div>
+              <dt>Cấu hình FCData</dt>
+              <dd>{fcdataCredential.label}</dd>
+            </div>
+            <div>
+              <dt>Chế độ SSI live</dt>
+              <dd>{liveStatus ? (liveStatus.live_enabled ? "Đang bật" : "Đang tắt") : "Chưa tải được"}</dd>
+            </div>
+            <div>
+              <dt>Điều kiện cấu hình live</dt>
+              <dd>
+                {liveStatus
+                  ? liveStatus.ready_for_fcdata ? "Đủ điều kiện cấu hình" : "Còn thiếu điều kiện"
+                  : "Chưa tải được"}
+              </dd>
+            </div>
+          </dl>
+          <p className="connections-section-note">
+            Trạng thái cấu hình không xác nhận phiên FCData đang mở hoặc luồng dữ liệu đang hoạt động. Khóa API do quản trị viên cấu hình phía máy chủ.
+          </p>
+        </section>
+
+        <section className="connections-section" aria-labelledby="connections-trading-title">
+          <div className="connections-section-header">
+            <div className="connections-section-title">
+              <span className="connections-section-icon" aria-hidden="true"><ShieldCheck size={20} /></span>
               <div>
-                <strong>Phiên Trading đang hoạt động.</strong>{" "}
-                <Link className="ticker-link" to="/portfolio" style={{ marginLeft: 6 }}>
-                  Vào xem Portfolio →
-                </Link>
+                <h2 id="connections-trading-title">Tài khoản · SSI Trading</h2>
+                <p>Dùng OTP để mở phiên đọc thông tin tài khoản và danh mục.</p>
+              </div>
+            </div>
+            {sessionStatus && (
+              <span className={`connections-status connections-status-${sessionStatus.tone}`}>
+                {sessionStatus.label}
+              </span>
+            )}
+          </div>
+
+          <dl className="connections-facts">
+            <div>
+              <dt>Cấu hình Trading phía máy chủ</dt>
+              <dd>{tradingCredential.label}</dd>
+            </div>
+            <div>
+              <dt>Chế độ SSI live</dt>
+              <dd>{liveStatus ? (liveStatus.live_enabled ? "Đang bật" : "Đang tắt") : "Chưa tải được"}</dd>
+            </div>
+            <div>
+              <dt>Điều kiện cấu hình live</dt>
+              <dd>
+                {liveStatus
+                  ? liveStatus.ready_for_trading ? "Đủ điều kiện cấu hình" : "Còn thiếu điều kiện"
+                  : "Chưa tải được"}
+              </dd>
+            </div>
+          </dl>
+
+          {session && (
+            <div className={`connections-session-state connections-session-${sessionStatus?.tone ?? "neutral"}`} role="status">
+              {session.status === "authenticated" ? <CheckCircle2 size={18} aria-hidden="true" /> : <Clock3 size={18} aria-hidden="true" />}
+              <div>
+                <strong>{sessionStatus?.label}</strong>
+                {session.status === "authenticated" && (
+                  <p>Phiên SSI đã xác thực, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
+                )}
+                {session.status === "authenticated_fixture" && (
+                  <p>Phiên thử nghiệm do máy chủ mở, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>. Đây chưa phải phiên SSI live.</p>
+                )}
+                {session.status === "otp_required" && verifyState === "unknown" && (
+                  <p>SSI có thể vẫn xử lý yêu cầu đã gửi. Không thể xác nhận kết quả từ trang này; phiên hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
+                )}
+                {session.status === "otp_required" && verifyState !== "unknown" && (
+                  <>
+                    <p>Phiên chờ OTP, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
+                    <button ref={resumeOtpRef} type="button" className="connections-inline-button" onClick={openOtpDialog}>
+                      Tiếp tục nhập OTP <ArrowRight size={14} aria-hidden="true" />
+                    </button>
+                  </>
+                )}
+                {session.status === "expired" && <p>Phiên không còn hiệu lực. Bạn có thể bắt đầu phiên mới nếu cấu hình đã sẵn sàng.</p>}
+                {session.status === "locked" && <p>SSI đã khóa lượt thử của phiên này. Hãy bắt đầu lại sau khi kiểm tra phương thức OTP.</p>}
               </div>
             </div>
           )}
-        </div>
+          {!session && requestLoadState === "loaded" && (
+            <p className="connections-session-empty">Chưa tạo phiên xác thực Trading trong trang này.</p>
+          )}
+
+          <div className="connections-trading-actions">
+            <button
+              ref={startSessionButtonRef}
+              className="connections-primary-button"
+              type="button"
+              onClick={() => void startSession()}
+              disabled={!canStartSession}
+            >
+              <ShieldCheck size={16} aria-hidden="true" />
+              {sessionStarting ? "Đang mở phiên…" : isAuthenticated(session) ? "Bắt đầu phiên mới" : "Bắt đầu xác thực Trading"}
+            </button>
+            <p>
+              {statuses.trading?.configured === false
+                ? "Trading chưa được cấu hình phía máy chủ. Trang này không có trường nhập khóa."
+                : session?.status === "otp_required"
+                  ? verifyState === "unknown"
+                    ? "Đang giữ phiên này đến khi hết hạn vì SSI có thể vẫn xử lý yêu cầu trước đó."
+                    : "Hoàn tất hoặc đóng bước OTP hiện tại trước khi tạo phiên khác."
+                  : "Phiên xác thực và trạng thái luồng dữ liệu realtime được theo dõi riêng."}
+            </p>
+          </div>
+
+          {isAuthenticated(session) && (
+            <Link className="connections-portfolio-link" to="/portfolio">
+              Mở Danh mục <ArrowRight size={15} aria-hidden="true" />
+            </Link>
+          )}
+        </section>
       </div>
 
-      {message && (
-        <div className="notice" role="status" style={{ marginTop: 24 }}>
-          <CheckCircle2 size={16} />
-          <span>{message}</span>
-        </div>
-      )}
-
-      {/* MODAL OTP HIỆN ĐẠI */}
-      {session && session.status === "otp_required" && (
-        <div className="modal-backdrop" role="presentation">
-          <form className={`otp-modal otp-modal-${verifyState}`} onSubmit={verifyOtp} role="dialog" aria-modal="true" aria-labelledby="otp-dialog-title">
-            <div className="otp-visual" aria-hidden="true">
-              <span className="otp-visual-icon">
-                {verifyState === "success" ? <CheckCircle2 size={30} /> : <ShieldCheck size={30} />}
-              </span>
-            </div>
-            <div className="otp-modal-header">
-              <div className="otp-security-mark" aria-hidden="true">
-                {verifyState === "success" ? <CheckCircle2 size={24} /> : <Fingerprint size={24} />}
-              </div>
-              <div>
-                <p className="modal-context"><Lock size={12} /> Xác thực bảo mật</p>
-                <h2 id="otp-dialog-title">Nhập mã OTP SSI</h2>
-              </div>
-            </div>
-            <p className="muted">
-              Nhập mã 6 chữ số từ SSI Smart OTP. Phiên hết hạn lúc{" "}
-              <strong>{new Date(session.expires_at).toLocaleTimeString("vi-VN")}</strong>.
+      <AccessibleDialog
+        open={otpDialogOpen && session?.status === "otp_required"}
+        onClose={closeOtpDialog}
+        title="Xác thực phiên Trading"
+        description="Lấy mã hiện tại theo phương thức xác thực SSI đang dùng cho tài khoản của bạn, rồi nhập hoặc dán mã vào ô bên dưới."
+        className="connections-otp-dialog"
+        initialFocusRef={otpInputRef}
+        returnFocusRef={session?.status === "otp_required" ? resumeOtpRef : startSessionButtonRef}
+      >
+        {session && session.status === "otp_required" && (
+          <form className="connections-otp-form" onSubmit={verifyOtp}>
+            <p className="connections-otp-expiry">
+              <Clock3 size={16} aria-hidden="true" />
+              Phiên hết hạn lúc <strong>{formatDateTime(session.expires_at)}</strong>.
+            </p>
+            <label className="connections-otp-label" htmlFor="ssi-trading-otp">Mã OTP</label>
+            <input
+              ref={otpInputRef}
+              id="ssi-trading-otp"
+              className="connections-otp-input"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]{4,8}"
+              autoComplete="one-time-code"
+              autoCapitalize="off"
+              spellCheck={false}
+              maxLength={8}
+              value={otp}
+              disabled={verifyState === "verifying" || verifyState === "unknown"}
+              aria-describedby="ssi-trading-otp-help ssi-trading-otp-attempts"
+              aria-invalid={verifyState === "error"}
+              onChange={(event) => {
+                setOtp(event.target.value.replace(/\D/g, "").slice(0, 8));
+                if (verifyState === "error") {
+                  setVerifyState("idle");
+                  setVerifyMessage("");
+                }
+              }}
+            />
+            <p id="ssi-trading-otp-help" className="connections-otp-help">
+              Nhập từ 4 đến 8 chữ số. Bạn có thể dán mã bằng tính năng dán thông thường của thiết bị.
             </p>
 
-            <div className="otp-message-card">
-              <div className="otp-message-icon"><MessageSquare size={17} /></div>
-              <div className="otp-message-copy">
-                <strong>Tin nhắn OTP</strong>
-                <span>Mã xác thực SSI đã được gửi đến bạn</span>
-              </div>
+            {verifyState === "verifying" && (
+              <p className="connections-otp-state connections-otp-state-info" role="status">
+                Đang chờ SSI xác nhận. Có thể đóng cửa sổ này; nếu đóng, trang sẽ không xác nhận một kết quả đến muộn.
+              </p>
+            )}
+            {verifyState === "error" && verifyMessage && (
+              <p className="connections-otp-state connections-otp-state-error" role="alert">
+                <AlertCircle size={16} aria-hidden="true" /> {verifyMessage}
+              </p>
+            )}
+            {verifyState === "unknown" && verifyMessage && (
+              <p className="connections-otp-state connections-otp-state-warning" role="status">{verifyMessage}</p>
+            )}
+
+            <p id="ssi-trading-otp-attempts" className="connections-otp-attempts">
+              {session.attempts_remaining === null
+                ? "Số lượt còn lại chưa được trả về sau lần kiểm tra gần nhất."
+                : `Số lượt thử còn lại theo phản hồi máy chủ: ${session.attempts_remaining}.`}
+            </p>
+            <div className="connections-otp-actions">
+              <button type="button" className="connections-secondary-button" onClick={closeOtpDialog}>
+                {verifyState === "verifying" || verifyState === "unknown" ? "Đóng" : "Đóng bước OTP"}
+              </button>
               <button
-                className="otp-fill-button"
-                type="button"
-                onClick={async () => {
-                  try {
-                    const clipboardValue = await navigator.clipboard.readText();
-                    const clipboardOtp = clipboardValue.replace(/\D/g, "").slice(0, 6);
-                    if (clipboardOtp) {
-                      setOtp(clipboardOtp);
-                      setVerifyState("idle");
-                    }
-                  } catch {
-                    setMessage("Không thể đọc clipboard. Bạn nhập mã OTP thủ công nhé.");
-                  }
-                }}
+                className="connections-primary-button"
+                type="submit"
+                disabled={otp.length < 4 || otp.length > 8 || verifyState === "verifying" || verifyState === "unknown"}
               >
-                <ClipboardPaste size={14} /> Điền mã
+                {verifyState === "verifying" ? "Đang xác thực…" : verifyState === "unknown" ? "Kết quả chưa rõ" : "Xác nhận OTP"}
               </button>
             </div>
-
-            <label className="otp-field-label">
-              <span>Mã xác thực OTP</span>
-              <span className="otp-field-hint">{otp.length}/6 chữ số</span>
-              <div className="otp-code-field">
-                <div className="otp-slots" aria-hidden="true">
-                  {Array.from({ length: 6 }, (_, index) => (
-                    <span className={`otp-slot ${index < otp.length ? "filled" : ""} ${index === otp.length && verifyState === "idle" ? "active" : ""}`} key={index}>
-                      {otp[index] ?? ""}
-                    </span>
-                  ))}
-                </div>
-                <span className={`otp-number-orbit ${otp.length === 6 ? "otp-number-orbit-ready" : ""}`} aria-hidden="true">
-                  {otp.length === 6 && orbitDigits.map((digit, index) => (
-                    <span className={`otp-orbit-digit otp-orbit-digit-${index + 1}`} key={`${digit}-${index}`}>
-                      {digit}
-                    </span>
-                  ))}
-                </span>
-              <input
-                inputMode="numeric"
-                pattern="[0-9]{6}"
-                autoComplete="one-time-code"
-                value={otp}
-                onChange={(event) => {
-                  setOtp(event.target.value.replace(/\D/g, "").slice(0, 6));
-                  if (verifyState === "error") setVerifyState("idle");
-                }}
-                aria-label="Mã xác thực OTP gồm 6 chữ số"
-                maxLength={6}
-                autoFocus
-                required
-              />
-              </div>
-            </label>
-
-            {verifyState === "verifying" && <div className="otp-state-text"><span className="otp-spinner" /> Đang kiểm tra với SSI…</div>}
-            {verifyState === "success" && <div className="otp-state-text otp-state-success"><CheckCircle2 size={16} /> Đã xác thực. Đang mở phiên an toàn…</div>}
-            {verifyState === "error" && <div className="otp-state-text otp-state-error"><AlertCircle size={16} /> Mã chưa đúng hoặc đã hết hạn. Bạn thử lại nhé.</div>}
-
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={verifyState === "verifying" || verifyState === "success"}
-                onClick={() => {
-                  setSession(null);
-                  setOtp("");
-                  setVerifyState("idle");
-                }}
-              >
-                Hủy bỏ
-              </button>
-              <button type="submit" disabled={otp.length !== 6 || verifyState === "verifying" || verifyState === "success"}>
-                {verifyState === "verifying" ? "Đang xác thực" : verifyState === "success" ? "Đã xác thực" : "Xác nhận OTP"}
-                {verifyState !== "verifying" && verifyState !== "success" && <ArrowRight size={14} />}
-              </button>
-            </div>
-
-            <small className="muted" style={{ textAlign: "center", display: "block" }}>
-              Còn lại <strong>{session.attempts_remaining}</strong> lần thử
-            </small>
           </form>
-        </div>
-      )}
+        )}
+      </AccessibleDialog>
     </main>
   );
+}
+
+function ActivityIcon() {
+  return <span className="connections-market-mark" aria-hidden="true">FC</span>;
 }

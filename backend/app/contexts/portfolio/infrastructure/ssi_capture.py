@@ -152,14 +152,17 @@ def capture_ssi_snapshot(
         resolved_account=account,
         responses=responses,
     )
-    rows = normalized.get("holdings", []) if isinstance(normalized, dict) else []
-    calculated_market_value = sum((Decimal(str(row.get("market_value", 0))) for row in rows), Decimal("0"))
-    provider_market_value = normalized.get("lmv_non_marginable") if isinstance(normalized, dict) else None
+    calculated_market_value = normalized.get("market_value")
+    provider_market_value = normalized.get("reported_market_value")
     comparison = {
         "calculated_market_value": calculated_market_value,
-        "provider_lmv_non_marginable": provider_market_value,
-        "market_value_difference": (Decimal(str(provider_market_value)) - calculated_market_value) if provider_market_value is not None else None,
-        "cash_plus_lmv_minus_debt": (normalized.get("cash") or 0) + (provider_market_value or 0) - (normalized.get("total_debt") or 0),
+        "provider_reported_market_value": provider_market_value,
+        "calculated_minus_reported_market_value": (
+            Decimal(str(calculated_market_value)) - Decimal(str(provider_market_value))
+            if calculated_market_value is not None and provider_market_value is not None else None
+        ),
+        "calculated_net_value": normalized.get("calculated_net_value"),
+        "reconciliation": normalized.get("reconciliation"),
         "displayed_total_value": normalized.get("total_value") if isinstance(normalized, dict) else None,
         "displayed_unrealized_pnl": normalized.get("unrealized_pnl") if isinstance(normalized, dict) else None,
     }

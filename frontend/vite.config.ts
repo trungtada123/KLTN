@@ -11,7 +11,7 @@ export default defineConfig({
     allowedHosts: ["app.trungai.io.vn", ".ngrok-free.app", ".ngrok.app"],
     proxy: {
       "/api/v1": {
-        target: "http://127.0.0.1:8000",
+        target: process.env.FINAGENT_BACKEND_URL || "http://127.0.0.1:8000",
         changeOrigin: true,
       },
     },

@@ -13,6 +13,12 @@ export function MarketChart({ bars }: { bars: MarketBar[] }) {
       .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     if (!validBars.length) return;
     const chart = echarts.init(element.current);
+    const palette = () => {
+      const style = getComputedStyle(document.documentElement);
+      const color = (token: string) => style.getPropertyValue(token).trim();
+      return { muted: color("--text-muted"), border: color("--border-subtle"), up: color("--price-up"), down: color("--price-down"), surface: color("--bg-surface"), text: color("--text-main") };
+    };
+    const colors = palette();
     chart.setOption({
       animation: false,
       dataZoom: [{ type: "inside", xAxisIndex: [0, 1], start: Math.max(0, 100 - Math.min(100, (260 / validBars.length) * 100)), end: 100 }, { type: "slider", xAxisIndex: [0, 1], bottom: 8, height: 22 }],
@@ -20,9 +26,10 @@ export function MarketChart({ bars }: { bars: MarketBar[] }) {
       tooltip: {
         trigger: "axis",
         axisPointer: { type: "cross", crossStyle: { color: "#9db1bd" } },
-        backgroundColor: "#102337",
-        borderWidth: 0,
-        textStyle: { color: "#f5fbfc", fontSize: 12 },
+        backgroundColor: colors.surface,
+        borderColor: colors.border,
+        borderWidth: 1,
+        textStyle: { color: colors.text, fontSize: 12 },
         formatter: (params: unknown) => {
           const point = (Array.isArray(params) ? params[0] : params) as { dataIndex?: number };
           const index = point?.dataIndex ?? 0;
@@ -33,7 +40,7 @@ export function MarketChart({ bars }: { bars: MarketBar[] }) {
           });
           const number = (value: number) => value.toLocaleString("vi-VN", { maximumFractionDigits: 2 });
           return [
-            `<strong style="color:#ffffff">${date}</strong>`,
+            `<strong>${date}</strong>`,
             `Mở cửa: <b>${number(bar.open)}</b>`,
             `Cao nhất: <b>${number(bar.high)}</b>`,
             `Thấp nhất: <b>${number(bar.low)}</b>`,
@@ -42,13 +49,82 @@ export function MarketChart({ bars }: { bars: MarketBar[] }) {
           ].join("<br />");
         },
       },
-      xAxis: [{ type: "category", data: validBars.map((bar) => bar.timestamp.slice(0, 10)), boundaryGap: true, axisLabel: { color: "#6d8293", hideOverlap: true }, axisLine: { lineStyle: { color: "#cbd9e3" } } }, { type: "category", gridIndex: 1, data: validBars.map((bar) => bar.timestamp.slice(0, 10)), show: false }],
-      yAxis: [{ scale: true, axisLabel: { color: "#6d8293" }, axisLine: { show: false }, splitLine: { lineStyle: { color: "#e6eef2" } } }, { gridIndex: 1, axisLabel: { color: "#93a5b2" }, splitLine: { show: false } }],
-      series: [{ type: "candlestick", data: validBars.map((bar) => [bar.open, bar.close, bar.low, bar.high]), itemStyle: { color: "#1a9c63", color0: "#d8453f", borderColor: "#1a9c63", borderColor0: "#d8453f" } }, { type: "bar", xAxisIndex: 1, yAxisIndex: 1, data: validBars.map((bar) => ({ value: bar.volume, itemStyle: { color: bar.close >= bar.open ? "#8acda8" : "#efaaa5" } })) }],
+      xAxis: [
+        {
+          type: "category",
+          data: validBars.map((bar) => bar.timestamp.slice(0, 10)),
+          boundaryGap: true,
+          axisLabel: { color: colors.muted, hideOverlap: true, fontSize: 11 },
+          axisLine: { lineStyle: { color: colors.border } },
+        },
+        {
+          type: "category",
+          gridIndex: 1,
+          data: validBars.map((bar) => bar.timestamp.slice(0, 10)),
+          show: false,
+        },
+      ],
+      yAxis: [
+        {
+          scale: true,
+          axisLabel: {
+            color: colors.muted,
+            formatter: (val: number) => val.toLocaleString("vi-VN"),
+            fontSize: 11,
+          },
+          axisLine: { show: false },
+          splitLine: { lineStyle: { color: colors.border, type: "dashed" } },
+        },
+        {
+          gridIndex: 1,
+          axisLabel: { color: colors.muted, fontSize: 10 },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          type: "candlestick",
+          data: validBars.map((bar) => [bar.open, bar.close, bar.low, bar.high]),
+          itemStyle: {
+            color: colors.up,
+            color0: colors.down,
+            borderColor: colors.up,
+            borderColor0: colors.down,
+          },
+        },
+        {
+          type: "bar",
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: validBars.map((bar) => ({
+            value: bar.volume,
+            itemStyle: {
+              color: bar.close >= bar.open ? colors.up : colors.down,
+              opacity: 0.45,
+            },
+          })),
+        },
+      ],
     });
     const resize = () => chart.resize();
     window.addEventListener("resize", resize);
-    return () => { window.removeEventListener("resize", resize); chart.dispose(); };
+    // Sidebar and evidence drawers change the container without a window resize.
+    const observer = new ResizeObserver(resize);
+    observer.observe(element.current);
+    const themeObserver = new MutationObserver(() => {
+      const next = palette();
+      chart.setOption({
+        tooltip: { backgroundColor: next.surface, borderColor: next.border, textStyle: { color: next.text } },
+        xAxis: [{ axisLabel: { color: next.muted }, axisLine: { lineStyle: { color: next.border } } }, {}],
+        yAxis: [{ axisLabel: { color: next.muted }, splitLine: { lineStyle: { color: next.border } } }, { axisLabel: { color: next.muted } }],
+        series: [
+          { itemStyle: { color: next.up, color0: next.down, borderColor: next.up, borderColor0: next.down } },
+          { data: validBars.map(bar => ({ value: bar.volume, itemStyle: { color: bar.close >= bar.open ? next.up : next.down, opacity: .45 } })) },
+        ],
+      });
+    });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => { observer.disconnect(); themeObserver.disconnect(); window.removeEventListener("resize", resize); chart.dispose(); };
   }, [bars]);
-  return <div className="market-chart" ref={element} aria-label="Candlestick and volume chart" />;
+  return <div className="market-chart" ref={element} role="img" aria-label="Biểu đồ giá nến và khối lượng giao dịch" />;
 }

@@ -1,0 +1,720 @@
+"""Deterministic planner for bounded, point-in-time news searches."""
+
+from __future__ import annotations
+
+import calendar
+import re
+import unicodedata
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
+from app.contexts.news.domain.models import NewsQuery
+
+VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+_DEFAULT_WINDOW = timedelta(days=7)
+_MAX_TOP_K = 8
+
+
+def _fold(value: str) -> str:
+    decomposed = unicodedata.normalize("NFD", value.casefold())
+    return "".join(char for char in decomposed if unicodedata.category(char) != "Mn").replace(
+        "đ", "d"
+    )
+
+
+def _slug(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", _fold(value)))
+
+
+_UNIVERSE_ROWS = tuple(UNIVERSE)
+_TICKER_NAMES = {ticker.upper(): name for ticker, _exchange, name, _sector in _UNIVERSE_ROWS}
+_TICKER_SECTORS = {ticker.upper(): sector for ticker, _exchange, _name, sector in _UNIVERSE_ROWS}
+
+# Names and sectors are sourced from the same supported-symbol universe used by
+# the market context. The compact aliases below cover common Vietnamese query
+# wording and frequently used abbreviations.
+_COMPANY_ALIASES: dict[str, str] = {}
+for _ticker, _name in _TICKER_NAMES.items():
+    _COMPANY_ALIASES[_slug(_ticker)] = _ticker
+    _COMPANY_ALIASES[_slug(_name)] = _ticker
+_COMPANY_ALIASES.update(
+    {
+        "fpt corp": "FPT",
+        "fpt retail": "FRT",
+        "hcm securities": "HCM",
+        "vietcombank": "VCB",
+        "ngoai thuong": "VCB",
+        "ngan hang ngoai thuong viet nam": "VCB",
+        "hoa phat": "HPG",
+        "hoa phat group": "HPG",
+        "vinhomes": "VHM",
+        "vingroup": "VIC",
+        "mb": "MBB",
+        "mb bank": "MBB",
+        "techcombank": "TCB",
+        "vietinbank": "CTG",
+        "bidv": "BID",
+        "sacombank": "STB",
+        "masan": "MSN",
+        "the gioi di dong": "MWG",
+        "mobile world": "MWG",
+        "petrolimex": "PLX",
+        "vinamilk": "VNM",
+        "ssi securities": "SSI",
+    }
+)
+
+_SECTOR_ALIASES = {
+    "banking": ("banking", "bank", "banks", "ngan hang", "tin dung"),
+    "real estate": ("real estate", "property", "bat dong san", "dia oc"),
+    "financial services": (
+        "financial services",
+        "securities",
+        "chung khoan",
+        "cong ty chung khoan",
+    ),
+    "materials": ("materials", "steel", "thep", "vat lieu", "hoa chat", "phan bon"),
+    "technology": ("technology", "tech", "cong nghe", "phan mem"),
+    "consumer": ("consumer", "hang tieu dung", "thuc pham", "do uong"),
+    "retail": ("retail", "ban le"),
+    "energy": ("energy", "dau khi", "nang luong", "xang dau"),
+    "utilities": ("utilities", "dien", "tien ich"),
+    "industrials": ("industrials", "cong nghiep", "logistics", "van tai"),
+    "insurance": ("insurance", "bao hiem"),
+    "agriculture": ("agriculture", "nong nghiep"),
+}
+
+_TOPIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "interest rates": (
+        "interest rates",
+        "interest rate",
+        "rates",
+        "lai suat",
+        "lai suat my",
+        "fed funds",
+    ),
+    "fed policy": ("fed", "federal reserve", "fed policy", "cuc du tru lien bang"),
+    "inflation": ("inflation", "lam phat", "cpi"),
+    "exchange rates": (
+        "exchange rate",
+        "exchange rates",
+        "forex",
+        "currency",
+        "ty gia",
+        "usd vnd",
+        "dong viet nam",
+    ),
+    "oil": ("oil", "crude", "dau tho", "gia dau", "opec"),
+    "commodities": ("commodities", "commodity", "hang hoa", "kim loai", "nong san"),
+    "trade and tariffs": (
+        "trade",
+        "tariff",
+        "tariffs",
+        "trade war",
+        "thue quan",
+        "chien tranh thuong mai",
+        "xuat khau",
+        "nhap khau",
+    ),
+    "china": ("china", "chinese", "trung quoc", "kinh te trung quoc"),
+    "global growth": (
+        "global growth",
+        "global economy",
+        "world economy",
+        "tang truong toan cau",
+        "kinh te the gioi",
+    ),
+    "geopolitics": (
+        "geopolitics",
+        "geopolitical",
+        "chien su",
+        "xung dot",
+        "dia chinh tri",
+    ),
+    "supply chains": ("supply chain", "supply chains", "chuoi cung ung"),
+}
+
+_STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "but",
+    "by",
+    "cac",
+    "from",
+    "last",
+    "past",
+    "co",
+    "cua",
+    "cho",
+    "dang",
+    "de",
+    "den",
+    "duoc",
+    "gi",
+    "hay",
+    "how",
+    "in",
+    "is",
+    "la",
+    "lieu",
+    "mai",
+    "mot",
+    "nao",
+    "ngay",
+    "news",
+    "of",
+    "on",
+    "or",
+    "qua",
+    "se",
+    "the",
+    "thi",
+    "this",
+    "tin",
+    "to",
+    "trong",
+    "tu",
+    "ve",
+    "voi",
+    "what",
+    "when",
+    "which",
+    "who",
+    "why",
+    "will",
+    "with",
+    "xem",
+    "y",
+    "anh",
+    "huong",
+    "nhu",
+    "hien",
+    "nay",
+    "hom",
+    "tuan",
+    "today",
+    "week",
+    "latest",
+    "moi",
+    "nhat",
+    "happened",
+    "happens",
+    "happen",
+    "tell",
+    "me",
+    "please",
+    "gan",
+    "day",
+    "nhung",
+    "thong",
+    "va",
+    "old",
+    "event",
+    "events",
+    "still",
+    "ongoing",
+    "continue",
+    "continues",
+    "current",
+    "recent",
+    "affect",
+    "affects",
+    "impacts",
+    "impacted",
+    "su",
+    "kien",
+    "cu",
+    "con",
+    "gia",
+    "phieu",
+    "chung",
+    "khoan",
+    "ngan",
+    "hang",
+}
+
+
+def _known_ticker(value: str | None) -> str | None:
+    if not value:
+        return None
+    normalized = re.sub(r"[^A-Z0-9]", "", value.upper())
+    return normalized if normalized in _TICKER_NAMES else None
+
+
+def _is_vnd_currency_occurrence(question: str, start: int, end: int) -> bool:
+    before = _slug(question[max(0, start - 64) : start])
+    after = _slug(question[end : end + 64])
+    if re.match(r"\s*\d", question[end : end + 64]):
+        return True
+    if re.search(r"\d[\d.,]*(?:\s*(?:billion|million|bn|mn|ty|trieu))?\s*$", before):
+        return True
+    if re.search(r"\b(?:in|using|denominated in|currency)\s*$", before):
+        return True
+    if re.search(r"\busd\s*$", before):
+        return True
+    return bool(re.match(r"\s*(?:currency|denominated|equivalent|balance|value)\b", after))
+
+
+def _is_explicit_vnd_instrument(question: str, start: int, end: int) -> bool:
+    context = _slug(question[max(0, start - 48) : end + 48])
+    return bool(
+        re.search(
+            r"\b(?:stock|shares|share|ticker|listed|equity|co phieu|ma chung khoan)\b",
+            context,
+        )
+    )
+
+
+def _extract_entities(question: str, context_ticker: str | None) -> tuple[list[str], list[str]]:
+    folded = _slug(question)
+    telecom_mention = re.search(r"\bfpt telecom\b", folded) is not None
+    retail_mention = re.search(r"\bfpt (?:digital )?retail\b", folded) is not None
+    explicit_parent = re.search(r"\bfpt (?:corporation|corp)\b", folded) is not None
+    standalone_parent = re.search(r"\bfpt\b(?!\s+(?:telecom|(?:digital )?retail))", folded)
+    suppress_parent_fpt = (telecom_mention or retail_mention) and not (
+        explicit_parent or standalone_parent
+    )
+    hcm_city_mention = bool(
+        re.search(
+            r"\b(?:tp|thanh pho)\s+(?:ho chi minh|hcm)\b|"
+            r"\bho chi minh(?: city)?\b|\bhcm city\b|\btphcm\b",
+            folded,
+        )
+    )
+    hcm_securities_mention = bool(
+        re.search(r"\b(?:hcm|hcmc) securities?\b|\bchung khoan hcmc?\b", folded)
+    )
+    standalone_hcm = re.search(r"(?<!tp )\bhcm\b(?! city)", folded)
+    suppress_hcm = hcm_city_mention and not (hcm_securities_mention or standalone_hcm)
+    tickers: list[str] = []
+    preferred = _known_ticker(context_ticker)
+    if preferred and not (
+        (preferred == "FPT" and suppress_parent_fpt) or (preferred == "HCM" and suppress_hcm)
+    ):
+        vnd_mentions = list(
+            re.finditer(r"(?<![A-Za-z0-9])VND(?![A-Za-z0-9])", question, re.IGNORECASE)
+        )
+        if preferred != "VND" or not (
+            vnd_mentions
+            and all(
+                _is_vnd_currency_occurrence(question, match.start(), match.end())
+                and not _is_explicit_vnd_instrument(question, match.start(), match.end())
+                for match in vnd_mentions
+            )
+        ):
+            tickers.append(preferred)
+
+    ticker_pattern = r"(?<![A-Za-z0-9])[A-Z][A-Z0-9&]{1,5}(?![A-Za-z0-9])"
+    for match in re.finditer(ticker_pattern, question):
+        candidate = _known_ticker(match.group(0))
+        if candidate == "FPT" and suppress_parent_fpt:
+            continue
+        if candidate == "HCM" and suppress_hcm:
+            continue
+        if candidate == "VND" and _is_vnd_currency_occurrence(question, match.start(), match.end()):
+            continue
+        if candidate:
+            tickers.append(candidate)
+
+    # Support spaced ticker spellings without losing the original text offsets
+    # needed to distinguish the VND instrument from a currency amount.
+    for match in re.finditer(r"(?<![A-Za-z0-9])([A-Z](?:\s+[A-Z]){1,5})(?![A-Za-z0-9])", question):
+        candidate = _known_ticker(re.sub(r"\s+", "", match.group(1)))
+        if candidate == "FPT" and suppress_parent_fpt:
+            continue
+        if candidate == "HCM" and suppress_hcm:
+            continue
+        if candidate == "VND" and _is_vnd_currency_occurrence(
+            question, match.start(1), match.end(1)
+        ):
+            continue
+        if candidate:
+            tickers.append(candidate)
+
+    for alias, ticker in sorted(
+        _COMPANY_ALIASES.items(), key=lambda pair: len(pair[0]), reverse=True
+    ):
+        # The universe includes ticker symbols as aliases. Symbol resolution
+        # above preserves offsets for currency disambiguation; do not add a
+        # plain symbol back through the broad company-name matcher.
+        if alias.upper() == ticker:
+            continue
+        if ticker == "FPT" and suppress_parent_fpt:
+            continue
+        if ticker == "HCM" and suppress_hcm:
+            continue
+        if alias and re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", folded):
+            tickers.append(ticker)
+
+    for match in re.finditer(r"(?<![A-Za-z0-9])vnd(?![A-Za-z0-9])", question, re.IGNORECASE):
+        if _is_explicit_vnd_instrument(
+            question, match.start(), match.end()
+        ) and not _is_vnd_currency_occurrence(question, match.start(), match.end()):
+            tickers.append("VND")
+
+    topics: list[str] = []
+    for canonical, aliases in _SECTOR_ALIASES.items():
+        if any(
+            re.search(rf"(?<![a-z0-9]){re.escape(_slug(alias))}(?![a-z0-9])", folded)
+            for alias in aliases
+        ):
+            topics.append(canonical)
+    for canonical, aliases in _TOPIC_ALIASES.items():
+        if any(
+            re.search(rf"(?<![a-z0-9]){re.escape(_slug(alias))}(?![a-z0-9])", folded)
+            for alias in aliases
+        ):
+            topics.append(canonical)
+
+    return list(dict.fromkeys(tickers)), list(dict.fromkeys(topics))
+
+
+def resolve_tickers(text: str, context_ticker: str | None = None) -> list[str]:
+    """Resolve only supported ticker symbols and unambiguous company aliases."""
+    return _extract_entities(text, context_ticker)[0]
+
+
+def _parse_date(raw: str) -> date | None:
+    value = raw.strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _subtract_months(value: date, months: int) -> date:
+    month_index = value.year * 12 + value.month - 1 - months
+    year, zero_based_month = divmod(month_index, 12)
+    month = zero_based_month + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+_RELATIVE_MONTHS = {
+    "one": 1,
+    "mot": 1,
+    "two": 2,
+    "hai": 2,
+    "three": 3,
+    "ba": 3,
+    "four": 4,
+    "bon": 4,
+    "five": 5,
+    "nam": 5,
+    "six": 6,
+    "sau": 6,
+    "seven": 7,
+    "bay": 7,
+    "eight": 8,
+    "tam": 8,
+    "nine": 9,
+    "chin": 9,
+    "ten": 10,
+    "muoi": 10,
+    "eleven": 11,
+    "muoi mot": 11,
+    "twelve": 12,
+    "muoi hai": 12,
+}
+
+
+def _historical_month_bounds(question: str, as_of: datetime) -> tuple[datetime, datetime] | None:
+    """Resolve a point-in-time month reference such as “six months ago”."""
+    folded = _slug(question)
+    months = None
+    if re.search(r"\b(?:half|nua) (?:a )?year (?:ago|before)\b|\bnua nam truoc\b", folded):
+        months = 6
+    else:
+        number_words = "|".join(
+            re.escape(value) for value in sorted(_RELATIVE_MONTHS, key=len, reverse=True)
+        )
+        match = re.search(
+            rf"\b(?P<count>\d{{1,2}}|{number_words})\s+(?:months?|thang)\s+(?:ago|truoc)\b",
+            folded,
+        )
+        if match:
+            raw_count = match.group("count")
+            months = int(raw_count) if raw_count.isdecimal() else _RELATIVE_MONTHS[raw_count]
+    if months is None or not 1 <= months <= 120:
+        return None
+
+    local_day = as_of.astimezone(VIETNAM_TZ).date()
+    center = _subtract_months(local_day, months)
+    start_day = center - timedelta(days=15)
+    end_day = center + timedelta(days=16)
+    start = datetime.combine(start_day, time.min, tzinfo=VIETNAM_TZ).astimezone(UTC)
+    end = datetime.combine(end_day, time.min, tzinfo=VIETNAM_TZ).astimezone(UTC)
+    return start, min(end, as_of)
+
+
+def _date_bounds(
+    question: str, period: str | None, as_of: datetime
+) -> tuple[datetime, datetime, bool]:
+    now_local = as_of.astimezone(VIETNAM_TZ)
+    text = _fold(question)
+    period_text = _fold(period or "")
+    explicit = False
+
+    historical_month = _historical_month_bounds(question, as_of)
+    if historical_month:
+        return historical_month[0], historical_month[1], True
+
+    date_patterns = re.finditer(
+        r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4})(?!\d)",
+        question,
+    )
+    parsed_dates = [parsed for match in date_patterns if (parsed := _parse_date(match.group(1)))]
+    has_range_phrase = any(term in text for term in (" tu ", " den ", " to ", "between ", " from "))
+    if len(parsed_dates) >= 2 and has_range_phrase:
+        start_day, end_day = parsed_dates[0], parsed_dates[1]
+        if end_day < start_day:
+            raise ValueError("The requested news date range ends before it starts.")
+        start_local = datetime.combine(start_day, time.min, tzinfo=VIETNAM_TZ)
+        end_local = datetime.combine(end_day + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ)
+        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
+    if parsed_dates:
+        start_local = datetime.combine(parsed_dates[0], time.min, tzinfo=VIETNAM_TZ)
+        end_local = datetime.combine(
+            parsed_dates[0] + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ
+        )
+        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
+
+    temporal = f"{text} {period_text}"
+    if any(term in temporal for term in ("today", "hom nay", "ngay nay", "current day")):
+        start_local = datetime.combine(now_local.date(), time.min, tzinfo=VIETNAM_TZ)
+        return start_local.astimezone(UTC), as_of, True
+    if any(term in temporal for term in ("this week", "tuan nay", "week to date")):
+        monday = now_local.date() - timedelta(days=now_local.weekday())
+        start_local = datetime.combine(monday, time.min, tzinfo=VIETNAM_TZ)
+        return start_local.astimezone(UTC), as_of, True
+
+    days_match = re.search(r"(?:last|past|last\s+)?\s*(\d{1,2})\s*(?:days?|ngay)", temporal)
+    if days_match:
+        days = int(days_match.group(1))
+        if not 1 <= days <= 366:
+            raise ValueError("News date windows must be between 1 and 366 days.")
+        explicit = True
+        return as_of - timedelta(days=days), as_of, explicit
+
+    if any(term in temporal for term in ("last week", "past week", "tuan truoc", "tuan qua")):
+        this_monday = now_local.date() - timedelta(days=now_local.weekday())
+        previous_monday = this_monday - timedelta(days=7)
+        start_local = datetime.combine(previous_monday, time.min, tzinfo=VIETNAM_TZ)
+        end_local = datetime.combine(this_monday, time.min, tzinfo=VIETNAM_TZ)
+        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
+
+    if period_text:
+        # Unknown explicit period values stay bounded to the default lane but are
+        # marked explicit, so retrieval cannot widen a user-selected filter.
+        return as_of - _DEFAULT_WINDOW, as_of, True
+    return as_of - _DEFAULT_WINDOW, as_of, False
+
+
+def _search_intent_text(question: str) -> str:
+    """Summary requests are presentation intent, not required article vocabulary."""
+    return re.sub(
+        r"\b(?:dang chu y|diem noi bat|dieu can luu y|can theo doi|can luu y)\b",
+        " ",
+        _slug(question),
+    )
+
+
+def _keywords(question: str, tickers: list[str], topics: list[str]) -> list[str]:
+    known_company_tokens = {
+        token
+        for alias, ticker in _COMPANY_ALIASES.items()
+        if ticker in tickers
+        for token in alias.split()
+    }
+    expanded = _search_intent_text(question)
+    # These stock/news framing phrases carry intent, not article relevance.
+    expanded = re.sub(r"\b(?:tin tuc|co phieu)\b", " ", expanded)
+    # Explicit dates and range connectors are handled by the temporal filter;
+    # they should not become lexical requirements on the article text.
+    expanded = re.sub(r"\b\d{1,4}\b", " ", expanded)
+    expanded = re.sub(r"\b(?:from|to|between|until|since|last|past)\b", " ", expanded)
+    if re.search(r"\bfpt telecom\b", expanded) and not re.search(
+        r"\bfpt (?:corporation|corp)\b", expanded
+    ):
+        expanded = re.sub(r"\bfpt telecom\b", "telecom", expanded)
+    words = [
+        word
+        for word in expanded.split()
+        if len(word) > 1 and word not in _STOP_WORDS and word not in known_company_tokens
+    ]
+    for topic in topics:
+        aliases = _SECTOR_ALIASES.get(topic, ()) + _TOPIC_ALIASES.get(topic, ())
+        words.extend(word for alias in aliases for word in _slug(alias).split())
+    return list(dict.fromkeys(words))
+
+
+def plan_news_query(
+    question: str,
+    context_as_of: datetime | None = None,
+    context_ticker: str | None = None,
+    top_k: int = _MAX_TOP_K,
+    snapshot_id: str | None = None,
+    mode: str = "snapshot",
+    period: str | None = None,
+) -> NewsQuery:
+    """Resolve entities and Vietnam-local date phrases into a bounded query."""
+    as_of = context_as_of or datetime.now(UTC)
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("context_as_of must include a timezone.")
+    as_of = as_of.astimezone(UTC)
+    tickers, topics = _extract_entities(question, context_ticker)
+    window_start, window_end, explicit_window = _date_bounds(question, period, as_of)
+    keywords = _keywords(question, tickers, topics)
+    normalized_mode = mode.casefold()
+    if normalized_mode not in {"live", "snapshot"}:
+        raise ValueError("mode must be 'live' or 'snapshot'.")
+    return NewsQuery(
+        question=question.strip(),
+        tickers=tickers,
+        topics=topics,
+        keywords=keywords,
+        as_of=as_of,
+        window_start=window_start,
+        window_end=window_end,
+        explicit_window=explicit_window,
+        mode=normalized_mode,
+        snapshot_id=snapshot_id,
+        top_k=min(max(int(top_k), 1), max(8, 8 * (len(tickers) + len(topics))), 50),
+        include_background=True,
+    )
+
+
+def requires_news(question: str) -> bool:
+    """Return whether the question asks for news or an event-driven explanation."""
+    folded = _slug(question)
+    explicit_news = (
+        "news",
+        "tin tuc",
+        "su kien",
+        "announcement",
+        "announced",
+        "breaking",
+        "article",
+        "bao chi",
+        "retraction",
+        "retracted",
+        "cancelled",
+        "cancellation",
+        "cong bo",
+        "thong bao",
+        "ke hoach",
+        "cap nhat",
+        "dien bien",
+        "co gi moi",
+        "tin ve",
+    )
+    has_explicit_news = any(phrase in folded for phrase in explicit_news)
+    if has_explicit_news:
+        return True
+    tickers, topics = _extract_entities(question, None)
+    # Vietnamese users often ask for a subject directly as “tin ngân hàng”,
+    # “tin lãi suất”, or “tin FPT” without adding “tức”. Treat that as a News
+    # request only when an issuer or known topic follows the news noun.
+    if re.search(r"\btin\b", folded) and (tickers or topics):
+        return True
+    temporal = (
+        "latest",
+        "recent",
+        "today",
+        "hom nay",
+        "this week",
+        "tuan nay",
+        "current",
+        "hien tai",
+        "moi nhat",
+    )
+    has_temporal = any(phrase in folded for phrase in temporal)
+    macro_topic = any(
+        _slug(alias) in folded for aliases in _TOPIC_ALIASES.values() for alias in aliases
+    )
+    impact_intent = any(
+        term in folded
+        for term in ("impact", "affect", "effect", "anh huong", "tac dong", "policy", "chinh sach")
+    )
+    if macro_topic and (impact_intent or has_temporal or not requires_market(question)):
+        return True
+    return has_temporal and not requires_market(question)
+
+
+def requires_market(question: str) -> bool:
+    """Return whether the question asks for a numerical market-data answer."""
+    folded = _slug(question)
+    explicit_news = any(
+        phrase in folded
+        for phrase in (
+            "news",
+            "tin tuc",
+            "su kien",
+            "announcement",
+            "bao chi",
+            "cong bo",
+            "thong bao",
+        )
+    )
+    phrases = (
+        "price",
+        "stock price",
+        "trading volume",
+        "khoi luong",
+        "technical",
+        "phan tich ky thuat",
+        "rsi",
+        "macd",
+        "sma",
+        "moving average",
+        "fundamental",
+        "fundamentals",
+        "valuation",
+        "dinh gia",
+        "p e",
+        "p b",
+        "eps",
+        "roe",
+        "market cap",
+        "von hoa",
+        "chart",
+        "candle",
+        "ohlc",
+        "quote",
+        "market data",
+        "gia dong cua",
+        "gia mo cua",
+        "gia cao nhat",
+    )
+    if any(phrase in folded for phrase in phrases):
+        return True
+    tickers, _topics = _extract_entities(question, None)
+    if "gia" in folded.split() and tickers:
+        return True
+    financial_metric = any(
+        term in folded for term in ("revenue", "doanh thu", "profit", "loi nhuan")
+    )
+    asks_for_value = any(
+        term in folded
+        for term in (
+            "how much",
+            "bao nhieu",
+            "numeric",
+            "so voi",
+            "quarter",
+            "quy",
+            "q1",
+            "q2",
+            "q3",
+            "q4",
+        )
+    )
+    return financial_metric and asks_for_value and not explicit_news

@@ -303,6 +303,23 @@ class InMemoryCredentialVault:
         session = self._sessions.get(session_id)
         return session if session and session.user_id == user_id else None
 
+    def latest_authenticated_session_id(
+        self, user_id: str, service: ProviderService
+    ) -> str | None:
+        now = datetime.now(UTC)
+        return next(
+            (
+                session.id
+                for session in reversed(tuple(self._sessions.values()))
+                if session.user_id == user_id
+                and session.service == service
+                and session.status == "authenticated"
+                and now < _utc(session.expires_at)
+                and session.access_token_ciphertext
+            ),
+            None,
+        )
+
     def access_token(
         self,
         session_id: str,
@@ -621,6 +638,23 @@ class SqlAlchemyCredentialVault:
             )
         )
         return self._session(record) if record else None
+
+    def latest_authenticated_session_id(
+        self, user_id: str, service: ProviderService
+    ) -> str | None:
+        record = self.db.scalar(
+            select(ProviderAuthSessionRecord)
+            .where(
+                ProviderAuthSessionRecord.user_id == user_id,
+                ProviderAuthSessionRecord.service == service.value,
+                ProviderAuthSessionRecord.status == "authenticated",
+                ProviderAuthSessionRecord.expires_at > datetime.now(UTC),
+                ProviderAuthSessionRecord.access_token_ciphertext.is_not(None),
+            )
+            .order_by(ProviderAuthSessionRecord.created_at.desc())
+            .limit(1)
+        )
+        return record.id if record else None
 
     def access_token(
         self,

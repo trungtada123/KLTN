@@ -1,0 +1,114 @@
+# Kiểm toán hợp đồng SSI cho Portfolio
+
+**Ngày đối chiếu tài liệu:** 2026-10-04. **Phạm vi:** tài liệu FastConnect V3 chính thức, SDK Python chính thức, mã adapter/normalizer/capture và các quan sát live đã được root lọc an toàn. Báo cáo không chứa account number, credential hay giá trị tiền riêng tư.
+
+## Kết luận
+
+SSI công bố ba loại tiểu khoản `CASH`, `MARGIN`, `DERIVATIVE`, cùng các endpoint riêng để đọc account info, position, account balance và PP/MMR. Các REST field docs đang rà soát nêu tên/type nhưng không định nghĩa đơn vị của `securitiesSummary.close`, `position.costPrice`/`quantity` hay nhiều field balance. SSI có nêu đơn vị trên một số bề mặt khác (FCO event price, investor-relations UI, MCP tool guide), nhưng các quy ước đó không tự xác lập mapping cho REST field. Công thức nhiều trường tổng hợp, timestamp position/quote và hệ số hợp đồng phái sinh cũng còn chưa rõ; vì vậy giữ giá trị theo tên field và endpoint gốc cho tới khi unit/provenance được đối chiếu.
+
+Tài khoản phái sinh cần một nhánh read-only riêng: balance và PP/MMR giữ nguyên thành các trường provider; `derOpenPositions` và `derClosePositions` giữ thành hai danh sách riêng; không đưa chúng qua mô hình `equity`/holding cổ phiếu, không tính `quantity × price`, không suy ra NAV/cash/sức mua và đánh dấu định giá là chưa khả dụng. Mẫu live hiện tại không có hàng vị thế mở/đóng, nên chứng minh được shape và nhánh balance/PPMMR, chưa chứng minh được xử lý một vị thế phái sinh có dữ liệu.
+
+## Hợp đồng chính thức
+
+| Route | Hợp đồng được công bố | Giới hạn cần giữ |
+| --- | --- | --- |
+| `GET /api/v3/account/info` | Trả `{accountNo, accountType}`; loại tài khoản được nêu là `CASH`, `MARGIN`, `DERIVATIVE`. | Chọn đúng subaccount trước khi đọc số dư/vị thế. [SSI account-info](https://developers.ssi.com.vn/docs/api-reference/account-info) |
+| `GET /api/v3/trading/position` | `accountNo` bắt buộc; `clientId` và `querySummary` tùy chọn. `querySummary=true` (mặc định) trả tóm tắt vị thế phái sinh; `false` trả chi tiết. Response mẫu đặt dưới `data`, gồm `equity[]` hoặc `derivative` với `derOpenPositions[]` và `derClosePositions[]`. | `EquityPosition` có quantity/cost/settlement fields; schema không có market price/value. Với overview cần lưu hàng phái sinh, yêu cầu `querySummary=false` và giữ hai nhóm nguyên trạng. [SSI trade-position](https://developers.ssi.com.vn/docs/api-reference/trade-position) |
+| `GET /api/v3/trading/accountBalance` | `accountNo` bắt buộc, `clientId` tùy chọn. Có object `equity` và `derivative`; nhánh phái sinh công bố `accountBalance`, fee/commission/interest, loan, delivery amount, P/L, withdrawable, tiền và non-cash SSI/VSDC. | Các field là chuỗi trong REST schema; không có currency/unit hoặc công thức cộng/trừ được nêu. [SSI trade-accountBalance](https://developers.ssi.com.vn/docs/api-reference/trade-accountBalance) |
+| `GET /api/v3/trading/ppmmrAccount` | `accountNo` bắt buộc, `clientId` tùy chọn. Nhánh equity liệt kê `purchasingPower`, `lmv`, `lmvNonMarginable`, `totalAssets`, `totalEquity` và nhiều trường PP/MMR. Nhánh derivative có account balance, các loại margin, tài sản/tiền SSI/VSDC, `totalEquity`, `withdrawable`, và các tỷ lệ/cảnh báo. | Schema phái sinh không liệt kê field `purchasingPower`; các nhãn margin/tài sản không kèm công thức hay đơn vị. Giữ tên provider, không chiếu sang field equity. [SSI trade-ppmmrAccount](https://developers.ssi.com.vn/docs/api-reference/trade-ppmmrAccount) |
+| `GET /api/v3/trading/maxBuySell` | Cần `accountNo`, `symbol`, `price`; trả max buy/sell quantity, margin ratio và purchasing power theo truy vấn đó. | Đây là phép tính gắn với mã và giá truyền vào, không được coi là sức mua tổng quát của account snapshot nếu chưa xác minh riêng. [SSI trade-maxBuySell](https://developers.ssi.com.vn/docs/api-reference/trade-maxbuysell) |
+
+SDK Python chính thức diễn giải `quantity` là tổng khối lượng, `sellable_quantity` là khối lượng bán được và `cost_price` là giá vốn. SDK gắn nhãn `withdrawable` là tiền rút được; trong model phái sinh, `floating_pl` là lãi/lỗ chưa thực hiện, `trading_pl` là lãi/lỗ giao dịch, và `total_pl` là tổng lãi/lỗ. Đây là nhãn mô tả, không phải định nghĩa kế toán, công thức cộng, hay đảm bảo cùng đơn vị. [SSI Python Models](https://developers.ssi.com.vn/docs/sdk/python/utilities), [SSI Python API Services](https://developers.ssi.com.vn/docs/sdk/python/service-classes)
+
+WebSocket API của SSI hiện được trang tổng quan ghi rõ là thử nghiệm nội bộ, chưa phát hành chính thức cho đối tác; đối chiếu contract trong báo cáo này dựa trên REST và SDK, không lấy WebSocket pilot làm chuẩn production. [SSI API Overview](https://developers.ssi.com.vn/docs/api-reference)
+
+## Ánh xạ field và ý nghĩa có thể khẳng định
+
+| Dữ liệu | Ánh xạ an toàn | Không được suy ra từ tài liệu hiện có |
+| --- | --- | --- |
+| `accountNo`, `accountType` | Identity và loại tiểu khoản từ account-info; kiểm tra identity ở từng response trước khi ghép. | Không dùng account number làm nhãn log hoặc trộn các subaccount. |
+| `equity[]`, `quantity`, `sellableQuantity`, `costPrice` | Vị thế cổ phiếu; quantity là tổng khối lượng, sellable là khối lượng bán được, costPrice là giá vốn theo mô tả SDK. | Không có provider market price/value trong REST position schema; không coi `quantity × price` là giá trị SSI đã báo cáo hoặc total cost khi chưa xác minh unit. |
+| `accountBalance.accountBalance` | Giữ là `accountBalance` theo endpoint và loại account. SDK gọi đây là số dư tài khoản. | Không đổi thành “cash available”, “total assets” hoặc NAV. Field cùng tên trong balance và PP/MMR là hai nguồn khác nhau. |
+| `withdrawable`, `onHoldCash`, `totalDebt`, `interestLoan`, `overdueFeeLoan`, `loan` | Giữ từng trường riêng; SDK mô tả withdrawable là tiền rút được và totalDebt là tổng nợ. | Không gộp phí/lãi vào nợ, không mặc định debt/loan trùng nghĩa, và không tự tính equity từ chúng. |
+| `fee`, `commission`, `fees`, `deliveryAmount`, `floatingPL`, `tradingPL`, `totalPL` | Giữ đúng tên và endpoint. SDK có nhãn ngắn cho một số P/L. | Không cộng các trường này thành một khoản phí/P&L khác; không đoán dấu, kỳ tính hoặc tính lặp. |
+| `equity`, `totalEquity`, `totalAssets`, `lmv`, `lmvNonMarginable`, `liability` | Đây là các tên literal trong nhánh equity PP/MMR; `totalEquity` cũng xuất hiện trong PP/MMR phái sinh. | Tài liệu REST không định nghĩa công thức. `equity` object là nhánh cổ phiếu, còn field literal `equity` bên trong nó không đủ để đặt thành canonical NAV. `lmv` và `lmvNonMarginable` không được xem là đồng nghĩa. |
+| `purchasingPower` | Chỉ có trong schema equity PP/MMR và kết quả `maxBuySell` theo symbol/price. | Schema derivative PP/MMR không có field này; không tạo sức mua phái sinh từ `withdrawable`, `marginable`, `depositable` hay `totalEquity`. |
+| `cashSSI`, `cashVSDC`, `validNonCashSSI/VSDC`, `withdrawableSSI/VSDC` | Giữ riêng từng tên SSI/VSDC; SDK mô tả lần lượt tiền, non-cash hợp lệ và tiền rút được. | Không cộng hai nơi lưu ký thành cash/equity tổng nếu chưa có quy tắc chính thức. |
+| `long`, `short`, `net`, `bidAvgPrice`, `askAvgPrice`, `tradePrice`, `tradingPL`, `floatingPL` | Trường row của derivative; lưu trong đúng open/close collection và giữ raw. | Không đổi thành quantity cổ phiếu, không nhân giá với khối lượng, không định giá khi chưa có multiplier và giá đánh dấu đã xác minh. |
+
+REST schemas khai báo các số dư/vị thế dưới kiểu `string`; SDK đổi chúng sang `float`/`int` để tiện dùng. Với ba field đang đối chiếu, tài liệu REST gọi `securitiesSummary.close` là giá đóng, `position.costPrice` là giá vốn, và `position.quantity` là khối lượng; API không nêu đơn vị/scale của `close` hoặc `costPrice`, không xác nhận hai giá này cùng scale, và không nói quantity là cổ phiếu hay lô. SSI investor-relations price history ghi rõ đơn vị trên chính giao diện lịch sử giá của SSI là `1.000 VND`, khối lượng là `10 CP`; đó là quy ước của giao diện, không phải định nghĩa cho REST. Các kiểm tra native REST của root so sánh bốn giá `securitiesSummary` với output ứng dụng, không đối chiếu các giá đó với trang investor-relations; vì vậy chúng chỉ kiểm tra app có giữ/hiển thị quote nguồn nhất quán, không xác nhận scale của quote hoặc `position.costPrice`. Một field riêng trong schema sự kiện lệnh điều kiện (FCO), `data.price`, ghi rõ đơn vị đồng; không thể chuyển định nghĩa ấy sang `securitiesSummary.close` hay `position.costPrice`. Hướng dẫn công cụ MCP SSI công bố các giá trị tiền theo VND và thời gian UTC+7 (trừ giá chỉ số quốc tế), nhưng đó là quy ước đầu ra MCP, không phải mapping cho các field REST nêu trên. Tài liệu số dư REST không gắn currency/scale cho account balance, fee, loan hoặc P/L; `maxBuySell.price` chỉ khai báo kiểu string. Vì vậy giữ raw numeric text; không gắn đồng cho mọi trường hoặc dùng phép nhân để tuyên bố market value/NAV đã xác thực khi chưa có mapping SSI cho costPrice/quantity. [REST securitiesSummary](https://developers.ssi.com.vn/docs/api-reference/data-securitiesSummary), [REST position](https://developers.ssi.com.vn/docs/api-reference/trade-position), [REST accountBalance](https://developers.ssi.com.vn/docs/api-reference/trade-accountBalance), [REST maxBuySell](https://developers.ssi.com.vn/docs/api-reference/trade-maxbuysell), [SSI FCO event fields](https://developers.ssi.com.vn/docs/api-reference/subscribeUnsubscribeTradingData), [SSI stock price history](https://www.ssi.com.vn/quan-he-nha-dau-tu/lich-su-gia?page=3), [SSI MCP tool guide](https://mcp.ssi.com.vn/docs/huong-dan-tool/), [Python SDK models](https://developers.ssi.com.vn/docs/sdk/python/utilities)
+
+## Bằng chứng live đã quan sát
+
+Các phát hiện dưới đây dựa trên response đã được root xử lý trong bộ quan sát an toàn; báo cáo chỉ nêu type, schema, số hàng và thời gian, không nêu account number hay số tiền.
+
+- Account-info/live discovery trả về đủ ba loại `CASH`, `MARGIN`, `DERIVATIVE`. Trong các lần đọc riêng từng loại, identity ở balance và PP/MMR khớp subaccount được yêu cầu. Đây là quan sát từ những request cụ thể, không thay cho bảo đảm schema của mọi tài khoản.
+- Sample REST trong portal bọc position dưới `data`; live response quan sát được đặt các nhánh ở cấp cao nhất. Adapter cần xử lý cả wrapper công khai lẫn shape thực nghiệm đã thấy, mà không tự tìm/ghép nhánh khác khi identity không khớp.
+- Mẫu Margin có `position.equity=[]`, trong khi balance và PP/MMR có dữ liệu riêng cho account. Một overview trước đó đã trả dữ liệu Cash khi yêu cầu Margin do fallback sang sibling không rỗng; đây là bằng chứng trực tiếp rằng fallback sibling có thể trình bày nhầm tài sản của tiểu khoản. Overview hiện tại chọn loại account từ account-info và đọc nhánh theo account đã chọn; tiếp tục giữ identity guard và không thay account âm thầm.
+- Mẫu Derivative có object balance và PP/MMR phái sinh; nhánh position không có equity holdings và không có hàng open/close trong mẫu. Khi mảng được trả về rỗng, UI có thể nói “không có hàng vị thế trong response này”; nếu collection thiếu hoặc lỗi, phải hiển thị “không có dữ liệu vị thế”, không giả thành tài khoản rỗng.
+- Trong overview Cash trước khi sửa được kiểm tra, cả 4 dòng thị trường hiển thị đều lệch phép tính `quantity × marketPrice`; có sai khác tổng nhưng số tiền được lược bỏ. Đây là dữ liệu live thực nghiệm, không phải contract SSI. Không scale các dòng để ép khớp aggregate PP/MMR; giữ giá quote, giá trị tính từ quote và aggregate provider thành các nguồn riêng, rồi phát cảnh báo lệch.
+- Các trường PP/MMR Cash và Margin không lặp nguyên xi: nhiều giá trị theo account khác nhau. Vì vậy không dùng quy tắc chung rằng PP/MMR là tổng hợp Cash/Margin hoặc chọn sibling để lấy giá trị “đầy đủ”.
+
+### `receivedTime` so với lúc thu thập
+
+SSI REST docs không khai báo `receivedTime` trong các schema position, accountBalance hoặc PP/MMR, cũng không gọi nó là quote time/as-of. Safe observation lưu `collection_time` và epoch-millisecond `receivedTime`; quy đổi bằng `datetime.fromtimestamp(ms / 1000, UTC)` cho kết quả sau. Sai lệch tính từ chính chuỗi `collection_time`, không phải ước lượng.
+
+| Loại account | `collection_time` UTC | `accountBalance` received UTC (delta) | `position` received UTC (delta) | `ppmmrAccount` received UTC (delta) |
+| --- | --- | --- | --- | --- |
+| CASH | `2026-10-03T17:13:35.508248Z` | `17:13:35.790Z` (+281.752 ms) | `17:13:35.669Z` (+160.752 ms) | `17:13:35.664Z` (+155.752 ms) |
+| MARGIN | `2026-10-03T17:13:35.893109Z` | `17:13:36.062Z` (+168.891 ms) | `17:13:36.175Z` (+281.891 ms) | `17:13:36.055Z` (+161.891 ms) |
+| DERIVATIVE | `2026-10-03T17:13:36.161392Z` | `17:13:36.429Z` (+267.608 ms) | `17:13:36.448Z` (+286.608 ms) | `17:13:36.430Z` (+268.608 ms) |
+
+Trong các mẫu này, `receivedTime` chứng minh thời gian gần lúc response được thu thập. Không có căn cứ để dùng nó làm thời điểm báo giá hoặc timestamp của vị thế. Route hiện ghi `as_of` từ `datetime.now(UTC)` sau khi đọc provider, đồng thời xuất `provider_received_at` riêng; nhãn `as_of` vì vậy là thời gian thu thập của ứng dụng, không phải SSI valuation timestamp. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py).
+
+## Hướng hiển thị read-only cho phái sinh
+
+Một derivative overview trung thực nên trả riêng:
+
+- `account_balance_fields`: các field literal trong `accountBalance.derivative`, mỗi field nullable, kèm provenance.
+- `ppmmr_fields`: các field literal trong `ppmmrAccount.derivative`, mỗi field nullable, kèm provenance.
+- `open_positions` và `close_positions`: hai danh sách riêng từ `position.derivative.derOpenPositions` và `derClosePositions`; không gộp, không map sang equity holdings. Dùng `querySummary=false` khi cần chi tiết.
+- Cờ availability độc lập cho balance, PP/MMR, và position collections. Collection rỗng được phân biệt với endpoint/collection bị thiếu.
+- `valuation_available=false` cho tới khi có mark/reference price và contract multiplier chính thức hoặc đã kiểm chứng. `accountBalance`, `totalEquity`, `withdrawable`, margin fields và P/L vẫn hiện dưới tên SSI, không ép thành `cash`, `equity`, `purchasing_power`, NAV hay realized P/L.
+
+Mọi section có `accountNo` phải khớp subaccount yêu cầu trước khi ghép. Trường thiếu giữ `null`/unavailable, không chuyển thành zero. Lưu provenance theo đúng route và row path để truy nguyên nguồn; không ghi account number vào warning/log. Nếu SSI công bố định nghĩa và đơn vị chi tiết hoặc có statement/screen reconciliation, có thể mở rộng mapping sau bằng kiểm chứng field cụ thể.
+
+## Trạng thái code ở lượt rà soát cuối ngày 2026-10-04
+
+- Nhánh overview phái sinh gọi `positions(..., query_summary=False)` và truyền `position_scope="provider_detail"`; helper giữ `derOpenPositions` và `derClosePositions` riêng, không map sang equity và không định giá. Mẫu live hiện vẫn không có hàng open/close, nên chưa chứng minh serializer trên position không rỗng. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py), [derivative_models.py](../../backend/app/contexts/portfolio/domain/derivative_models.py).
+- Phần lấy giá ưu tiên `ProviderService.FCDATA`; nếu không có phiên FCData, REST summary dùng Trading token fallback. Root đã xác nhận fallback request thực tế nhận HTTP 200, nên gap về credential của deployment hiện tại đã đóng. Đây là bằng chứng cho request/account đã thử, không bảo đảm mọi token/account có cùng quyền. SSI vẫn mô tả Market Data và Trading là nhóm token/client riêng; giữ đúng ranh giới khi cấu hình. [SSI getting started](https://developers.ssi.com.vn/docs/getting-started/overview), [SSI SDK overview](https://developers.ssi.com.vn/docs/sdk/overview), [portfolio.py](../../backend/app/api/v1/portfolio.py), [ssi_quotes.py](../../backend/app/contexts/portfolio/infrastructure/ssi_quotes.py).
+- Age warning hiện so ngày giao dịch với ngày tại UTC+07; sai lệch do dùng ngày UTC đã được sửa. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py).
+- `_read_ssi_payloads` hiện truyền cancellation ra ngoài và chuyển lỗi endpoint bắt buộc thành lỗi provider; route ánh xạ lỗi provider sang HTTP 503. Phân loại upstream-error/cancellation đã được sửa. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py), [portfolio.py](../../backend/app/api/v1/portfolio.py), [portfolio.py](../../backend/app/api/v1/portfolio.py), [portfolio.py](../../backend/app/api/v1/portfolio.py).
+- DB reader khi selector mặc định `SSI Trading` hiện tìm portfolio legacy tên chính xác và mọi tên `SSI Trading:<account>`; chỉ tự chọn nếu đúng một match, còn nhiều account thì trả ambiguity để caller chọn. Tương thích selector legacy/prefixed đã được sửa. Xem [sqlalchemy_reader.py](../../backend/app/contexts/portfolio/infrastructure/sqlalchemy_reader.py), [portfolio.py](../../backend/app/api/v1/portfolio.py).
+- Helper derivative chỉ đưa field có mặt trong response vào kết quả; đây là chủ ý để khớp UI theo dữ liệu provider và các section availability, đồng thời tránh tạo hàng loạt key `null` không được consumer dùng. Field hiện diện nhưng giá trị không hợp lệ được giữ trạng thái null/unavailable theo logic helper; provenance chỉ gắn với field nguồn tương ứng. Hiện chưa có yêu cầu consumer cần inventory nullable cố định, nên đây không phải gap đang mở. Nếu phát sinh yêu cầu schema ổn định, cần chốt riêng quy ước absent-vs-null và provenance trước khi mở rộng. Xem [derivative_models.py](../../backend/app/contexts/portfolio/domain/derivative_models.py).
+- Phép tính `quantity × price`, tổng market value và net value vẫn là phép tính ứng dụng có đơn vị chưa xác minh. Warning khi khác `lmv` không chứng minh được scale; không nâng các kết quả này thành valuation xác thực cho tới khi có đối chiếu dòng với SSI. Xem thêm phần sai khác bên dưới.
+
+## Ghi chú hợp đồng và các gap cần kiểm tra
+
+- `ssi_client.py` hỗ trợ `client_id` và `query_summary`; endpoint `ppmmrAccount` cũng nhận `clientId` tùy chọn theo trang SSI. API hiện gọi PPMMR chỉ với accountNo, điều này hợp lệ. Research cũ cần nêu đủ endpoint PPMMR và tránh nói `clientId` bị từ chối. Xem [ssi_client.py](../../backend/app/contexts/market/infrastructure/ssi_client.py), [ssi_client.py](../../backend/app/contexts/market/infrastructure/ssi_client.py), [ssi-market-portfolio.md:171](ssi-market-portfolio.md).
+- Caller derivative hiện đã truyền `querySummary=false`, đúng với nhu cầu nhận collection chi tiết theo REST contract. Vẫn cần một mẫu non-empty đã che thông tin nhạy cảm để kiểm tra từng field row. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py), [trade-position](https://developers.ssi.com.vn/docs/api-reference/trade-position).
+- `normalize_trading_portfolio` là mô hình cổ phiếu: map `quantity`, `costPrice`, settlement fields và chuẩn hóa nhiều tên sang cash/debt/equity. Các giá trị này không nên là đường đi của derivative. Phần code còn giữ `investmentAsset` như biến thể tương thích, nhưng field này không có trong schema PP/MMR hiện hành; chỉ nhận khi đúng payload đưa field tường minh và giữ provenance. Xem [provider_models.py](../../backend/app/contexts/portfolio/domain/provider_models.py), [provider_models.py](../../backend/app/contexts/portfolio/domain/provider_models.py).
+- Equity valuation hiện tính mỗi dòng bằng `quantity × price` rồi so tổng với `ppmmrAccount.lmv`; `calculated_net_value` dùng `cash + market_value - total_debt`. Đây là phép tính của ứng dụng, không phải công thức được SSI xác nhận. Đặt nhãn derived, giữ aggregate SSI cạnh bên và không tính cho derivative. Xem [live_service.py](../../backend/app/contexts/portfolio/application/live_service.py), [live_service.py](../../backend/app/contexts/portfolio/application/live_service.py), [live_service.py](../../backend/app/contexts/portfolio/application/live_service.py).
+- Live overview trả `realized_pnl=None`; đây là unavailable thích hợp vì route không truy vấn transaction/order history. Không đổi thành numeric zero khi hiển thị. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py).
+- Trong phạm vi kiểm tra SSI read-only được yêu cầu, `ssi_capture.py` redacts key credential/token nhưng ghi response thô và normalized data vào capture; capture mặc định lưu cục bộ dưới `backend/artifacts/ssi-captures`, hoặc thư mục `SSI_CAPTURE_DIR` được cấu hình; các helper kiểm tra nằm trong `.runtime`. Hai thư mục của workspace đều được gitignore. Nội dung vẫn có account/financial fields và không được ẩn danh. Đây là giới hạn quyền truy cập/lưu giữ dữ liệu cần tính đến nếu thay đổi nơi lưu, thời hạn lưu hoặc mở rộng deployment; với phạm vi kiểm tra cục bộ hiện tại, đây không phải yêu cầu phải bổ sung approval flow hay gap code bắt buộc đóng. Xem [portfolio.py](../../backend/app/api/v1/portfolio.py), [ssi_capture.py](../../backend/app/contexts/portfolio/infrastructure/ssi_capture.py), [ssi_capture.py](../../backend/app/contexts/portfolio/infrastructure/ssi_capture.py), [ssi-market-portfolio.md:135](ssi-market-portfolio.md), [runbook:101](../runbooks/ssi-market-portfolio.md).
+
+## Câu hỏi chưa có định nghĩa công khai
+
+1. Currency/scale/precision của các balance, fee, loan, debt và P/L field; đơn vị/scale của `securitiesSummary.close` và `position.costPrice`, cùng bằng chứng liệu chúng có cùng đơn vị hay không; quy tắc rounding/separator/negative value.
+2. Công thức cụ thể và phạm vi của `accountBalance`, `cashSSI`, `cashVSDC`, `withdrawable`, `marginable`, `depositable`, `totalAsset*`, `totalEquity`, `fee`/`commission`, `loan`, `deliveryAmount`, các margin requirement/ratio và cảnh báo.
+3. Công thức và scope của `lmv`, `lmvNonMarginable`, `totalAssets`, `equity`, `liability` và purchasing power theo từng account type; liệu `maxBuySell.purchasingPower` có cùng ý nghĩa với bất kỳ account summary field nào không.
+4. Đơn vị/scale của giá cơ sở và giá hợp đồng tương lai, multiplier, mark/reference price, settlement treatment và tính cộng của derivative P/L.
+5. Ý nghĩa/múi giờ chính thức của `receivedTime`, và timestamp snapshot/quote mà SSI coi là thời điểm định giá.
+6. Ví dụ response phái sinh có hàng open/close thực tế, đã đối chiếu với màn hình hoặc sao kê, để kiểm tra serializer mà không đưa dữ liệu cá nhân vào fixture công khai.
+
+## Nguồn SSI chính thức
+
+- [Account info](https://developers.ssi.com.vn/docs/api-reference/account-info)
+- [Trading position](https://developers.ssi.com.vn/docs/api-reference/trade-position)
+- [Trading account balance](https://developers.ssi.com.vn/docs/api-reference/trade-accountBalance)
+- [Trading PP/MMR account](https://developers.ssi.com.vn/docs/api-reference/trade-ppmmrAccount)
+- [Trading max buy/sell](https://developers.ssi.com.vn/docs/api-reference/trade-maxbuysell)
+- [Python SDK models](https://developers.ssi.com.vn/docs/sdk/python/utilities)
+- [Python SDK API services](https://developers.ssi.com.vn/docs/sdk/python/service-classes)
+- [SSI Trading data event fields](https://developers.ssi.com.vn/docs/api-reference/subscribeUnsubscribeTradingData)
+- [SSI API overview and WebSocket API status](https://developers.ssi.com.vn/docs/api-reference)

@@ -1,6 +1,6 @@
 import { useQuery, useQueries } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
 import {
   ArrowLeft,
   TrendingUp,
@@ -9,13 +9,39 @@ import {
   Activity,
   DollarSign,
   PieChart,
-  AlertCircle
+  AlertCircle,
+  MessageCircle,
 } from "lucide-react";
 
 import { marketApi } from "../../api/marketApi";
 import { MarketChart } from "../../components/MarketChart";
 
 const money = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 0 });
+const decimalFormatter = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function formatDecimal(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return decimalFormatter.format(value);
+}
+
+function formatTimestamp(value?: string | null): string {
+  if (!value) return "Chưa ghi nhận";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat("vi-VN", {
+        dateStyle: "medium",
+        timeStyle: "short",
+        timeZone: "Asia/Ho_Chi_Minh",
+      }).format(date);
+}
+
+function formatTradingDate(value?: string | null): string {
+  if (!value) return "chưa rõ ngày phiên";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value.slice(0, 10)
+    : new Intl.DateTimeFormat("vi-VN", { dateStyle: "medium", timeZone: "UTC" }).format(date);
+}
 
 type ChartRange = "1M" | "3M" | "1Y" | "ALL";
 const CHART_RANGES: Array<{ key: ChartRange; label: string; days?: number }> = [
@@ -37,7 +63,11 @@ function rangeBars<T extends { timestamp: string }>(bars: T[], range: ChartRange
 
 export function AssetPage() {
   const { ticker = "FPT" } = useParams();
+  const navigate = useNavigate();
   const [chartRange, setChartRange] = useState<ChartRange>("1Y");
+  const askAboutTicker = () => navigate("/chat", {
+    state: { question: `Phân tích ${ticker}: diễn biến giá, chỉ báo kỹ thuật và dữ liệu hiện có nói lên điều gì? Vui lòng nêu rõ nguồn và thời điểm dữ liệu.` },
+  });
   const session = useQuery({
     queryKey: ["ssi-fcdata-session"],
     queryFn: marketApi.startFcdataSession,
@@ -62,13 +92,13 @@ export function AssetPage() {
   // query while the SSI request is still in flight.
   if (session.isLoading || live.isLoading) {
     return (
-      <main className="page-shell asset-page">
+      <main className="page-shell asset-page concept-page concept-asset-page">
         <section className="state-panel state-loading" aria-live="polite">
           <div className="state-mark"><Activity size={22} /></div>
           <div>
             <p className="state-label">SSI FCData / đang đọc</p>
             <h2>Đang dựng hồ sơ {ticker}</h2>
-            <p className="muted">Astro Fi đang chờ phiên dữ liệu thời gian thực trước khi vẽ biểu đồ.</p>
+            <p className="muted">Astro Fi đang chờ SSI FCData phản hồi trước khi vẽ biểu đồ.</p>
           </div>
         </section>
       </main>
@@ -93,46 +123,24 @@ export function AssetPage() {
     const technicals = live.data.technicals;
 
     return (
-      <main className="page-shell asset-page">
-        <div style={{ marginBottom: 16 }}>
-          <Link
-            to="/market"
-            className="secondary-button"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "6px 12px",
-              borderRadius: "8px",
-              fontSize: "0.8rem",
-            }}
-          >
-            <ArrowLeft size={14} /> Quay lại Thị trường
-          </Link>
-        </div>
-
-        <div className="page-heading">
+      <main className="page-shell asset-page concept-page concept-asset-page">
+        <header className="concept-page-heading concept-asset-heading">
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
-              <span className="exchange-badge" style={{ fontSize: "0.75rem", padding: "3px 8px" }}>
-                SSI FCData
-              </span>
-              <span className="status-pill">
-                <span className="status-dot" /> Dữ liệu trực tuyến
-              </span>
-            </div>
+            <Link to="/market" className="concept-back-link"><ArrowLeft size={14} /> Thị trường</Link>
+            <p className="concept-eyebrow">SSI FCData · {visibleBars.length} phiên hiển thị</p>
             <h1>{live.data.ticker}</h1>
-            <p className="muted">
-              Lịch sử phiên giao dịch khớp lệnh từ SSI. {visibleBars.length} phiên đang hiển thị
-            </p>
+            <p className="concept-page-subtitle">Giá và chỉ báo kỹ thuật từ SSI. Nguồn phản hồi lúc {formatTimestamp(live.data.as_of)}.</p>
           </div>
-          <div className="quote-display">
-            <strong>{latest ? money.format(latest.close) : "—"} đ</strong>
-            <span className="muted" style={{ fontSize: "0.82rem" }}>
-              Cập nhật {live.data.as_of.slice(0, 16).replace("T", " ")} UTC
-            </span>
+          <div className="concept-asset-actions">
+            <button type="button" className="secondary-button concept-secondary-action" onClick={askAboutTicker}>
+              <MessageCircle size={15} /> Hỏi về mã này
+            </button>
+            <div className="quote-display concept-asset-quote">
+              <strong>{latest && Number.isFinite(latest.close) ? `${money.format(latest.close)} đ` : "—"}</strong>
+              <span>Phiên {formatTradingDate(latest?.timestamp)}</span>
+            </div>
           </div>
-        </div>
+        </header>
 
         {/* Khung bọc biểu đồ - BẢO TOÀN NGUYÊN VẸN MARKETCHART THEO YÊU CẦU */}
         <section className="panel chart-panel">
@@ -163,6 +171,22 @@ export function AssetPage() {
           )}
         </section>
 
+        <section className="concept-asset-coverage" aria-label="Phạm vi dữ liệu SSI">
+          <h2>Phạm vi dữ liệu</h2>
+          <dl>
+            {([
+              ["Lịch sử giá", live.data.coverage.price_history],
+              ["Báo giá", live.data.coverage.realtime_quote],
+              ["Chỉ báo", live.data.coverage.technicals],
+              ["Dữ liệu cơ bản", live.data.coverage.fundamentals],
+              ["Dữ liệu nâng cao", live.data.coverage.advanced],
+            ] as Array<[string, string]>).map(([label, status]) => (
+              <div key={label}><dt>{label}</dt><dd>{status}</dd></div>
+            ))}
+          </dl>
+          <p>{live.data.fundamentals_note}</p>
+        </section>
+
         <div className="panel-heading" style={{ border: 0, margin: "24px 0 10px", padding: 0 }}>
           <h2>
             <Activity size={18} color="var(--brand)" /> Chỉ báo kỹ thuật
@@ -178,19 +202,19 @@ export function AssetPage() {
             ["Tín hiệu MACD", technicals.signal],
             [
               "Biến động 20 phiên",
-              technicals.volatility20 != null ? `${(technicals.volatility20 * 100).toFixed(2)}%` : null,
+              technicals.volatility20 != null ? `${formatDecimal(Number(technicals.volatility20) * 100)}%` : null,
             ],
             [
               "Return kỳ dữ liệu",
               technicals.return_period != null
-                ? `${(technicals.return_period * 100).toFixed(2)}%`
+                ? `${formatDecimal(Number(technicals.return_period) * 100)}%`
                 : null,
             ],
           ].map(([label, value]) => (
             <div className="metric" key={label}>
               <span>{label}</span>
               <strong>
-                {value == null ? "—" : typeof value === "number" ? value.toFixed(2) : value}
+                {value == null ? "—" : typeof value === "number" || (!Number.isNaN(Number(value)) && typeof value === "string" && !value.endsWith("%")) ? formatDecimal(Number(value)) : value}
               </strong>
             </div>
           ))}
@@ -210,7 +234,7 @@ export function AssetPage() {
 
   if (session.isError || live.isError) {
     return (
-      <main className="page-shell asset-page">
+      <main className="page-shell asset-page concept-page concept-asset-page">
         <section className="state-panel state-error" role="alert">
           <div className="state-mark"><AlertCircle size={22} /></div>
           <div>
@@ -228,7 +252,7 @@ export function AssetPage() {
 
   if (detail.isLoading || history.isLoading) {
     return (
-      <main className="page-shell">
+      <main className="page-shell concept-page concept-asset-page">
         <p className="muted" style={{ padding: "40px 0" }}>
           Đang tải dữ liệu {ticker}...
         </p>
@@ -238,7 +262,7 @@ export function AssetPage() {
 
   if (detail.isError || history.isError || !detail.data || !history.data) {
     return (
-      <main className="page-shell">
+      <main className="page-shell concept-page concept-asset-page">
         <div className="error-banner">Không tìm thấy mã {ticker} trong universe dữ liệu.</div>
         <Link to="/market" className="secondary-button" style={{ marginTop: 16 }}>
           Quay lại Bảng giá
@@ -247,69 +271,37 @@ export function AssetPage() {
     );
   }
 
-  const visibleHistory = useMemo(
-    () => rangeBars(history.data.bars, chartRange),
-    [history.data.bars, chartRange],
-  );
+  const visibleHistory = rangeBars(history.data.bars, chartRange);
   const technicals = detail.data.technicals;
   const fundamentals = detail.data.fundamentals;
   const changePct = Number(detail.data.change_pct);
   const isUp = changePct >= 0;
 
   return (
-    <main className="page-shell asset-page">
-      <div style={{ marginBottom: 16 }}>
-        <Link
-          to="/market"
-          className="secondary-button"
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            padding: "6px 12px",
-            borderRadius: "8px",
-            fontSize: "0.8rem",
-          }}
-        >
-          <ArrowLeft size={14} /> Quay lại Thị trường
-        </Link>
-      </div>
-
-      <div className="page-heading">
+      <main className="page-shell asset-page concept-page concept-asset-page">
+      <header className="concept-page-heading concept-asset-heading">
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
-            <span className="exchange-badge" style={{ fontSize: "0.75rem", padding: "3px 8px" }}>
-              {detail.data.instrument.exchange}
-            </span>
-            <span
-              style={{
-                fontSize: "0.78rem",
-                padding: "3px 8px",
-                background: "#f1f5f9",
-                borderRadius: "4px",
-                color: "var(--ink-secondary)",
-                fontWeight: 600,
-              }}
-            >
-              {detail.data.instrument.sector}
-            </span>
-          </div>
+          <Link to="/market" className="concept-back-link"><ArrowLeft size={14} /> Thị trường</Link>
+          <p className="concept-eyebrow">{detail.data.instrument.exchange} · {detail.data.instrument.sector}</p>
           <h1>{detail.data.instrument.ticker}</h1>
-          <p className="muted">
-            {detail.data.instrument.company_name}. Nguồn: {detail.data.provider}
-          </p>
+          <p className="concept-page-subtitle">{detail.data.instrument.company_name} · Nguồn {detail.data.provider} · Phiên {formatTradingDate(detail.data.latest.timestamp)}</p>
         </div>
-        <div className="quote-display">
-          <strong>{money.format(detail.data.latest.close)} đ</strong>
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <span className={`price-pill ${isUp ? "up" : "down"}`}>
-              {isUp ? <TrendingUp size={13} /> : <TrendingDown size={13} />}
-              {isUp ? "+" : ""}
-              {changePct.toFixed(2)}%
-            </span>
+        <div className="concept-asset-actions">
+          <button type="button" className="secondary-button concept-secondary-action" onClick={askAboutTicker}>
+            <MessageCircle size={15} /> Hỏi về mã này
+          </button>
+          <div className="quote-display concept-asset-quote">
+            <strong>{Number.isFinite(detail.data.latest.close) ? `${money.format(detail.data.latest.close)} đ` : "—"}</strong>
+            <div>
+              {Number.isFinite(changePct) ? (
+                <span className={`price-pill ${isUp ? "up" : "down"}`}>
+                  {isUp ? <TrendingUp size={13} /> : <TrendingDown size={13} />}{isUp ? "+" : ""}{changePct.toFixed(2)}%
+                </span>
+              ) : <span className="concept-quote-missing">Chưa có biến động</span>}
+            </div>
           </div>
         </div>
-      </div>
+      </header>
 
       {/* Khung bọc biểu đồ - BẢO TOÀN NGUYÊN VẸN MARKETCHART THEO YÊU CẦU */}
       <section className="panel chart-panel">
@@ -317,7 +309,7 @@ export function AssetPage() {
           <h2>
             <BarChart2 size={18} color="var(--brand)" /> Giá và thanh khoản
           </h2>
-          <span className="muted" style={{ fontSize: "0.8rem" }}>
+          <span className="muted">
             {visibleHistory.length} phiên, dữ liệu SSI FCData
           </span>
         </div>
@@ -352,14 +344,14 @@ export function AssetPage() {
           [
             "Biến động năm",
             technicals.volatility20 != null
-              ? `${Number(technicals.volatility20).toFixed(2)}%`
+              ? `${formatDecimal(Number(technicals.volatility20) * 100)}%`
               : null,
           ],
         ].map(([label, value]) => (
           <div className="metric" key={label}>
             <span>{label}</span>
             <strong>
-              {value == null ? "—" : typeof value === "number" ? value.toFixed(2) : value}
+              {value == null ? "—" : typeof value === "number" || (!Number.isNaN(Number(value)) && typeof value === "string" && !value.endsWith("%")) ? formatDecimal(Number(value)) : value}
             </strong>
           </div>
         ))}
@@ -370,7 +362,7 @@ export function AssetPage() {
           <h2>
             <DollarSign size={18} color="var(--brand)" /> Dữ liệu cơ bản và định giá
           </h2>
-          <span className="muted" style={{ fontSize: "0.8rem" }}>
+          <span className="muted">
             Kỳ báo cáo: {fundamentals.as_of.slice(0, 10)}
           </span>
         </div>

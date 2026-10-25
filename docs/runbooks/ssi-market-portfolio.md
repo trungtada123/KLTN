@@ -105,6 +105,12 @@ Nếu chỉ cần xem dữ liệu hiện tại mà chưa muốn ghi PostgreSQL, 
 live dưới đây. Route này đọc balance/positions song song, tính PnL/tỷ trọng/HHI
 ở backend và trả cùng shape `PortfolioOverview`; không tạo snapshot hay ledger:
 
+Đính chính 2026-10-04: không ghi snapshot tài khoản/ledger vào DB khi chỉ xem,
+nhưng có thể ghi capture debug cục bộ chứa dữ liệu tài chính riêng tư.
+Cash/Margin được đọc riêng; phái sinh giữ trường nguồn riêng và không áp phép
+định giá cổ phiếu. Quy tắc nguồn, thời gian, phép tính và lưu snapshot mới ở
+[runbook đối soát Danh mục](portfolio-data-accuracy.md).
+
 ```text
 POST /api/v1/portfolio/ssi/overview
 X-User-ID: <user-id>

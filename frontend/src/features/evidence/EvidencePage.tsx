@@ -4,13 +4,15 @@ import {
   ShieldCheck,
   ArrowLeft,
   Database,
-  Clock,
-  CheckCircle2,
   AlertCircle,
   Layers
 } from "lucide-react";
 
 import { queryApi } from "../../api/queryApi";
+import { MarkdownAnswer } from "../chat/ChatConversationPage";
+import { ClaimEvidence } from "../news/ClaimEvidence";
+import { newsWarningLabel } from "../news/newsWarnings";
+import { nonSynthesisWarnings } from "../news/newsPresentation";
 
 export function EvidencePage() {
   const { traceId = "" } = useParams();
@@ -22,7 +24,7 @@ export function EvidencePage() {
 
   if (trace.isLoading) {
     return (
-      <main className="page-shell evidence-page">
+      <main className="page-shell evidence-page concept-page concept-evidence-page">
         <section className="state-panel state-loading" aria-live="polite">
           <div className="state-mark"><ShieldCheck size={22} /></div>
           <div>
@@ -37,7 +39,7 @@ export function EvidencePage() {
 
   if (trace.isError || !trace.data) {
     return (
-      <main className="page-shell evidence-page">
+      <main className="page-shell evidence-page concept-page concept-evidence-page">
         <section className="state-panel state-error" role="alert">
           <div className="state-mark"><AlertCircle size={22} /></div>
           <div>
@@ -54,53 +56,36 @@ export function EvidencePage() {
   }
 
   const result = trace.data;
+  const visibleWarnings = nonSynthesisWarnings(result.warnings);
 
   return (
-    <main className="page-shell evidence-page">
-      <div style={{ marginBottom: 16 }}>
-        <Link
-          to="/chat"
-          className="secondary-button"
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            padding: "6px 12px",
-            borderRadius: "8px",
-            fontSize: "0.8rem",
-          }}
-        >
-          <ArrowLeft size={14} /> Quay lại Chat AI
-        </Link>
-      </div>
-
-      <div className="page-heading">
+    <main className="page-shell evidence-page concept-page concept-evidence-page">
+      <header className="concept-page-heading">
         <div>
-          <h1>Chi tiết Bằng chứng</h1>
-          <p className="muted">
-            Trace ID: <code>{result.trace_id}</code>
-          </p>
+          <Link to="/chat" className="concept-back-link"><ArrowLeft size={14} /> Hỏi đáp</Link>
+          <p className="concept-eyebrow">Sổ nguồn · {result.claims.length} nhận định</p>
+          <h1>Bằng chứng</h1>
+          <p className="concept-page-subtitle">Câu trả lời, nguồn được ghi nhận và mốc thời gian tại phiên nghiên cứu.</p>
         </div>
-        <span className="status-pill">
-          <CheckCircle2 size={14} /> Dữ liệu đã đối soát SSI
-        </span>
-      </div>
+        <span className="concept-evidence-status"><ShieldCheck size={15} /> Dữ liệu truy vết</span>
+      </header>
 
-      <div className="notice" style={{ marginBottom: 24 }}>
+      <div className="notice concept-evidence-link-notice" role="note">
         <Database size={16} />
-        <span>
-          <strong>Dataset Snapshot ID:</strong> <code>{result.dataset_snapshot_id}</code>. Nguồn dữ liệu đã được khóa tại thời điểm truy vấn (point-in-time frozen).
-        </span>
+        <span>Đường dẫn này có thể được mở bởi bất kỳ ai có URL. Hãy cân nhắc trước khi chia sẻ nội dung nghiên cứu.</span>
       </div>
 
-      <section className="panel" aria-label="Claims">
+      <section className="panel concept-evidence-answer" aria-label="Câu trả lời đầy đủ">
+        <div className="panel-heading"><h2>Câu trả lời</h2></div>
+        <MarkdownAnswer text={result.answer} />
+      </section>
+
+      <section className="panel concept-evidence-claims" aria-label="Nhận định và bằng chứng">
         <div className="panel-heading">
           <h2>
-            <Layers size={18} color="var(--brand)" /> Danh sách các Khẳng định Dữ liệu (Claims)
+            <Layers size={18} color="var(--brand)" /> Nhận định và nguồn
           </h2>
-          <span className="muted" style={{ fontSize: "0.82rem" }}>
-            {result.claims.length} khẳng định được kiểm chứng
-          </span>
+          <span className="muted">Mức hỗ trợ được ghi riêng cho từng nhận định</span>
         </div>
 
         <div className="claim-list">
@@ -109,53 +94,56 @@ export function EvidencePage() {
               Chưa có claim nào được ghi nhận cho phiên này.
             </p>
           ) : (
-            result.claims.map((claim, index) => (
-              <article className="claim-card" key={claim.id ?? index}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: "1rem" }}>
-                    {claim.ticker ? (
-                      <Link className="ticker-link" to={`/asset/${claim.ticker}`}>
-                        {claim.ticker}
-                      </Link>
-                    ) : (
-                      "N/A"
-                    )}{" "}
-                    — <span style={{ color: "var(--ink)" }}>{claim.metric ?? "metric"}</span>
-                  </strong>
-                  <span
-                    className="brand-tagline"
-                    style={{ fontSize: "0.72rem" }}
-                  >
-                    {claim.source ?? "SSI FCData"}
-                  </span>
+            result.claims.map((claim, index) => {
+              const spans = claim.evidence ?? [];
+              const hasTechnicalDetails = Boolean(
+                claim.id || claim.dataset_snapshot_id || claim.evidence_ids?.length || spans.some((span) =>
+                  span.source_document_id || span.char_start != null || span.char_end != null || span.source_hash || span.content_hash,
+                ),
+              );
+              return (
+                <div className="concept-evidence-claim" key={claim.id ?? index}>
+                  <ClaimEvidence claim={claim} />
+                  {hasTechnicalDetails && (
+                    <details className="concept-evidence-technical">
+                      <summary>Thông tin đối chiếu kỹ thuật</summary>
+                      <dl>
+                        {claim.id && <div><dt>Mã nhận định</dt><dd><code>{claim.id}</code></dd></div>}
+                        {claim.dataset_snapshot_id && <div><dt>Snapshot</dt><dd><code>{claim.dataset_snapshot_id}</code></dd></div>}
+                        {claim.evidence_ids?.map((id) => <div key={id}><dt>Mã bằng chứng</dt><dd><code>{id}</code></dd></div>)}
+                        {spans.map((span, spanIndex) => (
+                          <div key={`${span.source_document_id ?? "source"}-${spanIndex}`}>
+                            <dt>{span.source ?? `Nguồn ${spanIndex + 1}`}</dt>
+                            <dd>
+                              {span.source_document_id && <span>Mã tài liệu <code>{span.source_document_id}</code> </span>}
+                              {(span.char_start != null || span.char_end != null) && <span>Vị trí ký tự <code>{span.char_start ?? "—"}–{span.char_end ?? "—"}</code> </span>}
+                              {span.source_hash && <span>Hash nguồn <code>{span.source_hash}</code> </span>}
+                              {span.content_hash && <span>Hash nội dung <code>{span.content_hash}</code></span>}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </details>
+                  )}
                 </div>
-
-                <p style={{ margin: "6px 0", fontSize: "0.95rem", color: "var(--ink-secondary)" }}>
-                  Giá trị xác nhận: <strong>{String(claim.value ?? "N/A")}</strong>
-                </p>
-
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: "0.75rem",
-                    color: "var(--muted)",
-                  }}
-                >
-                  <Clock size={12} />
-                  <span>Có hiệu lực tại thời điểm: {claim.available_at ?? "N/A"}</span>
-                </div>
-              </article>
-            ))
+              );
+            })
           )}
         </div>
       </section>
 
-      {result.warnings.length > 0 && (
-        <div className="notice warning" style={{ marginTop: 24 }}>
+      <details className="concept-run-identifiers">
+        <summary>Mã truy vết và snapshot</summary>
+        <dl>
+          <div><dt>Trace ID</dt><dd><code>{result.trace_id}</code></dd></div>
+          <div><dt>Dataset snapshot</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>
+        </dl>
+      </details>
+
+      {visibleWarnings.length > 0 && (
+        <div className="notice warning concept-evidence-warnings">
           <AlertCircle size={16} />
-          <span>Cảnh báo hệ thống: {result.warnings.join(", ")}</span>
+          <span>Cảnh báo hệ thống: {Array.from(new Set(visibleWarnings.map(newsWarningLabel))).join(" ")}</span>
         </div>
       )}
     </main>

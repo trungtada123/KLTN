@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
@@ -16,8 +16,7 @@ from app.contexts.identity.application.credential_vault import (
     ProviderService,
     SqlAlchemyCredentialVault,
 )
-from app.contexts.market.infrastructure.ssi_client import SsiTradingClient, SsiFcDataClient
-from app.contexts.market.infrastructure.ssi_normalizers import normalize_daily_summary
+from app.contexts.market.infrastructure.ssi_client import SsiTradingClient
 from app.contexts.portfolio.application.ingestion import persist_provider_snapshot
 from app.contexts.portfolio.application.live_service import enrich_provider_portfolio
 from app.contexts.portfolio.application.service import PortfolioService
@@ -30,6 +29,7 @@ from app.contexts.portfolio.infrastructure.ssi_capture import (
     list_captures,
     read_capture,
 )
+from app.contexts.portfolio.infrastructure.ssi_quotes import collect_ssi_quotes
 from app.core.config import get_settings
 from app.db.session import _session_factory, get_db
 
@@ -41,121 +41,15 @@ database_reader = SqlAlchemyPortfolioReader(lambda: _session_factory(get_setting
 Vault = InMemoryCredentialVault | SqlAlchemyCredentialVault
 
 
-async def _read_realtime_prices(
-    token: str, tickers: set[str], *, account_no: str | None = None
-) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
-    """Read one short SSI market-stream snapshot for the held symbols.
-
-    The stream is the only documented realtime source. REST
-    ``securitiesSummary`` is retained as a daily-close fallback below.
-    """
-    if not tickers:
-        return {}, {}
-    try:
-        import json
-        import websockets
-
-        # SSI exposes the best bid/ask on ``quote`` and the last matched
-        # price on ``trade``.  Subscribing only to quote leaves a holding
-        # without a last price and used to make the UI fall back to stale
-        # fixture values.  Keep both channels in the same short snapshot.
-        topics = [
-            topic
-            for ticker in sorted(tickers)
-            for topic in (f"quote.{ticker}@tick", f"trade.{ticker}@tick")
-        ]
-        async with websockets.connect(
-            get_settings().ssi_stream_url,
-            additional_headers={"Authorization": f"Bearer {token}"},
-            open_timeout=8,
-            close_timeout=2,
-        ) as socket:
-            # SSI v3 stream contract uses method/channel (not the Binance-like
-            # ``action`` envelope). DATA carries market ticks and TRADING
-            # carries the account portfolio stream.
-            await socket.send(
-                json.dumps(
-                    {"method": "SUBSCRIBE", "channel": "DATA", "topics": topics},
-                    separators=(",", ":"),
-                )
-            )
-            if account_no:
-                await socket.send(
-                    json.dumps(
-                        {"method": "SUBSCRIBE", "channel": "TRADING", "topics": [f"portfolio.{account_no}"]},
-                        separators=(",", ":"),
-                    )
-                )
-            prices: dict[str, Decimal] = {}
-            pnls: dict[str, Decimal] = {}
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 5
-            while loop.time() < deadline and len(prices) < len(tickers):
-                try:
-                    raw = await asyncio.wait_for(socket.recv(), timeout=max(0.1, deadline - loop.time()))
-                except (TimeoutError, asyncio.TimeoutError):
-                    break
-                payload = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
-                if isinstance(payload, dict) and str(payload.get("method", "")).upper() == "PING":
-                    await socket.send(
-                        json.dumps(
-                            {"method": "PONG", "channel": "HEARTBEAT", "time": payload.get("time")},
-                            separators=(",", ":"),
-                        )
-                    )
-                    continue
-                # Depending on the SSI gateway/SDK version, a tick can be
-                # wrapped as data, result, payload, or nested in a list. Walk
-                # those envelopes instead of assuming one response shape.
-                def iter_rows(value):
-                    if isinstance(value, list):
-                        for item in value:
-                            yield from iter_rows(item)
-                    elif isinstance(value, dict):
-                        symbol_keys = {str(key).lower() for key in value}
-                        if symbol_keys & {"s", "symbol", "ticker", "securitycode"}:
-                            yield value
-                        else:
-                            for nested in value.values():
-                                yield from iter_rows(nested)
-
-                for row in iter_rows(payload):
-                    if not isinstance(row, dict):
-                        continue
-                    symbol = str(
-                        row.get("s") or row.get("symbol") or row.get("Symbol")
-                        or row.get("ticker") or row.get("securityCode") or ""
-                    ).upper()
-                    # ``p`` is SSI's compact trade last-price field.  Do not
-                    # use ``or`` for numeric values: zero/empty bid fields
-                    # must not mask a valid last price in another alias.
-                    price = next(
-                        (row.get(key) for key in (
-                            "p", "matchPrice", "MatchPrice", "lastPrice",
-                            "LastPrice", "tradePrice", "TradePrice", "marketPrice",
-                            "MarketPrice", "price", "Price", "close", "Close",
-                        ) if row.get(key) not in (None, "")),
-                        None,
-                    )
-                    floating = next(
-                        (row.get(key) for key in ("floatingPL", "FloatingPL", "unrealizedPL", "UnrealizedPL") if row.get(key) not in (None, "")),
-                        None,
-                    )
-                    if symbol in tickers and price not in (None, ""):
-                        try:
-                            value = Decimal(str(price))
-                            if value > 0:
-                                prices[symbol] = value
-                        except Exception:
-                            continue
-                    if floating is not None:
-                        try:
-                            pnls[symbol] = Decimal(str(floating))
-                        except Exception:
-                            pass
-            return prices, pnls
-    except Exception:
-        return {}, {}
+def _decimal_wire(value):
+    """Preserve financial Decimal precision across JSON serialization."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _decimal_wire(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_decimal_wire(item) for item in value]
+    return value
 
 
 class SsiPortfolioImportRequest(BaseModel):
@@ -184,7 +78,11 @@ def _normalize_ssi_accounts(payload: object) -> list[SsiAccount]:
         raw_items = payload
     if isinstance(raw_items, dict):
         raw_items = raw_items.get(
-            "accounts", raw_items.get("accountList", raw_items.get("data", raw_items.get("Data", raw_items.get("items", []))))
+            "accounts",
+            raw_items.get(
+                "accountList",
+                raw_items.get("data", raw_items.get("Data", raw_items.get("items", []))),
+            ),
         )
     if not isinstance(raw_items, list):
         raise ValueError("SSI account response has an invalid shape")
@@ -192,7 +90,9 @@ def _normalize_ssi_accounts(payload: object) -> list[SsiAccount]:
     for item in raw_items:
         if not isinstance(item, dict):
             continue
-        account_no = item.get("accountNo", item.get("AccountNo", item.get("account", item.get("Account"))))
+        account_no = item.get(
+            "accountNo", item.get("AccountNo", item.get("account", item.get("Account")))
+        )
         if not isinstance(account_no, str):
             continue
         account_type = item.get("accountType", item.get("AccountType"))
@@ -205,66 +105,163 @@ def _normalize_ssi_accounts(payload: object) -> list[SsiAccount]:
     return accounts
 
 
+def _validate_account_identity(raw: dict[str, object], requested_account: str) -> None:
+    def walk(value: object):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key.lower() == "accountno" and item not in (None, ""):
+                    if str(item).strip() != requested_account:
+                        raise ValueError("SSI response belongs to a different account")
+                elif isinstance(item, (dict, list)):
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(raw)
+
+
+async def _read_ssi_payloads(
+    client: SsiTradingClient,
+    requested_account: str,
+    client_id: str,
+    *,
+    query_summary: bool | None = None,
+):
+    result = await asyncio.gather(
+        client.balance(requested_account, client_id=client_id),
+        client.positions(
+            requested_account,
+            client_id=client_id,
+            **({"query_summary": query_summary} if query_summary is not None else {}),
+        ),
+        # clientId is optional on PPMMR in SSI's current contract. The
+        # accountNo-only request has been verified against live subaccounts.
+        client.ppmmr_account(requested_account),
+        return_exceptions=True,
+    )
+    for value in result:
+        if isinstance(value, asyncio.CancelledError):
+            raise value
+    balance, positions, ppmmr = result
+    if isinstance(balance, Exception) or isinstance(positions, Exception):
+        raise RuntimeError("SSI required portfolio endpoint is unavailable")
+    if not isinstance(balance, dict):
+        raise ValueError("SSI accountBalance was not loaded")
+    if not isinstance(positions, dict):
+        raise ValueError("SSI positions were not loaded")
+    raw = {
+        "accountBalance": balance,
+        "position": positions,
+        "ppmmrAccount": ppmmr if isinstance(ppmmr, dict) else {"error_type": type(ppmmr).__name__},
+    }
+    _validate_account_identity(raw, requested_account)
+    return raw
+
+
 async def _read_combined_ssi_portfolio(
     client: SsiTradingClient, requested_account: str, client_id: str
 ):
-    """Read exactly the account selected by the user.
-
-    SSI returns Cash/Margin siblings and consolidated ppmmr totals. Merging
-    siblings implicitly can duplicate balances and positions (and makes a
-    valid cash-only account look wrong), so aggregation is deliberately left
-    to an explicit future workflow.
-    """
-    portfolio, _raw = await _read_combined_ssi_portfolio_with_raw(client, requested_account, client_id)
+    """Read exactly one subaccount; Cash/Margin PPMMR totals are not merged."""
+    portfolio, _raw = await _read_combined_ssi_portfolio_with_raw(
+        client, requested_account, client_id
+    )
     return portfolio
 
 
 async def _read_combined_ssi_portfolio_with_raw(
     client: SsiTradingClient, requested_account: str, client_id: str
 ):
-    result = await asyncio.gather(
-        client.balance(requested_account, client_id=client_id),
-        client.positions(requested_account, client_id=client_id),
-        # The SSI V3 contract documents ppmmrAccount as account-scoped with
-        # only ``accountNo``.  Sending the Trading clientId here causes some
-        # gateways to reject the request or return an empty envelope, which
-        # then made all margin/balance facts appear as 0/unknown in Portfolio.
-        client.ppmmr_account(requested_account),
-        return_exceptions=True,
-    )
-    balance_payload, positions_payload, ppmmr_payload = result
-    if isinstance(balance_payload, Exception):
-        raise ValueError("SSI accountBalance request failed; balances were not loaded")
-    if isinstance(positions_payload, Exception):
-        raise ValueError("SSI position request failed; holdings were not loaded")
-    if not isinstance(balance_payload, dict):
-        raise ValueError("SSI accountBalance returned an invalid response")
-    if not isinstance(positions_payload, dict):
-        raise ValueError("SSI position returned an invalid response")
+    raw = await _read_ssi_payloads(client, requested_account, client_id)
     portfolio = normalize_trading_portfolio(
-        balance_payload,
-        positions_payload,
+        raw["accountBalance"],
+        raw["position"],
         source="ssi-trading",
-        ppmmr_payload=ppmmr_payload if isinstance(ppmmr_payload, dict) else None,
+        ppmmr_payload=raw["ppmmrAccount"],
     )
-    return portfolio, {
-        "accountBalance": balance_payload,
-        "position": positions_payload,
-        "ppmmrAccount": ppmmr_payload if isinstance(ppmmr_payload, dict) else {"error": str(ppmmr_payload)},
-    }
+    if portfolio.account != requested_account:
+        raise ValueError("SSI account identity was not verified")
+    return portfolio, raw
+
+
+async def _selected_account(client: SsiTradingClient, account_no: str) -> SsiAccount:
+    accounts = _normalize_ssi_accounts(await client.account_info())
+    matches = [item for item in accounts if item.account_no == account_no]
+    if len(matches) != 1:
+        raise ValueError("Selected SSI account is not available in this session")
+    return matches[0]
+
+
+def _receipt_times(raw: dict[str, object]) -> dict[str, datetime | None]:
+    result = {}
+    for endpoint, payload in raw.items():
+        value = payload.get("receivedTime") if isinstance(payload, dict) else None
+        try:
+            result[endpoint] = (
+                datetime.fromtimestamp(int(value) / 1000, UTC) if value is not None else None
+            )
+        except (TypeError, ValueError, OverflowError, OSError):
+            result[endpoint] = None
+    return result
+
+
+def _fcdata_token(vault: Vault, user_id: str) -> str | None:
+    session_finder = getattr(vault, "latest_authenticated_session_id", None)
+    if not callable(session_finder):
+        return None
+    session_id = session_finder(user_id, ProviderService.FCDATA)
+    return vault.access_token(session_id, user_id, ProviderService.FCDATA) if session_id else None
+
+
+async def _equity_valuation(
+    portfolio, token: str, *, fcdata_token: str | None = None
+) -> dict[str, object]:
+    tickers = {position.ticker for position in portfolio.positions}
+    quotes = await collect_ssi_quotes(
+        token, tickers, stream_url=get_settings().ssi_stream_url, market_token=fcdata_token
+    )
+    overview = enrich_provider_portfolio(
+        portfolio,
+        market_provider,
+        price_overrides={ticker: quote.price for ticker, quote in quotes.items()},
+        quote_metadata={ticker: quote.metadata() for ticker, quote in quotes.items()},
+        allow_market_fallback=False,
+    )
+    warnings = list(overview.get("warnings", []))
+    if not portfolio.ppmmr_available:
+        warnings.append("ssi_ppmmr_unavailable")
+    missing = sorted(tickers - quotes.keys())
+    if missing:
+        warnings.append("ssi_latest_close_unavailable:" + ",".join(missing))
+    if any(quote.source == "ssi-securities-summary" for quote in quotes.values()):
+        warnings.append("ssi_daily_summary_price_used")
+    today = datetime.now(UTC).astimezone(timezone(timedelta(hours=7))).date()
+    if any((today - quote.trading_date).days > 7 for quote in quotes.values()):
+        warnings.append("ssi_quote_older_than_seven_days")
+    overview["warnings"] = list(dict.fromkeys(warnings))
+    return overview
 
 
 @router.get("/overview")
 def overview(
     response: Response,
     as_of: datetime | None = Query(default=None),  # noqa: B008
+    account_no: str | None = Query(default=None, max_length=64),
+    portfolio_id: str | None = Query(default=None, max_length=36),
     x_user_id: str | None = Header(default=None),
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     if os.getenv("PORTFOLIO_DATA_MODE", "fixture").lower() == "database":
         try:
-            return database_reader.overview(x_user_id or "demo-user", as_of=as_of)
+            return _decimal_wire(
+                database_reader.overview(
+                    x_user_id or "demo-user",
+                    as_of=as_of,
+                    account_no=account_no,
+                    portfolio_id=portfolio_id,
+                )
+            )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SQLAlchemyError as exc:
@@ -336,13 +333,32 @@ async def import_ssi_portfolio(
         raise HTTPException(status_code=401, detail="Trading credentials are not configured")
     client_id = stored[1].consumer_id
     try:
-        portfolio, raw_provider = await _read_combined_ssi_portfolio_with_raw(client, request.account_no, client_id)
+        account = await _selected_account(client, request.account_no)
+        if (account.account_type or "").upper() not in {"CASH", "MARGIN"}:
+            raise ValueError(
+                "Derivative snapshots need separate storage; equity import was not applied"
+            )
+        portfolio, raw_provider = await _read_combined_ssi_portfolio_with_raw(
+            client, request.account_no, client_id
+        )
+        valuation = await _equity_valuation(
+            portfolio, access_token, fcdata_token=_fcdata_token(vault, user_id)
+        )
+        valuation.update(
+            {
+                "as_of": datetime.now(UTC),
+                "provider_received_at": _receipt_times(raw_provider),
+                "realized_pnl": None,
+            }
+        )
         result = persist_provider_snapshot(
             db,
             user_id=user_id,
             portfolio=portfolio,
             market=market_provider,
-            as_of=datetime.now(UTC),
+            as_of=valuation["as_of"],
+            valuation=valuation,
+            portfolio_name=f"SSI Trading:{request.account_no}",
         )
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -363,191 +379,102 @@ async def ssi_live_overview(
     vault: Vault = Depends(request_vault),  # noqa: B008
     x_user_id: str | None = Header(default=None),
 ) -> dict[str, object]:
-    """Read a live SSI Trading snapshot without requiring PostgreSQL.
-
-    This is intentionally read-only: the normalized result is returned for
-    the UI while durable persistence remains an explicit import operation.
-    """
+    """Return account-scoped provider facts and separately calculated values."""
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     user_id = x_user_id or "demo-user"
-    access_token = vault.access_token(request.session_id, user_id, ProviderService.TRADING)
-    if access_token is None:
-        raise HTTPException(status_code=401, detail="authenticated Trading session is required")
+    token = vault.access_token(request.session_id, user_id, ProviderService.TRADING)
     stored = vault.get(user_id, ProviderService.TRADING)
-    if stored is None:
-        raise HTTPException(status_code=401, detail="Trading credentials are not configured")
-    client_id = stored[1].consumer_id
+    if token is None or stored is None:
+        raise HTTPException(status_code=401, detail="authenticated Trading session is required")
     try:
-        client = SsiTradingClient(access_token)
-        portfolio, raw_provider = await _read_combined_ssi_portfolio_with_raw(
-            client, request.account_no, client_id
-        )
-        # SSI may expose a Margin shell account with no equity rows while the
-        # actual holdings/cash live in its Cash sibling.  Prefer the account
-        # that contains positions instead of rendering a valid account as 0.
-        if not portfolio.positions:
-            try:
-                accounts = _normalize_ssi_accounts(await client.account_info())
-                candidates = [
-                    item for item in accounts
-                    if item.account_no != request.account_no
-                    and item.account_type
-                    and item.account_type.upper() == "CASH"
-                ]
-                for candidate in candidates:
-                    sibling, sibling_raw = await _read_combined_ssi_portfolio_with_raw(
-                        client, candidate.account_no, client_id
-                    )
-                    if sibling.positions or sibling.cash or sibling.investment_asset:
-                        portfolio = sibling
-                        raw_provider = sibling_raw
-                        break
-            except Exception:
-                # Keep the originally requested account error semantics if
-                # account discovery is unavailable.
-                pass
-        # Trading position does not expose a current market price. Read the
-        # newest SSI daily summary for each held symbol using the authenticated
-        # token, then calculate value/PnL from those prices. This prevents the
-        # stale position snapshot or fixture quote from reaching the UI.
-        price_overrides: dict[str, Decimal] = {}
-        realtime_prices, realtime_pnls = await _read_realtime_prices(
-                access_token,
-                {item.ticker for item in portfolio.positions},
-                account_no=request.account_no,
+        client = SsiTradingClient(token)
+        account = await _selected_account(client, request.account_no)
+        kind = (account.account_type or "").upper()
+        if kind == "DERIVATIVE":
+            from app.contexts.portfolio.domain.derivative_models import (
+                normalize_derivative_portfolio,
             )
-        price_overrides.update(realtime_prices)
-        fcdata = SsiFcDataClient(access_token)
-        end = datetime.now(UTC)
-        start = end - timedelta(days=10)
-        async def read_price(ticker: str) -> tuple[str, Decimal | None]:
-            try:
-                payload = await fcdata.securities_summary(ticker, start, end, page_index=1, page_size=10)
-                rows = normalize_daily_summary(payload, ticker=ticker)
-                if rows:
-                    def summary_date(item: dict[str, object]) -> tuple[int, str]:
-                        raw = str(item.get("trading_date", ""))
-                        # SSI documents YYYY/MM/DD; tolerate DD/MM/YYYY
-                        # variants without selecting an older row lexically.
-                        parts = raw.replace("-", "/").split("/")
-                        if len(parts) == 3 and len(parts[0]) == 4:
-                            return (int(parts[0]) * 10000 + int(parts[1]) * 100 + int(parts[2]), raw)
-                        if len(parts) == 3:
-                            return (int(parts[2]) * 10000 + int(parts[1]) * 100 + int(parts[0]), raw)
-                        return (0, raw)
-                    row = max(rows, key=summary_date)
-                    value = row.get('close')
-                    return ticker, Decimal(str(value)) if value not in (None, '') else None
-            except Exception:
-                pass
-            return ticker, None
-        prices = await asyncio.gather(*(read_price(item.ticker) for item in portfolio.positions if item.ticker not in price_overrides))
-        price_overrides.update({ticker: price for ticker, price in prices if price is not None and price > 0})
-        missing_prices = sorted({item.ticker for item in portfolio.positions} - set(price_overrides))
-        overview = enrich_provider_portfolio(
-            portfolio,
-            market_provider,
-            price_overrides=price_overrides,
-            allow_market_fallback=False,
-            pnl_overrides=realtime_pnls,
+
+            raw = await _read_ssi_payloads(
+                client, request.account_no, stored[1].consumer_id, query_summary=False
+            )
+            overview = normalize_derivative_portfolio(
+                raw, requested_account=request.account_no, position_scope="provider_detail"
+            )
+        elif kind in {"CASH", "MARGIN"}:
+            portfolio, raw = await _read_combined_ssi_portfolio_with_raw(
+                client, request.account_no, stored[1].consumer_id
+            )
+            overview = await _equity_valuation(
+                portfolio, token, fcdata_token=_fcdata_token(vault, user_id)
+            )
+        else:
+            raise ValueError("SSI account type is unsupported; no equity valuation was applied")
+        collected_at = datetime.now(UTC)
+        snapshot = {
+            key: value
+            for key, value in overview.items()
+            if key not in {"provider", "account", "warnings"}
+        }
+        snapshot.update(
+            {
+                "as_of": collected_at,
+                "collected_at": collected_at,
+                "provider_received_at": _receipt_times(raw),
+                "realized_pnl": None,
+            }
         )
+        warnings = list(overview.get("warnings", []))
         capture_result = None
-        capture_warning = None
         if os.getenv("SSI_CAPTURE_ENABLED", "true").lower() in {"1", "true", "yes", "on"}:
             try:
                 capture_result = capture_ssi_snapshot(
-                    account=portfolio.account,
+                    account=request.account_no,
                     requested_account=request.account_no,
-                    raw=raw_provider,
-                    normalized={**overview, "unrealized_pnl": sum((row["unrealized_pnl"] for row in overview["holdings"] if row["unrealized_pnl"] is not None), Decimal("0"))},
+                    raw=raw,
+                    normalized=snapshot,
                 )
             except OSError:
-                capture_warning = "ssi_capture_storage_unavailable"
-        provider_warnings: list[str] = []
-        if not portfolio.ppmmr_available:
-            provider_warnings.append("ssi_ppmmr_unavailable")
-        if missing_prices:
-            provider_warnings.extend([
-                "ssi_latest_close_unavailable:" + ",".join(missing_prices),
-                "market_value_and_pnl_exclude_positions_without_price",
-            ])
-        else:
-            provider_warnings.append("ssi_latest_close_used_for_market_value")
-        if capture_warning:
-            provider_warnings.append(capture_warning)
-        return {
-            "provider": overview["provider"],
-            "account": overview["account"],
-            "requested_account": request.account_no,
-            "resolved_account": portfolio.account,
-            "data_state": "positions_available" if portfolio.positions else "empty_account",
-            "provider_fields": {
-                "account_balance": portfolio.account_balance_available,
-                "positions": portfolio.positions_available,
-                "ppmmr": portfolio.ppmmr_available,
-            },
-            "snapshot": {
-                "as_of": datetime.now(UTC),
-                "cash": overview["cash"],
-                "withdrawable": overview["withdrawable"],
-                "total_debt": overview["total_debt"],
-                "on_hold_cash": overview["on_hold_cash"],
-                "buy_t0": overview["buy_t0"],
-                "buy_t1": overview["buy_t1"],
-                "buy_t2": overview["buy_t2"],
-                "sell_t0": overview["sell_t0"],
-                "sell_t1": overview["sell_t1"],
-                "sell_t2": overview["sell_t2"],
-                "interest_loan": overview["interest_loan"],
-                "overdue_fee_loan": overview["overdue_fee_loan"],
-                "sell_unmatched": overview["sell_unmatched"],
-                "buy_unmatched": overview["buy_unmatched"],
-                "advanced_cash_t0": overview["advanced_cash_t0"],
-                "advanced_cash_t1": overview["advanced_cash_t1"],
-                "hold_subscription": overview["hold_subscription"],
-                "dividend": overview["dividend"],
-                "investment_asset": overview["investment_asset"],
-                "total_assets": overview["total_assets"],
-                "total_equity": overview["total_equity"],
-                "bank_balance": overview["bank_balance"],
-                "collateral_asset": overview["collateral_asset"],
-                "equity": overview["equity"],
-                "purchasing_power": overview["purchasing_power"],
-                "margin_ratio": overview["margin_ratio"],
-                "fees": overview["fees"],
-                "interest_ssi": overview["interest_ssi"],
-                "interest_spv": overview["interest_spv"],
-                "loan_value": overview["loan_value"],
-                "liability_ssi": overview["liability_ssi"],
-                "ee": overview["ee"],
-                "ee_cash": overview["ee_cash"],
-                "lmv_non_marginable": overview["lmv_non_marginable"],
-                "ppmmr": overview["ppmmr"],
-                "market_value": overview["market_value"],
-                "total_value": overview["total_value"],
-                "realized_pnl": Decimal("0"),
-                "unrealized_pnl": sum(
-                    (
-                        row["unrealized_pnl"]
-                        for row in overview["holdings"]
-                        if row["unrealized_pnl"] is not None
-                    ),
-                    Decimal("0"),
-                ),
-                "pnl_complete": not missing_prices,
-                "hhi": overview["hhi"],
-                "holdings": overview["holdings"],
-            },
-            "warnings": provider_warnings,
-            "capture": {"capture_id": capture_result["capture_id"], "comparison": capture_result["comparison"]} if capture_result else None,
-        }
+                warnings.append("ssi_capture_storage_unavailable")
+        holdings = snapshot.get("holdings", [])
+        return _decimal_wire(
+            {
+                "provider": "ssi-trading",
+                "account": request.account_no,
+                "requested_account": request.account_no,
+                "resolved_account": request.account_no,
+                "account_type": account.account_type,
+                "data_state": "derivative_account"
+                if kind == "DERIVATIVE"
+                else "positions_available"
+                if holdings
+                else "empty_account",
+                "provider_fields": {
+                    "account_balance": True,
+                    "positions": True,
+                    "ppmmr": overview.get("derivative", {}).get("ppmmr_available", False)
+                    if kind == "DERIVATIVE"
+                    else portfolio.ppmmr_available,
+                },
+                "snapshot": snapshot,
+                "warnings": list(dict.fromkeys(warnings)),
+                "capture": {
+                    "capture_id": capture_result["capture_id"],
+                    "comparison": capture_result["comparison"],
+                }
+                if capture_result
+                else None,
+            }
+        )
+    except HTTPException:
+        raise
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("SSI portfolio read failed: %s", type(exc).__name__)
+        logger.error("SSI portfolio read failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="SSI portfolio read failed") from exc
 
 
@@ -565,7 +492,9 @@ def ssi_capture_list(x_internal_key: str | None = Header(default=None)) -> list[
 
 
 @router.get("/ssi/captures/{capture_id}")
-def ssi_capture_detail(capture_id: str, x_internal_key: str | None = Header(default=None)) -> dict[str, object]:
+def ssi_capture_detail(
+    capture_id: str, x_internal_key: str | None = Header(default=None)
+) -> dict[str, object]:
     if not _capture_debug_allowed(x_internal_key):
         raise HTTPException(status_code=404, detail="not found")
     try:

@@ -16,7 +16,11 @@ RUN pip install --no-cache-dir --upgrade pip \
       "psycopg[binary]>=3.3,<3.4" \
       "alembic>=1.19,<1.20" \
       "cryptography>=46,<47" \
-      "httpx>=0.28,<0.29"
+      "httpx>=0.28,<0.29" \
+      "websockets>=17,<18" \
+      "feedparser>=6.0,<7" \
+      "trafilatura>=2.2,<3" \
+      "pymupdf>=1.28,<1.29"
 COPY backend/app ./app
 COPY backend/alembic ./alembic
 COPY backend/alembic.ini ./alembic.ini

@@ -29,6 +29,33 @@ scripts/       Cross-platform bootstrap and structure checks
 3. Run `./scripts/check_structure.ps1`.
 4. Start implementation from a vertical slice: market fixture -> API -> `/chat` UI -> trace.
 
+## Chat data and text-to-SQL
+
+The chat capability/schema contract is available at `GET /api/v1/query/schema`.
+It documents the stored market fields that can support flexible questions:
+OHLCV, quotes, technical features, and fundamentals. For saved database data,
+the planner may create a bounded, read-only market query and the answer is based
+only on its returned rows. Empty results are reported as unavailable data, not
+as zero. The SQL allowlist intentionally excludes credentials and private
+portfolio tables because public chat/Telegram identity is not yet suitable for
+per-user portfolio authorization.
+
+Database text-to-SQL is enabled only when all of these backend settings are in
+place:
+
+```dotenv
+MARKET_DATA_MODE=database
+DATABASE_URL=<database-connection-string>
+LLM_ENABLED=true
+GEMINI_API_KEY=<server-side-secret>
+```
+
+`fixture` and SSI `live` modes do not run generated SQL; they keep their
+deterministic/source-backed query path. Gemini credentials must remain in the
+backend environment and must never use a `VITE_*` variable. Do not switch to
+database mode until the database contains the canonical market tables and
+current data revisions.
+
 ## Truy cập công khai qua domain
 
 Môi trường hiện tại dùng Cloudflare Tunnel để đưa frontend lên domain cố định
@@ -122,6 +149,51 @@ khi máy chủ và cả ba tiến trình đang hoạt động; hãy giữ cửa 
   `/api/v1` qua proxy.
 - Backend chặn Host ngoài danh sách `ALLOWED_HOSTS` và CORS chỉ cho các origin
   trong `CORS_ORIGINS`. Không đặt wildcard `*` khi public.
+- Telegram bot dùng cùng `POST /api/v1/query` với web chat. Để bật bot DM công
+  khai, thu hồi token từng được gửi qua chat, tạo token mới trong BotFather, rồi
+  đặt token mới trực tiếp vào `.env` ở máy chủ backend (không commit hoặc đưa
+  vào frontend):
+
+  ```dotenv
+  TELEGRAM_ENABLED=true
+  TELEGRAM_BOT_TOKEN=<token-moi>
+  TELEGRAM_REQUESTS_PER_MINUTE=30
+  TELEGRAM_REQUESTS_PER_DAY=500
+  ```
+
+  Khởi động lại backend bằng `scripts/start-finagent.ps1`; mở bot trong Telegram
+  và nhấn `/start`. Người dùng có thể gửi câu hỏi trực tiếp hoặc dùng
+  `/ask <câu hỏi>`. Bot chỉ phản hồi chat riêng, giữ identity/session riêng theo
+  Telegram chat ID, dùng lại câu trả lời và claims từ query pipeline, và áp giới
+  hạn 5 câu/phút mỗi chat cùng quota toàn bot. Vì bot cho phép mọi người dùng,
+  quota này là giới hạn dùng chung; hãy giảm quota hoặc tắt bot nếu phát hiện lạm
+  dụng. Không gửi OTP, SSI API secret hay dữ liệu tài khoản qua bot công khai.
+  Các lệnh nhanh gồm `/price`, `/history`, `/technical`, `/fundamental`,
+  `/quote`, `/compare`, `/market`, `/top tăng`, `/top giảm`, `/watch`, `/filings FPT`,
+  `/capabilities`, `/status`, `/source`, `/refresh FPT`, `/news` và `/portfolio`.
+  `/technical` và `/fundamental` trả cả nhóm chỉ số có dữ liệu; nếu thiếu snapshot,
+  bot sẽ báo thiếu thay vì điền số mặc định. Với SSI live, chỉ báo kỹ thuật được
+  tính từ chuỗi giá đóng cửa khi đủ số phiên; `securitiesSummary` không chứa
+  fundamentals nên bot sẽ báo rõ khi người dùng hỏi P/E, EPS, doanh thu hoặc
+  lợi nhuận. Câu hỏi ngoài phạm vi dữ liệu không còn bị diễn giải thành giá đóng
+  cửa. Lệnh `/refresh FPT` bỏ qua cache; các câu hỏi SSI cùng mã trong 15 giây
+  dùng chung kết quả mới lấy để giảm độ trễ và số request.
+  Bot giữ mã cổ phiếu
+  cuối cùng trong bộ nhớ tiến trình để hiểu câu hỏi nối tiếp; khởi động lại
+  backend sẽ xóa ngữ cảnh này. `/refresh FPT` chạy lại mã qua cùng query
+  pipeline; không làm mới danh mục cá nhân. `/news` báo chưa khả dụng khi chưa
+  có nguồn tin kiểm chứng. `/portfolio` không trả số dư qua bot công khai; hãy
+  đăng nhập web để xem dữ liệu tài khoản riêng.
+  `/quote FPT` là alias tường minh cho tra giá; `/capabilities` liệt kê phạm vi
+  dữ liệu có thể hỏi. `/watch FPT`, `/watch` và `/watch clear` quản lý danh sách
+  mã theo dõi tạm trong bộ nhớ backend; danh sách tách theo chat và mất khi
+  backend khởi động lại. Đây chưa phải cảnh báo giá chủ động.
+  `/watch remove FPT` bỏ một mã; danh sách giới hạn 20 mã mỗi chat. Trong chế độ
+  SSI live, `/market` và `/top` báo rõ cần mã vì SSI indexSummary/ranking toàn
+  thị trường chưa được nối; bot không thay bằng fixture.
+  `/filings FPT` đọc tối đa một trang metadata công bố chính thức từ SSC, cache
+  3 phút và hiển thị URL nguồn; bot không tự tải PDF hay gọi đó là tin tức thị
+  trường. `/news` vẫn từ chối khi chưa có nguồn news được kiểm duyệt riêng.
 - Chạy toàn bộ backend ở profile fixture để test không gọi SSI thật:
 
   ```powershell
@@ -162,3 +234,17 @@ khi máy chủ và cả ba tiến trình đang hoạt động; hãy giữ cửa 
 ## Safety and reproducibility
 
 No credentials, raw provider dumps, generated experiment runs or local reference repositories are committed. Every backtest/evaluation run must record a dataset snapshot ID, code commit, strategy/config hash and seed.
+
+## News Agent
+
+Nhánh tin tức đã tích hợp vào Query API và màn hình Chat/Evidence, có nguồn được duyệt, kiểm tra thời gian, snapshot bất biến và mức xác minh theo claim. Xem [hướng dẫn vận hành và thực nghiệm](docs/news-agent.md). BM25 là mặc định; dense/hybrid/reranker chỉ bật sau benchmark.
+
+Chat lưu hội thoại trong PostgreSQL, khôi phục sau refresh/restart và hỗ trợ hỏi tiếp với ngữ cảnh thực thể, chủ đề, thời gian và chế độ truy hồi. Xem [hướng dẫn giao diện chat](docs/chat-interface.md) và [nghiệm thu News + lịch sử chat ngày 08/10/2026](docs/research/news-chat-priorities-20261008.md).
+
+## Telegram Astro Fi
+
+Bot chat riêng dùng chung query pipeline, tiến độ agent và bằng chứng với web.
+`/price` chỉ đọc báo giá SSI đã lưu; `/news` dùng News Agent và bước tổng hợp cuối.
+Worker có hàng đợi bền, chống xử lý lặp, hủy câu hỏi và watchlist riêng theo người dùng.
+Token được nhập trực tiếp vào `.env`; kiểm tra offline qua `scripts/start-telegram.ps1 -CheckOnly`.
+Xem [thiết kế](docs/research/telegram-bot-design.md) và [khởi động/kiểm thử](docs/runbooks/telegram-bot.md).

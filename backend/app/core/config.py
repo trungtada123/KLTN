@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -12,6 +13,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
+    market_data_mode: str = "fixture"
+    query_trace_mode: str = "fixture"
+    credential_storage_mode: str = "memory"
     valkey_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
     minio_endpoint: str = "localhost:9000"
@@ -21,13 +25,41 @@ class Settings(BaseSettings):
     # do not use wildcard CORS or wildcard trusted hosts.
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://app.trungai.io.vn"
     allowed_hosts: str = "localhost,127.0.0.1,app.trungai.io.vn,testserver"
+    news_enabled: bool = True
+    news_mode: str = "live"
+    news_searxng_url: str = "http://127.0.0.1:8888"
+    news_max_articles: int = 16
+    news_timeout_seconds: int = 35
+    news_artifact_dir: str = "data/raw/news"
+    news_retrieval: str = "bm25"
+    news_use_qdrant: bool = False
+    news_llm_ranking: bool = False
+    news_embedding_model: str = "BAAI/bge-m3"
+    news_reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    news_model_device: str = "cpu"
     llm_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_requests_per_minute: int = 15
     gemini_requests_per_day: int = 500
     telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_requests_per_minute: int = Field(default=30, ge=1, le=10000)
+    telegram_requests_per_day: int = Field(default=500, ge=1, le=1000000)
+    telegram_per_chat_per_minute: int = Field(default=5, ge=1, le=60)
+    telegram_runtime_mode: str = Field(default="embedded", pattern="^(embedded|worker)$")
+    telegram_web_url: str = "https://app.trungai.io.vn"
+    telegram_allowed_chat_ids: str = ""
+    telegram_state_path: str = ".runtime/telegram/state.sqlite3"
+    telegram_concurrency: int = Field(default=4, ge=1, le=16)
+    telegram_queue_size: int = Field(default=64, ge=4, le=512)
+    telegram_poll_timeout_seconds: int = Field(default=25, ge=1, le=50)
+    telegram_query_timeout_seconds: int = Field(default=90, ge=10, le=180)
+    telegram_context_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
     ssi_live_enabled: bool = False
+    ssi_fcdata_protocol: str = "v3"
+    ssi_fcdata_base_url: str = "https://fc-data.ssi.com.vn"
+    ssi_fcdata_stream_url: str = "https://fc-datahub.ssi.com.vn/v2.0/signalr"
     ssi_fcdata_consumer_id: str = ""
     ssi_fcdata_consumer_secret: str = ""
     # SSI v3 auth uses the API key pair. Keep legacy Consumer* fields for
@@ -37,6 +69,7 @@ class Settings(BaseSettings):
     ssi_fcdata_api_secret: str = ""
     ssi_fcdata_public_key: str = ""
     ssi_fcdata_private_key: str = ""
+    ssi_api_base_url: str = "https://api.ssi.com.vn"
     ssi_stream_url: str = "wss://stream.ssi.com.vn"
     ssi_api_key_field: str = ""
     ssi_api_secret_field: str = ""

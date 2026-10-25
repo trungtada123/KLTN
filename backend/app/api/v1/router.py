@@ -1,12 +1,24 @@
 from fastapi import APIRouter
 
-from app.api.v1 import backtest, credentials, health, market, portfolio, query, traces
+from app.api.v1 import (
+    backtest,
+    conversations,
+    credentials,
+    health,
+    market,
+    portfolio,
+    query,
+    telegram,
+    traces,
+)
 
 api_router = APIRouter()
 api_router.include_router(health.router)
 api_router.include_router(query.router)
+api_router.include_router(conversations.router)
 api_router.include_router(traces.router)
 api_router.include_router(market.router)
 api_router.include_router(portfolio.router)
 api_router.include_router(credentials.router)
 api_router.include_router(backtest.router)
+api_router.include_router(telegram.router)

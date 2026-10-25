@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -356,7 +356,7 @@ class PortfolioSnapshotRecord(Base):
         UniqueConstraint("portfolio_id", "as_of", "calculation_version"),
         Index("ix_portfolio_snapshots_latest", "portfolio_id", "as_of"),
         CheckConstraint(
-            "cash >= 0 AND market_value >= 0 AND total_value >= 0",
+            "market_value >= 0",
             name="ck_portfolio_snapshot_values",
         ),
     )
@@ -366,10 +366,13 @@ class PortfolioSnapshotRecord(Base):
     cash: Mapped[Decimal] = mapped_column(Numeric(30, 4))
     market_value: Mapped[Decimal] = mapped_column(Numeric(30, 4))
     total_value: Mapped[Decimal] = mapped_column(Numeric(30, 4))
-    realized_pnl: Mapped[Decimal] = mapped_column(Numeric(30, 4))
+    realized_pnl: Mapped[Decimal | None] = mapped_column(Numeric(30, 4))
     unrealized_pnl: Mapped[Decimal] = mapped_column(Numeric(30, 4))
-    hhi: Mapped[Decimal] = mapped_column(Numeric(16, 10))
+    hhi: Mapped[Decimal | None] = mapped_column(Numeric(16, 10))
     calculation_version: Mapped[str] = mapped_column(String(32))
+    # Immutable provider facts, quote evidence and reconciliation accompany the
+    # numerical projection; readers must not reconstruct them from current prices.
+    source_metadata: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
     ledger_through_sequence: Mapped[int] = mapped_column(BigInteger)
     ledger_hash: Mapped[str] = mapped_column(String(64))
 
@@ -404,6 +407,12 @@ class QueryTraceRecord(Base):
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    conversation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True
+    )
+    conversation_turn_id: Mapped[str | None] = mapped_column(
+        ForeignKey("conversation_turns.id", ondelete="SET NULL"), nullable=True
+    )
     dataset_snapshot_id: Mapped[str | None] = mapped_column(
         ForeignKey("dataset_snapshots.id", ondelete="RESTRICT")
     )
@@ -415,6 +424,65 @@ class QueryTraceRecord(Base):
     answer: Mapped[str] = mapped_column(Text)
     warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ConversationRecord(Base):
+    """A browser-capability-scoped durable chat conversation."""
+
+    __tablename__ = "conversations"
+    __table_args__ = (Index("ix_conversations_owner_updated", "owner_hash", "updated_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    # This is SHA-256 of the opaque X-Conversation-Key, never the capability itself.
+    owner_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+
+
+class ConversationTurnRecord(Base):
+    """User query lifecycle and the answer envelope shown for one chat turn."""
+
+    __tablename__ = "conversation_turns"
+    __table_args__ = (
+        UniqueConstraint(
+            "conversation_id", "client_turn_id", name="uq_conversation_turn_client_id"
+        ),
+        CheckConstraint(
+            "status IN ('accepted', 'running', 'success', 'partial', 'error', 'cancelled')",
+            name="ck_conversation_turn_status",
+        ),
+        Index("ix_conversation_turns_started", "conversation_id", "started_at"),
+        Index(
+            "uq_conversation_turn_active",
+            "conversation_id",
+            unique=True,
+            sqlite_where=text("status IN ('accepted', 'running')"),
+            postgresql_where=text("status IN ('accepted', 'running')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    # The caller's UUID is also the public turn id, so browser retries and reloads
+    # reconcile against the same durable record.
+    client_turn_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    resolved_question: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    response: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    error: Mapped[str | None] = mapped_column(Text)
+    request_context: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
+    request_options: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
+    dataset_snapshot_id: Mapped[str | None] = mapped_column(String(128))
 
 
 class ClaimRecord(Base):
@@ -430,6 +498,7 @@ class ClaimRecord(Base):
     claim_type: Mapped[str] = mapped_column(String(32))
     support_status: Mapped[str] = mapped_column(String(24))
     confidence: Mapped[Decimal | None] = mapped_column(Numeric(8, 6))
+    payload: Mapped[dict[str, object] | None] = mapped_column(JSON)
 
 
 class EvidenceSpanRecord(Base):
@@ -446,6 +515,7 @@ class EvidenceSpanRecord(Base):
     char_end: Mapped[int | None] = mapped_column(Integer)
     quote: Mapped[str] = mapped_column(Text)
     locator_hash: Mapped[str] = mapped_column(String(64))
+    source_metadata: Mapped[dict[str, object] | None] = mapped_column(JSON)
 
 
 class EvidenceOccurrenceRecord(Base):
@@ -462,6 +532,7 @@ class EvidenceOccurrenceRecord(Base):
     retrieval_rank: Mapped[int] = mapped_column(Integer)
     retrieval_score: Mapped[Decimal | None] = mapped_column(Numeric(12, 8))
     selected_by: Mapped[str | None] = mapped_column(String(32))
+    verification_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class ClaimEvidenceRecord(Base):

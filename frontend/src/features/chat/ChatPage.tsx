@@ -11,10 +11,17 @@ import {
   TrendingUp,
   Clock3,
   BarChart2,
-  PieChart
+  PieChart,
+  FileText,
+  CalendarDays,
+  ChevronDown
 } from "lucide-react";
 
 import { queryApi } from "../../api/queryApi";
+import { ClaimEvidence } from "../news/ClaimEvidence";
+import { newsWarningLabel } from "../news/newsWarnings";
+import { finalSynthesisMode, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
+import { Link } from "react-router";
 
 function MarkdownAnswer({ text }: { text: string }) {
   const renderInline = (value: string) =>
@@ -64,6 +71,7 @@ function MarkdownAnswer({ text }: { text: string }) {
 }
 
 const QUICK_PROMPTS = [
+  { label: "Tin mới & ảnh hưởng", question: "Tin tức FPT gần đây và sự kiện cũ nào còn ảnh hưởng?", Icon: Clock3 },
   { label: "Giá realtime", question: "Giá FPT trong phiên gần nhất là bao nhiêu?", Icon: TrendingUp },
   { label: "Chỉ báo kỹ thuật", question: "Chỉ số kỹ thuật SMA20 và RSI của VCB hiện tại?", Icon: BarChart2 },
   { label: "Lịch sử OHLCV", question: "Tổng hợp biến động giá của HPG trong 1 tháng qua", Icon: Clock3 },
@@ -81,13 +89,19 @@ export function ChatPage() {
   const [result, setResult] = useState<Awaited<ReturnType<typeof queryApi.ask>> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [asOf, setAsOf] = useState("");
+  const [snapshotId, setSnapshotId] = useState("");
+  const [newsMode, setNewsMode] = useState<"auto" | "live" | "snapshot">("auto");
+  const newsCounts = result ? uniqueNewsCounts(result.claims) : { articles: 0, sources: 0 };
+  const synthesisMode = result ? finalSynthesisMode(result.warnings) : null;
+  const visibleWarnings = result ? warningsWithoutSynthesisMarkers(result.warnings) : [];
 
   async function handleAsk(queryText: string) {
     if (!queryText.trim()) return;
     setBusy(true);
     setError(null);
     try {
-      const response = await queryApi.ask(queryText.trim());
+      const response = await queryApi.ask(queryText.trim(), { asOf: asOf ? new Date(asOf).toISOString() : undefined, snapshotId: snapshotId.trim() || undefined, newsMode: newsMode === "auto" ? undefined : newsMode });
       setAnswer(response.answer);
       setResult(response);
     } catch (cause) {
@@ -145,7 +159,7 @@ export function ChatPage() {
                 <strong>Đang dùng Gemini {gemini.data.model}</strong>. Giới hạn {gemini.data.requests_per_minute} câu/phút và {gemini.data.requests_per_day} câu/ngày.
               </span>
             ) : (
-              <span>Chế độ an toàn đang bật (Rule-engine). Dữ liệu đối soát trực tiếp từ SSI FCData.</span>
+              <span>Trả lời dựa trên nguồn đã đọc; mức xác minh và thời gian được hiển thị theo từng nhận định.</span>
             )}
           </div>
         </div>
@@ -172,6 +186,21 @@ export function ChatPage() {
           placeholder="Ví dụ: Giá FPT trong phiên gần nhất là bao nhiêu? Phân tích xu hướng kỹ thuật VCB..."
           rows={4}
         />
+
+        <details>
+          <summary>Thời điểm và nguồn tin</summary>
+          <label htmlFor="news-mode">Tin tức</label>
+          <select id="news-mode" value={newsMode} onChange={(event) => setNewsMode(event.target.value as "auto" | "live" | "snapshot")}>
+            <option value="auto">Tự chọn theo câu hỏi</option>
+            <option value="live">Cập nhật từ nguồn được duyệt</option>
+            <option value="snapshot">Chỉ dùng dữ liệu đã lưu</option>
+          </select>
+          <label htmlFor="as-of">Phân tích tại thời điểm (giờ máy của bạn)</label>
+          <input id="as-of" type="datetime-local" value={asOf} onChange={(event) => setAsOf(event.target.value)} />
+          <label htmlFor="snapshot-id">Mã bộ dữ liệu đã chốt (nếu có)</label>
+          <input id="snapshot-id" value={snapshotId} onChange={(event) => setSnapshotId(event.target.value)} placeholder="news-..." />
+          <p className="muted">Khi chọn thời điểm hoặc bộ dữ liệu cũ, hệ thống chỉ dùng bằng chứng đã lưu, không gọi web.</p>
+        </details>
 
         <div className="query-form-footer">
           <span className="query-hint">Mẹo: Nhấn Ctrl + Enter để gửi nhanh</span>
@@ -219,6 +248,29 @@ export function ChatPage() {
           </div>
 
           <MarkdownAnswer text={answer} />
+          {(newsCounts.articles > 0 || synthesisMode) && (
+            <div className="news-answer-meta" aria-label="Nguồn tin và cách tổng hợp">
+              {newsCounts.articles > 0 && (
+                <div className="news-answer-count">
+                  <FileText size={16} aria-hidden="true" />
+                  <span><strong>{newsCounts.articles} bài</strong> từ <strong>{newsCounts.sources} nguồn</strong></span>
+                </div>
+              )}
+              {synthesisMode && (
+                <div className={`news-synthesis-mode ${synthesisMode.tone === "warning" ? "warning" : ""}`} role={synthesisMode.tone === "warning" ? "status" : undefined}>
+                  <span>Chế độ tổng hợp cuối</span>
+                  <strong>{synthesisMode.label}</strong>
+                  <small>{synthesisMode.description}</small>
+                </div>
+              )}
+            </div>
+          )}
+          {result?.dataset_snapshot_id.startsWith("news-") && <small>Bộ dữ liệu đã chốt: <code>{result.dataset_snapshot_id}</code></small>}
+          {result && <Link to={`/evidence/${encodeURIComponent(result.trace_id)}`}>Mở toàn bộ bằng chứng</Link>}
+          {result && visibleWarnings.length > 0 && <details className="notice warning">
+            <summary>Giới hạn dữ liệu của câu trả lời</summary>
+            <ul>{visibleWarnings.map((warning) => <li key={warning}>{newsWarningLabel(warning)}</li>)}</ul>
+          </details>}
 
           {(() => {
             const value = result?.claims?.[0]?.value;
@@ -256,22 +308,20 @@ export function ChatPage() {
             );
           })()}
 
-          <p className="muted answer-source">Nguồn dữ liệu SSI FCData. Chỉ hiển thị số liệu đã đối soát.</p>
+          <p className="muted answer-source">Kiểm tra nguồn, ngày công bố và mức xác minh trong các bằng chứng bên dưới.</p>
 
           {result?.claims && result.claims.length > 0 ? (
             <div className="claim-list">
-              <h3 className="section-kicker"><Layers size={14} /> Nguồn dữ liệu và các khẳng định kiểm chứng</h3>
-              {result.claims.map((claim) => (
-                <article
-                  className="claim-card"
-                  key={claim.id ?? `${claim.ticker}-${claim.metric}`}
-                >
-                  <strong>
-                    {claim.ticker} — {claim.metric}
-                  </strong>
-                  <span>{typeof claim.value === "object" ? "Số liệu đã dùng để tính câu trả lời" : `Giá trị: ${String(claim.value)}`}</span>
-                  <small>Nguồn: SSI FCData</small>
-                </article>
+              <h3 className="section-kicker"><Layers size={14} /> Nguồn dữ liệu và nhận định</h3>
+              {newsCounts.articles > 0 ? (
+                <details>
+                  <summary>Xem {result.claims.length} nhận định và đoạn nguồn để đối chiếu</summary>
+                  {result.claims.map((claim, index) => (
+                    <ClaimEvidence claim={claim} key={claim.id ?? index} />
+                  ))}
+                </details>
+              ) : result.claims.map((claim, index) => (
+                <ClaimEvidence claim={claim} key={claim.id ?? index} />
               ))}
             </div>
           ) : (

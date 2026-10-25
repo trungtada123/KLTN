@@ -5,6 +5,7 @@ import os
 from alembic import context
 
 from app.db.models import Base
+from app.contexts.news.infrastructure import models as news_models  # noqa: F401
 
 config = context.config
 target_metadata = Base.metadata

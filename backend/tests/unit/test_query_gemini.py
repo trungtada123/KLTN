@@ -26,6 +26,11 @@ def test_gemini_sql_validator_accepts_single_select() -> None:
         "SELECT * FROM price_bars; DELETE FROM instruments",
         "DROP TABLE price_bars",
         "PRAGMA table_info(price_bars)",
+        "SELECT ticker FROM instruments -- comment",
+        "WITH p AS (SELECT ticker FROM instruments) SELECT ticker FROM p",
+        "SELECT ticker FROM instruments UNION SELECT id FROM users",
+        "SELECT i.ticker FROM instruments i, users u",
+        "SELECT pg_sleep(10)",
     ],
 )
 def test_gemini_sql_validator_rejects_mutation_or_multiple_statements(sql: str) -> None:
@@ -50,6 +55,19 @@ def test_execute_readonly_sql_rejects_non_market_tables() -> None:
     with Session(engine) as session:
         with pytest.raises(ValueError, match="Market"):
             execute_readonly_sql(session, "SELECT id FROM users")
+
+
+def test_market_schema_documents_queryable_fields_and_private_scope() -> None:
+    from app.api.v1.query import query_schema
+    from app.contexts.query.infrastructure.gemini_text_to_sql import QUERY_SCHEMA
+
+    schema = query_schema()
+    assert "market_cap" in QUERY_SCHEMA
+    assert "dividend_yield" in QUERY_SCHEMA
+    assert "portfolio_snapshots" in QUERY_SCHEMA
+    assert "không được truy vấn" in QUERY_SCHEMA
+    assert "SMA, RSI, MACD" in schema["capabilities"][2]
+    assert "P/E" in str(schema["capabilities"])
 
 
 def test_execute_readonly_sql_rejects_unknown_join_even_when_market_table_is_present() -> None:
@@ -94,3 +112,63 @@ def test_execute_readonly_sql_enforces_max_rows_bounds() -> None:
     with Session(engine) as session:
         with pytest.raises(ValueError, match="max_rows"):
             execute_readonly_sql(session, "SELECT 1 FROM instruments", max_rows=0)
+
+
+@pytest.mark.asyncio
+async def test_live_query_cache_reuses_recent_data_but_refresh_bypasses_it(monkeypatch) -> None:
+    from app.api.v1 import query as query_api
+
+    query_api._live_cache.clear()
+    query_api._live_locks.clear()
+    load = AsyncMock(return_value=("FPT", [{"close": 120000}]))
+    monkeypatch.setattr(query_api.service, "ticker_for", lambda _question: "FPT")
+    monkeypatch.setattr(query_api, "_load_live_rows", load)
+
+    first = await query_api._live_rows("Giá FPT?", "telegram:1", object())
+    second = await query_api._live_rows("Lịch sử FPT", "telegram:1", object())
+    refreshed = await query_api._live_rows("Giá FPT?", "telegram:1", object(), force_refresh=True)
+
+    assert first == second == refreshed
+    assert load.await_count == 2
+    assert load.await_args_list[0].args[0] == "Giá FPT?"
+    assert load.await_args_list[1].args[0] == "Giá FPT?"
+
+
+@pytest.mark.asyncio
+async def test_live_comparison_reads_each_explicit_ticker(monkeypatch) -> None:
+    from app.api.v1 import query as query_api
+
+    rows_by_ticker = {
+        "FPT": [
+            {
+                "trading_date": "2026/09/21",
+                "close": 120000,
+                "high": 121000,
+                "low": 119000,
+                "volume": 100000,
+            }
+        ],
+        "VCB": [
+            {
+                "trading_date": "2026/09/21",
+                "close": 60000,
+                "high": 61000,
+                "low": 59000,
+                "volume": 200000,
+            }
+        ],
+    }
+
+    async def load(question: str, _user_id: str, _vault: object, **_kwargs):
+        ticker = "FPT" if "FPT" in question else "VCB"
+        return ticker, rows_by_ticker[ticker]
+
+    monkeypatch.setattr(query_api, "_live_rows", load)
+    request = query_api.QueryRequest(question="So sánh giá FPT và VCB")
+
+    result = await query_api._compare_live_tickers(request, "telegram:1", object())
+
+    assert result is not None
+    assert {claim["ticker"] for claim in result["claims"]} == {"FPT", "VCB"}
+    assert "120000" in result["answer"]
+    assert "60000" in result["answer"]

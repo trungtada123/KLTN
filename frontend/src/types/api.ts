@@ -5,12 +5,93 @@ export type QueryResponse = {
   claims: QueryClaim[];
   warnings: string[];
   dataset_snapshot_id: string;
+  conversation_id?: string;
+  turn_id?: string;
+};
+
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ConversationListResponse = {
+  conversations: ConversationSummary[];
+  offset: number;
+  limit: number;
+  total: number;
+  has_more: boolean;
+};
+
+export type ConversationTurn = {
+  id: string;
+  question: string;
+  resolved_question?: string | null;
+  status: "accepted" | "running" | "success" | "partial" | "error" | "cancelled" | string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  response?: QueryResponse | null;
+  error?: string | null;
+  request_context?: Record<string, unknown> | null;
+  request_options?: Record<string, unknown> | null;
+  dataset_snapshot_id?: string | null;
+};
+
+export type ConversationDetail = ConversationSummary & {
+  turns: ConversationTurn[];
+  turns_offset: number;
+  turns_limit: number;
+  turns_total: number;
+  turns_has_more: boolean;
+};
+
+export type NewsEvidence = {
+  source_document_id?: string; source?: string; source_type?: string; url?: string; source_url?: string;
+  canonical_url?: string; quote?: string; char_start?: number; char_end?: number;
+  source_hash?: string; content_hash?: string; published_at?: string | null; available_at?: string | null;
+};
+
+export type QueryProgressEvent = {
+  sequence: number;
+  stage: "routing" | "news_storage" | "news_discovery" | "news_verification" | "market" | "synthesis" | "trace";
+  state: "running" | "completed" | "warning";
+  label: string;
+  detail?: string;
+  agents?: string[];
+  counts?: { articles?: number; claims?: number; documents?: number };
+  elapsed_ms: number;
+};
+
+export type NewsLibraryArticle = {
+  id: string;
+  title: string;
+  source: string;
+  url?: string | null;
+  published_at?: string | null;
+  updated_at?: string | null;
+  available_at?: string | null;
+  version_count: number;
+  tickers: string[];
+};
+
+export type NewsLibraryResponse = {
+  total_articles: number;
+  total_versions: number;
+  filtered_articles?: number;
+  items: NewsLibraryArticle[];
+  storage: string;
+  content_policy: string;
 };
 
 export type QueryClaim = {
   id?: string;
   ticker?: string;
   metric?: string;
+  claim_type?: string; statement?: string; support_status?: string;
+  source_url?: string; published_at?: string | null; event_at?: string | null;
+  effective_from?: string | null; effective_to?: string | null;
+  evidence?: NewsEvidence[]; evidence_ids?: string[];
   value?: unknown;
   available_at?: string;
   dataset_snapshot_id?: string;
@@ -47,7 +128,7 @@ export type MarketUniverse = {
 export type SsiSession = { session_id: string; status: string; expires_at: string; attempts_remaining: number };
 export type SsiSecurity = { ticker: string; exchange: string; company_name: string; sector: string };
 export type SsiSecuritiesResponse = { provider: string; board: string; items: SsiSecurity[] };
-export type SsiQuotesResponse = { provider: string; as_of: string; items: Array<{ ticker: string; price: number; change_pct: number; volume: number; trading_date: string }> };
+export type SsiQuotesResponse = { provider: string; as_of: string; items: Array<{ ticker: string; price: number; change_pct: number | null; volume: number; trading_date: string; event_at?: string; available_at?: string; channel?: string }> };
 export type SsiAssetResponse = {
   provider: string;
   ticker: string;
@@ -87,25 +168,123 @@ export type AssetDetail = {
   fundamentals: { ticker: string; as_of: string; market_cap: number; pe: number; pb: number; eps: number; roe: number; dividend_yield: number };
 };
 
+export type PortfolioValue = number | string | null;
+
 export type Holding = {
   ticker: string;
-  quantity: number;
-  average_cost: number;
-  market_price: number | null;
-  market_value: number;
-  unrealized_pnl: number | null;
-  weight: number;
-  block_quantity?: number | null;
-  dividend_quantity?: number | null;
-  buying_quantity?: number | null;
-  bought_quantity?: number | null;
-  selling_quantity?: number | null;
-  sold_quantity?: number | null;
-  t1_sell_quantity?: number | null;
-  t2_sell_quantity?: number | null;
-  sellable_quantity?: number | null;
-  restricted_quantity?: number | null;
-  mortgage_quantity?: number | null;
+  quantity: PortfolioValue;
+  average_cost: PortfolioValue;
+  market_price: PortfolioValue;
+  market_value: PortfolioValue;
+  provider_market_value?: PortfolioValue;
+  unrealized_pnl: PortfolioValue;
+  weight: PortfolioValue;
+  price_source?: string | null;
+  price_as_of?: string | null;
+  price_trading_date?: string | null;
+  price_observed_at?: string | null;
+  block_quantity?: PortfolioValue;
+  dividend_quantity?: PortfolioValue;
+  buying_quantity?: PortfolioValue;
+  bought_quantity?: PortfolioValue;
+  selling_quantity?: PortfolioValue;
+  sold_quantity?: PortfolioValue;
+  t1_sell_quantity?: PortfolioValue;
+  t2_sell_quantity?: PortfolioValue;
+  sellable_quantity?: PortfolioValue;
+  restricted_quantity?: PortfolioValue;
+  mortgage_quantity?: PortfolioValue;
+};
+
+export type PortfolioReconciliation = {
+  calculated_minus_reported_market_value?: PortfolioValue;
+  calculated_minus_reported_total_equity?: PortfolioValue;
+};
+
+export type SsiDerivativePosition = {
+  symbol?: string | null;
+  long?: PortfolioValue;
+  short?: PortfolioValue;
+  net?: PortfolioValue;
+  bidAvgPrice?: PortfolioValue;
+  askAvgPrice?: PortfolioValue;
+  tradePrice?: PortfolioValue;
+  tradingPL?: PortfolioValue;
+  floatingPL?: PortfolioValue;
+};
+
+export type SsiDerivativeSnapshot = {
+  balance: Record<string, PortfolioValue>;
+  ppmmr: Record<string, PortfolioValue>;
+  open_positions: SsiDerivativePosition[];
+  close_positions: SsiDerivativePosition[];
+  balance_available: boolean;
+  positions_available: boolean;
+  ppmmr_available: boolean;
+  valuation_available: boolean;
+  valuation_limitations: string[];
+  position_scope?: string;
+  field_provenance?: Record<string, string | null>;
+};
+
+export type PortfolioSnapshot = {
+  as_of: string;
+  collected_at?: string | null;
+  provider_received_at?: Record<string, string | null> | null;
+  cash: PortfolioValue;
+  investment_asset?: PortfolioValue;
+  total_assets?: PortfolioValue;
+  total_equity?: PortfolioValue;
+  withdrawable?: PortfolioValue;
+  total_debt?: PortfolioValue;
+  on_hold_cash?: PortfolioValue;
+  buy_t0?: PortfolioValue;
+  buy_t1?: PortfolioValue;
+  buy_t2?: PortfolioValue;
+  sell_t0?: PortfolioValue;
+  sell_t1?: PortfolioValue;
+  sell_t2?: PortfolioValue;
+  interest_loan?: PortfolioValue;
+  overdue_fee_loan?: PortfolioValue;
+  sell_unmatched?: PortfolioValue;
+  buy_unmatched?: PortfolioValue;
+  advanced_cash_t0?: PortfolioValue;
+  advanced_cash_t1?: PortfolioValue;
+  hold_subscription?: PortfolioValue;
+  dividend?: PortfolioValue;
+  bank_balance?: PortfolioValue;
+  collateral_asset?: PortfolioValue;
+  equity?: PortfolioValue;
+  purchasing_power?: PortfolioValue;
+  margin_ratio?: PortfolioValue;
+  fees?: PortfolioValue;
+  interest_ssi?: PortfolioValue;
+  interest_spv?: PortfolioValue;
+  loan_value?: PortfolioValue;
+  liability_ssi?: PortfolioValue;
+  ee?: PortfolioValue;
+  ee_cash?: PortfolioValue;
+  lmv_non_marginable?: PortfolioValue;
+  ppmmr?: Record<string, number | string | null>;
+  reported_market_value?: PortfolioValue;
+  priced_market_value?: PortfolioValue;
+  market_value: PortfolioValue;
+  total_value: PortfolioValue;
+  total_value_source?: "ssi-ppmmr-total-equity" | "ssi-account-balance-total-equity" | "provider-total-equity" | "calculated-net-value" | null;
+  calculated_net_value?: PortfolioValue;
+  realized_pnl: PortfolioValue;
+  unrealized_pnl: PortfolioValue;
+  valuation_complete?: boolean;
+  pnl_complete?: boolean;
+  valuation_kind?: string | null;
+  valuation_units_status?: string | null;
+  valuation_assumptions?: string[] | null;
+  hhi: PortfolioValue;
+  weight_basis?: string | null;
+  holdings: Holding[];
+  reconciliation?: PortfolioReconciliation;
+  field_provenance?: Record<string, string | null>;
+  derivative?: SsiDerivativeSnapshot | null;
 };
 
 export type PortfolioOverview = {
@@ -113,9 +292,10 @@ export type PortfolioOverview = {
   account: string;
   requested_account?: string;
   resolved_account?: string | null;
-  data_state?: "positions_available" | "empty_account";
+  account_type?: string | null;
+  data_state?: "positions_available" | "empty_account" | "derivative_account";
   provider_fields?: { account_balance: boolean; positions: boolean; ppmmr: boolean };
-  snapshot: { as_of: string; cash: number; investment_asset?: number | null; total_assets?: number | null; total_equity?: number | null; withdrawable?: number | null; total_debt?: number | null; on_hold_cash?: number | null; buy_t0?: number | null; buy_t1?: number | null; buy_t2?: number | null; sell_t0?: number | null; sell_t1?: number | null; sell_t2?: number | null; interest_loan?: number | null; overdue_fee_loan?: number | null; sell_unmatched?: number | null; buy_unmatched?: number | null; advanced_cash_t0?: number | null; advanced_cash_t1?: number | null; hold_subscription?: number | null; dividend?: number | null; bank_balance?: number | null; collateral_asset?: number | null; equity?: number | null; purchasing_power?: number | null; margin_ratio?: number | null; fees?: number | null; interest_ssi?: number | null; interest_spv?: number | null; loan_value?: number | null; liability_ssi?: number | null; ee?: number | null; ee_cash?: number | null; lmv_non_marginable?: number | null; ppmmr?: Record<string, number | string | null>; market_value: number; total_value: number; realized_pnl: number; unrealized_pnl: number; pnl_complete?: boolean; hhi: number; holdings: Holding[] };
+  snapshot: PortfolioSnapshot;
   warnings: string[];
 };
 

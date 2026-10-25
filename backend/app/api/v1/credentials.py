@@ -150,15 +150,29 @@ def _global_fcdata_credentials() -> SsiCredentials | None:
             ("SSI_FCDATA_PRIVATE_KEY", settings.ssi_fcdata_private_key),
         )
     ]
+    api_key = configured("SSI_FCDATA_API_KEY", settings.ssi_fcdata_api_key)
+    api_secret = configured("SSI_FCDATA_API_SECRET", settings.ssi_fcdata_api_secret)
+    if settings.ssi_fcdata_protocol == "v2":
+        if not any(values):
+            return None
+        if not all(values[:2]):
+            raise SsiContractError("system FCData ConsumerID/ConsumerSecret are incomplete")
+        return SsiCredentials(*values)
+    if settings.ssi_fcdata_protocol != "v3":
+        raise SsiContractError("unsupported SSI FCData protocol")
+    if api_key or api_secret:
+        if not api_key or not api_secret:
+            raise SsiContractError("system FCData API Key/API Secret are incomplete")
+        # The v3 token endpoint needs only the API pair. Public/private signing
+        # keys and legacy Consumer* identifiers are not data-auth requirements.
+        return SsiCredentials(*values, api_key=api_key, api_secret=api_secret)
     if not any(values):
         return None
+    # Preserve existing complete legacy profiles, without mixing a partial
+    # issued API pair with Consumer* values.
     if not all(values):
         raise SsiContractError("system FCData credentials are incomplete")
-    api_key = configured("SSI_FCDATA_API_KEY", settings.ssi_fcdata_api_key) or values[0]
-    api_secret = configured("SSI_FCDATA_API_SECRET", settings.ssi_fcdata_api_secret) or values[1]
-    if not api_key or not api_secret:
-        raise SsiContractError("system FCData API credentials are incomplete")
-    return SsiCredentials(*values, api_key=api_key, api_secret=api_secret)
+    return SsiCredentials(*values, api_key=values[0], api_secret=values[1])
 
 
 def _system_trading_credentials() -> SsiCredentials | None:
@@ -178,15 +192,15 @@ def _system_trading_credentials() -> SsiCredentials | None:
     api_secret = os.getenv("SSI_FCDATA_API_SECRET", settings.ssi_fcdata_api_secret).strip()
     consumer_id = os.getenv("SSI_FCDATA_CONSUMER_ID", settings.ssi_fcdata_consumer_id).strip()
     consumer_secret = os.getenv("SSI_FCDATA_CONSUMER_SECRET", settings.ssi_fcdata_consumer_secret).strip()
-    # SSI v3 has two distinct credential concepts: apiKey/apiSecret authorize
-    # the token, while clientId on trading queries is the ConsumerID. Keeping
-    # these separate is required for accountBalance/position to return data.
-    if not api_key or not api_secret:
-        # Legacy profiles use ConsumerID/ConsumerSecret as the token pair.
-        api_key = consumer_id
-        api_secret = consumer_secret
-    if not consumer_id or not consumer_secret or not api_key or not api_secret:
-        return None
+    # API-pair authentication (including OTP) does not require ConsumerID.
+    # Keep any separately provisioned client identifier distinct from apiKey.
+    if api_key or api_secret:
+        if not api_key or not api_secret:
+            return None
+    else:
+        api_key, api_secret = consumer_id, consumer_secret
+        if not api_key or not api_secret:
+            return None
     public_key = os.getenv("SSI_FCDATA_PUBLIC_KEY", settings.ssi_fcdata_public_key).strip()
     private_key = os.getenv("SSI_FCDATA_PRIVATE_KEY", settings.ssi_fcdata_private_key).strip()
     return SsiCredentials(
@@ -201,11 +215,12 @@ def _system_trading_credentials() -> SsiCredentials | None:
 
 def _ensure_system_trading_credentials(vault: Vault, user_id: str) -> bool:
     """Seed the development vault with system credentials when Trading is empty."""
-    if vault.status(user_id, ProviderService.TRADING) is not None:
-        return True
+    stored = vault.status(user_id, ProviderService.TRADING)
     credentials = _system_trading_credentials()
     if credentials is None:
-        return False
+        return stored is not None
+    if stored is not None and stored.fingerprint == credential_fingerprint(credentials):
+        return True
     try:
         vault.save(user_id, ProviderService.TRADING, credentials)
     except (RuntimeError, ValueError):
@@ -225,8 +240,8 @@ def request_vault() -> Iterator[Vault]:
     key = get_settings().credential_encryption_key or os.getenv("CREDENTIAL_ENCRYPTION_KEY")
     # Storage mode is explicit: a local DATABASE_URL must not unexpectedly
     # switch fixture/demo requests to a database that is not migrated yet.
-    database_mode = os.getenv("CREDENTIAL_STORAGE_MODE", "memory").lower() == "database"
-    if key and os.getenv("DATABASE_URL") and database_mode:
+    database_mode = os.getenv("CREDENTIAL_STORAGE_MODE", get_settings().credential_storage_mode).lower() == "database"
+    if key and get_settings().database_url and database_mode:
         db_iterator = get_db()
         db = next(db_iterator)
         try:
@@ -245,18 +260,21 @@ def request_vault() -> Iterator[Vault]:
 class CredentialRequest(BaseModel):
     api_key: SecretStr | None = None
     api_secret: SecretStr | None = None
-    private_key: SecretStr = Field(min_length=1)
+    private_key: SecretStr = SecretStr("")
     consumer_id: SecretStr | None = None
     consumer_secret: SecretStr | None = None
-    public_key: SecretStr = Field(min_length=1)
+    public_key: SecretStr = SecretStr("")
 
     def to_credentials(self) -> SsiCredentials:
         api_key = self.api_key.get_secret_value() if self.api_key else None
         api_secret = self.api_secret.get_secret_value() if self.api_secret else None
-        consumer_id = self.consumer_id.get_secret_value() if self.consumer_id else api_key
-        consumer_secret = (
-            self.consumer_secret.get_secret_value() if self.consumer_secret else api_secret
-        )
+        consumer_id = self.consumer_id.get_secret_value() if self.consumer_id else None
+        consumer_secret = self.consumer_secret.get_secret_value() if self.consumer_secret else None
+        if api_key or api_secret:
+            if not api_key or not api_secret:
+                raise ValueError("api_key and api_secret are required together")
+        elif not consumer_id or not consumer_secret:
+            raise ValueError("consumer_id and consumer_secret are required together")
         public_key = self.public_key.get_secret_value()
         if not api_key and not consumer_id:
             raise ValueError("api_key or consumer_id is required")
@@ -382,6 +400,9 @@ def live_status(
     trading_configured = _ensure_system_trading_credentials(vault, user_id)
     return {
         "live_enabled": live_enabled,
+        "protocol": get_settings().ssi_fcdata_protocol,
+        "market_data_requires_otp": False,
+        "stream_requires_otp": get_settings().ssi_fcdata_protocol == "v3",
         "mapping_configured": mapping_configured,
         "mapping_error": mapping_error,
         "fcdata_configured": fcdata_configured,
@@ -458,8 +479,16 @@ async def start_fcdata_session(
         session = vault.start_fcdata_session(
             user_id, system_fingerprint=credential_fingerprint(configured)
         )
-        mapping = _ssi_mapping()
-        payload = await SsiAuthClient().issue_token(configured, mapping=mapping)
+        if get_settings().ssi_fcdata_protocol == "v2":
+            from app.contexts.market.infrastructure.ssi_v2_client import SsiV2FcDataClient
+
+            payload = await SsiV2FcDataClient.issue_token(
+                configured.consumer_id, configured.consumer_secret,
+                base_url=get_settings().ssi_fcdata_base_url,
+            )
+        else:
+            mapping = _ssi_mapping()
+            payload = await SsiAuthClient().issue_token(configured, mapping=mapping)
         access_token, refresh_token = extract_token_response(payload)
         session = vault.authenticate_session(
             session.id,
