@@ -31,7 +31,9 @@ import { Link, useLocation, useNavigate } from "react-router";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
 import { AstroFiLogo } from "../../components/AstroFiLogo";
 import { conversationApi, isConversationNotFound, readChatDraft, saveChatDraft, saveSelectedConversationId, selectedConversationId as readSelectedConversationId } from "../../api/conversationApi";
+import { financialReportsApi, type FinancialFollowup } from "../../api/financialReportsApi";
 import { queryApi } from "../../api/queryApi";
+import { FinancialReportResult } from "./FinancialReportChat";
 import { latestStages } from "./queryProgress";
 import { restoreConversationQuerySettings } from "./conversationSettings";
 import type { ConversationTurn, QueryClaim, QueryProgressEvent, QueryResponse } from "../../types/api";
@@ -53,6 +55,7 @@ type ChatTurn = {
   progress: QueryProgressEvent[];
   progressAvailable: boolean;
   restored?: boolean;
+  financialReply?: boolean;
   response?: QueryResponse;
   error?: string;
 };
@@ -68,6 +71,7 @@ const AGENT_LABELS: Record<string, string> = {
   general: "Điều phối",
   market: "Thị trường",
   news: "Tin tức",
+  financial: "Báo cáo tài chính",
   synthesis: "Tổng hợp",
 };
 
@@ -77,6 +81,7 @@ const AGENT_STAGES: Record<string, readonly QueryProgressEvent["stage"][]> = {
   general: ["routing"],
   market: ["market"],
   news: ["news_storage", "news_discovery", "news_verification"],
+  financial: ["financial"],
   synthesis: ["synthesis"],
 };
 
@@ -177,6 +182,7 @@ function restoreTurn(turn: ConversationTurn, conversationId: string): ChatTurn {
     progress: [],
     progressAvailable: false,
     restored: true,
+    financialReply: Boolean(turn.request_options?.financial_followup),
     response,
     error: turn.error ?? undefined,
   };
@@ -542,6 +548,13 @@ function ProgressPanel({ turn, now, active, onCancel }: {
 export function ChatConversationPage() {
   const queryClient = useQueryClient();
   const gemini = useQuery({ queryKey: ["gemini-status"], queryFn: queryApi.geminiStatus, staleTime: 60_000 });
+  const financialCatalog = useQuery({
+    queryKey: ["financial-report-catalog"],
+    queryFn: ({ signal }) => financialReportsApi.catalog(signal),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const financialEnabled = financialCatalog.data?.unified_chat_enabled === true;
   const location = useLocation();
   const navigate = useNavigate();
   const [question, setQuestion] = useState(readChatDraft);
@@ -582,6 +595,14 @@ export function ChatConversationPage() {
   const previousTurnCountRef = useRef(0);
   const busy = activeTurnId !== null || preparingConversation;
   const hasConversation = turns.length > 0;
+  const latestTurn = turns.at(-1);
+  const latestCompletedTurn = turns.filter((turn) => (turn.status === "success" || turn.status === "partial")
+    && turn.response?.financial?.status !== "temporarily_unavailable").at(-1);
+  const previousFinancial = latestCompletedTurn?.response?.financial;
+  const clarificationNeedsRestart = latestCompletedTurn && turns.slice(turns.indexOf(latestCompletedTurn) + 1)
+    .some((turn) => turn.response?.financial?.restart_from_turn_id === previousFinancial?.turn_id);
+  const pendingClarification = previousFinancial?.status === "clarify"
+    && !clarificationNeedsRestart ? latestCompletedTurn?.id : undefined;
   const remoteTurnPending = turns.some((turn) => turn.restored && (turn.status === "accepted" || turn.status === "processing"));
   const restoringConversation = !!selectedConversation && detail.isPending;
   const showingConversation = hasConversation || restoringConversation || (detail.isError && !detail.data);
@@ -602,6 +623,7 @@ export function ChatConversationPage() {
           progress: local.progress,
           progressAvailable: local.progressAvailable || local.progress.length > 0,
           restored: local.restored,
+          financialReply: serverTurn.financialReply || local.financialReply,
           status: liveRequest || keepLocalCancellation ? local.status : serverTurn.status,
           response: serverTurn.response ?? local.response,
           error: serverTurn.error ?? local.error,
@@ -707,7 +729,7 @@ export function ChatConversationPage() {
     setHistoryOpen(false);
   }
 
-  async function handleAsk(queryText: string) {
+  async function handleAsk(queryText: string, financialFollowup?: FinancialFollowup, retry = false) {
     const prompt = queryText.trim();
     if (!prompt || activeTurnRef.current || preparingRef.current || restoringConversation || remoteTurnPending) return;
     preparingRef.current = true;
@@ -724,7 +746,7 @@ export function ChatConversationPage() {
         void queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
       }
     } catch (cause) {
-      if (!question.trim()) updateDraft(prompt);
+      if (!financialFollowup && !question.trim()) updateDraft(prompt);
       setSubmissionError(cause instanceof Error ? cause.message : "Không thể lưu cuộc trò chuyện.");
       return;
     } finally {
@@ -736,7 +758,10 @@ export function ChatConversationPage() {
     const id = makeTurnId();
     const controller = new AbortController();
     const startedAt = Date.now();
-    const turn: ChatTurn = { id, question: prompt, startedAt, status: "connecting", progress: [], progressAvailable: true };
+    const turn: ChatTurn = {
+      id, question: prompt, startedAt, status: "connecting", progress: [], progressAvailable: true,
+      financialReply: Boolean(financialFollowup),
+    };
     if (!turns.length) followsConversationEndRef.current = true;
     else {
       const distanceFromEnd = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
@@ -761,16 +786,18 @@ export function ChatConversationPage() {
           signal: controller.signal,
           conversationId,
           clientTurnId: id,
+          financialFollowup,
+          financialNewQuestion: financialFollowup ? undefined : true,
           onProgress: (event) => {
             if (controller.signal.aborted) return;
             sawProgress = true;
-            if (question.trim() === prompt) updateDraft("");
+            if (!retry && !financialFollowup && question.trim() === prompt) updateDraft("");
             updateTurn(id, (current) => ({ ...current, status: "processing", progress: [...current.progress, event] }));
           },
         },
       );
       if (controller.signal.aborted) return;
-      if (question.trim() === prompt) updateDraft("");
+      if (!retry && !financialFollowup && question.trim() === prompt) updateDraft("");
       const savedResponse: QueryResponse = {
         ...response,
         conversation_id: response.conversation_id ?? conversationId,
@@ -784,7 +811,7 @@ export function ChatConversationPage() {
       }));
     } catch (cause) {
       const cancelled = controller.signal.aborted || (cause instanceof Error && cause.name === "AbortError");
-      if (!cancelled && !sawProgress && !question.trim()) updateDraft(prompt);
+      if (!financialFollowup && !cancelled && !sawProgress && !question.trim()) updateDraft(prompt);
       updateTurn(id, (current) => ({
         ...current,
         status: cancelled ? "cancelled" : "error",
@@ -841,6 +868,9 @@ export function ChatConversationPage() {
 
   const savedConversations = history.data?.pages.flatMap((page) => page.conversations) ?? [];
   const composerBlocked = busy || remoteTurnPending || restoringConversation || (detail.isError && !detail.data);
+  const quickPrompts = financialEnabled
+    ? [...QUICK_PROMPTS.slice(0, -1), { label: "Xem số liệu báo cáo", question: "Tổng tài sản HPG cuối kỳ là bao nhiêu?", Icon: FileText }]
+    : QUICK_PROMPTS;
 
   return (
     <main className={showingConversation ? "page-shell chat-page chat-workspace" : "page-shell chat-page chat-workspace is-empty"}>
@@ -897,12 +927,12 @@ export function ChatConversationPage() {
             </div>
             <p className="section-kicker">Trợ lý nghiên cứu thị trường</p>
             <h1 id="chat-welcome-title">Bạn muốn tìm hiểu điều gì?</h1>
-            <p className="muted">Hỏi về giá, kỹ thuật hoặc tin tức. Mỗi câu trả lời ghi rõ tiến trình và dẫn tới bằng chứng liên quan.</p>
+            <p className="muted">{financialEnabled ? "Hỏi về giá, kỹ thuật, tin tức hoặc báo cáo tài chính." : "Hỏi về giá, kỹ thuật hoặc tin tức."} Mỗi câu trả lời ghi rõ tiến trình và dẫn tới bằng chứng liên quan.</p>
           </div>
           <div className="chat-welcome-prompts">
             <div className="quick-prompts-label">Gợi ý câu hỏi</div>
             <div className="quick-prompts chat-quick-prompts">
-              {QUICK_PROMPTS.map(({ label, question: prompt, Icon }) => (
+              {quickPrompts.map(({ label, question: prompt, Icon }) => (
                 <button key={label} type="button" className="prompt-chip" disabled={composerBlocked} onClick={() => void handleAsk(prompt)}>
                   <Icon size={16} aria-hidden="true" /><span>{label}</span><ArrowRight size={14} aria-hidden="true" />
                 </button>
@@ -919,6 +949,20 @@ export function ChatConversationPage() {
           )}
           {turns.map((turn) => {
             const active = activeTurnId === turn.id;
+            const financial = turn.response?.financial;
+            const conversationId = turn.response?.conversation_id;
+            const reportTitle = financial?.document_id ? financialCatalog.data?.documents.find((item) => item.document_id === financial.document_id)?.title : undefined;
+            let retry: { label: string; submit: () => void } | undefined;
+            if (turn.id === latestTurn?.id && financial?.status === "temporarily_unavailable") {
+              const followup = financial.retry_followup;
+              const restartId = financial.restart_from_turn_id;
+              if (restartId) {
+                const original = turns.find((prior) => prior.response?.financial?.turn_id === restartId);
+                if (original) retry = { label: "Hỏi lại câu gốc", submit: () => void handleAsk(original.question, undefined, true) };
+              } else if (!followup || (pendingClarification && previousFinancial?.turn_id === followup.turn_id && previousFinancial.revision === followup.revision)) {
+                retry = { label: "Thử lại", submit: () => void handleAsk(turn.question, followup, true) };
+              }
+            }
             return (
               <article className="chat-turn" key={turn.id}>
                 <div className="chat-user-row">
@@ -932,14 +976,24 @@ export function ChatConversationPage() {
                   <div className="chat-assistant-avatar chat-assistant-avatar-large" aria-hidden="true"><img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" /></div>
                   <div className="chat-assistant-content">
                     <ProgressPanel turn={turn} now={now} active={active} onCancel={cancelActive} />
-                    {turn.response && <AssistantAnswer result={turn.response} />}
+                    {financial && conversationId ? (
+                      <FinancialReportResult
+                        result={financial}
+                        conversationId={conversationId}
+                        reportTitle={reportTitle}
+                        pending={pendingClarification === turn.id}
+                        disabled={composerBlocked}
+                        onReply={(text, followup) => void handleAsk(text, followup)}
+                        retry={retry}
+                      />
+                    ) : turn.response && <AssistantAnswer result={turn.response} />}
                     {(turn.status === "error" || turn.status === "cancelled") && !turn.response && (
                       <div className="chat-failure-card" role="alert">
                         <XCircle size={17} />
                         <div>
                           <strong>{turn.status === "cancelled" ? "Yêu cầu đã dừng" : "Không thể hoàn thành yêu cầu"}</strong>
                           <p>{turn.error || (turn.status === "cancelled" ? "Yêu cầu đã được dừng ở giao diện. Bạn có thể gửi lại câu hỏi." : "Dịch vụ truy vấn gặp sự cố. Câu hỏi vẫn được giữ lại để bạn có thể thử lại.")}</p>
-                          {question.trim() !== turn.question.trim() && <button type="button" onClick={() => updateDraft(turn.question)}>Đưa câu hỏi về ô nhập</button>}
+                          {!turn.financialReply && question.trim() !== turn.question.trim() && <button type="button" onClick={() => updateDraft(turn.question)}>Đưa câu hỏi về ô nhập</button>}
                         </div>
                       </div>
                     )}
@@ -959,7 +1013,7 @@ export function ChatConversationPage() {
           value={question}
           onChange={(event) => updateDraft(event.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Hỏi về một mã cổ phiếu, diễn biến giá hoặc tin tức thị trường…"
+          placeholder={pendingClarification ? "Đặt câu hỏi mới…" : financialEnabled ? "Hỏi về giá, tin tức hoặc báo cáo tài chính…" : "Hỏi về một mã cổ phiếu, diễn biến giá hoặc tin tức thị trường…"}
           rows={2}
           disabled={composerBlocked}
         />

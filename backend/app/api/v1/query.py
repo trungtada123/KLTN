@@ -2,14 +2,16 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event, get_ident
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import String, cast, func, or_, select
@@ -17,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.v1.credentials import Vault, request_vault, start_fcdata_session
+from app.api.v1.financial_reports import Identity, conversation_report_owner
 from app.api.v1.market import provider as market_provider
 from app.api.v1.news_query import answer_news_request
 from app.contexts.identity.application.credential_vault import ProviderService
@@ -30,8 +33,10 @@ from app.contexts.news.infrastructure.models import (
     SourceDocumentRecord,
 )
 from app.contexts.query.application.conversation_history import (
+    TURN_CONTEXT_AVAILABLE,
     ConversationConflict,
     ConversationNotFound,
+    FollowupResolution,
     TurnInProgress,
     begin_turn,
     ensure_owned_conversation,
@@ -57,7 +62,11 @@ from app.contexts.query.infrastructure.trace_repository import (
     persist_result,
 )
 from app.core.config import get_settings
+from app.db.models import ConversationTurnRecord
 from app.db.session import get_db
+from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
+from app.integrations.financial_report_selection import FOLLOWUP, fold
+from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
 
 router = APIRouter(prefix="/query", tags=["query"])
 logger = logging.getLogger(__name__)
@@ -331,11 +340,19 @@ class QueryContext(BaseModel):
         return value
 
 
+class FinancialFollowup(BaseModel):
+    turn_id: Identity
+    revision: int = Field(ge=1, strict=True)
+    option_id: Identity | None = None
+
+
 class QueryOptions(BaseModel):
     include_trace: bool = True
     top_k: int = Field(default=8, ge=1, le=50)
     force_refresh: bool = False
     news_mode: Literal["live", "snapshot"] | None = None
+    financial_followup: FinancialFollowup | None = None
+    financial_new_question: bool = False
 
 
 class QueryRequest(BaseModel):
@@ -357,6 +374,7 @@ class QueryResponse(BaseModel):
     dataset_snapshot_id: str
     conversation_id: UUID | None = None
     turn_id: UUID | None = None
+    financial: dict | None = None
 
 
 async def _query_market(
@@ -727,6 +745,187 @@ async def _execute_query(
     return QueryResponse.model_validate(result)
 
 
+@dataclass(frozen=True, slots=True)
+class _FinancialRoute:
+    action: Literal["ask", "clarify", "followup", "mixed", "stale"]
+    previous_id: str | None = None
+    revision: int | None = None
+    option_id: str | None = None
+    document_bound: bool = False
+
+
+_NEW_REPORT_QUESTION = re.compile(
+    r"\b(?:bao nhieu|the nao|la gi|giai thich|cho (?:toi|minh) biet|"
+    r"tinh (?:giup|chenh lech|ty le)|so sanh|"
+    r"chenh lech|tom tat|co cong bo|co neu)\b"
+)
+
+
+def _financial_route(
+    db: Session, request: QueryRequest, conversation_id: str,
+) -> _FinancialRoute | None:
+    intent = classify_financial_intent(request.question)
+    choice = request.options.financial_followup
+    if choice is None:
+        if intent == "mixed":
+            return _FinancialRoute("mixed")
+        if intent == "ordinary" and is_new_ordinary_request(request.question):
+            return None
+    latest = db.scalar(
+        select(ConversationTurnRecord)
+        .where(
+            ConversationTurnRecord.conversation_id == conversation_id,
+            ConversationTurnRecord.status.in_(("success", "partial")),
+            TURN_CONTEXT_AVAILABLE,
+        )
+        .order_by(ConversationTurnRecord.started_at.desc(), ConversationTurnRecord.id.desc())
+        .limit(1)
+    )
+    previous = latest.response.get("financial") if latest and latest.response else None
+    if choice is not None:
+        if not isinstance(previous, dict) or (
+            previous.get("status"), previous.get("turn_id"), previous.get("revision")
+        ) != ("clarify", choice.turn_id, choice.revision):
+            return _FinancialRoute("stale")
+        return _FinancialRoute(
+            "clarify", choice.turn_id, choice.revision, choice.option_id,
+            document_bound=bool(previous.get("document_id")),
+        )
+    text = " ".join(fold(request.question).split())
+    if isinstance(previous, dict):
+        previous_id, revision = previous.get("turn_id"), previous.get("revision")
+        if (
+            previous.get("status") == "clarify"
+            and not request.options.financial_new_question
+            and (intent == "ordinary" or not _NEW_REPORT_QUESTION.search(text))
+        ):
+            return _FinancialRoute(
+                "clarify", previous_id, revision, document_bound=bool(previous.get("document_id")),
+            )
+        if (
+            previous.get("document_id")
+            and previous.get("status") in {"draft", "insufficient_evidence", "review_required"}
+            and FOLLOWUP.fullmatch(text)
+        ):
+            return _FinancialRoute("followup", previous_id)
+    return _FinancialRoute("ask") if intent == "financial" else None
+
+
+_REPORT_ERRORS = {
+    404: "Không tìm thấy lượt hỏi báo cáo này. Bạn có thể đặt lại câu hỏi.",
+    409: "Yêu cầu làm rõ đã thay đổi. Bạn có thể chọn lại hoặc đặt câu hỏi mới.",
+    410: "Phiên hỏi báo cáo đã hết hạn. Bạn có thể đặt lại câu hỏi.",
+    422: "Thông tin làm rõ chưa dùng được. Bạn có thể diễn đạt lại ngắn hơn.",
+    429: "Bộ xử lý đang hoàn tất một lượt báo cáo tài chính. Bạn có thể thử lại sau.",
+    503: "Dịch vụ báo cáo tài chính tạm thời chưa xử lý được câu hỏi này. Bạn có thể thử lại.",
+    504: (
+        "Đã hết thời gian chờ báo cáo tài chính. Lượt này có thể vẫn đang xử lý. "
+        "Bạn có thể thử lại sau."
+    ),
+}
+
+
+def _financial_unavailable(route: _FinancialRoute, status: int, message: str) -> dict:
+    result = {
+        "turn_id": uuid4().hex,
+        "document_id": None,
+        "revision": 1,
+        "status": "temporarily_unavailable",
+        "answer": message,
+        "options": [],
+        "citations": [],
+    }
+    if route.action == "clarify":
+        assert route.previous_id is not None and route.revision is not None
+        if route.document_bound and status != 429:
+            # A worker can consume a clarification before the provider fails.
+            # Restart from the original question if that session cannot resume.
+            result["restart_from_turn_id"] = route.previous_id
+            result["answer"] += " Hãy đặt lại câu hỏi gốc để tiếp tục."
+        else:
+            result["retry_followup"] = FinancialFollowup(
+                turn_id=route.previous_id, revision=route.revision, option_id=route.option_id,
+            ).model_dump(exclude_none=True)
+    return result
+
+
+class _FinancialQueryError(HTTPException):
+    """A report error whose localized detail is safe to retain in chat history."""
+
+
+async def _execute_financial(
+    reports: FinancialReports, route: _FinancialRoute, question: str, owner: str
+) -> QueryResponse:
+    report_progress("financial", "running", "Đang kiểm tra báo cáo tài chính")
+    wait_seconds = reports.settings.financial_reports_answer_wait_seconds
+    stopped = Event()
+    wait_token = report_wait.set((time.monotonic() + wait_seconds, stopped))
+    try:
+        # An in-flight IPC call keeps its slot. When it returns, a stopped
+        # request may not start another worker phase.
+        async with asyncio.timeout(wait_seconds):
+            if route.action == "stale":
+                raise ReportError(409, "FINANCIAL_REPORT_REVISION_CHANGED")
+            if route.action == "mixed":
+                financial = {
+                    "turn_id": uuid4().hex,
+                    "document_id": None,
+                    "revision": 1,
+                    "status": "insufficient_evidence",
+                    "answer": (
+                        "Bạn hãy tách câu hỏi báo cáo tài chính và câu hỏi thị trường hoặc "
+                        "tin tức thành hai lượt để mình dùng đúng nguồn cho mỗi câu."
+                    ),
+                    "options": [],
+                    "citations": [],
+                }
+            elif route.action == "clarify":
+                assert route.previous_id is not None and route.revision is not None
+                financial = await asyncio.to_thread(
+                    reports.clarify, owner, route.previous_id, route.revision,
+                    route.option_id, None if route.option_id else question,
+                )
+            else:
+                financial = await asyncio.to_thread(
+                    reports.ask, owner, None, question, route.previous_id,
+                )
+    except TimeoutError:
+        financial = _financial_unavailable(route, 504, _REPORT_ERRORS[504])
+    except ReportError as exc:
+        message = _REPORT_ERRORS.get(exc.status, _REPORT_ERRORS[503])
+        if exc.code == "FINANCIAL_REPORT_WORKER_WARMING":
+            message = "Bộ xử lý báo cáo tài chính đang khởi động. Bạn có thể thử lại khi sẵn sàng."
+        if exc.status not in {429, 503, 504}:
+            raise _FinancialQueryError(exc.status, message) from None
+        financial = _financial_unavailable(route, exc.status, message)
+    finally:
+        stopped.set()
+        report_wait.reset(wait_token)
+    financial_status = financial["status"]
+    if financial_status == "temporarily_unavailable":
+        report_progress("financial", "warning", "Chưa thể hoàn tất yêu cầu báo cáo tài chính")
+        status = "partial"
+    else:
+        report_progress("financial", "completed", "Đã xử lý câu hỏi báo cáo tài chính")
+        status = "success" if financial_status == "draft" else "insufficient_evidence"
+    return QueryResponse(
+        trace_id=f"fr_{uuid4().hex}",
+        status=status,
+        answer=financial["answer"],
+        claims=[],
+        warnings=[],
+        dataset_snapshot_id="financial_report",
+        financial=financial,
+    )
+
+
+def _report_service(request: Request) -> FinancialReports | None:
+    return getattr(request.app.state, "financial_reports", None)
+
+
+ReportService = Annotated[FinancialReports | None, Depends(_report_service)]
+
+
 @router.post("", response_model=QueryResponse, response_model_exclude_none=True)
 async def query(
     request: QueryRequest,
@@ -734,11 +933,19 @@ async def query(
     db: Session = Depends(get_db),  # noqa: B008
     x_user_id: str | None = Header(default=None),
     x_conversation_key: str | None = Header(default=None),
+    reports: ReportService = None,
 ) -> QueryResponse:
     """Run the ordinary query path and optionally persist its conversation turn."""
+    financial_enabled = (
+        reports is not None and reports.unified_chat_enabled and request.channel == "web"
+    )
     if request.conversation_id is None:
         if request.client_turn_id is not None:
             raise HTTPException(status_code=422, detail="client_turn_id cần có conversation_id.")
+        if financial_enabled and classify_financial_intent(request.question) != "ordinary":
+            raise HTTPException(
+                status_code=422, detail="Hãy mở cuộc trò chuyện để hỏi báo cáo tài chính.",
+            )
         return await _execute_query(request, vault, db, x_user_id)
     if x_conversation_key is None:
         raise HTTPException(status_code=400, detail="Thiếu X-Conversation-Key.")
@@ -751,16 +958,24 @@ async def query(
     client_turn_id = str(request.client_turn_id or uuid4())
     raw_context = request.context.model_dump(mode="json")
     request_options = request.options.model_dump(mode="json")
+    if request.options.financial_followup is None:
+        request_options.pop("financial_followup", None)
+    if not request.options.financial_new_question:
+        request_options.pop("financial_new_question", None)
     try:
         ensure_owned_conversation(db, capability_hash, conversation_id)
-        resolution = resolve_followup(
-            db,
-            conversation_id,
-            request.question,
-            raw_context,
-            request.dataset_snapshot_id,
-            request_options,
-        )
+        financial_route = None
+        if financial_enabled:
+            financial_route = _financial_route(db, request, conversation_id)
+        if financial_route:
+            resolution = FollowupResolution(
+                request.question, {"context": raw_context, "followup": {"task": "financial"}}, None,
+            )
+        else:
+            resolution = resolve_followup(
+                db, conversation_id, request.question, raw_context,
+                request.dataset_snapshot_id, request_options,
+            )
         turn, is_new = begin_turn(
             db,
             capability_hash=capability_hash,
@@ -784,7 +999,8 @@ async def query(
             duplicate_response = response_for_duplicate(turn)
         except ConversationConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        service.register_result(duplicate_response)
+        if "financial" not in duplicate_response:
+            service.register_result(duplicate_response)
         return QueryResponse.model_validate(duplicate_response)
 
     if resolution.clarification:
@@ -811,7 +1027,14 @@ async def query(
             }
         )
         try:
-            response = await _execute_query(effective_request, vault, db, x_user_id)
+            if financial_route:
+                assert reports is not None
+                response = await _execute_financial(
+                    reports, financial_route, request.question,
+                    conversation_report_owner(capability_hash, conversation_id),
+                )
+            else:
+                response = await _execute_query(effective_request, vault, db, x_user_id)
         except asyncio.CancelledError:
             try:
                 finish_turn(
@@ -827,7 +1050,10 @@ async def query(
                 db.rollback()
                 logger.warning("Could not persist cancellation of a conversation turn")
             raise
-        except Exception:
+        except Exception as exc:
+            error = "Không thể hoàn tất truy vấn trước khi tạo câu trả lời."
+            if isinstance(exc, _FinancialQueryError):
+                error = exc.detail
             try:
                 finish_turn(
                     db,
@@ -836,7 +1062,7 @@ async def query(
                     turn_id=turn.id,
                     status="error",
                     response=None,
-                    error="Không thể hoàn tất truy vấn trước khi tạo câu trả lời.",
+                    error=error,
                 )
             except SQLAlchemyError:
                 db.rollback()
@@ -846,19 +1072,22 @@ async def query(
     response.conversation_id = request.conversation_id
     response.turn_id = UUID(turn.id)
     response_payload = response.model_dump(mode="json", exclude_none=True)
-    service.register_result(response_payload)
-    try:
-        associate_conversation(
-            db,
-            trace_id=response.trace_id,
-            conversation_id=conversation_id,
-            turn_id=turn.id,
-        )
-    except SQLAlchemyError:
-        db.rollback()
-        response.warnings = list(dict.fromkeys([*response.warnings, "history_trace_unavailable"]))
-        response_payload = response.model_dump(mode="json", exclude_none=True)
+    if response.financial is None:
         service.register_result(response_payload)
+        try:
+            associate_conversation(
+                db,
+                trace_id=response.trace_id,
+                conversation_id=conversation_id,
+                turn_id=turn.id,
+            )
+        except SQLAlchemyError:
+            db.rollback()
+            response.warnings = list(
+                dict.fromkeys([*response.warnings, "history_trace_unavailable"])
+            )
+            response_payload = response.model_dump(mode="json", exclude_none=True)
+            service.register_result(response_payload)
     try:
         finish_turn(
             db,
@@ -874,7 +1103,8 @@ async def query(
             dict.fromkeys([*response.warnings, "history_persistence_unavailable"])
         )
         response_payload = response.model_dump(mode="json", exclude_none=True)
-        service.register_result(response_payload)
+        if response.financial is None:
+            service.register_result(response_payload)
         logger.warning("Conversation response could not be saved")
     return response
 
@@ -886,6 +1116,7 @@ async def query_stream(
     db: Session = Depends(get_db),  # noqa: B008
     x_user_id: str | None = Header(default=None),
     x_conversation_key: str | None = Header(default=None),
+    reports: ReportService = None,
 ) -> StreamingResponse:
     """Stream real operation events, followed by the unchanged validated result."""
 
@@ -893,9 +1124,14 @@ async def query_stream(
         queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue(maxsize=128)
         started = time.monotonic()
         sequence = 0
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        closed = False
 
-        def publish(event: dict) -> None:
+        def enqueue(event: dict) -> None:
             nonlocal sequence
+            if closed:
+                return
             sequence += 1
             payload = {
                 **event,
@@ -906,10 +1142,18 @@ async def query_stream(
             if not queue.full():
                 queue.put_nowait(("progress", payload))
 
+        def publish(event: dict) -> None:
+            if get_ident() == loop_thread:
+                enqueue(event)
+            elif not loop.is_closed():
+                loop.call_soon_threadsafe(enqueue, event)
+
         async def run():
             token = progress_sink.set(publish)
             try:
-                response = await query(request, vault, db, x_user_id, x_conversation_key)
+                response = await query(
+                    request, vault, db, x_user_id, x_conversation_key, reports,
+                )
                 await queue.put(("result", response.model_dump(mode="json", exclude_none=True)))
             except HTTPException as exc:
                 await queue.put(("error", {"message": str(exc.detail)}))
@@ -935,15 +1179,21 @@ async def query_stream(
                 if event_type in {"result", "error"}:
                     break
         finally:
+            closed = True
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    cache_control = "no-cache, no-transform"
+    if (
+        reports is not None and reports.unified_chat_enabled and request.conversation_id is not None
+    ):
+        cache_control = "private, no-store, no-transform"
     return StreamingResponse(
         events(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache, no-transform",
+            "Cache-Control": cache_control,
             "X-Accel-Buffering": "no",
         },
     )

@@ -2,8 +2,15 @@ import type { NewsLibraryResponse, QueryProgressEvent, QueryResponse } from "../
 
 import { apiBase } from "./apiBase";
 import { conversationKeyHeader } from "./conversationApi";
+import type { FinancialFollowup } from "./financialReportsApi";
 
 type ConversationQueryOptions = { conversationId?: string; clientTurnId?: string };
+type QueryStreamOptions = ConversationQueryOptions & {
+  onProgress?: (event: QueryProgressEvent) => void;
+  signal?: AbortSignal;
+  financialFollowup?: FinancialFollowup;
+  financialNewQuestion?: true;
+};
 
 function queryHeaders(conversation?: ConversationQueryOptions, accept?: string) {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -46,7 +53,7 @@ export const queryApi = {
   async askStream(
     question: string,
     selection: { asOf?: string; snapshotId?: string; newsMode?: "live" | "snapshot" } | undefined,
-    options: { onProgress?: (event: QueryProgressEvent) => void; signal?: AbortSignal } & ConversationQueryOptions = {},
+    options: QueryStreamOptions = {},
   ): Promise<QueryResponse> {
     const response = await fetch(`${apiBase}/query/stream`, {
       method: "POST",
@@ -56,7 +63,13 @@ export const queryApi = {
         channel: "web",
         context: { as_of: selection?.asOf },
         dataset_snapshot_id: selection?.snapshotId,
-        options: { include_trace: true, top_k: 8, news_mode: selection?.newsMode },
+        options: {
+          include_trace: true,
+          top_k: 8,
+          news_mode: selection?.newsMode,
+          financial_followup: options.financialFollowup,
+          financial_new_question: options.financialNewQuestion,
+        },
         ...conversationFields(options),
       }),
       signal: options.signal,

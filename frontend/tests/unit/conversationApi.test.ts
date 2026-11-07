@@ -52,6 +52,18 @@ describe("conversation API", () => {
     expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string)).toEqual({ title: "Giá FPT" });
   });
 
+  it("bounds the conversation title when the first question is longer than the title limit", async () => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    vi.stubGlobal("crypto", { randomUUID: vi.fn().mockReturnValue("33333333-3333-4333-8333-333333333333") });
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 201 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const prefix = "á".repeat(159) + "📊";
+    await conversationApi.create(prefix + " dẫn cả hai nguồn");
+
+    expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string)).toEqual({ title: prefix });
+  });
+
   it("requests older conversation pages by offset", async () => {
     vi.stubGlobal("localStorage", memoryStorage());
     vi.stubGlobal("crypto", { randomUUID: vi.fn().mockReturnValue("44444444-4444-4444-8444-444444444444") });

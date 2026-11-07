@@ -2,6 +2,8 @@
 
 Scripts are deterministic entry points for bootstrap, ingest, benchmark, backtest and evaluation. They call application services; they must not become a second domain implementation.
 
+For the main web application with **financial report R2 enabled** on the prepared Windows/WSL machine, use [financial-r2/Start.ps1](financial-r2/README.md). It serves this repository at `http://127.0.0.1:5173/chat` and keeps market/news settings. Its Stop/Rollback scripts manage only their own processes. The general launcher below has different worker/Telegram/tunnel behavior and does not enable R2 automatically.
+
 ## Local startup diagnostics
 
 Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-finagent.ps1` from the repository root. Installed frontend dependencies are launched directly with Node; daily startup does not invoke Corepack or download pnpm. Install dependencies with `pnpm install` when they are missing.

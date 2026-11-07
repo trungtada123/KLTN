@@ -1,3 +1,5 @@
+import type { FinancialReportTurn } from "../api/financialReportsApi";
+
 export type QueryResponse = {
   trace_id: string;
   status: "success" | "partial" | "insufficient_evidence" | "error" | string;
@@ -7,6 +9,7 @@ export type QueryResponse = {
   dataset_snapshot_id: string;
   conversation_id?: string;
   turn_id?: string;
+  financial?: FinancialReportTurn | null;
 };
 
 export type ConversationSummary = {
@@ -54,7 +57,7 @@ export type NewsEvidence = {
 
 export type QueryProgressEvent = {
   sequence: number;
-  stage: "routing" | "news_storage" | "news_discovery" | "news_verification" | "market" | "synthesis" | "trace";
+  stage: "routing" | "news_storage" | "news_discovery" | "news_verification" | "market" | "financial" | "synthesis" | "trace";
   state: "running" | "completed" | "warning";
   label: string;
   detail?: string;

@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Internal financial report QA",
+  "description": "Private web pilot under /api/v1/financial-reports. All resources require the X-Conversation-Key capability. The worker's session IDs and paths never cross this API.",
+  "$defs": {
+    "Catalog": {
+      "type": "object", "required": ["enabled", "documents"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "worker_startup": {"enum": ["cold", "warming", "ready", "unavailable"]},
+        "documents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["document_id", "sha256", "title", "ticker", "period", "provenance", "status"],
+            "properties": {
+              "document_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+              "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+              "title": {"type": "string"},
+              "ticker": {"type": ["string", "null"]},
+              "period": {"type": ["string", "null"]},
+              "provenance": {"const": "research_bundle"},
+              "status": {"const": "ready"}
+            }
+          }
+        }
+      }
+    },
+    "Ask": {
+      "type": "object", "required": ["question"], "additionalProperties": false,
+      "properties": {
+        "document_id": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+        "question": {"type": "string", "minLength": 1, "maxLength": 4000},
+        "previous_turn_id": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+      }
+    },
+    "Clarify": {
+      "type": "object", "required": ["revision"], "additionalProperties": false,
+      "oneOf": [{"required": ["option_id"]}, {"required": ["text"]}],
+      "properties": {
+        "revision": {"type": "integer", "minimum": 1},
+        "option_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "text": {"type": "string", "minLength": 1, "maxLength": 1500}
+      }
+    },
+    "Turn": {
+      "type": "object", "required": ["turn_id", "document_id", "status", "revision", "answer", "options", "citations"],
+      "properties": {
+        "turn_id": {"type": "string"}, "document_id": {"type": ["string", "null"]},
+        "clarification_kind": {"const": "report_selection"},
+        "status": {"enum": ["clarify", "draft", "insufficient_evidence", "review_required"]},
+        "revision": {"type": "integer", "minimum": 1}, "answer": {"type": "string"},
+        "options": {"type": "array", "items": {"type": "object", "required": ["id", "label"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}}}},
+        "citations": {"type": "array", "items": {"type": "object", "required": ["source_id", "quote", "page"], "properties": {"source_id": {"type": "string"}, "quote": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "claim_text": {"type": "string"}, "table_id": {"type": ["string", "null"]}, "row": {"type": ["integer", "string", "null"]}, "col": {"type": ["integer", "string", "null"]}}}}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"document_id": {"type": "null"}}},
+          "then": {"properties": {"status": {"enum": ["clarify", "insufficient_evidence"]}, "citations": {"maxItems": 0}}}
+        },
+        {
+          "if": {"required": ["clarification_kind"]},
+          "then": {"properties": {"document_id": {"type": "null"}, "status": {"const": "clarify"}}}
+        }
+      ]
+    },
+    "Box": {
+      "type": "object", "required": ["x", "y", "w", "h"],
+      "additionalProperties": false,
+      "properties": {
+        "x": {"type": "number", "minimum": 0, "maximum": 1}, "y": {"type": "number", "minimum": 0, "maximum": 1},
+        "w": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}, "h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+      }
+    },
+    "Source": {
+      "type": "object", "required": ["page", "boxes", "context_boxes", "png_base64"],
+      "properties": {
+        "page": {"type": "integer", "minimum": 1},
+        "boxes": {"type": "array", "items": {"$ref": "#/$defs/Box"}},
+        "context_boxes": {"type": "array", "items": {"$ref": "#/$defs/Box"}},
+        "png_base64": {"type": "string", "contentEncoding": "base64", "contentMediaType": "image/png"}
+      }
+    }
+  }
+}

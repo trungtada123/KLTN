@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.contexts.ingestion.application.ports import RawArtifactStore
 from app.contexts.ingestion.domain.artifacts import ArtifactValidationError, RawArtifact
@@ -24,7 +25,32 @@ def import_ssc_manifest(
     """Copy verified SSC PDFs into FinAgent's content-addressed store."""
     artifacts: list[RawArtifact] = []
     for record in _read_jsonl(manifest_path):
+        if record.get("source") not in (None, "ssc", "SSC"):
+            raise ManifestImportError("SSC manifest source mismatch")
         artifact = _to_artifact(record)
+        source_path = _resolve_source_path(record, workspace_root)
+        _verify_source(source_path, artifact)
+        artifacts.append(artifact_store.put_verified_pdf(source_path, artifact))
+    return artifacts
+
+
+def import_hnx_disclosure(
+    manifest_path: Path, workspace_root: Path, artifact_store: RawArtifactStore
+) -> list[RawArtifact]:
+    """Verify a downloaded HNX disclosure without treating it as an SSC report."""
+    artifacts = []
+    for record in _read_jsonl(manifest_path):
+        if record.get("source") != "hnx":
+            raise ManifestImportError("HNX disclosure source is required")
+        for key in ("source_page_url", "attachment_url"):
+            url = urlsplit(str(record.get(key, "")))
+            if (
+                url.scheme != "https"
+                or url.netloc not in {"hnx.vn", "www.hnx.vn", "owa.hnx.vn"}
+                or not url.path.startswith("/")
+            ):
+                raise ManifestImportError("HNX disclosure requires official HTTPS URLs")
+        artifact = _to_artifact(record, source="hnx")
         source_path = _resolve_source_path(record, workspace_root)
         _verify_source(source_path, artifact)
         artifacts.append(artifact_store.put_verified_pdf(source_path, artifact))
@@ -46,16 +72,17 @@ def _read_jsonl(path: Path) -> Iterable[dict[str, object]]:
         yield record
 
 
-def _to_artifact(record: dict[str, object]) -> RawArtifact:
+def _to_artifact(record: dict[str, object], *, source: str = "ssc") -> RawArtifact:
     try:
         published_value = _optional_text(record, "published_at")
+        sha256 = _required_text(record, "sha256")
         return RawArtifact(
-            source="ssc",
+            source=source,
             source_identity=_required_text(record, "source_identity"),
-            sha256=_required_text(record, "sha256"),
+            sha256=sha256,
             content_type="application/pdf",
             file_size=_required_int(record, "file_size"),
-            storage_key=f"raw/financial/ssc/{_required_text(record, 'sha256')}.pdf",
+            storage_key=f"raw/financial/{source}/{sha256}.pdf",
             retrieved_at=_parse_datetime(_required_text(record, "retrieved_at"), "retrieved_at"),
             canonical_url=_optional_text(record, "source_page_url"),
             published_at=(
@@ -68,7 +95,7 @@ def _to_artifact(record: dict[str, object]) -> RawArtifact:
             availability_status="needs_policy",
         )
     except (ArtifactValidationError, TypeError, ValueError) as exc:
-        raise ManifestImportError(f"invalid SSC manifest record: {exc}") from exc
+        raise ManifestImportError(f"invalid {source.upper()} manifest record: {exc}") from exc
 
 
 def _resolve_source_path(record: dict[str, object], workspace_root: Path) -> Path:

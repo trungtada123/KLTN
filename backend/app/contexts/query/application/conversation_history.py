@@ -18,6 +18,11 @@ from sqlalchemy.orm import Session
 DEFAULT_TITLE = "Cuộc trò chuyện mới"
 TURN_CONTEXT_LIMIT = 6
 STALE_TURN_AFTER = timedelta(minutes=20)
+TURN_CONTEXT_AVAILABLE = (
+    ConversationTurnRecord.response["financial"]["status"]
+    .as_string()
+    .is_distinct_from("temporarily_unavailable")
+)
 _CAPABILITY = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _DATE_TOKEN = re.compile(
     r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|"
@@ -454,6 +459,7 @@ def resolve_followup(
                 ConversationTurnRecord.status.not_in(
                     ("accepted", "running", "cancelled", "error")
                 ),
+                TURN_CONTEXT_AVAILABLE,
             )
             .order_by(ConversationTurnRecord.started_at.desc())
             .limit(TURN_CONTEXT_LIMIT)
@@ -767,6 +773,15 @@ def begin_turn(
         raise TurnInProgress("Đang có một câu hỏi khác được xử lý trong cuộc trò chuyện này.")
 
     now = _now()
+    latest_started = db.scalar(
+        select(ConversationTurnRecord.started_at)
+        .where(ConversationTurnRecord.conversation_id == conversation_id)
+        .order_by(ConversationTurnRecord.started_at.desc())
+        .limit(1)
+    )
+    if latest_started is not None:
+        # Keep confirmation revisions ordered even when the OS clock repeats or moves backwards.
+        now = max(now, _aware_utc(latest_started) + timedelta(microseconds=1))
     stored_context = _stored_request_context(
         context=context,
         followup=resolution.context.get("followup", {}),

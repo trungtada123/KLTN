@@ -91,10 +91,11 @@ export const conversationApi = {
     return request<ConversationListResponse>(query);
   },
   create(title?: string): Promise<ConversationSummary> {
+    const boundedTitle = Array.from(title?.trim() ?? "").slice(0, 160).join("");
     return request<ConversationSummary>("", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(title ? { title } : {}),
+      body: JSON.stringify(boundedTitle ? { title: boundedTitle } : {}),
     });
   },
   detail(id: string, signal?: AbortSignal): Promise<ConversationDetail> {

@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from app.api.v1 import news_query, query
 from app.api.v1.credentials import request_vault
+from app.contexts.query.application import conversation_history
 from app.contexts.query.application.conversation_history import owner_hash
 from app.contexts.query.application.progress import report_progress
 from app.core.config import Settings
@@ -214,6 +215,26 @@ def test_turn_ids_are_rejected_across_conversations_and_terminal_turns_need_new_
     terminal_retry = client.post("/api/v1/query", headers=headers, json=first_body)
     assert terminal_retry.status_code == 409
     assert "tạo mã lượt mới" in terminal_retry.json()["detail"]
+
+
+def test_turn_order_survives_a_repeated_wall_clock(history_client, monkeypatch):
+    client, _ = history_client
+    key = "t" * 64
+    _fake_query(monkeypatch)
+    current = datetime(2026, 11, 7, 1, tzinfo=UTC)
+    monkeypatch.setattr(conversation_history, "_now", lambda: current)
+    conversation = _new_conversation(client, key)["id"]
+    for index in range(3):
+        response = client.post(
+            "/api/v1/query", headers={"X-Conversation-Key": key},
+            json=_request(f"Giá HPG lần {index}?", conversation, str(uuid4())),
+        )
+        assert response.status_code == 200, response.text
+    history = client.get(
+        f"/api/v1/conversations/{conversation}", headers={"X-Conversation-Key": key},
+    ).json()["turns"]
+    assert [turn["question"] for turn in history] == [f"Giá HPG lần {i}?" for i in range(3)]
+    assert len({turn["started_at"] for turn in history}) == 3
 
 
 def test_followup_keeps_topic_window_asof_and_explicit_snapshot_but_replaces_ticker(

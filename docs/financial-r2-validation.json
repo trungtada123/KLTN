@@ -1,0 +1,62 @@
+{
+  "verified_utc": "2026-11-07T13:07:58.934352+00:00",
+  "base_commit": "5a0fe6e0731663b5e1914ee959a38bc20886ebe0",
+  "financial_acceptance": {
+    "logical_cases": 6,
+    "source_supported_answers": 4,
+    "correct_missing_period": 1,
+    "provider_unavailable": 1,
+    "reran_failure_to_replace_score": false,
+    "human_acceptance": false
+  },
+  "lifecycle": {
+    "actual_rollback_tested": true,
+    "old_process_group_fully_stopped": true,
+    "database_counts_preserved_on_stop": true,
+    "ordinary_price_and_saved_news_worked_without_worker": true,
+    "restarted_final_ready": true,
+    "idempotent_start_tested": true,
+    "runtime_unit_tests_passed": 5
+  },
+  "limitations": [
+    "Existing live-news discovery failures",
+    "Existing historical-news inverted interval",
+    "Existing backtest fixture dataset",
+    "First SSI price query can be unavailable",
+    "Financial provider interruption remains possible; 1/6 in this integration run",
+    "Trading account and Telegram not exercised"
+  ],
+  "unit_tests": {
+    "backend_passed": 642,
+    "backend_existing_failures": 1,
+    "new_failures": 0,
+    "frontend_passed": 53,
+    "typescript_passed": true
+  },
+  "locked_outputs": [
+    {
+      "path": "acceptance_001/locked_outcomes.json",
+      "sha256": "37837fdbf2b2d3831697f39716f67cce2174be36425b4491c540f08f25b3c326"
+    },
+    {
+      "path": "restart_001/locked_outcomes.json",
+      "sha256": "2785c916a51d513442aeca582f89bf717588490b2ace9e526ac43772f46268cb"
+    },
+    {
+      "path": "ordinary_regression/api_results.json",
+      "sha256": "259fefc73fa1dd50596e3d786d480de8d502a0ce2165898ec0c56db04a2d296e"
+    },
+    {
+      "path": "ordinary_regression/browser_results.json",
+      "sha256": "7f6ea4b564824ec0c4db6cbb255c31e54790a265f75e6c39697136a158f0b7f8"
+    },
+    {
+      "path": "cross_route_results.json",
+      "sha256": "e8a05e71f948d510bff484af2c712ba74f99dfd1a7637feb8fb30da4daf17edc"
+    },
+    {
+      "path": "feature_off_results.json",
+      "sha256": "6808756989fa7f60cd8c73f1a007110429aecd49f656f28458038f83e5068ddf"
+    }
+  ]
+}

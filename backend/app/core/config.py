@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -21,6 +21,16 @@ class Settings(BaseSettings):
     minio_endpoint: str = "localhost:9000"
     minio_bucket: str = "finagent"
     frontend_origin: str = "http://localhost:5173"
+    financial_reports_enabled: bool = False
+    financial_reports_unified_chat_enabled: bool = False
+    financial_reports_prewarm: bool = False
+    financial_reports_explicit_fast_path: bool = False
+    financial_reports_answer_wait_seconds: float = Field(default=45, gt=0, le=180)
+    financial_reports_bundle: Path | None = None
+    financial_reports_exact_index: Path | None = None
+    financial_reports_exact_index_sha256: str = ""
+    financial_reports_python: Path | None = None
+    financial_reports_gemini_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     # Comma-separated browser origins/hosts. Keep production values explicit;
     # do not use wildcard CORS or wildcard trusted hosts.
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://app.trungai.io.vn"

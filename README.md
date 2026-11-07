@@ -4,6 +4,12 @@ FinAgent is a greenfield graduation project for evidence-grounded Vietnamese sto
 
 The canonical implementation plan is [docs/planning/ke_hoach_hien_thuc_hoa_finagent.md](docs/planning/ke_hoach_hien_thuc_hoa_finagent.md). The repository is organized so two developers can work in parallel without sharing mutable infrastructure code.
 
+## Main chat with financial report R2
+
+Financial report R2 is integrated into the same chat as market data and news. On the prepared Windows/WSL machine, run `scripts/financial-r2/Start.ps1` and open `http://127.0.0.1:5173/chat`. Enter a company in the question; missing details are clarified inside the answer card. Citations open the source PDF with conversation-scoped access.
+
+Read [the R2 main runtime guide](scripts/financial-r2/README.md) for dependencies, machine-local paths, startup, stop and disabling the feature. This launcher uses this repository's source, preserves the existing market/news configuration, and does not start Telegram, tunnels or periodic collectors. Worker data and secrets are provisioned separately; ordinary backend startup keeps the financial feature disabled unless configured.
+
 ## Repository map
 
 ```text

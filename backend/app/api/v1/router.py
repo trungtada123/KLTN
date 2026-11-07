@@ -4,6 +4,7 @@ from app.api.v1 import (
     backtest,
     conversations,
     credentials,
+    financial_reports,
     health,
     market,
     portfolio,
@@ -16,6 +17,7 @@ api_router = APIRouter()
 api_router.include_router(health.router)
 api_router.include_router(query.router)
 api_router.include_router(conversations.router)
+api_router.include_router(financial_reports.router)
 api_router.include_router(traces.router)
 api_router.include_router(market.router)
 api_router.include_router(portfolio.router)

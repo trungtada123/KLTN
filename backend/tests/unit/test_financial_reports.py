@@ -1,0 +1,451 @@
+import base64
+import hashlib
+import json
+from pathlib import Path
+from threading import Event, Thread
+
+import pytest
+from app.api.v1.financial_reports import router
+from app.core.config import Settings
+from app.integrations.financial_reports import FinancialReports
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+OWNER = {"X-Conversation-Key": "a" * 43}
+OTHER = {"X-Conversation-Key": "b" * 43}
+DOC = "hpg_dev3"
+CELL = "table_cell-72"
+BASE = "/financial-reports"
+PNG = b"\x89PNG\r\n\x1a\nfixture"
+
+
+def ok(**payload):
+    return {"http_status": 200, "payload": payload}
+
+
+class Worker:
+    def __init__(self, pdf: Path, digest: str):
+        self.calls = []
+        self.pdf, self.digest = pdf, digest
+        self.entered, self.release = Event(), Event()
+
+    def interpret(self, document, question, context):
+        self.calls.append(("interpret", document, question, context))
+        if question in {"outside", "generic no source"}:
+            return ok(
+                action="NEEDS_SOURCE",
+                document_id=DOC,
+                session_id="internal-session",
+                revision=1,
+                message="Không có số liệu cho ngày 31/12/2035 trong báo cáo này.",
+                reason=("REQUESTED_PERIOD_AFTER_SELECTED_REPORT" if question == "outside"
+                        else "UNVERIFIED_SOURCE"),
+                financial_answer_generated=False,
+            )
+        if question in {"ambiguous", "Tổng tài sản là bao nhiêu?\nHPG"}:
+            return ok(
+                action="CLARIFY",
+                document_id=DOC,
+                session_id="internal-session",
+                revision=1,
+                prompt="Bạn hỏi kỳ nào?",
+                options=[{"id": "period", "label": "Cuối kỳ"}],
+            )
+        if question == "slow":
+            self.entered.set()
+            assert self.release.wait(5)
+        if question == "worker failed":
+            raise RuntimeError("private worker diagnostic")
+        return ok(action="SEARCH", document_id=DOC, session_id="internal-session", revision=1)
+
+    def resolve(self, *args):
+        self.calls.append(("resolve", *args))
+        return ok(action="SEARCH", document_id=DOC, session_id="internal-session", revision=2)
+
+    def answer(self, *args):
+        self.calls.append(("answer", *args))
+        return ok(
+            document_id=DOC,
+            result={
+                "status": "ANSWER_DRAFT",
+                "answer_text": "210.890.145.821 đồng",
+                "human_review_required": True,
+                "citation_validation": {"valid": True},
+                "citations": [
+                    {
+                        "source_id": CELL,
+                        "pdf_page": 7,
+                        "quote": "210.890.145.821",
+                        "manifest_pdf": {"path": "private.pdf"},
+                    }
+                ],
+            },
+            review={"draft_id": "internal-draft"},
+        )
+
+    def highlight(self, *args):
+        self.calls.append(("highlight", *args))
+        return ok(
+            status="LOCATED",
+            document_id=DOC,
+            draft_id="internal-draft",
+            source_id=CELL,
+            pdf_page=7,
+            document_sha256=self.digest,
+            coordinate_system="NORMALIZED_TOP_LEFT",
+            boxes=[dict(left=0.5, top=0.25, right=0.75, bottom=0.5)],
+            context_regions=[
+                {"pdf_page": 7, "boxes": [dict(left=0.25, top=0.125, right=0.875, bottom=0.75)]}
+            ],
+        )
+
+    def page_image(self, *args):
+        self.calls.append(("page_image", *args))
+        return ok(content_type="image/png", base64=base64.b64encode(PNG).decode())
+
+    def pdf_info(self, *args):
+        self.calls.append(("pdf_info", *args))
+        return ok(document_id=DOC, path=str(self.pdf), sha256=self.digest)
+
+    def close(self):
+        self.calls.append(("close",))
+
+
+@pytest.fixture
+def demo(tmp_path):
+    pdf = tmp_path / "assets/pdfs/report.pdf"
+    pdf.parent.mkdir(parents=True)
+    pdf.write_bytes(b"%PDF-1.7\nfixture")
+    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    manifest = tmp_path / "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        json.dumps(
+            {
+                "documents": {
+                    DOC: {
+                        "document_id": DOC,
+                        "pdf_sha256": digest,
+                        "display_name": "HPG · 6 tháng 2025",
+                    }
+                }
+            }
+        ),
+        encoding="utf8",
+    )
+    worker = Worker(pdf, digest)
+    startups = []
+
+    def start():
+        startups.append(True)
+        return worker
+
+    settings = Settings(financial_reports_enabled=True, financial_reports_bundle=tmp_path)
+    app = FastAPI()
+    service = FinancialReports(settings, start)
+    app.state.financial_reports = service
+    app.include_router(router)
+    with TestClient(app) as client:
+        yield client, worker, settings, startups
+    service.close()
+
+
+def ask(client, question="clear", headers=OWNER, **other):
+    return client.post(
+        f"{BASE}/questions",
+        headers=headers,
+        json={
+            "document_id": DOC,
+            "question": question,
+            **other,
+        },
+    )
+
+
+def test_owner_only_can_get_draft_image_pdf_or_use_it_as_context(demo):
+    client, worker, _, startups = demo
+    assert client.get(BASE, headers=OWNER).json()["documents"][0]["document_id"] == DOC
+    assert startups == []
+    response = ask(client)
+    assert response.status_code == 200
+    turn = response.json()
+    assert turn["status"] == "draft"
+    assert "internal-" not in response.text and "private.pdf" not in response.text
+    assert response.headers["Cache-Control"] == "private, no-store"
+    turn_id = turn["turn_id"]
+    path = f"{BASE}/questions/{turn_id}"
+    source = f"{path}/sources/{CELL}"
+    before = list(worker.calls)
+    for url in (path, source, f"{path}/pdf"):
+        assert client.get(url, headers=OTHER).status_code == 404
+        assert client.get(url).status_code == 400
+    assert ask(client, headers=OTHER, previous_turn_id=turn_id).status_code == 404
+    assert client.get(f"{path}/sources/table_cell-859", headers=OWNER).status_code == 404
+    assert worker.calls == before
+    assert client.get(path, headers=OWNER).json() == turn
+    locator = client.get(source, headers=OWNER).json()
+    assert locator["page"] == 7
+    assert locator["boxes"] == [{"x": 0.5, "y": 0.25, "w": 0.25, "h": 0.25}]
+    assert locator["context_boxes"][0]["x"] == 0.25
+    assert base64.b64decode(locator["png_base64"]) == PNG
+    pdf = client.get(f"{path}/pdf", headers=OWNER)
+    assert pdf.status_code == 200 and pdf.headers["Content-Type"] == "application/pdf"
+    assert hashlib.sha256(pdf.content).hexdigest() == worker.digest
+    worker.pdf.write_bytes(b"%PDF-1.7\nchanged")
+    assert client.get(f"{path}/pdf", headers=OWNER).status_code == 503
+
+
+def test_automatic_report_uses_catalog_and_keeps_context_owner_bound(demo):
+    client, worker, _, startups = demo
+
+    def auto(question, headers=OWNER, **fields):
+        return client.post(
+            f"{BASE}/questions", headers=headers, json={"question": question, **fields}
+        )
+
+    missing = auto("Lợi nhuận là bao nhiêu?").json()
+    assert missing["status"] == "clarify" and missing["document_id"] is None
+    unavailable = auto("Lợi nhuận FPT?").json()
+    assert unavailable["status"] == "insufficient_evidence" and not unavailable["citations"]
+    assert startups == []
+    response = auto("Phải thu ngắn hạn của khách hàng Hòa Phát?")
+    assert response.status_code == 200
+    turn = response.json()
+    assert turn["status"] == "draft" and turn["document_id"] == DOC
+    source = f"{BASE}/questions/{turn['turn_id']}/sources/{CELL}"
+    assert client.get(source, headers=OWNER).json()["page"] == 7
+    assert client.get(source, headers=OTHER).status_code == 404
+
+    previous = {"previous_turn_id": turn["turn_id"]}
+    before = list(worker.calls)
+    assert auto("Còn số đầu kỳ?", headers=OTHER, **previous).status_code == 404
+    unknown = auto("Còn của Vinamilk?", **previous).json()
+    assert unknown["status"] == "clarify" and unknown["document_id"] is None
+    assert worker.calls == before
+    assert auto("Còn số đầu kỳ?", **previous).status_code == 200
+    assert worker.calls[-2] == ("interpret", DOC, "Còn số đầu kỳ?", "internal-session")
+    assert auto("Tổng tài sản HPG?", **previous).status_code == 200
+    assert worker.calls[-2] == ("interpret", DOC, "Tổng tài sản HPG?", None)
+
+
+def test_company_reply_resumes_original_question_and_then_worker_clarification(demo):
+    client, worker, _, startups = demo
+    question = "Tổng tài sản là bao nhiêu?"
+    result = client.post(f"{BASE}/questions", headers=OWNER, json={"question": question})
+    assert result.status_code == 200
+    turn = result.json()
+    assert turn["status"] == "clarify" and turn["revision"] == 1
+    assert turn["document_id"] is None and turn["clarification_kind"] == "report_selection"
+    assert "công ty nào" in turn["answer"] and not turn["citations"]
+    assert startups == []
+    path = f"{BASE}/questions/{turn['turn_id']}"
+    assert client.get(path, headers=OTHER).status_code == 404
+    assert client.get(f"{path}/pdf", headers=OWNER).status_code == 404
+    assert client.get(f"{path}/sources/{CELL}", headers=OWNER).status_code == 404
+
+    def reply(revision, text, headers=OWNER):
+        return client.post(
+            f"{path}/clarify", headers=headers, json={"revision": revision, "text": text}
+        )
+
+    assert reply(1, "HPG", OTHER).status_code == 404
+    unknown = reply(1, "vcb").json()
+    assert unknown["status"] == "clarify" and unknown["revision"] == 2
+    assert unknown["document_id"] is None and "chưa có báo cáo" in unknown["answer"]
+    assert startups == []
+    assert reply(1, "HPG").status_code == 409
+    bound = reply(2, "HPG").json()
+    assert bound["turn_id"] == turn["turn_id"] and bound["document_id"] == DOC
+    assert bound["status"] == "clarify" and bound["revision"] == 3
+    assert "clarification_kind" not in bound
+    assert worker.calls == [("interpret", DOC, question + "\nHPG", None)]
+
+    answer = reply(3, "Số cuối kỳ 30/06/2025").json()
+    assert answer["status"] == "draft" and answer["revision"] == 4
+    assert answer["turn_id"] == turn["turn_id"] and answer["document_id"] == DOC
+    assert worker.calls[-2] == (
+        "resolve", DOC, "internal-session", 1, None, "Số cuối kỳ 30/06/2025"
+    )
+    assert worker.calls[-1] == ("answer", DOC, "internal-session", 2)
+    assert reply(3, "Số đầu kỳ").status_code == 409
+    assert client.get(f"{path}/sources/{CELL}", headers=OWNER).json()["page"] == 7
+
+
+def test_clarification_is_owner_and_revision_scoped(demo):
+    client, worker, _, _ = demo
+    result = ask(client, "ambiguous").json()
+    assert result["status"] == "clarify" and result["revision"] == 1
+    path = f"{BASE}/questions/{result['turn_id']}/clarify"
+    assert (
+        client.post(path, headers=OTHER, json={"revision": 1, "option_id": "period"}).status_code
+        == 404
+    )
+    assert (
+        client.post(path, headers=OWNER, json={"revision": 9, "option_id": "period"}).status_code
+        == 409
+    )
+    assert (
+        client.post(path, headers=OWNER, json={"revision": 1, "option_id": "other"}).status_code
+        == 422
+    )
+    assert (
+        client.post(path, headers=OWNER, json={"revision": 1, "option_id": "period"}).json()[
+            "status"
+        ]
+        == "draft"
+    )
+    assert worker.calls == [
+        ("interpret", DOC, "ambiguous", None),
+        ("resolve", DOC, "internal-session", 1, "period", None),
+        ("answer", DOC, "internal-session", 2),
+    ]
+
+
+def test_worker_is_lazy_disabled_and_failure_never_retries(demo):
+    client, worker, settings, startups = demo
+    settings.financial_reports_enabled = False
+    assert client.get(BASE, headers=OWNER).json() == {"enabled": False, "documents": []}
+    assert ask(client).status_code == 404 and startups == []
+    settings.financial_reports_enabled = True
+    previous = ask(client).json()["turn_id"]
+    failure = ask(client, "worker failed")
+    assert failure.status_code == 503 and "diagnostic" not in failure.text
+    assert startups == [True]
+    assert ask(client, previous_turn_id=previous).status_code == 410
+    assert len([call for call in worker.calls if call[0] == "interpret"]) == 2
+
+
+def test_parallel_request_does_not_duplicate_generation(demo):
+    client, worker, _, _ = demo
+    results = []
+    thread = Thread(target=lambda: results.append(ask(client, "slow").status_code))
+    thread.start()
+    try:
+        assert worker.entered.wait(5)
+        assert ask(client).status_code == 429
+    finally:
+        worker.release.set()
+        thread.join(5)
+    assert results == [200]
+    assert len([call for call in worker.calls if call[0] == "interpret"]) == 1
+
+
+def test_prewarm_reports_progress_and_reuses_worker_without_generating(demo):
+    client, worker, _, startups = demo
+    service = client.app.state.financial_reports
+    factory = service._factory
+    entered, release = Event(), Event()
+
+    def slow_start():
+        entered.set()
+        assert release.wait(5)
+        return factory()
+
+    service._factory = slow_start
+    thread = Thread(target=service.prewarm)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        assert client.get(BASE, headers=OWNER).json()["worker_startup"] == "warming"
+        pending = ask(client)
+        assert pending.status_code == 429
+        assert pending.json()["detail"] == "FINANCIAL_REPORT_WORKER_WARMING"
+    finally:
+        release.set()
+        thread.join(5)
+    assert client.get(BASE, headers=OWNER).json()["worker_startup"] == "ready"
+    assert startups == [True] and worker.calls == []
+    assert ask(client).json()["status"] == "draft"
+    assert startups == [True]
+
+
+def test_verified_outside_period_message_without_answer_generation(demo):
+    client, worker, _, _ = demo
+    specific = ask(client, "outside")
+    assert specific.status_code == 200
+    body = specific.json()
+    assert body["status"] == "insufficient_evidence" and "31/12/2035" in body["answer"]
+    assert body["citations"] == [] and body["options"] == []
+    generic = ask(client, "generic no source").json()
+    assert generic["status"] == "insufficient_evidence" and "31/12/2035" not in generic["answer"]
+    assert [call[0] for call in worker.calls] == ["interpret", "interpret"]
+
+
+@pytest.mark.parametrize(("decision", "reason", "status", "expected"), [
+    ("task_completion", "UNSUPPORTED_OR_AMBIGUOUS_OPERATION", "NEEDS_REVIEW", "phép tính theo đúng yêu cầu"),
+    ("task_completion", "EXACT_TWO_SELECTED_NUMERIC_CELLS_REQUIRED", "NEEDS_REVIEW", "đủ hai ô số"),
+    ("task_completion", "PERIOD_OR_UNIT_NOT_CANONICALLY_PROVEN", "NEEDS_REVIEW", "kỳ hoặc đơn vị"),
+    ("statement_answer_selection", "REQUIRED_TABLE_NOT_PROVEN", "ABSTAIN", "đúng bảng bạn yêu cầu"),
+    ("statement_answer_selection", "REQUIRED_PERIOD_NOT_PROVEN", "ABSTAIN", "đúng kỳ bạn yêu cầu"),
+    ("statement_answer_selection", "PRIMARY_PRESENT_UNIT_NOT_PROVEN", "ABSTAIN", "chưa xác minh được đơn vị"),
+    ("statement_answer_selection", "COMPETING_PRIMARY_SOURCE_VALUES", "NEEDS_REVIEW", "chưa chọn một số"),
+])
+def test_incomplete_answers_explain_backend_reason_without_publishing_rejected_numbers(
+    demo, monkeypatch, decision, reason, status, expected,
+):
+    client, worker, _, _ = demo
+    action = "NEEDS_SOURCE" if status == "ABSTAIN" else "NEEDS_REVIEW"
+    monkeypatch.setattr(worker, "answer", lambda *_: ok(document_id=DOC, result={
+        "status": status,
+        decision: {"action": action, "reason": reason},
+        "answer_text": "Chênh lệch chưa kiểm chứng là 987.654.321 đồng.",
+        "citations": [{"source_id": CELL, "quote": "987.654.321", "pdf_page": 7}],
+        "citation_validation": {"valid": True},
+        "source_document_id": "owned-source",
+        "top5": [
+            {"chunk_id": "related-table", "page": 8, "content": "Một bảng liên quan."},
+            {"chunk_id": "foreign-table", "document_id": "another-document",
+             "page": 99, "content": "Dữ liệu khác."},
+        ],
+    }))
+    result = ask(client).json()
+    assert result["status"] == ("insufficient_evidence" if status == "ABSTAIN" else "review_required")
+    assert expected in result["answer"]
+    assert "1 đoạn liên quan tại trang 8" in result["answer"]
+    assert "chưa được xác nhận là đáp án" in result["answer"]
+    assert "987.654.321" not in result["answer"] and "99" not in result["answer"]
+    assert result["citations"] == []
+    assert result["candidate_sources"] == [
+        {"source_id": "related-table", "page": 8, "quote": "Một bảng liên quan."},
+    ]
+    path = f"{BASE}/questions/{result['turn_id']}"
+    assert client.get(path, headers=OWNER).json() == result
+    assert client.get(path, headers=OTHER).status_code == 404
+    assert client.get(f"{path}/sources/related-table", headers=OTHER).status_code == 404
+
+
+def test_invalid_citations_and_unknown_reasons_do_not_become_financial_answers(demo, monkeypatch):
+    client, worker, _, _ = demo
+    monkeypatch.setattr(worker, "answer", lambda *_: ok(document_id=DOC, result={
+        "status": "NEEDS_REVIEW", "human_review_required": True,
+        "task_completion": {"action": "NEEDS_REVIEW", "reason": "private-secret-diagnostic"},
+        "citation_validation": {"valid": False, "errors": [{"code": "SOURCE_ID_NOT_IN_INPUT"}]},
+        "answer_text": "private-secret-diagnostic 123.456 đồng",
+    }))
+    invalid = ask(client).json()
+    assert invalid["status"] == "review_required"
+    assert "Trích dẫn" in invalid["answer"] and "chưa đạt kiểm tra nguồn" in invalid["answer"]
+    assert "123.456" not in invalid["answer"] and "private-secret" not in invalid["answer"]
+    assert invalid["citations"] == [] and "candidate_sources" not in invalid
+
+    monkeypatch.setattr(worker, "answer", lambda *_: ok(document_id=DOC, result={
+        "status": "NEEDS_REVIEW", "reason": "private-secret-diagnostic",
+        "task_completion": {"action": "PRESERVE", "reason": "REQUIRED_PERIOD_NOT_PROVEN"},
+        "citation_validation": {"valid": True}, "answer_text": "123.456 đồng",
+    }))
+    unknown = ask(client).json()
+    assert "chưa xác minh được đáp án dự thảo" in unknown["answer"]
+    assert "đúng kỳ" not in unknown["answer"] and "123.456" not in unknown["answer"]
+    assert "private-secret" not in unknown["answer"]
+
+
+def test_interpreter_review_explains_supported_reason_without_calling_answer(demo, monkeypatch):
+    client, worker, _, _ = demo
+    monkeypatch.setattr(worker, "interpret", lambda *_: ok(
+        action="NEEDS_REVIEW", document_id=DOC, session_id="internal-session", revision=1,
+        reason="REQUIRED_METRIC_OR_PERIOD_NOT_PROVEN", message="123.456 private text",
+    ))
+    result = ask(client).json()
+    assert result["status"] == "review_required"
+    assert "đúng chỉ tiêu và kỳ" in result["answer"] and "123.456" not in result["answer"]
+    assert result["citations"] == [] and worker.calls == []

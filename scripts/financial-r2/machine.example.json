@@ -1,0 +1,11 @@
+{
+  "distro": "FinAgentFinalV1",
+  "host_python": "/root/.local/finagent-kltn-runtime/host-venv/bin/python",
+  "worker_python": "/root/.local/finagent-demo-latency-20261106/wsl-venv/bin/python",
+  "home": "/root/.local/kltn-main-financial-r2-20261107",
+  "assets_release": "/mnt/d/experiments/exports/KLTN_BCTC_R2_20261107",
+  "embedding_cache": "/root/.local/finagent-demo-latency-20261106/sentence_transformers",
+  "tokenizer_cache": "/root/.local/finagent-demo-latency-20261106/tiktoken",
+  "gemini_env": "/mnt/d/experiments/finagent_final/.env",
+  "explicit_fast_path": true
+}
