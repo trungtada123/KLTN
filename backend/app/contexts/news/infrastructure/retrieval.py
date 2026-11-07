@@ -427,6 +427,10 @@ def _query_terms(query: NewsQuery) -> set[str]:
         )
     ]
     topic_words = set(_tokens(" ".join(topic_aliases)))
+    # "tức" is generic in "tin tức" but substantive in "cổ tức". Source/
+    # presentation cleanup must not erase a requested dividend topic.
+    if re.search(r"\bco tuc\b", _search_intent_text(query.question)):
+        terms.add("tuc")
     return terms - topic_words
 
 

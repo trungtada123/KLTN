@@ -23,6 +23,8 @@ from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
+from app.contexts.news.application.planner import resolve_tickers
 from app.contexts.news.application.ports import SearchProvider
 from app.contexts.news.domain.models import NewsDocument, content_sha256
 from app.contexts.news.infrastructure.artifacts import (
@@ -52,6 +54,7 @@ RSS_CACHE_SECONDS = 300
 ARTICLE_CACHE_SECONDS = 300
 ARTICLE_INGESTION_RULES_VERSION = "news-v2-verified-dates-entities-lineage"
 _USER_AGENT = "FinAgentNewsReader/1.0 (+https://finagent.local/news-ingestion)"
+_SUPPORTED_TICKERS = frozenset(row[0] for row in UNIVERSE)
 
 
 class NewsProviderError(RuntimeError):
@@ -427,17 +430,21 @@ def _query_terms(query: str) -> set[str]:
 def _relevance(result: DiscoveryResult, query: str) -> int:
     candidate = f"{result.title} {result.summary}"
     folded_candidate = f" {_fold(candidate)} "
-    tickers = _query_tickers(query)
-    if tickers:
-        matched = [
+    tickers = set(resolve_tickers(query))
+    # Known issuers use the same aliases and ambiguity guards as retrieval.
+    # Preserve the existing literal lane for symbols outside the local universe.
+    unknown_tickers = set(_query_tickers(query)) - _SUPPORTED_TICKERS
+    if tickers or unknown_tickers:
+        matched = tickers & set(resolve_tickers(candidate))
+        matched.update(
             ticker
-            for ticker in tickers
+            for ticker in unknown_tickers
             if re.search(
                 rf"(?<![A-Z0-9]){re.escape(ticker)}(?![A-Z0-9])",
                 candidate,
                 re.IGNORECASE,
             )
-        ]
+        )
         return 10 + 3 * len(matched) if matched else 0
     terms = _query_terms(query)
     if terms:

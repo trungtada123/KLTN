@@ -12,6 +12,14 @@ Trước lần chuyển launcher, dừng đúng bản chính đang dùng cổng 
 
 Mở `http://127.0.0.1:5173/chat`. Đợi worker báo sẵn sàng rồi hỏi BCTC. API healthy chưa đồng nghĩa model đã nạp xong hoặc Gemini đang phục vụ tốt.
 
+Để dùng tìm tin mới trên máy này, khởi động thêm helper riêng (đã cài):
+
+```powershell
+& 'D:\KLTN\scripts\news-search\Start.ps1'
+```
+
+Helper dùng SearxNG cùng commit với compose news, chạy riêng trong WSL cổng localhost8888; không yêu cầu Docker Desktop. Lần dựng máy khác cần `-Bootstrap` và dependencies theo [hướng dẫn helper](../news-search/README.md). Không chạy đồng thời helper và container cùng cổng8888. Dừng web không tự dừng helper; dùng `scripts/news-search/Stop.ps1` khi muốn dừng riêng. Câu hỏi “tin đã lưu” hoặc thời điểm lịch sử không chạy tìm kiếm bên ngoài; chế độ live vẫn có thể báo giới hạn nếu một nguồn lỗi.
+
 ```powershell
 & 'D:\KLTN\scripts\financial-r2\Stop.ps1'
 ```

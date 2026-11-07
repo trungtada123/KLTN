@@ -6,6 +6,22 @@ export type ConversationQuerySettings = {
   newsMode: "auto" | "live" | "snapshot";
 };
 
+type ChatNavigationIntent = {
+  question?: string;
+  newsMode?: "live" | "snapshot";
+  newConversation: boolean;
+};
+
+export function readChatNavigationIntent(value: unknown): ChatNavigationIntent | null {
+  const state = record(value);
+  const question = typeof state.question === "string" && state.question.trim()
+    ? state.question : undefined;
+  const newsMode = state.newsMode === "live" || state.newsMode === "snapshot"
+    ? state.newsMode : undefined;
+  if (!question && !newsMode) return null;
+  return { question, newsMode, newConversation: state.newConversation === true };
+}
+
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>

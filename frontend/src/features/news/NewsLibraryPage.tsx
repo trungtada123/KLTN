@@ -55,7 +55,7 @@ export function NewsLibraryPage() {
           <h1>Thư viện tin</h1>
           <p className="concept-page-subtitle">Tin đã lưu để đọc lại, đối chiếu nguồn và theo dõi mốc thời gian.</p>
         </div>
-        <Link to="/chat" className="secondary-button news-library-ask concept-secondary-action">
+        <Link to="/chat" state={{ newsMode: "snapshot", newConversation: true }} className="secondary-button news-library-ask concept-secondary-action">
           Hỏi Astro Fi về tin đã lưu
         </Link>
       </header>

@@ -10,7 +10,7 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.contexts.news.application.planner import plan_news_query
+from app.contexts.news.application.planner import plan_news_query, resolve_news_mode
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.infrastructure.llm_ranking import prepare_news_ranker
 from app.contexts.news.infrastructure.providers import LiveNewsCollector
@@ -57,10 +57,12 @@ async def answer_news_request(
     report_progress("news_storage", "running", "News Agent đang đọc kho tin đã lưu")
     active_stage = "news_storage"
     settings = get_settings()
-    mode = request.options.news_mode or settings.news_mode
-    # Explicit historical/snapshot requests are isolated from all web discovery.
-    if request.dataset_snapshot_id or request.context.as_of is not None:
-        mode = "snapshot"
+    mode = resolve_news_mode(
+        request.question,
+        request.options.news_mode,
+        settings.news_mode,
+        historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
+    )
     boundary = request.context.as_of
     if request.dataset_snapshot_id and boundary is None:
         try:

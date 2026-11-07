@@ -18,15 +18,19 @@ _DATE_OPTION = re.compile(rf"(?:(?:tai(?: ngay)?|ngay) )?({_DAY})")
 _QUESTION = re.compile(
     r"(?:theo|tren|trong) (?:bang can doi(?: ke toan)?|bao cao tinh hinh tai chinh)"
     r"(?P<interim> giua nien do)?(?: (?P<scope>rieng|hop nhat|cong ty me))?"
-    r" cua (?P<issuer>[^,]+), (?:dong )?(?P<label>[^(),]+?)"
+    r"(?: cua)? (?P<issuer>[^,]+), (?:dong )?(?P<label>[^(),]+?)"
     r"(?: \(ma (?:so )?(?P<code>\d{2,4}[a-z]?)\))?"
     rf"(?: (?:tai (?:ngay )?|ngay )(?P<date>{_DAY}))?"
-    r" (?:la )?bao nhieu (?P<unit>trieu (?:dong|vnd)|dong|vnd)[?!.]*"
+    r" (?:la )?bao nhieu(?: (?P<unit>trieu (?:dong|vnd)|dong|vnd))?[?!.]*"
 )
 _SHORT_QUESTION = re.compile(
     r"(?P<label>[^(),?!:;]+?)(?: \(ma (?:so )?(?P<code>\d{2,4}[a-z]?)\))?"
     rf"(?: (?:o cot(?: ngay)?|tai(?: ngay)?|ngay) (?P<date>{_DAY}))?"
     r"(?: (?:la )?bao nhieu(?: (?P<unit>trieu (?:dong|vnd)|dong|vnd))?)?[?!.]*"
+)
+_CITATION_SUFFIX = re.compile(
+    r"(?P<question>.+[?!.]) (?:vui long )?"
+    r"(?:dan (?:o )?nguon|cho xem o nguon|kem nguon|trich dan nguon)[.!]?"
 )
 _INTEGER = r"(?:\d+|\d{1,3}(?:\.\d{3})+)"
 _NUMBER = re.compile(rf"(?:[+\-−]?{_INTEGER}|\({_INTEGER}\))")
@@ -56,6 +60,14 @@ _PDF_RENDER_LOCK = Lock()
 
 def _normalize(text: str) -> str:
     return " ".join(fold(text).split())
+
+
+def _question_text(question: str) -> str:
+    text = _normalize(question)
+    # Only a complete, standalone presentation instruction may be separated.
+    # Any added metric, date, scope, unit or question stays in the fullmatch input.
+    suffix = _CITATION_SUFFIX.fullmatch(text)
+    return suffix["question"] if suffix else text
 
 
 def _amount(quote: str) -> Decimal:
@@ -90,7 +102,7 @@ def confirmed_company_question(original: str, reply: str, document: dict) -> str
     """Use an explicit company reply to resolve a trailing, incomplete ticker."""
     if _normalize(reply).strip(" .?!") not in _issuer_names(document):
         return None
-    question = _normalize(original)
+    question = _question_text(original)
     short = _SHORT_QUESTION.fullmatch(question)
     if short and (ticker := document.get("ticker")):
         metric, _, prefix = short["label"].rpartition(" ")
@@ -101,7 +113,7 @@ def confirmed_company_question(original: str, reply: str, document: dict) -> str
 
 
 def _question_match(question: str, document: dict) -> dict | None:
-    text = _normalize(question)
+    text = _question_text(question)
     names = _issuer_names(document)
     if formal := _QUESTION.fullmatch(text):
         return formal.groupdict() if formal["issuer"].strip() in names else None
@@ -208,7 +220,7 @@ class ExactLookup:
         return bool(_NUMBER.fullmatch(row["quote"]) and _box(row["box"]) and _box(row["table_box"]))
 
     def pair(self, question: str, document: dict) -> tuple[str, list[dict]] | None:
-        text = _normalize(question)
+        text = _question_text(question)
         if match := _SUBTRACTION.fullmatch(text):
             return self._subtract(match, document)
         if match := _DURATION_PAIR.fullmatch(text):

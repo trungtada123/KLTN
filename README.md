@@ -10,6 +10,8 @@ Financial report R2 is integrated into the same chat as market data and news. On
 
 Read [the R2 main runtime guide](scripts/financial-r2/README.md) for dependencies, machine-local paths, startup, stop and disabling the feature. This launcher uses this repository's source, preserves the existing market/news configuration, and does not start Telegram, tunnels or periodic collectors. Worker data and secrets are provisioned separately; ordinary backend startup keeps the financial feature disabled unless configured.
 
+For current web news discovery, start the separate [local search helper](scripts/news-search/README.md) as well. Saved-only news questions do not use it. Read [the bounded reliability update](docs/r2-reliability-update.md) for the verified changes, test scope and remaining limitations.
+
 ## Repository map
 
 ```text

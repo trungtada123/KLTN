@@ -42,6 +42,18 @@ describe("financial report chat", () => {
     expect(html).not.toContain("<img");
   });
 
+  it("labels a supported partial answer separately from missing evidence and service errors", () => {
+    const html = renderToStaticMarkup(<FinancialReportResult result={{
+      ...TURN, status: "partial", answer: "Tổng tài sản có nguồn. Chưa xác minh số nhân viên.",
+      coverage: { verified_parts: 1, unverified_requested_parts: ["Số nhân viên"] },
+      citations: [{ source_id: "cell", quote: "17.333", page: 9 }],
+    }} conversationId="conversation-1" onReply={() => undefined} />);
+    expect(html).toContain("Trả lời được một phần");
+    expect(html).toContain("Mở nguồn PDF");
+    expect(html).not.toContain("Chưa đủ bằng chứng");
+    expect(html).not.toContain("Tạm thời chưa xử lý được");
+  });
+
   it("renders separate evidence and context boxes over the exact page and discards invalid coordinates", () => {
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
     const html = renderToStaticMarkup(<FinancialSourcePage source={{

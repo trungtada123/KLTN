@@ -15,6 +15,7 @@ import { AccessibleDialog } from "../../components/AccessibleDialog";
 const STATUS_LABELS: Record<FinancialReportTurn["status"], string> = {
   clarify: "Cần làm rõ",
   draft: "Bản nháp · Cần người kiểm tra",
+  partial: "Trả lời được một phần · Cần đối chiếu nguồn",
   insufficient_evidence: "Chưa đủ bằng chứng",
   review_required: "Cần người kiểm tra nguồn",
   temporarily_unavailable: "Tạm thời chưa xử lý được",
@@ -171,7 +172,7 @@ export function FinancialReportResult({
       {!!result.candidate_sources?.length && (
         <details>
           <summary>Các đoạn liên quan cần đối chiếu ({result.candidate_sources.length})</summary>
-          <p className="muted">Các đoạn tìm được cần được kiểm tra trước khi dùng làm căn cứ.</p>
+          <p className="muted">Đây là các đoạn truy xuất từ PDF, chưa xác nhận hỗ trợ câu trả lời. Bạn có thể mở từng đoạn để đối chiếu.</p>
           <ul className="financial-report-citations" aria-label="Các đoạn liên quan">
             {result.candidate_sources.map((candidate) => (
               <li key={candidate.source_id}>

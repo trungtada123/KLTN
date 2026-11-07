@@ -31,7 +31,8 @@ export type FinancialReportCitation = {
 export type FinancialReportTurn = {
   turn_id: string;
   document_id: string | null;
-  status: "clarify" | "draft" | "insufficient_evidence" | "review_required" | "temporarily_unavailable";
+  status: "clarify" | "draft" | "partial" | "insufficient_evidence" | "review_required" | "temporarily_unavailable";
+  coverage?: { verified_parts: number; unverified_requested_parts: string[] };
   clarification_kind?: "report_selection";
   revision: number;
   answer: string;

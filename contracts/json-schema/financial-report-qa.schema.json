@@ -19,8 +19,8 @@
               "title": {"type": "string"},
               "ticker": {"type": ["string", "null"]},
               "period": {"type": ["string", "null"]},
-              "provenance": {"const": "research_bundle"},
-              "status": {"const": "ready"}
+              "provenance": {"enum": ["research_bundle", "ssc", "hnx"]},
+              "status": {"enum": ["ready", "pending_parse"]}
             }
           }
         }
@@ -48,15 +48,22 @@
       "properties": {
         "turn_id": {"type": "string"}, "document_id": {"type": ["string", "null"]},
         "clarification_kind": {"const": "report_selection"},
-        "status": {"enum": ["clarify", "draft", "insufficient_evidence", "review_required"]},
+        "status": {"enum": ["clarify", "draft", "partial", "insufficient_evidence", "review_required", "temporarily_unavailable"]},
         "revision": {"type": "integer", "minimum": 1}, "answer": {"type": "string"},
+        "coverage": {
+          "type": "object", "required": ["verified_parts", "unverified_requested_parts"],
+          "properties": {
+            "verified_parts": {"type": "integer", "minimum": 1},
+            "unverified_requested_parts": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+          }
+        },
         "options": {"type": "array", "items": {"type": "object", "required": ["id", "label"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}}}},
         "citations": {"type": "array", "items": {"type": "object", "required": ["source_id", "quote", "page"], "properties": {"source_id": {"type": "string"}, "quote": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "claim_text": {"type": "string"}, "table_id": {"type": ["string", "null"]}, "row": {"type": ["integer", "string", "null"]}, "col": {"type": ["integer", "string", "null"]}}}}
       },
       "allOf": [
         {
           "if": {"properties": {"document_id": {"type": "null"}}},
-          "then": {"properties": {"status": {"enum": ["clarify", "insufficient_evidence"]}, "citations": {"maxItems": 0}}}
+          "then": {"properties": {"status": {"enum": ["clarify", "insufficient_evidence", "temporarily_unavailable"]}, "citations": {"maxItems": 0}}}
         },
         {
           "if": {"required": ["clarification_kind"]},

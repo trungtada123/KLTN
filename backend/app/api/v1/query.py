@@ -26,7 +26,7 @@ from app.contexts.identity.application.credential_vault import ProviderService
 from app.contexts.market.application.service import MarketService
 from app.contexts.market.infrastructure.ssi_client import SsiFcDataClient
 from app.contexts.market.infrastructure.ssi_normalizers import normalize_daily_summary
-from app.contexts.news.application.planner import requires_market, requires_news
+from app.contexts.news.application.planner import requires_market, requires_news, resolve_news_mode
 from app.contexts.news.infrastructure.models import (
     NewsDocumentRecord,
     NewsSourceRecord,
@@ -603,7 +603,12 @@ async def _compose_final_answer(
             "context": request.context.model_dump(mode="json", exclude_none=True),
             "dataset_snapshot_id": result.get("dataset_snapshot_id"),
             "requested_snapshot_id": request.dataset_snapshot_id,
-            "news_mode": request.options.news_mode or get_settings().news_mode,
+            "news_mode": resolve_news_mode(
+                request.question,
+                request.options.news_mode,
+                get_settings().news_mode,
+                historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
+            ),
             "resolved_news_window": result.get("_news_query_context"),
         },
     )
@@ -663,12 +668,12 @@ async def _execute_query(
     market_answer = None
     if requires_market(request.question):
         market_request = request.model_copy(update={"dataset_snapshot_id": None})
-        snapshot_only = bool(
-            request.dataset_snapshot_id
-            or request.context.as_of is not None
-            or request.options.news_mode == "snapshot"
-            or get_settings().news_mode == "snapshot"
-        )
+        snapshot_only = resolve_news_mode(
+            request.question,
+            request.options.news_mode,
+            get_settings().news_mode,
+            historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
+        ) == "snapshot"
         if snapshot_only:
             report_progress(
                 "market",
@@ -804,7 +809,9 @@ def _financial_route(
             )
         if (
             previous.get("document_id")
-            and previous.get("status") in {"draft", "insufficient_evidence", "review_required"}
+            and previous.get("status") in {
+                "draft", "partial", "insufficient_evidence", "review_required",
+            }
             and FOLLOWUP.fullmatch(text)
         ):
             return _FinancialRoute("followup", previous_id)
@@ -904,6 +911,11 @@ async def _execute_financial(
     financial_status = financial["status"]
     if financial_status == "temporarily_unavailable":
         report_progress("financial", "warning", "Chưa thể hoàn tất yêu cầu báo cáo tài chính")
+        status = "partial"
+    elif financial_status == "partial":
+        report_progress(
+            "financial", "warning", "Đã trả lời phần có nguồn; còn chỉ tiêu chưa xác minh",
+        )
         status = "partial"
     else:
         report_progress("financial", "completed", "Đã xử lý câu hỏi báo cáo tài chính")

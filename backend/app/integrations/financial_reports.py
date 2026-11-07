@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from app.contexts.query.application.progress import report_progress
 from app.core.config import Settings
+from app.integrations.financial_answer_parts import independent_lookup_parts
 from app.integrations.financial_exact_lookup import (
     ExactLookup,
     confirmed_company_question,
@@ -206,7 +207,8 @@ _INCOMPLETE_REASONS = {
         "Phép tính yêu cầu đổi đơn vị nhưng bước quy đổi chưa được kiểm chứng."
     ),
     "EXISTING_MODEL_ARITHMETIC_REQUIRES_REVIEW": (
-        "Phép tính trong bản nháp chưa được backend kiểm chứng từ các ô nguồn, nên chưa công bố kết quả tính."
+        "Phép tính trong bản nháp chưa được backend kiểm chứng từ các ô nguồn, "
+        "nên chưa công bố kết quả tính."
     ),
     "CANONICAL_OPERAND_PAIR_NOT_UNIQUE": (
         "Có nhiều cặp ô số có thể dùng; mình chưa xác định được duy nhất cặp đúng yêu cầu."
@@ -252,8 +254,8 @@ def _incomplete_explanation(result: dict, *, review: bool, candidates: list[dict
     """
     reason = None
     expected_actions = {"NEEDS_REVIEW"} if review else {"NEEDS_SOURCE"}
-    for field in ("task_completion", "statement_answer_selection"):
-        decision = result.get(field)
+    for decision_field in ("task_completion", "statement_answer_selection"):
+        decision = result.get(decision_field)
         if isinstance(decision, dict) and decision.get("action") in expected_actions:
             reason = decision.get("reason")
             break
@@ -265,7 +267,8 @@ def _incomplete_explanation(result: dict, *, review: bool, candidates: list[dict
         message = "Trích dẫn của bản nháp chưa đạt kiểm tra nguồn, nên mình chưa công bố đáp án."
     if not message:
         message = (
-            "Mình chưa xác minh được đáp án dự thảo với nguồn trong lượt này, nên cần rà soát trước khi sử dụng."
+            "Mình chưa xác minh được đáp án dự thảo với nguồn trong lượt này, "
+            "nên cần rà soát trước khi sử dụng."
             if review else
             "Mình chưa tìm được đủ bằng chứng trong các đoạn đã kiểm để trả lời đầy đủ câu hỏi này."
         )
@@ -525,19 +528,30 @@ class FinancialReports:
             return None
         try:
             selected = self._document(document)
+            missing = []
             source = self._exact.find(question, selected, confirmed_date)
             if source is not None:
                 answer, sources = source["answer"], [source]
             elif confirmed_date is None and (pair := self._exact.pair(question, selected)):
                 answer, sources = pair
+            elif (
+                confirmed_date is None and isinstance(self._exact, ExactLookup)
+                and (parts := independent_lookup_parts(self._exact, question, selected))
+            ):
+                answer, sources, missing = parts["answer"], parts["sources"], parts["missing"]
             else:
                 return None
         except (OSError, ValueError, KeyError, TypeError):
             return None
         public = dict(
-            turn_id=turn_id, document_id=document, revision=revision, status="draft",
+            turn_id=turn_id, document_id=document, revision=revision,
+            status="partial" if missing else "draft",
             answer=answer, options=[], citations=[source["citation"] for source in sources],
         )
+        if missing:
+            public["coverage"] = {
+                "verified_parts": len(sources), "unverified_requested_parts": missing,
+            }
         by_id = {source["citation"]["source_id"]: source for source in sources}
         return self._save(turn_id, ExactTurn(owner, document, by_id, public))
 
@@ -547,9 +561,9 @@ class FinancialReports:
         if self._exact is None:
             return None
         try:
-            if isinstance(self._exact, ExactLookup) and (missing := self._exact.missing_requested_date(
-                question, self._document(document),
-            )):
+            if isinstance(self._exact, ExactLookup) and (
+                missing := self._exact.missing_requested_date(question, self._document(document))
+            ):
                 requested, available = missing
                 public = dict(
                     turn_id=turn_id, document_id=document, revision=revision,
@@ -582,7 +596,7 @@ class FinancialReports:
         turn = self._read(owner, previous) if previous is not None else None
         prior = None
         if isinstance(turn, (Turn, ExactTurn)) and turn.public["status"] in {
-            "draft", "insufficient_evidence", "review_required",
+            "draft", "partial", "insufficient_evidence", "review_required",
         }:
             prior = turn
         turn_id = uuid4().hex
@@ -639,7 +653,15 @@ class FinancialReports:
             return False
         try:
             selected = self._document(document)
-            if intent := explicit_disclosure(question, selected):
+            source_context = None
+            if isinstance(self._exact, ExactLookup) and self._exact._registered():
+                entry = self._exact.documents.get(document) or {}
+                scopes = {row["scope"] for row in entry.get("rows", []) if row.get("scope")}
+                if entry.get("sha256") == selected["sha256"] and len(scopes) == 1:
+                    source_context = {
+                        "report_period": entry.get("report_period"), "scope": next(iter(scopes)),
+                    }
+            if intent := explicit_disclosure(question, selected, source_context=source_context):
                 return self._exact.supports_report_end(selected, *intent)
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -670,8 +692,10 @@ class FinancialReports:
             return None
         public = dict(
             turn_id=turn_id, document_id=document, revision=1, status="temporarily_unavailable",
-            answer=("Mình tìm được các đoạn liên quan trong PDF. Dịch vụ phân tích đang gián đoạn, "
-                    "nên mình chưa xác nhận được đáp án. Bạn có thể mở các trang hoặc thử lại."),
+            answer=("Dịch vụ phân tích đang gián đoạn, nên mình chưa xác nhận được đáp án. "
+                    "Các đoạn PDF truy xuất được giữ bên dưới để bạn đọc và đối chiếu; "
+                    "chúng chưa được xác nhận là bằng chứng trả lời. "
+                    "Bạn có thể mở nguồn hoặc thử lại."),
             options=[], citations=[], candidate_sources=candidates, candidate_pdf_available=True,
         )
         return self._save(turn_id, RelatedTurn(owner, document, public))
@@ -909,6 +933,48 @@ class FinancialReports:
                 )
             )
         answer = _text(result.get("answer_text"))
+        coverage = result.get("answer_coverage")
+        if isinstance(coverage, dict) and coverage.get("complete") is False:
+            # A partial response must name its supported claims and citations;
+            # never salvage numbers from a rejected draft or from search hits.
+            parts, missing = coverage.get("supported_parts"), coverage.get("unanswered_parts")
+            if (
+                not isinstance(parts, list) or not 1 <= len(parts) <= 8
+                or not isinstance(missing, list) or not 1 <= len(missing) <= 8
+                or any(
+                    not isinstance(item, str) or not 1 <= len(item.strip()) <= 200
+                    for item in missing
+                )
+            ):
+                return
+            selected_citations, texts = [], []
+            for part in parts:
+                if not isinstance(part, dict):
+                    return
+                text, source_ids = part.get("text"), part.get("source_ids")
+                if (
+                    not isinstance(text, str) or not 1 <= len(text.strip()) <= 1500
+                    or not isinstance(source_ids, list) or not 1 <= len(source_ids) <= 8
+                    or any(not isinstance(identity, str) for identity in source_ids)
+                ):
+                    return
+                supporting = [
+                    c for c in citations if c["source_id"] in source_ids and c["claim_text"] == text
+                ]
+                if {c["source_id"] for c in supporting} != set(source_ids):
+                    return
+                selected_citations.extend(supporting)
+                texts.append(text)
+            turn.draft = _identifier(body.get("review", {}).get("draft_id"))
+            turn.public.update(
+                status="partial", citations=selected_citations,
+                answer=(
+                    "\n".join(texts) + "\nChưa xác minh được từ nguồn đã đối chiếu: "
+                    + "; ".join(missing) + "."
+                ),
+                coverage={"verified_parts": len(texts), "unverified_requested_parts": missing},
+            )
+            return
         if citations and answer:
             turn.draft = _identifier(body.get("review", {}).get("draft_id"))
             turn.public.update(status="draft", answer=answer, citations=citations)

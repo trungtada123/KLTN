@@ -35,7 +35,7 @@ import { financialReportsApi, type FinancialFollowup } from "../../api/financial
 import { queryApi } from "../../api/queryApi";
 import { FinancialReportResult } from "./FinancialReportChat";
 import { latestStages } from "./queryProgress";
-import { restoreConversationQuerySettings } from "./conversationSettings";
+import { readChatNavigationIntent, restoreConversationQuerySettings } from "./conversationSettings";
 import type { ConversationTurn, QueryClaim, QueryProgressEvent, QueryResponse } from "../../types/api";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel } from "../news/newsWarnings";
@@ -665,13 +665,22 @@ export function ChatConversationPage() {
   }, []);
 
   useEffect(() => {
-    const state = location.state as { question?: unknown } | null;
-    if (typeof state?.question !== "string" || !state.question.trim() || consumedPrefillKeyRef.current === location.key) return;
+    const intent = readChatNavigationIntent(location.state);
+    if (!intent || consumedPrefillKeyRef.current === location.key) return;
+    if (intent.newConversation && (busy || remoteTurnPending)) return;
     consumedPrefillKeyRef.current = location.key;
-    setQuestion(state.question);
-    saveChatDraft(state.question);
+    if (intent.newConversation) {
+      startNewConversation();
+      setQuestion("");
+      saveChatDraft("");
+    }
+    if (intent.newsMode) setNewsMode(intent.newsMode);
+    if (intent.question) {
+      setQuestion(intent.question);
+      saveChatDraft(intent.question);
+    }
     navigate(".", { replace: true, state: null });
-  }, [location.key, location.state, navigate]);
+  }, [location.key, location.state, navigate, busy, remoteTurnPending]);
 
   useEffect(() => {
     if (!activeTurnId && !remoteTurnPending) return;

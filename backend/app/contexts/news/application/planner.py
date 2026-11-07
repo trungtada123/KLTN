@@ -518,12 +518,71 @@ def _date_bounds(
     return as_of - _DEFAULT_WINDOW, as_of, False
 
 
+_SAVED_NEWS_PHRASES = (
+    r"\b(?:da luu|duoc luu|trong kho(?: tin)?|kho tin|thu vien(?: tin)?|"
+    r"saved(?: only)?|stored(?: only)?)\b"
+)
+_LIVE_NEWS_PHRASES = r"\b(?:live|moi nhat|cap nhat|latest|up to date|fresh)\b"
+_CITATION_PRESENTATION = re.compile(
+    r"(^|[?!.;]\s*)(?:vui long )?(?:dan|kem|trich dan|cho biet|cho xem|neu) "
+    r"(?:nguon(?: tin| bai bao)?|duong dan|lien ket)"
+    r"(?: (?:va|kem) (?:ngay|thoi diem) (?:dang|cong bo))?"
+    r"(?=\s*(?:[?!.;]|$))"
+)
+
+
+def infer_news_mode(question: str) -> str | None:
+    """Recognize explicit news-source intent when the UI selector is automatic."""
+    folded = _slug(question)
+    if not re.search(r"\b(?:tin|news|articles?|bai bao|kho tin|thu vien tin)\b", folded):
+        return None
+    # "Latest saved news" still asks to read the saved corpus.
+    if re.search(_SAVED_NEWS_PHRASES, folded):
+        return "snapshot"
+    if re.search(_LIVE_NEWS_PHRASES, folded):
+        return "live"
+    return None
+
+
+def resolve_news_mode(
+    question: str,
+    requested_mode: str | None = None,
+    default_mode: str = "live",
+    *,
+    historical: bool = False,
+) -> str:
+    """Keep historical pins authoritative, then honor selector and source intent."""
+    if historical:
+        return "snapshot"
+    mode = requested_mode or infer_news_mode(question) or default_mode
+    if mode not in {"live", "snapshot"}:
+        raise ValueError("mode must be 'live' or 'snapshot'.")
+    return mode
+
+
 def _search_intent_text(question: str) -> str:
-    """Summary requests are presentation intent, not required article vocabulary."""
+    """Source and summary framing must not become required article vocabulary."""
+    # Match whole presentation instructions before punctuation is folded away.
+    # A following topic/question remains intact; "nguồn vốn" and "ngày đăng
+    # ký" are substantive phrases, not citation instructions.
+    expanded = _CITATION_PRESENTATION.sub(r"\1", _fold(question))
+    expanded = re.sub(
+        r"\bco nguon va (?:ngay|thoi diem) (?:dang|cong bo)(?=\s*(?:[?!.;]|$))",
+        " ",
+        expanded,
+    )
+    expanded = _slug(expanded)
+    expanded = re.sub(
+        r"\b(?:chi (?:doc|dung)|doc) (?:cac )?(?:kho tin|thu vien(?: tin)?|tin(?: tuc)?)\b",
+        " ",
+        expanded,
+    )
+    expanded = re.sub(_SAVED_NEWS_PHRASES, " ", expanded)
+    expanded = re.sub(_LIVE_NEWS_PHRASES, " ", expanded)
     return re.sub(
         r"\b(?:dang chu y|diem noi bat|dieu can luu y|can theo doi|can luu y)\b",
         " ",
-        _slug(question),
+        re.sub(r"\b(?:(?:roi|sau do|va) )?(?:tom tat|summari[sz]e|summary)\b", " ", expanded),
     )
 
 
@@ -595,6 +654,8 @@ def plan_news_query(
 def requires_news(question: str) -> bool:
     """Return whether the question asks for news or an event-driven explanation."""
     folded = _slug(question)
+    if infer_news_mode(question) is not None:
+        return True
     explicit_news = (
         "news",
         "tin tuc",

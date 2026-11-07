@@ -903,7 +903,8 @@ def _build_answer(
     start_label = coverage_start.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
     displayed_end = (
         query.window_end - timedelta(microseconds=1)
-        if query.explicit_window
+        if query.explicit_window and query.window_end < query.as_of
+        and query.window_end > coverage_start
         else query.window_end
     )
     end_label = displayed_end.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")

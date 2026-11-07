@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from app.contexts.news.application.planner import plan_news_query, requires_market, requires_news
+from app.contexts.news.application.planner import (
+    infer_news_mode,
+    plan_news_query,
+    requires_market,
+    requires_news,
+)
 from app.db.models import ConversationRecord, ConversationTurnRecord, QueryTraceRecord
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -451,6 +456,10 @@ def resolve_followup(
 ) -> FollowupResolution:
     """Resolve only clear follow-ups using at most six prior structured user turns."""
     requested_options = dict(request_options or {})
+    if requested_options.get("news_mode") is None:
+        inferred_mode = infer_news_mode(question)
+        if inferred_mode is not None:
+            requested_options["news_mode"] = inferred_mode
     previous_turns = list(
         db.scalars(
             select(ConversationTurnRecord)

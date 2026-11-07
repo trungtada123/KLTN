@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { restoreConversationQuerySettings } from "../../src/features/chat/conversationSettings";
+import { readChatNavigationIntent, restoreConversationQuerySettings } from "../../src/features/chat/conversationSettings";
 import type { ConversationTurn } from "../../src/types/api";
 
 const completedTurn: ConversationTurn = {
@@ -18,6 +18,16 @@ const completedTurn: ConversationTurn = {
 };
 
 describe("conversation query settings", () => {
+  it("accepts a library snapshot intent and preserves existing question-only links", () => {
+    expect(readChatNavigationIntent({ newsMode: "snapshot", newConversation: true })).toEqual({
+      question: undefined, newsMode: "snapshot", newConversation: true,
+    });
+    expect(readChatNavigationIntent({ question: "Tin FPT?" })).toEqual({
+      question: "Tin FPT?", newsMode: undefined, newConversation: false,
+    });
+    expect(readChatNavigationIntent({ newsMode: "untrusted", newConversation: true })).toBeNull();
+    expect(readChatNavigationIntent(null)).toBeNull();
+  });
   it("restores the resolved date while keeping a live result unpinned", () => {
     const settings = restoreConversationQuerySettings({
       ...completedTurn,

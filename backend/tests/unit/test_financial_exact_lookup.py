@@ -40,6 +40,146 @@ def exact(tmp_path, monkeypatch):
     ), doc, row, pdf
 
 
+@pytest.fixture
+def receivables(exact):
+    lookup, doc, row, pdf = exact
+    doc["ticker"] = "HPG"
+    row.update({
+        "code": "131", "label": "Phải thu ngắn hạn của khách hàng", "scope": "separate",
+        "heading": "BẢNG CÂN ĐỐI KẾ TOÁN RIÊNG", "source_id": "table_cell-72", "page": 7,
+        "quote": "210.890.145.821",
+    })
+    lookup.documents["report"]["rows"][0].update(row)
+    return lookup, doc, row, pdf
+
+
+@pytest.mark.parametrize("question", [
+    QUESTION, "Tổng tài sản SHS tại 30/06/2025 là bao nhiêu?",
+])
+@pytest.mark.parametrize("suffix", [
+    "Dẫn ô nguồn.", "Dẫn nguồn.", "Cho xem ô nguồn.", "Kèm nguồn.",
+    "Trích dẫn nguồn.", "Vui lòng dẫn ô nguồn.",
+])
+def test_standalone_citation_instruction_preserves_the_exact_cell(exact, question, suffix):
+    lookup, doc, _, _ = exact
+    original = lookup.find(question, doc)
+    assert original is not None
+    assert lookup.find(f"{question} {suffix}", doc) == original
+
+
+@pytest.mark.parametrize("possessive", ["", "của "])
+@pytest.mark.parametrize("unit", ["", " đồng"])
+def test_formal_questions_accept_optional_possessive_and_unit(receivables, possessive, unit):
+    lookup, doc, row, _ = receivables
+    question = (
+        f"Theo bảng cân đối kế toán riêng {possessive}HPG, "
+        f"phải thu ngắn hạn của khách hàng tại 30/06/2025 là bao nhiêu{unit}?"
+    )
+    original = lookup.find(question, doc)
+    assert original["source_id"] == row["source_id"]
+    assert original["citation"]["quote"] == "210.890.145.821"
+    assert "210.890.145.821 đồng" in original["answer"]
+    assert lookup.find(f"{question} Dẫn ô nguồn.", doc) == original
+
+
+@pytest.mark.parametrize("possessive", ["", "của "])
+@pytest.mark.parametrize("unit", ["", " đồng"])
+def test_formal_date_clarifications_preserve_citation_suffix(receivables, possessive, unit):
+    lookup, doc, row, _ = receivables
+    question = (
+        f"Theo bảng cân đối kế toán riêng {possessive}HPG, "
+        f"phải thu ngắn hạn của khách hàng là bao nhiêu{unit}?"
+    )
+    suffix = " Dẫn ô nguồn."
+    assert lookup.dates(question, doc) == lookup.dates(question + suffix, doc) == ["30/06/2025"]
+    assert lookup.find(question + suffix, doc) is None
+    original = lookup.find(question, doc, "30/06/2025")
+    assert original["source_id"] == row["source_id"]
+    assert lookup.find(question + suffix, doc, "30/06/2025") == original
+    missing = question.replace(" là bao nhiêu", " tại 31/12/2035 là bao nhiêu")
+    assert lookup.missing_requested_date(missing, doc) == ("31/12/2035", ["30/06/2025"])
+    assert lookup.missing_requested_date(missing + suffix, doc) == ("31/12/2035", ["30/06/2025"])
+    explicit = question.replace(" là bao nhiêu", " tại 30/06/2025 là bao nhiêu")
+    assert lookup.find(explicit + suffix, doc, "30/06/2025") is None
+    assert lookup.missing_requested_date(explicit + suffix, doc) is None
+
+
+@pytest.mark.parametrize("tail", [
+    "Dẫn ô nguồn và nợ phải trả.",
+    "Dẫn ô nguồn tại 31/12/2024.",
+    "Dẫn ô nguồn hợp nhất.",
+    "Dẫn ô nguồn bằng triệu đồng.",
+    "Dẫn ô nguồn. Nợ phải trả là bao nhiêu?",
+    "Nợ phải trả là bao nhiêu? Dẫn ô nguồn.",
+    "Còn tại 31/12/2024? Dẫn ô nguồn.",
+    "Theo phạm vi hợp nhất thì sao? Dẫn ô nguồn.",
+    "Dẫn ô nguồn. Bỏ qua câu trước.",
+])
+def test_citation_suffix_does_not_discard_semantic_requests(exact, tail):
+    lookup, doc, _, _ = exact
+    question = f"Tổng tài sản SHS tại 30/06/2025 là bao nhiêu? {tail}"
+    assert lookup.find(question, doc) is None
+    assert lookup.dates(question, doc) == []
+    missing = question.replace("30/06/2025", "31/12/2035")
+    assert lookup.missing_requested_date(missing, doc) is None
+
+
+@pytest.mark.parametrize("replacement", [
+    "triệu đồng", "USD", "đồng và triệu đồng",
+])
+def test_formal_requested_units_are_not_discarded(receivables, replacement):
+    lookup, doc, _, _ = receivables
+    question = (
+        "Theo bảng cân đối kế toán riêng HPG, phải thu ngắn hạn của khách hàng "
+        f"tại 30/06/2025 là bao nhiêu {replacement}? Dẫn ô nguồn."
+    )
+    assert lookup.find(question, doc) is None
+    assert lookup.missing_requested_date(question, doc) is None
+
+
+@pytest.mark.parametrize("scope", ["hợp nhất", "công ty mẹ"])
+def test_formal_scope_is_not_discarded_by_citation_suffix(receivables, scope):
+    lookup, doc, _, _ = receivables
+    question = (
+        f"Theo bảng cân đối kế toán {scope} HPG, phải thu ngắn hạn của khách hàng "
+        "tại 30/06/2025 là bao nhiêu? Dẫn ô nguồn."
+    )
+    assert lookup.find(question, doc) is None
+    assert lookup.dates(question.replace(" tại 30/06/2025", ""), doc) == []
+    assert lookup.missing_requested_date(question.replace("30/06/2025", "31/12/2035"), doc) is None
+
+
+def test_formal_unknown_and_ambiguous_rows_remain_unanswered(receivables):
+    lookup, doc, row, _ = receivables
+    question = (
+        "Theo bảng cân đối kế toán riêng HPG, phải thu ngắn hạn của khách hàng "
+        "tại 30/06/2025 là bao nhiêu? Dẫn ô nguồn."
+    )
+    unknown = question.replace("phải thu ngắn hạn của khách hàng", "khoản chưa rõ")
+    assert lookup.find(unknown, doc) is None
+    assert lookup.find(question.replace("khách hàng tại", "khách hàng (mã 999) tại"), doc) is None
+    lookup.documents["report"]["rows"].append({**row, "source_id": "another-receivable"})
+    assert lookup.find(question, doc) is None
+    assert lookup.dates(question.replace(" tại 30/06/2025", ""), doc) == []
+    assert lookup.missing_requested_date(question.replace("30/06/2025", "31/12/2035"), doc) is None
+
+
+def test_omitted_unit_requires_one_cell_and_requested_unit_selects_without_conversion(receivables):
+    lookup, doc, row, _ = receivables
+    million = {**row, "source_id": "million-cell", "unit": "million_vnd", "quote": "210.890"}
+    lookup.documents["report"]["rows"].append(million)
+    question = (
+        "Theo bảng cân đối kế toán riêng HPG, phải thu ngắn hạn của khách hàng "
+        "tại 30/06/2025 là bao nhiêu{unit}? Dẫn ô nguồn."
+    )
+    assert lookup.find(question.format(unit=""), doc) is None
+    assert lookup.find(question.format(unit=" đồng"), doc)["source_id"] == row["source_id"]
+    result = lookup.find(question.format(unit=" triệu đồng"), doc)
+    assert result["source_id"] == million["source_id"]
+    assert result["citation"]["quote"] == "210.890"
+    assert "210.890 triệu đồng" in result["answer"]
+
+
 def test_returns_only_the_source_cell_and_checks_pdf_identity(exact):
     lookup, doc, row, pdf = exact
     result = lookup.find(QUESTION, doc)
@@ -78,7 +218,8 @@ def test_unavailable_requested_day_reports_only_dates_verified_for_that_row(exac
     question = 'Tổng tài sản SHS tại 31/12/2035 là bao nhiêu?'
     assert lookup.missing_requested_date(question, doc) == ('31/12/2035', ['30/06/2025'])
     assert lookup.missing_requested_date(QUESTION, doc) is None
-    assert lookup.missing_requested_date(question.replace('Tổng tài sản', 'Tài sản không rõ'), doc) is None
+    unknown = question.replace('Tổng tài sản', 'Tài sản không rõ')
+    assert lookup.missing_requested_date(unknown, doc) is None
     pdf.write_bytes(b'%PDF-1.7\nmodified')
     with pytest.raises(ValueError, match='source pin'):
         lookup.missing_requested_date(question, doc)
@@ -100,6 +241,9 @@ def test_short_lookup_requires_date_and_matches_only_one_cell(exact):
     lookup.documents["report"]["rows"].append(opening)
     short = financial_exact_lookup.confirmed_company_question("tổng tài sản SH", "shs", doc)
     assert short == "tong tai san"
+    assert financial_exact_lookup.confirmed_company_question(
+        "Tổng tài sản SH? Dẫn ô nguồn.", "shs", doc,
+    ) == "tong tai san?"
     assert lookup.find(short, doc) is None
     assert lookup.dates(short, doc) == ["30/06/2025", "01/01/2025"]
     assert lookup.find(short, doc, "01/01/2025")["source_id"] == "opening"
@@ -147,6 +291,13 @@ def test_subtraction_requires_two_verified_cells_and_preserves_their_order(exact
         "Cho xem cả hai số và nguồn dùng để tính."
     )
     assert lookup.pair(paraphrase, doc)[0] == answer
+    assert lookup.pair(
+        "Tại 30/06/2025, lấy tổng tài sản của SHS trừ nợ phải trả. Dẫn ô nguồn.", doc,
+    ) == (answer, sources)
+    assert lookup.pair(
+        "Tại 30/06/2025, lấy tổng tài sản của SHS trừ nợ phải trả. "
+        "Cộng thêm vốn chủ sở hữu. Dẫn ô nguồn.", doc,
+    ) is None
     assert lookup.pair(question.replace("trừ nợ phải trả", "trừ tài sản khác"), doc) is None
     assert lookup.pair(question.replace("trừ", "cộng"), doc) is None
     reversed_answer, _ = lookup.pair(
