@@ -70,7 +70,7 @@ describe("answer Markdown", () => {
     expect(resolveVerifiedCitationTarget("[1]", "https://example.org/a", claims)).toBeUndefined();
   });
 
-  it("leaves plain bracketed model references as text and turns only a mapped link into a drawer button", () => {
+  it("keeps the evidence button and offers the same article in a separate tab", () => {
     const html = renderToStaticMarkup(createElement(MarkdownAnswer, {
       text: "Tham chiếu tự do [1]. Nguồn kiểm chứng: [1. Nguồn A, 01/10/2026](<https://example.org/a>).",
       citationClaims: claims,
@@ -81,6 +81,10 @@ describe("answer Markdown", () => {
     expect(html).toContain('class="markdown-citation"');
     expect(html).toContain("1. Nguồn A, 01/10/2026");
     expect(html.match(/class="markdown-citation"/g)).toHaveLength(1);
+    expect(html).toContain('class="markdown-original-source" href="https://example.org/a" target="_blank" rel="noopener noreferrer"');
+    expect(html).toContain('Mở bài báo gốc: 1. Nguồn A, 01/10/2026 (tab mới)');
+    expect(html).toContain('Bài báo gốc');
+    expect(html).toMatch(/<\/button><a class="markdown-original-source"/);
   });
 
   it("escapes answer-provided HTML instead of creating executable elements", () => {

@@ -126,15 +126,25 @@ function renderInline(
         nodes.push(label);
       } else if (citation && onCitation) {
         nodes.push(
-          <button
-            className="markdown-citation"
-            key={key}
-            type="button"
-            aria-label={`Mở nhận định liên quan: ${label}`}
-            onClick={() => onCitation(citation)}
-          >
-            {label}
-          </button>,
+          <span className="markdown-citation-links" key={key}>
+            <button
+              className="markdown-citation"
+              type="button"
+              aria-label={`Mở nhận định liên quan: ${label}`}
+              onClick={() => onCitation(citation)}
+            >
+              {label}
+            </button>
+            <a
+              className="markdown-original-source"
+              href={target}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Mở bài báo gốc: ${label} (tab mới)`}
+            >
+              Bài báo gốc <span aria-hidden="true">↗</span>
+            </a>
+          </span>,
         );
       } else if (target) {
         nodes.push(

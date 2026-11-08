@@ -531,6 +531,7 @@
 .chat-workspace .markdown-answer a { color: var(--brand-primary); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .chat-workspace .markdown-answer .markdown-citation { display: inline; margin: 0; padding: 0 2px; border: 0; background: transparent; color: var(--brand-primary); font: 600 0.86em/1.2 var(--chat-ui); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; cursor: pointer; }
 .chat-workspace .markdown-answer .markdown-citation:hover { color: var(--text-main); }
+.chat-workspace .markdown-answer .markdown-original-source { display: inline-flex; align-items: center; gap: 3px; margin-left: 8px; white-space: nowrap; font: 500 0.8em/1.4 var(--chat-ui); }
 
 .markdown-table-scroll { max-width: 100%; margin: 14px 0 18px; overflow-x: auto; border: 1px solid var(--border-main); border-radius: 9px; background: var(--bg-surface); }
 .markdown-answer table { width: 100%; min-width: 420px; border-collapse: collapse; font: 400 13px/1.5 var(--chat-ui); font-variant-numeric: tabular-nums; }
