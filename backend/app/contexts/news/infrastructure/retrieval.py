@@ -19,6 +19,7 @@ from app.contexts.news.application.planner import (
     resolve_tickers,
 )
 from app.contexts.news.application.ports import NewsRanker
+from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.domain.models import NewsDocument, NewsQuery
 from app.contexts.news.infrastructure.sources import is_article_url
 
@@ -1045,6 +1046,278 @@ class NewsRetrievalResult:
     documents: list[NewsDocument]
     warnings: list[str]
     scores: dict[str, float]
+    research_context: dict | None = None
+
+
+def _source_reference(document: NewsDocument) -> tuple[str, str] | None:
+    """Find one explicit program/project/contract identifier in retained text.
+
+    These identities are derived for this request, never persisted as source
+    annotations. An article naming several references is not a bridge that can
+    silently merge those events. Common issuer/topic/month words are not keys.
+    """
+    text = unicodedata.normalize("NFD", primary_search_text(document).casefold())
+    folded = "".join(c for c in text if unicodedata.category(c) != "Mn").replace("đ", "d")
+    references = {
+        (match.group(1), " ".join(match.group(2).split()))
+        for match in re.finditer(
+            r"\b(chuong trinh|du an|hop dong|goi thau|dot giao dich)\s+"
+            r"(?:(?:so|ma|mang ten|ten)\s+)?"
+            r"([a-z][a-z0-9]*(?:\s+[a-z]+){0,2}(?:[-/][a-z0-9]+)+)\b",
+            folded,
+        )
+    }
+    issuers = resolve_tickers(primary_search_text(document))
+    if len(references) != 1 or len(issuers) != 1:
+        return None
+    kind, identifier = next(iter(references))
+    actors = set()
+    for match in re.finditer(
+        r"\b(?i:ông|bà|mr\.?|ms\.?)\s+"
+        r"([^\W\d_]+(?:\s+[^\W\d_]+){0,5})",
+        primary_search_text(document),
+    ):
+        name_parts = []
+        for word in match.group(1).split():
+            if not word[0].isupper():
+                break
+            name_parts.append(word)
+        if name_parts:
+            name = unicodedata.normalize("NFD", " ".join(name_parts).casefold())
+            actors.add("".join(c for c in name if unicodedata.category(c) != "Mn"))
+    if len(actors) > 1:
+        return None
+    actor = f":actor:{next(iter(actors))}" if actors else ""
+    return (
+        f"reference:{issuers[0]}:{kind}:{identifier}{actor}",
+        f"{kind} {identifier} / {issuers[0]}{actor}",
+    )
+
+
+def _history_components(
+    documents: Sequence[NewsDocument],
+) -> list[tuple[list[NewsDocument], list[str]]]:
+    """Unite explicit known lineage and unambiguous source reference identities."""
+    by_id = {document.id: document for document in documents}
+    parent = {identity: identity for identity in by_id}
+    reasons: dict[str, set[str]] = defaultdict(set)
+
+    def find(identity: str) -> str:
+        while parent[identity] != identity:
+            parent[identity] = parent[parent[identity]]
+            identity = parent[identity]
+        return identity
+
+    def union(left: str, right: str, reason: str) -> None:
+        if left not in parent or right not in parent:
+            return
+        parent[find(right)] = find(left)
+        reasons[left].add(reason)
+        reasons[right].add(reason)
+
+    event_roots: dict[str, str] = {}
+    revision_roots: dict[tuple[str, str], str] = {}
+    reference_roots: dict[str, str] = {}
+    for document in documents:
+        if document.event_id:
+            prior = event_roots.setdefault(document.event_id, document.id)
+            union(prior, document.id, f"event_id:{document.event_id}")
+        for related_id in document.related_document_ids:
+            union(document.id, related_id, "explicit_source_reference")
+        for prior_id in document.supersedes:
+            union(document.id, prior_id, "source_revision_supersedes")
+        revision_key = _version_key(document)
+        prior_revision = revision_roots.setdefault(revision_key, document.id)
+        union(prior_revision, document.id, "same_canonical_source_revision")
+        reference = _source_reference(document)
+        if reference is not None:
+            key, label = reference
+            prior_reference = reference_roots.setdefault(key, document.id)
+            union(prior_reference, document.id, f"retained_source_identifier:{label}")
+    grouped: dict[str, list[NewsDocument]] = defaultdict(list)
+    for document in documents:
+        grouped[find(document.id)].append(document)
+    return [
+        (group, sorted({reason for doc in group for reason in reasons[doc.id]}))
+        for group in grouped.values()
+    ]
+
+
+def _evolution_retrieval(
+    query: NewsQuery, documents: Sequence[NewsDocument], ranker: NewsRanker,
+) -> NewsRetrievalResult:
+    """Retain linked historical sources instead of presenting only their successor.
+
+    Source/date/knowledge-time guards run first and remain identical to the
+    normal lane. A prior source outside the requested publication window can
+    explain a matching recent source, but is labelled historical context.
+    """
+    intent = news_research_intent(query.question)
+    warnings = []
+    if any(document.published_at is None for document in documents):
+        warnings.append("publication_time_unknown_excluded")
+    if any(
+        doc.annotation_known_at and doc.annotation_known_at > query.as_of
+        and (doc.event_id or doc.event_status != "unknown") for doc in documents
+    ):
+        warnings.append("event_annotation_not_known_as_of_ignored")
+    known = _as_of_documents(query, documents)
+    matching = [doc for doc in known if _matches_query(doc, query)]
+    seeds = [
+        doc for doc in matching
+        if _window_contains(query, _window_anchor(doc), query.window_start, query.window_end)
+    ]
+    no_recent_update = False
+    # A status by a cutoff differs from a publication-day-only request.
+    as_of_text = unicodedata.normalize("NFD", query.question.casefold())
+    as_of_text = "".join(c for c in as_of_text if unicodedata.category(c) != "Mn").replace("đ", "d")
+    as_of_status = bool(re.search(r"\b(?:den ngay|as of)\b", as_of_text))
+    if not seeds and as_of_status:
+        prior_known = [doc for doc in matching if _assertion_time(doc) < query.window_end]
+        if prior_known:
+            seeds = [max(prior_known, key=lambda doc: (_assertion_time(doc), doc.id))]
+            no_recent_update = True
+    if not seeds and not query.explicit_window:
+        seeds = [
+            doc for doc in matching
+            if query.as_of - timedelta(days=_EXPANDED_DAYS) <= _window_anchor(doc) <= query.as_of
+        ]
+        if seeds:
+            warnings.append("news_window_expanded_to_30_days")
+        elif matching:
+            # Retain a known old plan as old evidence, not proof that it is
+            # still active or that the absent implementation never happened.
+            seeds = [max(matching, key=lambda doc: (_assertion_time(doc), doc.id))]
+            no_recent_update = True
+            warnings.append("news_evolution_no_recent_update")
+    if not query.explicit_window:
+        # Explicitly named projects each need a source even when only another
+        # project has a recent update. This does not join unrelated histories.
+        requested_ids = set(re.findall(r"\b[a-z][a-z0-9]*(?:[-/][a-z0-9]+)+\b", as_of_text))
+        anchors: dict[str, list[NewsDocument]] = defaultdict(list)
+        for doc in matching:
+            reference = _source_reference(doc)
+            if reference and (identifier := reference[0].split(":")[3]) in requested_ids:
+                anchors[identifier].append(doc)
+        seeded_ids = {doc.id for doc in seeds}
+        for group in anchors.values():
+            if not any(doc.id in seeded_ids for doc in group):
+                doc = max(group, key=lambda item: (_assertion_time(item), item.id))
+                seeds.append(doc)
+                seeded_ids.add(doc.id)
+    ranked = ranker.rank(query, seeds)
+    seed_order = {doc.id: index for index, doc in enumerate(ranked) if doc in seeds}
+    scores = _bm25_scores(query, known)
+    groups = []
+    for component, basis in _history_components(known):
+        relevant_seeds = [doc for doc in component if doc.id in seed_order]
+        if not relevant_seeds:
+            continue
+        # Do not cross an explicit publication end when adding related context.
+        component = [
+            doc for doc in component
+            if not query.explicit_window or _assertion_time(doc) < query.window_end
+        ]
+        if not component:
+            continue
+        # Reprints of identical retained text from one origin are not new
+        # historical stages. Distinct revisions/stages from that origin remain.
+        unique: dict[tuple[str, str], NewsDocument] = {}
+        for doc in sorted(component, key=lambda item: (_assertion_time(item), item.id)):
+            unique.setdefault((doc.origin_group, doc.content_hash), doc)
+        ordered = sorted(unique.values(), key=lambda doc: (_assertion_time(doc), doc.id))
+        groups.append({
+            "documents": ordered, "link_basis": basis,
+            "priority": min(seed_order[doc.id] for doc in relevant_seeds),
+        })
+    groups.sort(key=lambda group: group["priority"])
+    selected: list[NewsDocument] = []
+
+    def add(doc: NewsDocument) -> None:
+        if len(selected) < query.top_k and all(item.id != doc.id for item in selected):
+            selected.append(doc)
+
+    # Keep both ends of a chronology before its intermediate stages. A strict
+    # overall document budget still applies; truncation is exposed below.
+    for group in groups:
+        ordered = group["documents"]
+        add(ordered[0])
+        add(ordered[-1])
+    for group in groups:
+        for doc in group["documents"]:
+            add(doc)
+    selected_ids = {doc.id for doc in selected}
+    context_groups = []
+    for group in groups:
+        all_docs = group["documents"]
+        visible = [doc for doc in all_docs if doc.id in selected_ids]
+        if not visible:
+            continue
+        latest_time = max(_assertion_time(doc) for doc in visible)
+        current_assertions = [
+            doc for doc in visible
+            if _assertion_time(doc).date() == latest_time.date() and _exact_status_quote(doc)
+        ]
+        statuses = {doc.event_status for doc in current_assertions}
+        conflict_ids = {
+            doc.id for doc in current_assertions
+            if len(statuses - {"unknown"}) > 1
+            and any(other.origin_group != doc.origin_group for other in current_assertions)
+        }
+        if conflict_ids:
+            warnings.append("event_status_conflict_as_of")
+        timeline = []
+        for doc in visible:
+            historical = (
+                _assertion_time(doc) < latest_time or no_recent_update
+                or _assertion_time(doc) < query.window_start
+            )
+            timeline.append({
+                "source_document_id": doc.id,
+                "published_at": doc.published_at.isoformat(),
+                "updated_at": doc.updated_at.isoformat() if doc.updated_at else None,
+                "available_at": doc.available_at.isoformat(),
+                "role": "conflicting" if doc.id in conflict_ids else (
+                    "historical" if historical else "latest"
+                ),
+                "event_status": doc.event_status if _exact_status_quote(doc) else "unknown",
+                "event_status_quote": doc.event_status_quote if _exact_status_quote(doc) else None,
+            })
+        event_ids = {doc.event_id for doc in visible if doc.event_id}
+        group_id = (
+            f"event:{next(iter(event_ids))}" if len(event_ids) == 1
+            else f"history:{all_docs[0].id}"
+        )
+        linked_history = len({_assertion_time(doc) for doc in visible}) > 1
+        context_groups.append({
+            "group_id": group_id,
+            "source_document_ids": [doc.id for doc in visible],
+            "link_basis": group["link_basis"], "timeline": timeline,
+            "has_linked_history": linked_history,
+            "history_truncated": len(visible) < len(all_docs),
+            "conflicting_source_ids": sorted(conflict_ids),
+        })
+    # Return documents in the same order as their explicit grouped timeline.
+    by_id = {doc.id: doc for doc in selected}
+    selected = [by_id[item["source_document_id"]] for group in context_groups
+                for item in group["timeline"]]
+    missing = not any(group["has_linked_history"] for group in context_groups)
+    if missing:
+        warnings.append("news_evolution_linked_history_missing")
+    research_context = {
+        "mode": "evolution", "compare_previous": intent.compare_previous,
+        "include_impact": intent.include_impact,
+        "comparison_baseline_required": intent.compare_previous,
+        "groups": context_groups, "missing_linked_history": missing,
+        "no_recent_update": no_recent_update,
+        "unlinked_document_ids": [group["source_document_ids"][0] for group in context_groups
+                                  if len(group["source_document_ids"]) == 1],
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+    return NewsRetrievalResult(
+        selected, list(dict.fromkeys(warnings)),
+        {doc.id: scores.get(doc.id, 0.0) for doc in selected}, research_context,
+    )
 
 
 def retrieve_news(
@@ -1054,6 +1327,11 @@ def retrieve_news(
 ) -> NewsRetrievalResult:
     """Filter as-of candidates, rank them, then enforce event/source limits."""
     active_ranker = ranker or BM25Retriever()
+    if (
+        news_research_intent(query.question).mode == "evolution"
+        and not _is_historical_current_status_query(query)
+    ):
+        return _evolution_retrieval(query, documents, active_ranker)
     candidates, warnings = eligible_documents(query, documents)
     ranked = active_ranker.rank(query, candidates)
     selected = _cap_by_event(query, candidates, ranked)

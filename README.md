@@ -12,6 +12,8 @@ Read [the R2 main runtime guide](scripts/financial-r2/README.md) for dependencie
 
 For current web news discovery, start the separate [local search helper](scripts/news-search/README.md) as well. Saved-only news questions do not use it. Read [the bounded reliability update](docs/r2-reliability-update.md) for the verified changes, test scope and remaining limitations.
 
+News chat now distinguishes brief updates, source-linked event history and conditional business interpretation. See [the research-news handoff](docs/news-research-update-20261108.md) for the frozen acceptance scope, previous-read comparison and known limits.
+
 ## Repository map
 
 ```text

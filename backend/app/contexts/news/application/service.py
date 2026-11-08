@@ -10,6 +10,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.news.application.ports import NewsRanker
+from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidence, NewsQuery
 from app.contexts.news.infrastructure.retrieval import (
     document_matches_ticker,
@@ -308,7 +309,12 @@ def _select_quote(document: NewsDocument, query: NewsQuery) -> tuple[int, int, s
 
 def _claim_type(quote: str) -> str:
     folded = _fold(quote)
-    return "hypothesis" if any(term in folded for term in _PREDICTION_TERMS) else "fact"
+    # Vietnamese "mây" (cloud) must not become the English modal "may".
+    predictive = any(
+        re.search(r"\b" + re.escape(term) + r"\b", folded if " " in term else quote, re.I)
+        for term in _PREDICTION_TERMS
+    )
+    return "hypothesis" if predictive else "fact"
 
 
 def _has_positive_confirmation(quote: str) -> bool:
@@ -505,7 +511,8 @@ def _has_explicit_conflict(
 
 
 def _claim_conflict_pairs(
-    claims: Sequence[NewsClaim], documents: Mapping[str, NewsDocument]
+    claims: Sequence[NewsClaim], documents: Mapping[str, NewsDocument],
+    *, chronological: bool = False,
 ) -> set[str]:
     disputed: set[str] = set()
     for index, left in enumerate(claims):
@@ -516,7 +523,14 @@ def _claim_conflict_pairs(
             right_doc = (
                 documents.get(right.evidence[0].source_document_id) if right.evidence else None
             )
-            if _has_explicit_conflict(left, right, documents) or (
+            numeric_conflict = _has_explicit_conflict(left, right, documents)
+            if chronological and left_doc is not None and right_doc is not None:
+                # A plan and its later result can legitimately differ. Conflicts
+                # on the same assertion day remain visible to the reader.
+                numeric_conflict = numeric_conflict and (
+                    _assertion_day(left_doc) == _assertion_day(right_doc)
+                )
+            if numeric_conflict or (
                 left_doc is not None
                 and right_doc is not None
                 and _status_assertions_conflict(left_doc, right_doc)
@@ -1099,7 +1113,10 @@ class NewsService:
         source_map = {document.id: document for document in retrieval.documents}
         if any(_contains_prompt_injection(document.text) for document in retrieval.documents):
             all_warnings.append("instruction_like_source_quote_excluded")
-        disputed_ids = _claim_conflict_pairs(claims, source_map)
+        intent = news_research_intent(query.question)
+        disputed_ids = _claim_conflict_pairs(
+            claims, source_map, chronological=intent.mode == "evolution",
+        )
         if disputed_ids:
             claims = [
                 _mark_disputed(claim) if claim.id in disputed_ids else claim for claim in claims
@@ -1144,4 +1161,8 @@ class NewsService:
             "claims": [claim.model_dump(mode="json") for claim in claims],
             "warnings": list(dict.fromkeys(all_warnings)),
             "dataset_snapshot_id": resolved_snapshot,
+            "_news_research": getattr(retrieval, "research_context", None) or {
+                "mode": intent.mode, "compare_previous": intent.compare_previous,
+                "include_impact": intent.include_impact,
+            },
         }

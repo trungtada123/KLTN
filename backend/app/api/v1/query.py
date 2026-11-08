@@ -26,7 +26,13 @@ from app.contexts.identity.application.credential_vault import ProviderService
 from app.contexts.market.application.service import MarketService
 from app.contexts.market.infrastructure.ssi_client import SsiFcDataClient
 from app.contexts.market.infrastructure.ssi_normalizers import normalize_daily_summary
-from app.contexts.news.application.planner import requires_market, requires_news, resolve_news_mode
+from app.contexts.news.application.planner import (
+    plan_news_query,
+    requires_market,
+    requires_news,
+    resolve_news_mode,
+)
+from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.infrastructure.models import (
     NewsDocumentRecord,
     NewsSourceRecord,
@@ -62,7 +68,7 @@ from app.contexts.query.infrastructure.trace_repository import (
     persist_result,
 )
 from app.core.config import get_settings
-from app.db.models import ConversationTurnRecord
+from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.db.session import get_db
 from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
 from app.integrations.financial_report_selection import FOLLOWUP, fold
@@ -610,6 +616,7 @@ async def _compose_final_answer(
                 historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
             ),
             "resolved_news_window": result.get("_news_query_context"),
+            "news_research": result.get("_news_research"),
         },
     )
 
@@ -619,6 +626,7 @@ async def _execute_query(
     vault: Annotated[Vault, Depends(request_vault)],
     db: Session = Depends(get_db),  # noqa: B008
     x_user_id: str | None = Header(default=None),
+    *, news_comparison_baseline: dict | None = None,
 ) -> QueryResponse:
     report_progress("routing", "running", "Đang xác định nhu cầu và chọn agent")
     use_news = get_settings().news_enabled and (
@@ -663,6 +671,19 @@ async def _execute_query(
         return QueryResponse.model_validate(result)
     try:
         result = await answer_news_request(request, db, x_user_id or "demo-user")
+        if news_comparison_baseline is not None:
+            research = result.get("_news_research")
+            if isinstance(research, dict):
+                research["comparison_baseline"] = news_comparison_baseline
+                boundary = datetime.fromisoformat(news_comparison_baseline["as_of"])
+                research["new_document_ids"] = sorted({
+                    str(e["source_document_id"])
+                    for claim in result.get("claims", [])
+                    for e in claim.get("evidence", [])
+                    if e.get("source_document_id") and e.get("available_at")
+                    and datetime.fromisoformat(str(e["available_at"]).replace("Z", "+00:00"))
+                    > boundary
+                })
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     market_answer = None
@@ -938,6 +959,52 @@ def _report_service(request: Request) -> FinancialReports | None:
 ReportService = Annotated[FinancialReports | None, Depends(_report_service)]
 
 
+def _owned_news_comparison_baseline(
+    db: Session, request: QueryRequest, conversation_id: str, capability_hash: str,
+) -> dict | None:
+    """Only prior news evidence from this already-owned conversation is a baseline."""
+    if not news_research_intent(request.question).compare_previous:
+        return None
+    ensure_owned_conversation(db, capability_hash, conversation_id)
+    requested = plan_news_query(request.question, context_ticker=request.context.ticker)
+    previous = db.scalars(
+        select(ConversationTurnRecord).where(
+            ConversationTurnRecord.conversation_id == conversation_id,
+            ConversationTurnRecord.status.in_(("success", "partial")),
+        ).order_by(ConversationTurnRecord.started_at.desc()).limit(6)
+    )
+    for turn in previous:
+        response = turn.response or {}
+        claims = [claim for claim in response.get("claims", []) if claim.get("evidence")]
+        if not claims:
+            continue
+        issuers = {claim.get("ticker") for claim in claims if claim.get("ticker")}
+        if requested.tickers and not set(requested.tickers).issubset(issuers):
+            continue
+        # Without a unique entity/topic context, do not compare unrelated reads.
+        if not requested.tickers:
+            previous_plan = plan_news_query(turn.resolved_question)
+            if not requested.topics or set(requested.topics) != set(previous_plan.topics):
+                continue
+        snapshot = db.get(DatasetSnapshotRecord, response.get("dataset_snapshot_id"))
+        if snapshot is None or snapshot.slug != "news" or snapshot.status != "published":
+            continue
+        boundary = snapshot.as_of
+        if boundary.tzinfo is None:
+            boundary = boundary.replace(tzinfo=UTC)
+        if request.context.as_of is not None and boundary > request.context.as_of:
+            continue
+        return {
+            "as_of": boundary.isoformat(), "snapshot_id": snapshot.id,
+            "document_ids": sorted({
+                str(e["source_document_id"])
+                for claim in claims for e in claim.get("evidence", [])
+                if e.get("source_document_id")
+            }),
+        }
+    return None
+
+
 @router.post("", response_model=QueryResponse, response_model_exclude_none=True)
 async def query(
     request: QueryRequest,
@@ -1046,7 +1113,16 @@ async def query(
                     conversation_report_owner(capability_hash, conversation_id),
                 )
             else:
-                response = await _execute_query(effective_request, vault, db, x_user_id)
+                baseline = _owned_news_comparison_baseline(
+                    db, effective_request, conversation_id, capability_hash,
+                )
+                if baseline is None:
+                    response = await _execute_query(effective_request, vault, db, x_user_id)
+                else:
+                    response = await _execute_query(
+                        effective_request, vault, db, x_user_id,
+                        news_comparison_baseline=baseline,
+                    )
         except asyncio.CancelledError:
             try:
                 finish_turn(

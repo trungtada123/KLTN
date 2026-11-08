@@ -1,0 +1,315 @@
+{
+  "review_kind": "AI-assisted source and functional review; no human gold or financial accuracy certification",
+  "reviewed_utc": "2026-11-08T03:45:32.965750+00:00",
+  "protocol_sha256": "8dcdc13d1620a9aed2eb2636d613b9f522d8c1455a43fb2381b5c1a394a6c53d",
+  "conceptual_candidates": 2,
+  "candidate_b_rechecks": "Implementation guards/fallback premise preservation/style fixes; prior raw outputs preserved; not a new retrieval/model configuration.",
+  "case_counts": {
+    "baseline_behavior_met": 1,
+    "candidate_a_behavior_met": 7,
+    "candidate_b_behavior_met": 12
+  },
+  "real_source_cases": 4,
+  "synthetic_source_cases": 8,
+  "actual_model_attempts": 20,
+  "actual_live_search_attempts": 8,
+  "actual_live_discovery_runs": 1,
+  "runtime_final_application_responses": 6,
+  "runtime_final": [
+    {
+      "case": "latest",
+      "http": 200,
+      "wall_ms_including_source_check": 4641,
+      "actual_model_attempts": 2,
+      "warnings": [
+        "publication_time_unknown_excluded",
+        "news_final_synthesis_llm"
+      ]
+    },
+    {
+      "case": "owned_previous",
+      "http": 200,
+      "wall_ms_including_source_check": 5406,
+      "actual_model_attempts": 2,
+      "warnings": [
+        "publication_time_unknown_excluded",
+        "news_evolution_linked_history_missing",
+        "news_final_synthesis_llm"
+      ]
+    },
+    {
+      "case": "missing_previous",
+      "http": 200,
+      "wall_ms_including_source_check": 3516,
+      "actual_model_attempts": 1,
+      "warnings": [
+        "publication_time_unknown_excluded",
+        "news_evolution_linked_history_missing",
+        "news_final_synthesis_rules",
+        "news_final_synthesis_rejected",
+        "news_synthesis_rejected_numbers"
+      ]
+    },
+    {
+      "case": "impact",
+      "http": 200,
+      "wall_ms_including_source_check": 4812,
+      "actual_model_attempts": 2,
+      "warnings": [
+        "publication_time_unknown_excluded",
+        "news_final_synthesis_llm"
+      ]
+    },
+    {
+      "case": "R01",
+      "http": 200,
+      "wall_ms_including_source_check": 1578,
+      "actual_model_attempts": 0,
+      "warnings": [
+        "news_final_synthesis_llm",
+        "news_synthesis_cache_hit"
+      ]
+    },
+    {
+      "case": "R02",
+      "http": 200,
+      "wall_ms_including_source_check": 328,
+      "actual_model_attempts": 0,
+      "warnings": []
+    }
+  ],
+  "runtime_release": [
+    {
+      "case": "latest",
+      "http": 200,
+      "wall_ms_including_source_check": 15641,
+      "actual_model_attempts": 2,
+      "warnings": [
+        "RSS discovery failed for Vietstock.",
+        "publication_time_unknown_excluded",
+        "news_final_synthesis_llm"
+      ]
+    },
+    {
+      "case": "owned_previous",
+      "http": 200,
+      "wall_ms_including_source_check": 15343,
+      "actual_model_attempts": 2,
+      "warnings": [
+        "publication_time_unknown_excluded",
+        "news_evolution_linked_history_missing",
+        "news_final_synthesis_llm"
+      ]
+    },
+    {
+      "case": "R02",
+      "http": 200,
+      "wall_ms_including_source_check": 328,
+      "actual_model_attempts": 0,
+      "warnings": []
+    }
+  ],
+  "integration_controlled": {
+    "sha256": "4b726b3ab813c03d358fb371ffffbdf5d387954326e8eede55870215d27cad47",
+    "locked_utc": "2026-11-08T03:39:07.619405+00:00",
+    "started_utc": "2026-11-08T03:39:02.361061+00:00",
+    "review_started": false,
+    "pytest_exit_code": 0,
+    "records": 4,
+    "external_attempts": [],
+    "scope": "Controlled FastAPI routes with fake collector/model and isolatedSQLite; not provideravailability or financialaccuracy."
+  },
+  "cases": [
+    {
+      "id": "N01",
+      "question": "cho tui những tin tức mới nhất của fpt",
+      "data_kind": "stored_public",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Tin mới có nguồn được trình bày gọn hơn trên cùng corpus; không ép phân tích tác động.",
+      "baseline_characters": 2622,
+      "candidate_characters": 2010,
+      "selected_source_ids": [
+        "news_1d06875b69bb27f126a01e65da96abbdfb97ed6e2a709a5afff7db21c464d8dd",
+        "news_4f103938c1b2b81500d48b05586bdd62e175be370fcd16423f329f13cd0475a3",
+        "news_756807611d966c1288c6dd40e603a76d67559aba88ae0c97a712ecac8271b605"
+      ]
+    },
+    {
+      "id": "N02",
+      "question": "Bạn điểm nhanh các tin FPT gần đây, đừng kể lặp một chuyện nhé.",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Hai bản sao cùng origin được giữ như một tin; không nâng thành xác nhận độc lập.",
+      "baseline_characters": 180,
+      "candidate_characters": 483,
+      "selected_source_ids": [
+        "copy-b"
+      ]
+    },
+    {
+      "id": "N03",
+      "question": "Vụ đăng ký mua cổ phiếu FPT DR-26/01 rồi thực tế mua được đến đâu?",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": false,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Nối nguồn theo mã chương trình và người giao dịch; giữ 10 triệu đăng ký, 6 triệu thực mua và lý do.",
+      "baseline_characters": 1427,
+      "candidate_characters": 1445,
+      "selected_source_ids": [
+        "registration",
+        "registration-result"
+      ]
+    },
+    {
+      "id": "N04",
+      "question": "Dự án SAO-26 của FPT từ lúc công bố đến nay thay đổi ra sao?",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Giữ ba mốc cùng nhà xuất bản: dự kiến tháng12/2026, dời3/2027, rồi hủy. Mốc cũ là lịch sử.",
+      "baseline_characters": 1167,
+      "candidate_characters": 2028,
+      "selected_source_ids": [
+        "project-cancel",
+        "project-old",
+        "project-revised"
+      ]
+    },
+    {
+      "id": "N05",
+      "question": "Hai dự án SAO-26 và MÂY-26 của FPT có phải cùng một việc đang chuyển giai đoạn không?",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": false,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Hai dự án cùng doanh nghiệp được giữ riêng, không nối thành một chuỗi.",
+      "baseline_characters": 1326,
+      "candidate_characters": 1849,
+      "selected_source_ids": [
+        "other-project",
+        "project-old"
+      ]
+    },
+    {
+      "id": "N06",
+      "question": "Hợp đồng LÁ-26 của FPT cuối cùng là 100 hay 120 tỷ? Có nguồn nào xác nhận chưa?",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": true,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Giữ hai giá trị 100/120 tỷ và nói rõ mâu thuẫn, không chọn tùy tiện.",
+      "baseline_characters": 974,
+      "candidate_characters": 1622,
+      "selected_source_ids": [
+        "conflict-a",
+        "conflict-b"
+      ]
+    },
+    {
+      "id": "N07",
+      "question": "Đến ngày 03/11/2026, dự án MỐC-26 của FPT đã triển khai chưa?",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": false,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Chỉ dùng nguồn đã có tại cutoff, không lấy bài biết sau để khẳng định triển khai.",
+      "baseline_characters": 180,
+      "candidate_characters": 1274,
+      "selected_source_ids": [
+        "cutoff-original"
+      ]
+    },
+    {
+      "id": "N08",
+      "question": "Từ lần mình xem trước đến giờ, FPT có gì mới hơn không?",
+      "data_kind": "stored_public",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Hội thoại chưa có mốc trước: nói rõ thiếu mốc, vẫn tổng hợp các tin có nguồn.",
+      "baseline_characters": 2016,
+      "candidate_characters": 4644,
+      "selected_source_ids": [
+        "news_1d06875b69bb27f126a01e65da96abbdfb97ed6e2a709a5afff7db21c464d8dd",
+        "news_4f103938c1b2b81500d48b05586bdd62e175be370fcd16423f329f13cd0475a3",
+        "news_756807611d966c1288c6dd40e603a76d67559aba88ae0c97a712ecac8271b605"
+      ]
+    },
+    {
+      "id": "N09",
+      "question": "FPT AI Factory được vinh danh thì có ý nghĩa kinh doanh gì, cần theo dõi thêm điều gì?",
+      "data_kind": "stored_public",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": false,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Tách sự kiện được vinh danh và số liệu hoạt động với điều kiện kinh doanh cần kiểm tiếp.",
+      "baseline_characters": 1480,
+      "candidate_characters": 1764,
+      "selected_source_ids": [
+        "news_4f103938c1b2b81500d48b05586bdd62e175be370fcd16423f329f13cd0475a3"
+      ]
+    },
+    {
+      "id": "N10",
+      "question": "Kế hoạch hợp tác CẦU-26 của FPT đã ký chính thức chưa, hay dừng rồi?",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Có kế hoạch cũ, chưa có cập nhật: trả phần đã biết, không suy ra đã ký hoặc đã dừng.",
+      "baseline_characters": 180,
+      "candidate_characters": 1465,
+      "selected_source_ids": [
+        "only-plan"
+      ]
+    },
+    {
+      "id": "N11",
+      "question": "FPT có tin gì mới và thay đổi gì trong tuần này?",
+      "data_kind": "stored_public",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": true,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Giữ nguồn và bản tổng hợp khi model lỗi; kiểm collector timeout ở FastAPI block riêng.",
+      "baseline_characters": 180,
+      "candidate_characters": 4477,
+      "selected_source_ids": [
+        "news_1d06875b69bb27f126a01e65da96abbdfb97ed6e2a709a5afff7db21c464d8dd",
+        "news_4f103938c1b2b81500d48b05586bdd62e175be370fcd16423f329f13cd0475a3",
+        "news_756807611d966c1288c6dd40e603a76d67559aba88ae0c97a712ecac8271b605"
+      ]
+    },
+    {
+      "id": "N12",
+      "question": "Hợp đồng DÒNG-26 có giúp FPT tăng lợi nhuận ngay không? Nói rõ điều kiện và thứ cần kiểm tiếp.",
+      "data_kind": "controlled_synthetic",
+      "baseline_behavior_met": false,
+      "candidate_a_behavior_met": false,
+      "candidate_b_behavior_met": true,
+      "source_integrity": "PASS",
+      "notes": "Giá trị hợp đồng không thành lợi nhuận tức thì; nêu điều kiện nghiệm thu/thanh toán/chi phí.",
+      "baseline_characters": 1160,
+      "candidate_characters": 1317,
+      "selected_source_ids": [
+        "contract-plan"
+      ]
+    }
+  ]
+}

@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.application.service import (
     _contains_prompt_injection,
     _date_tokens,
@@ -34,7 +35,7 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
 )
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-PROMPT_VERSION = "news-final-v7"
+PROMPT_VERSION = "news-final-v8"
 MAX_SYNTHESIS_FACTS = MAX_NEWS_SYNTHESIS_FACTS
 MAX_SYNTHESIS_INPUT_CHARS = MAX_NEWS_SYNTHESIS_INPUT_CHARS
 MAX_SYNTHESIS_PARAGRAPHS = 24
@@ -306,6 +307,33 @@ def evidence_facts(result: dict, market_answer: str | None = None) -> list[dict]
                     "market_answer": market_answer,
                 }
             )
+    research = result.get("_news_research")
+    if isinstance(research, dict):
+        source_context: dict[str, dict] = {}
+        for group in research.get("groups", []):
+            if not isinstance(group, dict):
+                continue
+            for index, item in enumerate(group.get("timeline", [])):
+                if isinstance(item, dict) and item.get("source_document_id"):
+                    source_context[str(item["source_document_id"])] = {
+                        "research_group_id": group.get("group_id"),
+                        "research_role": item.get("role"),
+                        "research_order": index,
+                    }
+        for fact in facts:
+            contexts = [
+                source_context[key] for key in _fact_documents(fact) if key in source_context
+            ]
+            group_ids = {item.get("research_group_id") for item in contexts}
+            if contexts and len(contexts) == len(_fact_documents(fact)) and len(group_ids) == 1:
+                fact.update(contexts[0])
+                if contexts[0].get("research_group_id"):
+                    fact["event_group_id"] = contexts[0]["research_group_id"]
+            if isinstance(research.get("comparison_baseline"), dict):
+                new_ids = set(research.get(
+                    "new_document_ids", research["comparison_baseline"].get("new_document_ids", []),
+                ))
+                fact["new_since_baseline"] = bool(_fact_documents(fact) & new_ids)
     return facts
 
 
@@ -387,7 +415,9 @@ def _coverage_seed(facts: list[dict]) -> list[dict]:
 
 def _conditional_analysis(question: str, facts: list[dict]) -> list[str]:
     """Offer bounded follow-up lenses, clearly separated from sourced claims."""
-    text = _fold(question + " " + " ".join(str(fact.get("statement") or "") for fact in facts))
+    # The user's question requests analysis; it is not evidence that an award,
+    # contract or other premise actually exists in the retrieved sources.
+    text = _fold(" ".join(str(fact.get("statement") or "") for fact in facts)).replace("đ", "d")
     notes: list[str] = []
 
     if any(term in text for term in ("carbon", "carbon fee", "carbon tax", "phi carbon")):
@@ -405,6 +435,14 @@ def _conditional_analysis(question: str, facts: list[dict]) -> list[str]:
             "theo dõi hợp đồng cuối cùng, mốc giao/nhận, nghiệm thu, thanh toán và lịch "
             "ghi nhận doanh thu; corpus hiện chưa thay thế được các xác nhận đó."
         )
+    elif any(term in text for term in ("hop dong", "hop tac", "don hang", "ky ket")):
+        notes.append(
+            "**Hợp đồng/hợp tác — diễn giải có điều kiện:** Công bố kế hoạch hoặc ký kết "
+            "chưa đồng nghĩa doanh thu và lợi nhuận đã được ghi nhận. Tác động còn phụ thuộc "
+            "điều kiện hợp đồng cuối cùng, tiến độ thực hiện, nghiệm thu, thanh toán và chi phí. "
+            "Cần theo dõi công bố thực hiện và báo cáo doanh thu, chi phí theo kỳ; nguồn hiện "
+            "có chưa đủ để kết luận lợi nhuận tăng ngay."
+        )
     if any(
         term in text
         for term in (
@@ -420,11 +458,11 @@ def _conditional_analysis(question: str, facts: list[dict]) -> list[str]:
         notes.append(
             "**Danh hiệu — diễn giải có điều kiện:** Việc được vinh danh là ghi nhận, "
             "không tự chứng minh doanh thu, lợi nhuận hay thị phần tăng. Để kiểm tra "
-            "kết quả kinh doanh, cần đối chiếu báo cáo tài chính và số liệu hoạt động "
-            "theo kỳ."
+            "ý nghĩa kinh doanh, cần theo dõi hợp đồng, khách hàng trả phí, doanh thu "
+            "liên quan và đối chiếu báo cáo tài chính theo kỳ."
         )
     if any(
-        term in text
+        term in text or term in _fold(question)
         for term in (
             "stock price",
             "share price",
@@ -456,6 +494,207 @@ def _conditional_analysis(question: str, facts: list[dict]) -> list[str]:
     return notes
 
 
+def _research_mode(question: str, context: dict | None = None) -> str:
+    supplied = (context or {}).get("mode")
+    return supplied if supplied in {"latest", "evolution", "impact"} else (
+        news_research_intent(question).mode
+    )
+
+
+def _research_notices(question: str, facts: list[dict], context: dict | None) -> list[str]:
+    context = context or {}
+    intent = news_research_intent(question)
+    notes: list[str] = []
+    if context.get("compare_previous") or intent.compare_previous:
+        baseline = context.get("comparison_baseline")
+        if isinstance(baseline, dict) and baseline.get("as_of") and baseline.get("snapshot_id"):
+            notes.append(
+                f"Mốc đối chiếu là lần đọc đã lưu ngày {_date(baseline['as_of'])}. "
+                "Bài mới có trong kho từ sau mốc đọc không tự chứng minh sự kiện vừa xảy ra."
+            )
+            new_ids = set(context.get("new_document_ids", baseline.get("new_document_ids", [])))
+            if new_ids:
+                notes.append(
+                    f"Có {len(new_ids)} phiên bản nguồn trong lượt này được hệ thống thu nhận "
+                    "sau mốc đối chiếu; ngày đăng và diễn biến thực tế vẫn được ghi riêng."
+                )
+            else:
+                notes.append(
+                    "Các nguồn được chọn trong lượt này chưa chứng minh có thông tin "
+                    "hệ thống mới thu nhận sau mốc đọc trước."
+                )
+        else:
+            notes.append(
+                "Chưa có mốc đọc trước trong hội thoại để xác định tin nào mới so với lần bạn xem. "
+                "Đây là phần tổng hợp đầu theo nguồn hiện có; "
+                "bạn có thể chỉ rõ ngày muốn đối chiếu."
+            )
+    if context.get("missing_linked_history"):
+        notes.append(
+            "Kho hiện có chưa đủ các mốc nguồn liên kết để xác minh toàn bộ diễn biến. "
+            "Chưa tìm thấy cập nhật không có nghĩa kế hoạch chưa thực hiện, đã hoàn tất hay bị hủy."
+        )
+    if context.get("no_recent_update"):
+        notes.append(
+            "Chỉ tìm được mốc nguồn cũ trong kho; "
+            "chưa có cập nhật mới đủ điều kiện trong phạm vi hỏi."
+        )
+    if any(group.get("history_truncated") for group in context.get("groups", [])):
+        notes.append(
+            "Một số mốc nguồn chưa nằm trong lượt truy hồi này; đây chưa phải lịch sử đầy đủ."
+        )
+    if context.get("unlinked_document_ids"):
+        notes.append(
+            "Các bài chưa có căn cứ liên kết được trình bày riêng; cùng doanh nghiệp không đủ "
+            "để kết luận đó là các giai đoạn của cùng một dự án hoặc giao dịch."
+        )
+    if any(fact.get("status") == "disputed" for fact in facts):
+        notes.append(
+            "Các nguồn còn mâu thuẫn; chưa đủ căn cứ chọn một giá trị hoặc trạng thái là đúng. "
+            "Cần công bố chính thức hoặc đính chính để xác nhận."
+        )
+    return notes
+
+
+def _brief_intro(facts: list[dict]) -> str:
+    evidence = [item for fact in facts for item in fact.get("evidence", [])]
+    docs = {item.get("source_document_id") for item in evidence if item.get("source_document_id")}
+    sources = {str(item.get("source") or "Nguồn chưa rõ") for item in evidence}
+    dates = sorted(str(item["published_at"]) for item in evidence if item.get("published_at"))
+    interval = f" (ngày đăng {_date(dates[0])}–{_date(dates[-1])})" if dates else ""
+    return f"Đã đối chiếu **{len(docs)} bài từ {len(sources)} nguồn xuất bản**{interval}."
+
+
+def _source_ordinals(facts: list[dict]) -> dict[str, int]:
+    ordinals: dict[str, int] = {}
+    for fact in facts:
+        for item in fact.get("evidence", []):
+            if item.get("source_document_id"):
+                ordinals.setdefault(str(item["source_document_id"]), len(ordinals) + 1)
+    return ordinals
+
+
+def _fact_links(fact: dict, ordinals: dict[str, int]) -> str:
+    return " ".join(dict.fromkeys(
+        _source_link(item, ordinals[str(item["source_document_id"])])
+        for item in fact.get("evidence", []) if str(item.get("source_document_id")) in ordinals
+    ))
+
+
+def _fact_publication(fact: dict) -> str:
+    return min((str(item["published_at"]) for item in fact.get("evidence", [])
+                if item.get("published_at")), default="")
+
+
+def _compose_research_rules(
+    result: dict, facts: list[dict], market_answer: str | None, question: str,
+) -> str:
+    context = result.get("_news_research")
+    context = context if isinstance(context, dict) else {}
+    mode = _research_mode(question, context)
+    news_facts = [fact for fact in facts if fact.get("evidence")]
+    chosen = list(facts) if mode in {"evolution", "impact"} else _coverage_seed(facts)
+    if mode == "latest":
+        # Keep the source lead as well as mandatory status/forecast passages.
+        leads = {
+            next(iter(_fact_documents(fact))): str(fact["id"])
+            for fact in reversed(news_facts) if len(_fact_documents(fact)) == 1
+        }
+        selected_ids = {str(fact["id"]) for fact in chosen} | set(leads.values())
+        chosen = [fact for fact in facts if str(fact["id"]) in selected_ids]
+    grouped: OrderedDict[str, list[dict]] = OrderedDict()
+    for fact in chosen:
+        if fact.get("evidence"):
+            grouped.setdefault(_fact_group_id(fact), []).append(fact)
+    ordinals = _source_ordinals(news_facts)
+    lines = [_brief_intro(news_facts)]
+    notices = _research_notices(question, facts, context)
+    if mode == "evolution":
+        lines.extend(notices)
+        lines.append("### Diễn biến từ nguồn đã lưu")
+        lines.append(
+            "Các mốc dưới đây theo ngày đăng nguồn; mốc cũ là thông tin lịch sử. "
+            "Nguồn đăng sau không tự xác nhận trạng thái ở hiện tại."
+        )
+    elif mode == "impact":
+        lines.append("### Dữ kiện làm căn cứ")
+    else:
+        lines.append("### Tin đáng chú ý")
+
+    for ordinal, group in enumerate(grouped.values(), 1):
+        documents = {key for fact in group for key in _fact_documents(fact)}
+        sources = {str(item.get("source") or "Nguồn")
+                   for fact in group for item in fact.get("evidence", [])}
+        linked = any(fact.get("event_group_kind") == "event" for fact in group)
+        descriptor = (
+            "Chuỗi nguồn đã đối chiếu" if len(documents) > 1 and any(
+                fact.get("research_group_id") for fact in group
+            ) else "Cùng sự kiện" if linked and len(documents) > 1 else "Thông tin riêng"
+        )
+        if mode == "evolution":
+            group = sorted(group, key=lambda fact: (_fact_publication(fact), fact["id"]))
+        lines.append(
+            f"**{ordinal}. {descriptor}: {len(documents)} bài, {len(sources)} nguồn xuất bản.**"
+        )
+        seen: set[tuple[str, str]] = set()
+        for fact in group:
+            statement = str(fact.get("statement") or "").strip()
+            identity = (statement, _fact_publication(fact))
+            if not statement or identity in seen:
+                continue
+            seen.add(identity)
+            label = "Nguồn đưa tin"
+            if fact.get("status") == "disputed":
+                label = "Nguồn còn mâu thuẫn"
+            elif fact.get("kind") == "hypothesis":
+                label = "Dự báo/ước tính của nguồn"
+            elif fact.get("event_status") == "cancelled":
+                label = "Nguồn thông báo hủy"
+            elif fact.get("event_status") == "retracted":
+                label = "Nguồn đính chính/rút lại"
+            if mode == "evolution":
+                role = "Mốc trước" if fact.get("research_role") == "historical" else "Mốc nguồn"
+                label = f"{_date(_fact_publication(fact))} · {role} · {label}"
+                if "new_since_baseline" in fact:
+                    label += (
+                        " · Mới trong kho sau mốc đọc" if fact["new_since_baseline"]
+                        else " · Đã có trước mốc đọc"
+                    )
+            lines.append(
+                f"- **{label}:** “{_safe_markdown_text(statement)}” {_fact_links(fact, ordinals)}"
+            )
+    if market_answer:
+        lines.extend(["### Đối chiếu dữ liệu thị trường", market_answer])
+    if mode == "impact" or news_research_intent(question).include_impact:
+        lines.append("### Ý nghĩa và điều cần theo dõi")
+        analysis = _conditional_analysis(question, facts)
+        if not analysis:
+            analysis = [
+                "**Diễn giải có điều kiện:** Chỉ khi thông tin được thực hiện và có số liệu "
+                "kết quả phù hợp mới có thể đánh giá tác động kinh doanh. Cần công bố tiến độ, "
+                "điều kiện thực hiện và kết quả theo kỳ; các nguồn này chưa định lượng được "
+                "mức tác động hoặc chứng minh nguyên nhân biến động giá."
+            ]
+        lines.extend(f"- {note}" for note in analysis)
+        hypotheses = [str(claim.get("statement") or "") for claim in result.get("claims", [])
+                      if isinstance(claim, dict) and claim.get("claim_type") == "hypothesis"
+                      and not claim.get("evidence")]
+        lines.extend(f"- **Giả thuyết có điều kiện, chưa được tin xác nhận:** {text}"
+                     for text in hypotheses)
+    if mode != "evolution":
+        lines.extend(notices)
+    limits = _assessment_notes(facts)
+    if limits:
+        lines.append("**Cần đối chiếu thêm:** " + " ".join(limits))
+    lines.append(
+        "**Đánh giá bằng chứng:** Các thông tin được giữ theo nguồn đưa tin; "
+        "nhiều bài hoặc tên miền không tự chứng minh xác nhận độc lập."
+    )
+    if "news_window_expanded_to_30_days" in result.get("warnings", []):
+        lines.append("Cửa sổ mặc định đã mở rộng từ 7 lên 30 ngày do thiếu bài phù hợp.")
+    return "\n\n".join(lines)
+
+
 def compose_rules(
     result: dict,
     facts: list[dict],
@@ -470,7 +709,17 @@ def compose_rules(
                 or result.get("answer")
                 or "SSI có dữ liệu thị trường đã đối soát cho câu hỏi này."
             )
-        return str(result.get("answer") or "Chưa có đủ bằng chứng tin tức để tổng hợp.")
+        answer = str(result.get("answer") or "Chưa có đủ bằng chứng tin tức để tổng hợp.")
+        research = result.get("_news_research")
+        if question:
+            notices = _research_notices(
+                question, facts, research if isinstance(research, dict) else None,
+            )
+            if notices:
+                return "\n\n".join([*notices, answer])
+        return answer
+    if question:
+        return _compose_research_rules(result, facts, market_answer, question)
     chosen = _coverage_seed(facts)
     grouped: OrderedDict[str, list[dict]] = OrderedDict()
     for fact in chosen:
@@ -834,6 +1083,7 @@ def _render_edit(
     baseline: str,
     *,
     question: str = "",
+    research_context: dict | None = None,
 ) -> str:
     by_id = {str(fact["id"]): fact for fact in facts}
     source_ordinals: dict[str, int] = {}
@@ -845,6 +1095,10 @@ def _render_edit(
     has_conditional_paragraph = any(
         paragraph["role"] == "conditional_analysis" for paragraph in paragraphs
     )
+    if question and has_news:
+        return _render_research_edit(
+            paragraphs, facts, question, research_context, source_ordinals,
+        )
     lines: list[str] = []
     intro = baseline.split("\n\n", 1)[0]
     if has_news and intro:
@@ -899,6 +1153,85 @@ def _render_edit(
     return "\n\n".join(lines)
 
 
+def _render_research_edit(
+    paragraphs: list[dict], facts: list[dict], question: str,
+    context: dict | None, source_ordinals: dict[str, int],
+) -> str:
+    """Keep the model's grounded prose without appending the old report template."""
+    mode = _research_mode(question, context)
+    by_id = {str(fact["id"]): fact for fact in facts}
+    lines = [_brief_intro([fact for fact in facts if fact.get("evidence")])]
+    notices = _research_notices(question, facts, context)
+    if mode == "evolution":
+        lines.extend(notices)
+        lines.append("### Diễn biến từ nguồn đã lưu")
+        lines.append(
+            "Mốc theo ngày đăng nguồn. Thông tin lịch sử và nguồn đăng sau được giữ riêng; "
+            "không tự suy ra tình trạng hiện tại."
+        )
+        paragraphs = sorted(
+            paragraphs,
+            key=lambda paragraph: (
+                paragraph["role"] != "answer",
+                min((_fact_publication(by_id[key]) for key in paragraph["fact_ids"]), default=""),
+            ),
+        )
+    else:
+        lines.append("### Dữ kiện và ý nghĩa" if mode == "impact" else "### Tin đáng chú ý")
+    conditional_started = False
+    emitted_status: set[str] = set()
+    for paragraph in paragraphs:
+        cited = [by_id[key] for key in paragraph["fact_ids"]]
+        if paragraph["role"] == "conditional_analysis" and not conditional_started:
+            lines.append("### Phân tích có điều kiện")
+            conditional_started = True
+        text = _safe_markdown_text(paragraph["text"].strip())
+        prefix = (
+            "**Phân tích có điều kiện:** " if paragraph["role"] == "conditional_analysis" else ""
+        )
+        if mode == "evolution" and paragraph["role"] == "answer":
+            dates = sorted({_fact_publication(fact) for fact in cited if _fact_publication(fact)})
+            if dates:
+                prefix = f"**{_date(dates[0])}"
+                if len(dates) > 1:
+                    prefix += f" → {_date(dates[-1])}"
+                prefix += ":** "
+        citations = list(dict.fromkeys(
+            citation for fact in cited for citation in _fact_citations(fact, source_ordinals)
+        ))
+        lines.append(prefix + text + (" " + " ".join(citations) if citations else ""))
+        for fact in cited:
+            note = _status_note(fact)
+            if note and note not in emitted_status:
+                emitted_status.add(note)
+                # Source-attribution unknowns can be explained once at the end;
+                # cancellation, dispute and estimates stay next to the claim.
+                if fact.get("status") == "disputed" or fact.get("event_status") in {
+                    "cancelled", "retracted",
+                } or fact.get("kind") == "hypothesis":
+                    lines.append(note)
+    if mode != "evolution":
+        lines.extend(notices)
+    if mode == "impact" or news_research_intent(question).include_impact:
+        analysis = _conditional_analysis(question, facts)
+        if analysis:
+            lines.append("### Điều cần theo dõi")
+            lines.extend(f"- {note}" for note in analysis)
+        elif not conditional_started:
+            lines.append(
+                "Chưa đủ căn cứ phân tích tác động cụ thể; cần dữ liệu thực hiện và kết quả "
+                "theo kỳ, không suy từ một bản tin ra mức biến động giá."
+            )
+    limits = _assessment_notes(facts)
+    if limits:
+        lines.append("**Cần đối chiếu thêm:** " + " ".join(limits))
+    lines.append(
+        "**Đánh giá bằng chứng:** Nguồn đưa tin được phân biệt với suy luận; "
+        "nhiều bài không tự chứng minh xác nhận độc lập."
+    )
+    return "\n\n".join(lines)
+
+
 def _validate_semantic_review(value: object, paragraph_count: int) -> None:
     if not isinstance(value, dict) or set(value) != {"supported", "unsupported_indices"}:
         raise ValueError("invalid semantic review structure")
@@ -931,6 +1264,9 @@ async def synthesize_news_result(
         "Agent tổng hợp đang kết nối các bằng chứng",
         "Nhóm diễn biến, đối chiếu nguồn và giữ các giới hạn đã kiểm tra.",
     )
+    research_context = result.get("_news_research")
+    research_context = research_context if isinstance(research_context, dict) else {}
+    interpretation_context = {**(interpretation_context or {}), "news_research": research_context}
     facts = evidence_facts(result, market_answer)
     baseline = compose_rules(result, facts, market_answer, question)
     result["answer"] = baseline
@@ -1031,7 +1367,9 @@ async def synthesize_news_result(
                     temporary.replace(path)
                 except OSError:
                     warnings.append("news_synthesis_cache_unavailable")
-        result["answer"] = _render_edit(paragraphs, facts, baseline, question=question)
+        result["answer"] = _render_edit(
+            paragraphs, facts, baseline, question=question, research_context=research_context,
+        )
         warnings.append("news_final_synthesis_llm")
         if cache_hit:
             warnings.append("news_synthesis_cache_hit")

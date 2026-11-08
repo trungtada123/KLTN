@@ -15,6 +15,7 @@ from app.contexts.news.application.planner import (
     requires_market,
     requires_news,
 )
+from app.contexts.news.application.research_intent import news_research_intent
 from app.db.models import ConversationRecord, ConversationTurnRecord, QueryTraceRecord
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -293,6 +294,8 @@ def _detect_task(question: str) -> str | None:
     folded = _fold(question)
     news_intent = requires_news(question)
     market_intent = requires_market(question)
+    if news_research_intent(question).mode != "latest":
+        return "news_market" if market_intent else "news"
     _tickers, topics = _entities_and_topics(question)
     explicit_news = any(
         term in folded
@@ -490,7 +493,8 @@ def resolve_followup(
     context_time = _time_scope("", context)
     current_time = question_time or context_time
     current_folded = _fold(question)
-    explicit_now = (
+    research_intent = news_research_intent(question)
+    explicit_now = research_intent.compare_previous or (
         question_time.get("kind") == "relative" and question_time.get("value") == "now"
     )
     effective_context = dict(context)
@@ -526,6 +530,7 @@ def resolve_followup(
     followup_cue = (
         any(term in current_folded for term in ("con ", "thi sao", "what about", "and "))
         or len(current_folded.split()) <= 4
+        or research_intent.compare_previous
     )
     if (
         not previous_turns
@@ -682,7 +687,10 @@ def resolve_followup(
     else:
         time_scope = context_time or inherited_time
     resolved_task = current_task or previous_task
-    resolved_question = _render_task(resolved_task, ticker, time_scope, topics)
+    resolved_question = (
+        question if research_intent.mode != "latest"
+        else _render_task(resolved_task, ticker, time_scope, topics)
+    )
     if current_task is None:
         impact_requested = impact_requested or previous_followup.get("impact_requested") is True
     if (

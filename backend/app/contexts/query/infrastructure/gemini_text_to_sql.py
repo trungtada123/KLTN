@@ -167,6 +167,17 @@ _NEWS_SYNTHESIS_INSTRUCTIONS = (
     "dẫn. Có thể tổng hợp nhiều mệnh đề có căn cứ trong cùng đoạn; không cần "
     "viết đoạn riêng cho từng bài. Không gộp các sự kiện khác nhau thành một "
     "diễn biến hoặc ngụ ý quan hệ giữa chúng. "
+    "Đọc interpretation_context.news_research để chọn cách trình bày: mode latest "
+    "cần điểm tin ngắn theo sự kiện, không ép thành báo cáo nhiều mục; mode evolution "
+    "cần các mốc nguồn theo thứ tự ngày đăng và chỉ nối những mốc thuộc cùng nhóm đã "
+    "được backend xác định; mode impact cần dữ kiện có nguồn rồi mới giải thích có điều "
+    "kiện và nêu điều cần theo dõi. research_role=historical là thông tin ở mốc cũ; "
+    "latest chỉ là nguồn đăng sau trong kho, không chứng minh hiện tại còn hiệu lực. "
+    "Giữ riêng conflicting và các nhóm không có liên kết; cùng ticker/tháng không đủ "
+    "để coi hai hợp đồng/dự án là một. Khi compare_previous=true mà không có "
+    "comparison_baseline, không tự đặt ngày lần đọc trước hoặc gọi tin là mới so với "
+    "lần trước; có thể tóm tắt lần đầu và nói thiếu mốc đối chiếu. Ngày đăng, ngày "
+    "cập nhật, ngày hệ thống thu được và ngày sự kiện xảy ra không được đánh đồng. "
     "Giữ riêng tin đã đưa, dự báo/ước tính, mâu thuẫn, hủy/rút lại và số liệu "
     "thị trường. Không đổi chủ thể, mã, chỉ tiêu, giá trị, đơn vị, phủ định, "
     "thời điểm hoặc trạng thái. Copy nguyên dạng các number_lexemes và "
@@ -233,6 +244,10 @@ _SYNTHESIS_FACT_FIELDS = (
     "market_answer",
     "coverage_documents",
     "mandatory",
+    "research_group_id",
+    "research_role",
+    "research_order",
+    "new_since_baseline",
 )
 _SYNTHESIS_EVIDENCE_FIELDS = (
     "source_document_id",

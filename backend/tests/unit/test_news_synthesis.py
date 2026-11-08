@@ -366,7 +366,7 @@ def test_editor_cannot_group_distinct_events_or_drop_an_article():
 
 
 def test_synthesis_cache_prompt_version_is_bumped_for_new_contract():
-    assert PROMPT_VERSION == "news-final-v7"
+    assert PROMPT_VERSION == "news-final-v8"
 
 
 def test_conditional_analysis_is_topic_specific_and_does_not_call_every_share_story_a_price_story():

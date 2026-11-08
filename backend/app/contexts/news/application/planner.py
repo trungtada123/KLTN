@@ -9,6 +9,10 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
+from app.contexts.news.application.research_intent import (
+    news_research_intent,
+    news_research_search_text,
+)
 from app.contexts.news.domain.models import NewsQuery
 
 VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -277,7 +281,7 @@ def _extract_entities(
     *,
     user_query: bool = False,
 ) -> tuple[list[str], list[str]]:
-    folded = _slug(question)
+    folded = _slug(news_research_search_text(question))
     telecom_mention = re.search(r"\bfpt telecom\b", folded) is not None
     retail_mention = re.search(r"\bfpt (?:digital )?retail\b", folded) is not None
     explicit_parent = re.search(r"\bfpt (?:corporation|corp)\b", folded) is not None
@@ -597,7 +601,7 @@ def _search_intent_text(question: str) -> str:
         r"(?:\s+|[,;]\s*)(?:nhé|nhe|nhen|ạ)\s*[?!.]*\s*$", " ",
         question, flags=re.IGNORECASE,
     )
-    expanded = _NEWS_REQUEST_FRAMING.sub("", _fold(expanded))
+    expanded = _NEWS_REQUEST_FRAMING.sub("", news_research_search_text(expanded))
     # At the head of a news request, "những bài mới nhất của HPG" asks for
     # articles, not the word "bài" in their text. Do not strip "bài toán",
     # a substantive occurrence later in the question, or another constraint.
@@ -698,6 +702,8 @@ def plan_news_query(
 def requires_news(question: str) -> bool:
     """Return whether the question asks for news or an event-driven explanation."""
     folded = _slug(question)
+    if news_research_intent(question).mode != "latest":
+        return True
     if infer_news_mode(question) is not None:
         return True
     explicit_news = (
