@@ -271,7 +271,12 @@ def _is_explicit_vnd_instrument(question: str, start: int, end: int) -> bool:
     )
 
 
-def _extract_entities(question: str, context_ticker: str | None) -> tuple[list[str], list[str]]:
+def _extract_entities(
+    question: str,
+    context_ticker: str | None,
+    *,
+    user_query: bool = False,
+) -> tuple[list[str], list[str]]:
     folded = _slug(question)
     telecom_mention = re.search(r"\bfpt telecom\b", folded) is not None
     retail_mention = re.search(r"\bfpt (?:digital )?retail\b", folded) is not None
@@ -290,7 +295,7 @@ def _extract_entities(question: str, context_ticker: str | None) -> tuple[list[s
     hcm_securities_mention = bool(
         re.search(r"\b(?:hcm|hcmc) securities?\b|\bchung khoan hcmc?\b", folded)
     )
-    standalone_hcm = re.search(r"(?<!tp )\bhcm\b(?! city)", folded)
+    standalone_hcm = re.search(r"(?<!tp )(?<!thanh pho )\bhcm\b(?! city)", folded)
     suppress_hcm = hcm_city_mention and not (hcm_securities_mention or standalone_hcm)
     tickers: list[str] = []
     preferred = _known_ticker(context_ticker)
@@ -311,8 +316,19 @@ def _extract_entities(question: str, context_ticker: str | None) -> tuple[list[s
             tickers.append(preferred)
 
     ticker_pattern = r"(?<![A-Za-z0-9])[A-Z][A-Z0-9&]{1,5}(?![A-Za-z0-9])"
-    for match in re.finditer(ticker_pattern, question):
+    # Users type symbols in either case. Article prose remains case-sensitive:
+    # ordinary words such as "bid" and "gas" must not create issuer evidence.
+    # Even in a query, ambiguous lowercase words need an instrument cue.
+    flags = re.IGNORECASE if user_query else 0
+    ambiguous_words = {"BID", "CEO", "DIG", "GAS", "HAG", "PAN", "POW"}
+    for match in re.finditer(ticker_pattern, question, flags):
         candidate = _known_ticker(match.group(0))
+        if (
+            candidate in ambiguous_words
+            and not match.group(0).isupper()
+            and not _is_explicit_vnd_instrument(question, match.start(), match.end())
+        ):
+            continue
         if candidate == "FPT" and suppress_parent_fpt:
             continue
         if candidate == "HCM" and suppress_hcm:
@@ -375,9 +391,11 @@ def _extract_entities(question: str, context_ticker: str | None) -> tuple[list[s
     return list(dict.fromkeys(tickers)), list(dict.fromkeys(topics))
 
 
-def resolve_tickers(text: str, context_ticker: str | None = None) -> list[str]:
+def resolve_tickers(
+    text: str, context_ticker: str | None = None, *, user_query: bool = False,
+) -> list[str]:
     """Resolve only supported ticker symbols and unambiguous company aliases."""
-    return _extract_entities(text, context_ticker)[0]
+    return _extract_entities(text, context_ticker, user_query=user_query)[0]
 
 
 def _parse_date(raw: str) -> date | None:
@@ -529,6 +547,15 @@ _CITATION_PRESENTATION = re.compile(
     r"(?: (?:va|kem) (?:ngay|thoi diem) (?:dang|cong bo))?"
     r"(?=\s*(?:[?!.;]|$))"
 )
+_NEWS_REQUEST_FRAMING = re.compile(
+    r"^\s*(?:(?:vui long|lam on|hay)\s+)?"
+    r"(?:(?:ban|anh|chi|em)(?:\s+oi)?(?:\s*[,;:]\s*|\s+))?"
+    r"(?:"
+    r"(?:cho|gui|dua|cung cap)\s+(?:toi|tui|minh|em|chung toi)(?:\s+(?:biet|xem))?"
+    r"|(?:tim|liet ke|tom tat|cap nhat)(?:\s+giup)?\s+(?:toi|tui|minh|em)"
+    r"|(?:toi|tui|minh)\s+(?:muon|can)\s+(?:biet|xem|tim|doc)"
+    r")\s+(?=(?:(?:cac|nhung)\s+)?(?:tin|bai|thong tin|su kien|dien bien)\b)"
+)
 
 
 def infer_news_mode(question: str) -> str | None:
@@ -562,10 +589,27 @@ def resolve_news_mode(
 
 def _search_intent_text(question: str) -> str:
     """Source and summary framing must not become required article vocabulary."""
+    # Recipient/request words are not article topics. Keep this anchored to a
+    # news request, so e.g. "bán cho tôi cổ phiếu" and "ngân hàng cho vay"
+    # retain their substantive words. Strip accented polite particles before
+    # folding: "ạ" must not turn an arbitrary trailing A into a stop word.
+    expanded = re.sub(
+        r"(?:\s+|[,;]\s*)(?:nhé|nhe|nhen|ạ)\s*[?!.]*\s*$", " ",
+        question, flags=re.IGNORECASE,
+    )
+    expanded = _NEWS_REQUEST_FRAMING.sub("", _fold(expanded))
+    # At the head of a news request, "những bài mới nhất của HPG" asks for
+    # articles, not the word "bài" in their text. Do not strip "bài toán",
+    # a substantive occurrence later in the question, or another constraint.
+    expanded = re.sub(
+        r"^\s*(?:(?:cac|nhung)\s+)?bai(?:\s+(?:bao|viet))?"
+        r"(?=\s+(?:moi(?:\s+nhat)?|gan\s+day|ve|cua)\b)",
+        " ", expanded,
+    )
     # Match whole presentation instructions before punctuation is folded away.
     # A following topic/question remains intact; "nguồn vốn" and "ngày đăng
     # ký" are substantive phrases, not citation instructions.
-    expanded = _CITATION_PRESENTATION.sub(r"\1", _fold(question))
+    expanded = _CITATION_PRESENTATION.sub(r"\1", expanded)
     expanded = re.sub(
         r"\bco nguon va (?:ngay|thoi diem) (?:dang|cong bo)(?=\s*(?:[?!.;]|$))",
         " ",
@@ -629,7 +673,7 @@ def plan_news_query(
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("context_as_of must include a timezone.")
     as_of = as_of.astimezone(UTC)
-    tickers, topics = _extract_entities(question, context_ticker)
+    tickers, topics = _extract_entities(question, context_ticker, user_query=True)
     window_start, window_end, explicit_window = _date_bounds(question, period, as_of)
     keywords = _keywords(question, tickers, topics)
     normalized_mode = mode.casefold()

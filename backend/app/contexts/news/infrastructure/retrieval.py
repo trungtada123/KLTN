@@ -384,7 +384,7 @@ def _ticker_match(
     # multi-issuer request and only when the retained article text names them.
     headline_issuers = set(resolve_tickers(document.title))
     if headline_issuers and normalized_ticker not in headline_issuers:
-        requested_issuers = set(resolve_tickers(question or ""))
+        requested_issuers = set(resolve_tickers(question or "", user_query=True))
         if len(requested_issuers) < 2:
             return False
     return True
