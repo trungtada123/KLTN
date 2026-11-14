@@ -80,6 +80,116 @@ def test_deterministic_gates_reject_fabricated_values_entities_time_status_and_p
         _validate_edit(candidate, facts)
 
 
+@pytest.mark.parametrize(
+    ("source_date", "answer_date"),
+    [
+        ("January 2025", "tháng 1/2025"),
+        ("January 2025", "tháng 01 năm 2025"),
+        ("tháng 12 năm 2025", "December 2025"),
+        ("01/2025", "tháng 1 năm 2025"),
+        ("2025-01", "January 2025"),
+    ],
+)
+def test_calendar_months_accept_equivalent_formats_and_preserve_source(source_date, answer_date):
+    statement = f"FPT dự kiến cung cấp dịch vụ từ {source_date}."
+    facts = evidence_facts(_news_result())
+    facts[0]["statement"] = statement
+    facts[0]["evidence"][0]["quote"] = statement
+    paragraph = {
+        "text": f"FPT dự kiến cung cấp dịch vụ từ {answer_date}.",
+        "fact_ids": ["f0"],
+        "role": "answer",
+    }
+
+    assert _validate_edit({"paragraphs": [paragraph]}, facts) == [paragraph]
+    assert facts[0]["evidence"][0]["quote"] == statement
+
+
+@pytest.mark.parametrize(
+    "answer_date",
+    ["tháng 2025", "tháng 0/2025", "tháng 13/2025", "tháng 2/2025", "February 2025"],
+)
+def test_calendar_month_requires_the_pair_even_when_the_year_and_month_exist_elsewhere(answer_date):
+    facts = evidence_facts(_news_result())
+    facts[0]["statement"] = (
+        "FPT dự kiến cung cấp dịch vụ từ January 2025. FPT đã thông báo việc này vào February 2024."
+    )
+    facts[0]["evidence"][0]["quote"] = facts[0]["statement"]
+    paragraph = {
+        "text": f"FPT dự kiến cung cấp dịch vụ từ {answer_date}.",
+        "fact_ids": ["f0"],
+        "role": "answer",
+    }
+
+    with pytest.raises(ValueError, match="time"):
+        _validate_edit({"paragraphs": [paragraph]}, facts)
+
+
+@pytest.mark.parametrize(
+    ("statement", "supported", "unsupported"),
+    [
+        (
+            "FPT will be ready to provide services starting January 2025.",
+            "Từ tháng 1/2025, FPT dự kiến sẽ cung cấp dịch vụ.",
+            "FPT sẵn sàng cung cấp dịch vụ từ tháng 1/2025.",
+        ),
+        (
+            "Sau khi hoàn thành Dung Quất 2 vào tháng 9/2025, sản lượng thép sẽ tăng.",
+            "Dự án Dung Quất 2 dự kiến hoàn thành vào tháng 9/2025.",
+            "Sau đó, dự án Dung Quất 2 được ghi nhận hoàn thành vào tháng 9/2025.",
+        ),
+        (
+            "HPG đưa lò vào vận hành, tiến tới hoàn thành toàn bộ dự án trong tháng 9/2025.",
+            "HPG đặt mục tiêu hoàn thành toàn bộ dự án trong tháng 9/2025.",
+            "HPG đã hoàn thành toàn bộ dự án trong tháng 9/2025.",
+        ),
+    ],
+)
+def test_calendar_milestone_preserves_projected_status(statement, supported, unsupported):
+    facts = evidence_facts(_news_result())
+    facts[0]["statement"] = statement
+    facts[0]["evidence"][0]["quote"] = statement
+    paragraph = {"text": supported, "fact_ids": ["f0"], "role": "answer"}
+
+    assert _validate_edit({"paragraphs": [paragraph]}, facts) == [paragraph]
+    paragraph["text"] = unsupported
+    with pytest.raises(ValueError, match="projected calendar milestone"):
+        _validate_edit({"paragraphs": [paragraph]}, facts)
+
+
+def test_calendar_milestone_allows_an_actual_update_for_a_previous_plan():
+    facts = evidence_facts(_news_result())
+    facts[0]["statement"] = "Dự án dự kiến hoàn thành vào tháng 9/2025."
+    actual = "Vào tháng 9/2025, dự án đã hoàn thành."
+    facts[0]["evidence"][0]["quote"] = actual
+    paragraph = {"text": actual, "fact_ids": ["f0"], "role": "answer"}
+
+    assert _validate_edit({"paragraphs": [paragraph]}, facts) == [paragraph]
+
+
+@pytest.mark.parametrize("unsupported", [
+    "TCBS cho biết một thành viên Hội đồng quản trị đã từ nhiệm.",
+    "Một thành viên Hội đồng quản trị của TCBS đã rời chức vụ.",
+    "TCBS đã chấp thuận đơn từ nhiệm của một thành viên Hội đồng quản trị.",
+])
+def test_board_resignation_request_does_not_establish_approval_or_departure(unsupported):
+    facts = evidence_facts(_news_result())
+    request = "TCBS vừa công bố nhận được đơn từ nhiệm Thành viên HĐQT."
+    facts[0]["statement"] = request
+    facts[0]["evidence"][0]["quote"] = request
+    paragraph = {"text": unsupported, "fact_ids": ["f0"], "role": "answer"}
+
+    with pytest.raises(ValueError, match="board resignation request"):
+        _validate_edit({"paragraphs": [paragraph]}, facts)
+
+    paragraph["text"] = "TCBS cho biết một thành viên Hội đồng quản trị đã xin từ nhiệm."
+    assert _validate_edit({"paragraphs": [paragraph]}, facts) == [paragraph]
+
+    facts[0]["evidence"][0]["quote"] = unsupported
+    paragraph["text"] = unsupported
+    assert _validate_edit({"paragraphs": [paragraph]}, facts) == [paragraph]
+
+
 def test_direct_answer_requires_known_fact_ids_and_every_source():
     facts = evidence_facts(_news_result())
     with pytest.raises(ValueError, match="uncited"):
@@ -252,6 +362,37 @@ def test_user_requested_duration_can_frame_an_answer_without_supporting_a_fact_v
             facts,
             question=question,
         )
+
+
+@pytest.mark.asyncio
+async def test_malformed_calendar_month_falls_back_to_the_original_timeline():
+    class Gateway:
+        def enabled(self) -> bool:
+            return True
+
+        async def synthesize_news(self, question, facts, **kwargs):
+            return {"paragraphs": [{
+                "text": "FPT sẵn sàng cung cấp dịch vụ từ tháng 2025.",
+                "fact_ids": ["f0"],
+                "role": "answer",
+            }]}
+
+        verify_news_synthesis = AsyncMock()
+
+    data = _news_result()
+    statement = "FPT will be ready to provide services starting January 2025."
+    data["claims"][0]["statement"] = statement
+    data["claims"][0]["evidence"][0]["quote"] = statement
+    gateway = Gateway()
+
+    final = await synthesize_news_result(
+        "FPT dự kiến cung cấp dịch vụ khi nào?", data, gateway, user_id="test",
+    )
+
+    assert statement in final["answer"]
+    assert "tháng 2025" not in final["answer"]
+    assert "news_synthesis_rejected_time" in final["warnings"]
+    gateway.verify_news_synthesis.assert_not_awaited()
 
 
 @pytest.mark.asyncio

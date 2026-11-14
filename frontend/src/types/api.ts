@@ -10,6 +10,34 @@ export type QueryResponse = {
   conversation_id?: string;
   turn_id?: string;
   financial?: FinancialReportTurn | null;
+  owner_scoped?: boolean;
+  query_plan?: Record<string, unknown>;
+  sections?: QuerySection[];
+  synthesis?: { answer: string; source_refs: string[] } | null;
+  clarification?: PlanClarification | null;
+};
+
+export type PlanFollowup = { turn_id: string; option_index: number };
+export type PlanClarification = {
+  question: string;
+  fields: string[];
+  task_ids?: string[];
+  options: Array<{ label: string; value: string }>;
+  supported_option_indices?: number[];
+};
+export type QuerySection = {
+  task_id: string;
+  service: "market" | "news" | "financial" | "general";
+  status: string;
+  reason?: string;
+  answer: string;
+  claims: QueryClaim[];
+  warnings: string[];
+  dataset_snapshot_id?: string;
+  financial?: FinancialReportTurn;
+  source_turns?: FinancialReportTurn[];
+  calculation?: Record<string, unknown>;
+  sql_trace?: Record<string, unknown>;
 };
 
 export type ConversationSummary = {

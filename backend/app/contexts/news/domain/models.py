@@ -252,6 +252,23 @@ class NewsClaim(BaseModel):
         return self
 
 
+class NewsQueryFocus(BaseModel):
+    """Internal search metadata, not an assertion that an event occurred."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    subject_groups: tuple[tuple[str, ...], ...] = ()
+    verification: bool = False
+    amount_literals: tuple[str, ...] = ()
+    event_groups: tuple[tuple[str, ...], ...] = ()
+    search_queries: tuple[str, ...] = ()
+    required_phrases: tuple[str, ...] = ()
+    required_topic_groups: tuple[tuple[str, ...], ...] = ()
+    event_anchors: tuple[str, ...] = ()
+    corrected_subject: str | None = None
+    fallback_search_query: str | None = Field(default=None, max_length=500)
+    require_topic_passage: bool = False
+
+
 class NewsQuery(BaseModel):
     """Bounded news request with a strict point-in-time and publication window."""
 
@@ -269,6 +286,13 @@ class NewsQuery(BaseModel):
     snapshot_id: str | None = None
     top_k: int = Field(default=8, ge=1, le=50)
     include_background: bool = True
+    # Internal typed-planner handoff. Legacy callers omit these fields.
+    request_operation: (
+        Literal["latest", "verify", "evolution", "impact", "compare_previous_read"] | None
+    ) = None
+    compare_previous: bool = False
+    unverified_hints: list[str] = Field(default_factory=list)
+    search_focus: NewsQueryFocus | None = None
 
     @field_validator("as_of", "window_start", "window_end", mode="after")
     @classmethod

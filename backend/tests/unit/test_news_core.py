@@ -70,6 +70,76 @@ def synthetic_doc(
     )
 
 
+def test_cash_dividend_coverage_uses_payment_date_and_keeps_missing_items_partial():
+    from app.contexts.news.application.evidence_coverage import matching_news_answer_targets
+
+    question = "FPT đã thông qua mức cổ tức tiền mặt bao nhiêu và dự kiến trả vào ngày nào?"
+    query = plan_news_query(question, context_as_of=AS_OF)
+    approval = synthetic_doc(
+        "approval", "ĐHĐCĐ FPT đã thông qua phương án cổ tức tiền mặt 1.200 đồng/cổ phiếu.",
+    )
+    title = "FPT công bố lịch thanh toán cổ tức bằng tiền mặt"
+    payment = "Ngày thanh toán cổ tức là 21/10/2026."
+    record = "Ngày đăng ký cuối cùng để chi trả cổ tức là 05/10/2026."
+    notice = synthetic_doc(
+        "notice", f"{title}. {record} {payment}", source_id="fixture-b",
+    ).model_copy(update={"title": title})
+    assert not matching_news_answer_targets(
+        ("payment_date",), record, context=title, question=question,
+    )
+    assert not matching_news_answer_targets(
+        ("actual_payment",), payment, context=title, question=question,
+    )
+
+    partial = NewsService().answer(query, [approval])
+    assert partial["status"] == "partial"
+    assert partial["_news_answer_coverage"]["dividend_amount"]
+    assert partial["_news_answer_coverage"]["payment_date"] == []
+
+    complete = NewsService().answer(query, [approval, notice])
+    assert complete["status"] == "success"
+    ids = complete["_news_answer_coverage"]["payment_date"]
+    assert [claim["statement"] for claim in complete["claims"] if claim["id"] in ids] == [payment]
+
+
+def test_explicit_latest_uses_publication_time_even_when_older_article_ranks_higher():
+    query = plan_news_query("Tin mới nhất của FPT?", context_as_of=AS_OF, top_k=1)
+    older = synthetic_doc(
+        "old-news", "FPT công bố kế hoạch phát triển sản phẩm AI tại Việt Nam.",
+        published_at=AS_OF - timedelta(days=4),
+    )
+    newer = synthetic_doc(
+        "new-news", "FPT giới thiệu một dịch vụ công nghệ mới tại Việt Nam.",
+        published_at=AS_OF - timedelta(days=1),
+        available_at=AS_OF - timedelta(hours=8),
+    )
+
+    class OlderFirst:
+        def rank(self, query, documents):
+            return sorted(documents, key=lambda doc: doc.published_at)
+
+    assert retrieve_news(query, [older, newer], OlderFirst()).documents == [newer]
+
+
+def test_company_news_prioritizes_issuer_activity_over_brand_mentions():
+    school = synthetic_doc("school", "FPT Schools phát động sân chơi robotics cho học sinh.")
+    incidental = synthetic_doc("incidental", "Vingroup và FPT được nhắc tại một hội nghị.")
+    business = synthetic_doc(
+        "business", "FPT công bố doanh thu và lợi nhuận quý III.",
+        published_at=AS_OF - timedelta(days=1),
+    )
+    newer_business = synthetic_doc("contract", "FPT ký hợp đồng cung cấp dịch vụ mới.")
+    documents = [school, incidental, business, newer_business]
+
+    for wording in ("FPT có tin gì mới bạn?", "Tin mới nhất của FPT?"):
+        query = plan_news_query(wording, context_as_of=AS_OF, top_k=2)
+        assert retrieve_news(query, documents).documents == [newer_business, business]
+        assert retrieve_news(query, [school]).documents == [school]
+
+    focused = plan_news_query("Tin về cuộc thi robotics của FPT Schools", context_as_of=AS_OF)
+    assert retrieve_news(focused, documents).documents == [school]
+
+
 def test_planner_uses_vietnam_local_today_and_adaptive_top_k():
     query = plan_news_query("Tin tức FPT hôm nay", context_as_of=AS_OF, top_k=50)
     assert query.window_start == datetime(2026, 10, 1, 17, tzinfo=UTC)

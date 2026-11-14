@@ -658,6 +658,7 @@ def _deduplicate_history_bars(ticker: str, bars: list[PriceBar]) -> list[PriceBa
             previous.low,
             previous.close,
             previous.volume,
+            previous.value,
         )
         current_fact = (
             bar.ticker.strip().upper(),
@@ -666,6 +667,7 @@ def _deduplicate_history_bars(ticker: str, bars: list[PriceBar]) -> list[PriceBa
             bar.low,
             bar.close,
             bar.volume,
+            bar.value,
         )
         if previous_fact != current_fact:
             raise MarketWorkerDataError(
@@ -725,6 +727,7 @@ def _persist_history(
                     str(bar.low),
                     str(bar.close),
                     bar.volume,
+                    str(bar.value) if bar.value is not None else None,
                 ]
                 for bar in histories[ticker]
             ],
@@ -826,6 +829,7 @@ def _persist_history(
                     "low": bar.low,
                     "close": bar.close,
                     "volume": bar.volume,
+                    "value": bar.value,
                     "timezone": "Asia/Ho_Chi_Minh",
                     "adjustment_type": "unadjusted",
                     "available_at": bar.available_at,

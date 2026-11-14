@@ -38,7 +38,9 @@ _REQUEST = re.compile(
 )
 _DISCLOSURE_TOPIC = re.compile(
     r"\b(?:cong cu tai chinh|hang ton kho|co so lap bao cao|khau hao|tai san co dinh|"
-    r"tien va (?:cac khoan )?tuong duong tien|cac khoan tuong duong tien)\b"
+    r"tien va (?:cac khoan )?tuong duong tien|cac khoan tuong duong tien|"
+    r"gia tri hop ly|bat dong san dau tu|quyen su dung dat|"
+    r"(?:cac )?khoan muc tien te co goc ngoai te|nghiep vu bang ngoai te)\b"
 )
 _QUANTITATIVE = re.compile(
     r"\b(?:bao nhieu|so du|so tien|so luong|so lieu|ty le|ty trong|ty suat|"
@@ -79,7 +81,7 @@ _CALENDAR_FORMS = (
     ("half", re.compile(r"\bnua (dau|cuoi)(?: nam)? (\d{4})\b")),
     ("duration", re.compile(
         r"\b(12|11|10|[1-9]|muoi hai|muoi mot|muoi|mot|hai|ba|bon|tu|nam|sau|bay|tam|chin)"
-        r" thang(?: dau nam)?(?:\s*[/.-]\s*|\s+(?:nam )?)(\d{4})\b"
+        r" thang(?: dau(?: nam)?)?(?:\s*[/.-]\s*|\s+(?:nam )?)(\d{4})\b"
     )),
     ("month", re.compile(
         r"\bthang (12|11|10|[1-9]|muoi hai|muoi mot|muoi|mot|hai|ba|bon|tu|nam|sau|bay|tam|chin)"
@@ -87,6 +89,12 @@ _CALENDAR_FORMS = (
     )),
     ("year", re.compile(r"\b(?:nam )?(\d{4})\b")),
 )
+
+
+def disclosure_subjects(question: str) -> frozenset[str]:
+    """Return literal disclosure topics, without choosing a report or period."""
+    text = " ".join(fold(question).split())
+    return frozenset(match[0] for match in _DISCLOSURE_TOPIC.finditer(text))
 
 
 def _source_period(source_context: dict | None) -> tuple[date, date, str] | None:
@@ -147,6 +155,15 @@ def _calendar_text(text: str, start: date, end: date) -> str | None:
     if re.search(r"\d|\b(?:nam|quy|thang|ngay|nua)\b", text):
         return None
     return " ".join(text.split())
+
+
+def report_calendar_matches(question: str, report_period: dict) -> bool:
+    """Check any explicit calendar references against a registered report interval."""
+    try:
+        start, end = (date.fromisoformat(report_period[key]) for key in ("start", "end"))
+    except (KeyError, ValueError, TypeError):
+        return False
+    return start <= end and _calendar_text(" ".join(fold(question).split()), start, end) is not None
 
 
 def _context_disclosure(question: str, document: dict, source_context: dict | None):

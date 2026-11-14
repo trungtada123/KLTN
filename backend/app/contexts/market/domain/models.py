@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+SSI_TRADE_CHANNELS = {
+    "ssi-fcdata-v2": "signalr_x_trade",
+    "ssi-fcdata-v3": "ssi_v3_trade",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class Instrument:
@@ -24,6 +29,7 @@ class PriceBar:
     close: Decimal
     volume: int
     available_at: datetime
+    value: Decimal | None = None
 
     def __post_init__(self) -> None:
         if min(self.open, self.high, self.low, self.close) <= 0:
@@ -32,6 +38,12 @@ class PriceBar:
             raise ValueError("invalid OHLC range")
         if self.volume < 0:
             raise ValueError("volume must be non-negative")
+        if self.value is not None and (
+            not isinstance(self.value, Decimal)
+            or not self.value.is_finite()
+            or self.value < 0
+        ):
+            raise ValueError("traded value must be a finite, non-negative Decimal or None")
 
 
 @dataclass(frozen=True, slots=True)

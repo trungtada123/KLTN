@@ -8,9 +8,10 @@ being silently persisted as partial market data.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.contexts.market.domain.models import Instrument, PriceBar, QuoteEvent
 
@@ -161,20 +162,71 @@ def normalize_master_data(payload: object) -> list[dict[str, str]]:
     return result
 
 
-def normalize_daily_summary(payload: object, *, ticker: str) -> list[dict[str, Any]]:
-    """Normalize SSI daily summary rows to a provider-neutral JSON shape."""
+def normalize_daily_summary(
+    payload: object,
+    *,
+    ticker: str,
+    observed_at: datetime | None = None,
+    start: date | datetime | None = None,
+    end: date | datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Validate matching daily rows and retain their Vietnam trading dates.
+
+    Date-only values describe a market session, not a trade timestamp. Optional
+    bounds are inclusive trading dates; an actual provider timestamp must also
+    have occurred by ``observed_at``. Partial summaries remain useful for fields
+    such as volume, but any supplied close must be finite and positive.
+    """
     body = payload if isinstance(payload, dict) else None
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise SsiPayloadError("SSI summary response did not contain data rows")
-    result: list[dict[str, Any]] = []
+    vn = ZoneInfo("Asia/Ho_Chi_Minh")
+    observed = observed_at or datetime.now(UTC)
+    observed = observed.replace(tzinfo=UTC) if observed.tzinfo is None else observed
+    observed_day = observed.astimezone(vn).date()
+
+    def bound_day(value: date | datetime | None) -> date | None:
+        if isinstance(value, datetime):
+            aware = value.replace(tzinfo=vn) if value.tzinfo is None else value
+            return aware.astimezone(vn).date()
+        return value
+
+    start_day, end_day = bound_day(start), bound_day(end)
+    if start_day is not None and end_day is not None and end_day < start_day:
+        raise SsiPayloadError("SSI summary end must not precede start")
+    requested_symbol = ticker.strip().upper()
+    result: dict[date, dict[str, Any]] = {}
     for row in body["data"]:
         if not isinstance(row, dict):
             continue
-        symbol = str(_pick(row, "symbol", "Symbol", default=ticker)).strip().upper()
-        trading_date = _pick(row, "tradingDate", "TradingDate")
-        if not symbol or not trading_date:
+        symbol = str(_pick(row, "symbol", "Symbol", default="")).strip().upper()
+        if not requested_symbol or symbol != requested_symbol:
             continue
-        item: dict[str, Any] = {"symbol": symbol, "trading_date": str(trading_date)}
+        raw_date = _pick(row, "tradingDate", "TradingDate")
+        if not isinstance(raw_date, str) or not raw_date.strip():
+            raise SsiPayloadError("SSI summary row is missing tradingDate")
+        text = raw_date.strip()
+        day: date | None = None
+        for pattern in ("%Y/%m/%d", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                day = datetime.strptime(text, pattern).date()
+                break
+            except ValueError:
+                continue
+        if day is None:
+            try:
+                timestamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise SsiPayloadError("SSI summary tradingDate is invalid") from exc
+            timestamp = timestamp.replace(tzinfo=vn) if timestamp.tzinfo is None else timestamp
+            if timestamp > observed:
+                continue
+            day = timestamp.astimezone(vn).date()
+        if day > observed_day or (start_day is not None and day < start_day):
+            continue
+        if end_day is not None and day > end_day:
+            continue
+        item: dict[str, Any] = {"symbol": symbol, "trading_date": day.isoformat()}
         aliases = {
             "price_change": ("priceChange", "PriceChange"),
             "price_change_percentage": ("priceChangePercentage", "PriceChangePercentage"),
@@ -200,10 +252,26 @@ def normalize_daily_summary(payload: object, *, ticker: str) -> list[dict[str, A
             value = _pick(row, *keys)
             if value is not None:
                 item[name] = str(value)
-        result.append(item)
+        if "close" in item:
+            close = _decimal(item["close"], "close")
+            if close is None or close <= 0:
+                raise SsiPayloadError("SSI summary close must be positive")
+        previous = result.get(day)
+        if previous is not None:
+            for name in aliases:
+                if name not in previous or name not in item or previous[name] == item[name]:
+                    continue
+                # Equivalent numeric formatting does not create a conflict.
+                if _decimal(previous[name], name) != _decimal(item[name], name):
+                    raise SsiPayloadError(
+                        "SSI summary contains conflicting rows for a trading date"
+                    )
+            previous.update(item)
+        else:
+            result[day] = item
     if not result:
         raise SsiPayloadError("SSI summary response contained no valid rows")
-    return result
+    return [result[day] for day in sorted(result)]
 
 
 def normalize_ohlc(
@@ -238,6 +306,13 @@ def normalize_ohlc(
         }
         if any(value is None for value in values.values()):
             raise SsiPayloadError("SSI OHLC row has an incomplete price set")
+        traded_value = _decimal(
+            _pick(row, "value", "Value", "totalValue", "TotalValue"),
+            "value",
+            required=False,
+        )
+        if traded_value is not None and traded_value < 0:
+            raise SsiPayloadError("SSI value must be non-negative")
         result.append(
             PriceBar(
                 ticker=ticker.upper(),
@@ -260,6 +335,7 @@ def normalize_ohlc(
                     "volume",
                 ),
                 available_at=available_at or timestamp,
+                value=traded_value,
             )
         )
     if not result:

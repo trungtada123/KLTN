@@ -167,6 +167,16 @@ def test_discovery_limits_are_visible_while_stored_evidence_is_used(
         news_artifact_dir=str(tmp_path / "artifacts"),
     )
     monkeypatch.setattr(news_query, "get_settings", lambda: settings)
+    # This test checks discovery failure, not expiry of its October fixture.
+    # A live replan uses the fixture clock just like the stored source corpus.
+    from test_news_api import AS_OF
+    planner = news_query.plan_news_query
+
+    def fixture_plan(question, **kwargs):
+        kwargs["context_as_of"] = kwargs.get("context_as_of") or AS_OF
+        return planner(question, **kwargs)
+
+    monkeypatch.setattr(news_query, "plan_news_query", fixture_plan)
 
     class LimitedCollector:
         async def collect(self, *args, **kwargs):

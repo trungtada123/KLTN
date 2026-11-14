@@ -49,7 +49,19 @@ def test_historical_midnight_never_displays_an_inverted_range(instant):
         ("Tin HPG trong thư viện tin có gì đáng chú ý?", "snapshot"),
         ("Latest saved news about Techcombank", "snapshot"),
         ("Tin tức mới nhất Techcombank", "live"),
+        ("Tin mới về giá thép và xuất khẩu", "live"),
+        ("Hôm nay có gì mới về lãi suất?", "live"),
         ("Cập nhật tin FPT live", "live"),
+        ("Tin mới về FPT trong kho đã lưu", "snapshot"),
+        ("Tóm tắt tin FPT đã có, không cần tìm trên web", "snapshot"),
+        ("Tin gần đây về giá thép, không cần tìm tin mới trên web", "snapshot"),
+        ("Chỉ đọc kho, tóm tắt các bài viết về cổ tức của HPG", "snapshot"),
+        ("Đọc tin trên web và đối chiếu với bài đã lưu về HPG", "live"),
+        ("Tìm trên web tin mới về FPT, so với những tin trong kho", "live"),
+        ("Tìm tin mới về FPT trên web, đối chiếu với bài đã lưu", "live"),
+        ("Cập nhật số liệu BCTC HPG hôm nay", None),
+        ("Tìm trên web giá đóng cửa HPG hôm nay", None),
+        ("So với lần xem trước có gì mới?", None),
         ("HPG đã công bố cổ tức", None),
     ],
 )
@@ -67,6 +79,13 @@ def test_mode_selector_overrides_intent_but_historical_boundary_always_wins():
     assert resolve_news_mode("Tin mới nhất HPG", "snapshot") == "snapshot"
     assert resolve_news_mode("Tin mới nhất HPG", "live", historical=True) == "snapshot"
     assert resolve_news_mode("Tin HPG", "live", default_mode="snapshot") == "live"
+
+
+def test_explicit_web_source_on_an_already_classified_news_followup():
+    question = "So với trước, tìm web cho AAA"
+    assert infer_news_mode(question) is None
+    assert infer_news_mode(question, assume_news=True) == "live"
+    assert infer_news_mode("So với lần xem trước có gì mới?", assume_news=True) is None
 
 
 @pytest.mark.parametrize("framing", ["đã lưu", "trong kho tin", "trong thư viện tin"])

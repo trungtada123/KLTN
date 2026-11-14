@@ -20,6 +20,22 @@ class NewsResearchIntent:
     include_impact: bool = False
 
 
+def query_news_intent(query) -> NewsResearchIntent:
+    """Honor a validated task; parse prose only for the unchanged legacy path."""
+    operation = getattr(query, "request_operation", None)
+    if operation is None:
+        return news_research_intent(query.question)
+    return NewsResearchIntent(
+        "evolution"
+        if operation in {"evolution", "compare_previous_read"}
+        else "impact"
+        if operation == "impact"
+        else "latest",
+        operation == "compare_previous_read" or query.compare_previous,
+        operation == "impact",
+    )
+
+
 _PREVIOUS = re.compile(
     r"\b(?:so voi lan (?:(?:minh|toi|tui) )?(?:doc |xem |hoi )?truoc|"
     r"ke tu lan (?:(?:minh|toi|tui) )?(?:doc |xem |hoi )?truoc|"

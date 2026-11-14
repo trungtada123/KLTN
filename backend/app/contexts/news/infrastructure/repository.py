@@ -26,7 +26,7 @@ from app.contexts.news.infrastructure.sources import (
     source_for_url,
 )
 from app.db.models import DatasetSnapshotRecord, InstrumentRecord
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 
@@ -35,6 +35,21 @@ class NewsSnapshotNotFound(LookupError):
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def classify_ingestion(incoming, existing_documents) -> dict[str, int]:
+    """Count URL additions separately from immutable revisions and replays."""
+    before = {document.id: document.canonical_url for document in existing_documents}
+    prior_urls = set(before.values())
+    unique = {document.id: document.canonical_url for document in incoming}
+    additions = {key: url for key, url in unique.items() if key not in before}
+    new_urls = len(set(additions.values()) - prior_urls)
+    return {
+        "new_urls": new_urls,
+        "new_versions": len(additions) - new_urls,
+        "reused_incoming": len(unique) - len(additions),
+        "saved_versions": len(additions),
+    }
 
 
 def _database_utc(value: datetime | None) -> datetime | None:
@@ -135,6 +150,7 @@ class SqlAlchemyNewsRepository:
         self.session = session
         self.artifact_root = Path(artifact_root) if artifact_root is not None else None
         self.artifacts = NewsArtifactStore(self.artifact_root) if self.artifact_root else None
+        self.last_save_stats: dict[str, int] = {}
 
     def _register_sources(self, source_ids: set[str]) -> None:
         for source_id in source_ids:
@@ -175,6 +191,13 @@ class SqlAlchemyNewsRepository:
         """Save immutable source revisions; replaying an identical row is idempotent."""
 
         incoming = list(documents)
+        # Runtime PostgreSQL writers share this transaction-scoped lock. It is
+        # held through the caller's commit, covering source rows, annotations,
+        # instruments and concurrent live-chat/RSS saves without network locks.
+        if self.session.get_bind().dialect.name == "postgresql":
+            self.session.execute(text("SELECT pg_advisory_xact_lock(1278497611, 2)"))
+        existing = self.session.scalars(select(SourceDocumentRecord)).all()
+        self.last_save_stats = classify_ingestion(incoming, existing)
         self._register_sources({document.source_id for document in incoming})
         for document in incoming:
             source = SOURCE_BY_ID.get(document.source_id)
@@ -187,12 +210,12 @@ class SqlAlchemyNewsRepository:
                 raise ValueError("news document source does not match its URL host")
             if document.content_hash != content_sha256(document.text):
                 raise ValueError("news document content_hash does not match retained text")
-            if source.source_type == "media":
+            if source.source_type == "media" or not source.full_text_retention:
                 if document.retention != "excerpt" or len(document.text) > 2000:
                     raise ValueError(
                         "publisher content must use an excerpt of at most 2000 characters"
                     )
-            elif not source.full_text_retention or document.retention != "full":
+            elif document.retention != "full":
                 raise ValueError("full retention is restricted to registered primary sources")
             source_content_hash = (
                 getattr(document, "source_content_hash", "") or document.content_hash
@@ -278,6 +301,15 @@ class SqlAlchemyNewsRepository:
                     if event_id is not None
                     else None
                 )
+                # Two collectors may fetch the same source revision while both
+                # started from an older corpus. Keep the first committed capture
+                # clock; identical publisher content is not a new revision.
+                # Source dates/content and all immutable checks remain strict.
+                source_row.first_seen_at = old_source.first_seen_at
+                source_row.ingested_at = old_source.ingested_at
+                source_row.available_at = old_source.available_at
+                if old_event is not None and event_row is not None:
+                    event_row.known_at = old_event.known_at
                 if not self._same_source(old_source, source_row) or not self._same_news(
                     old_news, news_row
                 ):

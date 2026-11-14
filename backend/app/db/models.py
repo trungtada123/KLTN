@@ -554,3 +554,15 @@ class ClaimEvidenceRecord(Base):
     occurrence_id: Mapped[str] = mapped_column(primary_key=True)
     relation: Mapped[str] = mapped_column(String(24))
     support_score: Mapped[Decimal | None] = mapped_column(Numeric(12, 8))
+
+
+class MarketQueryScopeRecord(Base):
+    """Immutable SQL scope manifest; legacy dataset snapshots have no inferred mapping."""
+
+    __tablename__ = "market_query_scopes"
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("dataset_snapshots.id", ondelete="RESTRICT"), primary_key=True
+    )
+    manifest: Mapped[dict[str, object]] = mapped_column(JSON)
+    manifest_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

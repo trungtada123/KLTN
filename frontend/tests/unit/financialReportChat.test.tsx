@@ -54,6 +54,23 @@ describe("financial report chat", () => {
     expect(html).not.toContain("Tạm thời chưa xử lý được");
   });
 
+  it("lists each narrative source once and keeps separate table cells directly accessible", () => {
+    const first = { source_id: "first", page: 12, quote: "Tỷ giá mua", claim_text: "Tài sản" };
+    const second = { source_id: "second", page: 12, quote: "Tỷ giá bán", claim_text: "Nợ" };
+    const html = renderToStaticMarkup(<FinancialReportResult result={{
+      ...TURN,
+      citations: [
+        first, second, { ...first, claim_text: "Tiền gửi" }, { ...second, claim_text: "Nợ khác" },
+        { source_id: "cell", page: 12, quote: "120", table_id: "table-1", row: 2, col: 3 },
+        { source_id: "next", page: 13, quote: "Tỷ giá bình quân" },
+      ],
+    }} conversationId="conversation-1" onReply={() => undefined} />);
+    expect(html).toContain("<summary>Trang 12 · 2 đoạn trích</summary>");
+    expect(html.match(/Mở nguồn PDF · Đoạn/g)).toHaveLength(2);
+    expect(html).toContain("Mở nguồn PDF · Trang 12 · Cột 3");
+    expect(html).toContain("Mở nguồn PDF · Trang 13");
+  });
+
   it("renders separate evidence and context boxes over the exact page and discards invalid coordinates", () => {
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
     const html = renderToStaticMarkup(<FinancialSourcePage source={{

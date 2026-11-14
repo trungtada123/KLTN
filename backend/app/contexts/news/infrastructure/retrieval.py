@@ -11,21 +11,45 @@ from dataclasses import dataclass
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
+from app.contexts.news.application.focus_matching import (
+    article_sentence_breaks,
+    focus_match,
+    phrase_in,
+    scoped_topic_passages,
+)
 from app.contexts.news.application.planner import (
     _SECTOR_ALIASES,
     _STOP_WORDS,
     _TOPIC_ALIASES,
+    _keywords,
     _search_intent_text,
+    query_news_focus,
     resolve_tickers,
 )
 from app.contexts.news.application.ports import NewsRanker
-from app.contexts.news.application.research_intent import news_research_intent
+from app.contexts.news.application.research_intent import query_news_intent
+from app.contexts.news.application.search_focus import fold_text
 from app.contexts.news.domain.models import NewsDocument, NewsQuery
 from app.contexts.news.infrastructure.sources import is_article_url
 
 _MAX_EVENT_DOCUMENTS = 2
 _EXPANDED_DAYS = 30
 _RELATED_DATE = re.compile(r"(?:^|\s)-\s*\d{2}-\d{2}-\d{4}")
+_SCHOOL = re.compile(r"\b(?:thpt|thcs|truong hoc|truong pho thong|hoc sinh|schools?|under \d+)\b")
+_EDUCATION_HEADLINE = re.compile(r"\b(?:dai hoc|sinh vien|universit(?:y|ies)|students?)\b")
+_SPORT = re.compile(r"\b(?:bong ro|bong da|the thao|basketball|football|soccer|sports)\b")
+_SPORT_COMPANY_EVENT = re.compile(
+    r"\b(?:tai tro|doi tac|hop dong|dau tu|doanh thu|loi nhuan|co dong|"
+    r"sponsor(?:ship)?|partnership|contract|investment|revenue|profit)\b"
+)
+_CORPORATE_HEADLINE = re.compile(
+    r"\b(?:doanh thu|loi nhuan|kinh doanh|co dong(?! gop)|co tuc|tai chinh|niem yet|"
+    r"von dieu le|phat hanh|chao ban|dau tu|hop dong|thau tom|sap nhap|"
+    r"mo rong thi truong|ra mat (?:san pham|dich vu)|"
+    r"earnings|revenue|profit|shareholders?|dividends?|invest(?:ment|s)|"
+    r"contracts?|acquisitions?|mergers?)\b"
+)
+_BROAD_NEWS_WORDS = {"ban", "cap", "cho", "di", "minh", "nao", "nhat", "nhe", "oi", "toi", "tui"}
 _GENERIC_QUERY_TERMS = {
     "about",
     "announcement",
@@ -418,6 +442,8 @@ def _query_terms(query: NewsQuery) -> set[str]:
     terms = {term for term in terms if not term.isdigit()}
     terms -= _STOP_WORDS | _QUERY_STOP_WORDS | _GENERIC_QUERY_TERMS
     terms -= {ticker.casefold() for ticker in query.tickers}
+    if re.search(r"\bbạn[?.!\s]*$", query.question, re.IGNORECASE):
+        terms.discard("ban")
     topic_aliases = [
         alias
         for topic in query.topics
@@ -493,24 +519,76 @@ def _has_explicit_macro_context_link(document: NewsDocument, query: NewsQuery) -
 
 
 def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
+    focus = query_news_focus(query)
+    if focus.required_phrases:
+        return (not query.tickers or _country_is_linked(document, query)) and any(
+            not is_related_story_span(span) and focus_match(focus, span)
+            for span in re.split(r"(?<=[.!?])\s+|\n+", document.text)
+        )
+    if focus.require_topic_passage:
+        if query.tickers and not _country_is_linked(document, query):
+            return False
+        start = 0
+        passages = []
+        for boundary in article_sentence_breaks(document.text):
+            passages.append(document.text[start:boundary.start()])
+            start = boundary.end()
+        passages.append(document.text[start:])
+        return bool(scoped_topic_passages(
+            focus, document.title,
+            ["" if is_related_story_span(span) else span for span in passages],
+        ))
+    if focus.event_anchors or focus.required_topic_groups:
+        article = primary_search_text(document)
+        if len(list(_RELATED_DATE.finditer(document.text))) >= 2:
+            # The real body can resume after the publisher's recommendation list.
+            article = f"{article}\n" + "\n".join(
+                span for span in re.split(r"(?<=[.!?])\s+|\n+", document.text)
+                if not is_related_story_span(span)
+            )
+        return (not query.tickers or _country_is_linked(document, query)) and focus_match(
+            focus, article, event_required=False,
+        )
+    macro_context = _has_explicit_macro_context_link(document, query)
+    focused_body = focus.verification and focus.subject_groups and any(
+        focus_match(focus, span) and not is_related_story_span(span)
+        for span in re.split(r"(?<=[.!?])\s+|\n+", document.text)
+    )
+    if focus.subject_groups and not focus_match(
+        focus, primary_search_text(document), event_required=focus.verification,
+    ) and not focused_body and not macro_context:
+        return False
     query_text = unicodedata.normalize("NFD", query.question.casefold())
     document_text = unicodedata.normalize("NFD", primary_search_text(document).casefold())
     if re.search(r"\bfpt\s+telecom\b", query_text):
         if not re.search(r"\bfpt\s+telecom\b", document_text):
             return False
-    if not _country_is_linked(document, query):
+    keyword_terms = _query_terms(query)
+    # A direct subject outside the domestic symbol/topic universe (e.g. a
+    # named foreign company) is allowed to match its own retained evidence.
+    # Broad date-only/macro requests and domestic issuer queries keep the
+    # original Vietnam linkage guard; lexical relevance remains mandatory.
+    direct_subject = not query.tickers and not query.topics and bool(keyword_terms)
+    if not direct_subject and not _country_is_linked(document, query):
         return False
     ticker_linked = any(_ticker_match(document, ticker, query.question) for ticker in query.tickers)
-    macro_context = _has_explicit_macro_context_link(document, query)
-    if query.tickers and not ticker_linked and not macro_context:
+    if query.tickers and not ticker_linked and not macro_context and not focused_body:
+        return False
+    if (
+        ticker_linked and not _SPORT.search(fold_text(query.question))
+        and _SPORT.search(fold_text(document.title))
+        and _SCHOOL.search(fold_text(primary_search_text(document)))
+        and not _SPORT_COMPANY_EVENT.search(fold_text(document.title))
+    ):
         return False
     document_terms = set(_tokens(f"{primary_search_text(document)} {' '.join(document.topics)}"))
-    keyword_terms = _query_terms(query)
     matches_keyword = _keyword_match(keyword_terms, document_terms)
     matches_topic = _topic_terms_match(document, set(query.topics))
     if query.topics:
         return matches_topic and (matches_keyword or not keyword_terms)
     if keyword_terms:
+        if focus.verification and focus.subject_groups and focus.event_groups:
+            return True  # passed the stronger entity/event contract above
         return matches_keyword
     # Broad questions such as "what happened today?" intentionally use the
     # date lane as their topic. Entity-specific requests remain hard-filtered.
@@ -715,6 +793,7 @@ def _historical_status_documents(
 
 def _as_of_documents(query: NewsQuery, documents: Sequence[NewsDocument]) -> list[NewsDocument]:
     eligible: list[NewsDocument] = []
+    focus = query_news_focus(query)
     for document in documents:
         if (
             document.published_at is None
@@ -736,6 +815,16 @@ def _as_of_documents(query: NewsQuery, documents: Sequence[NewsDocument]) -> lis
                     "related_document_ids": [],
                 }
             )
+        if (
+            focus.require_topic_passage and document.event_status_quote
+            and not scoped_topic_passages(focus, document.title, [document.event_status_quote])
+        ):
+            document = document.model_copy(update={
+                "event_status": "unknown",
+                "event_status_quote": None,
+                "effective_from": None,
+                "effective_to": None,
+            })
         eligible.append(document)
     return eligible
 
@@ -1011,6 +1100,42 @@ def _cap_by_event(
         group_counts[group] += 1
         origins[group].add(document.origin_group)
 
+    focus = query_news_focus(query)
+    if not focus.verification and query_news_intent(query).mode == "latest":
+        # Apply issuer priority only to company-wide news. Read the user's
+        # topic as well as typed keywords so an explicit school or other unit
+        # request keeps its own subject even if the planner dropped a keyword.
+        company_terms = set(_keywords(query.question, query.tickers, []))
+        broad_issuer = (
+            len(query.tickers) == 1
+            and not (query.topics or focus.required_topic_groups or focus.event_anchors
+                     or focus.required_phrases)
+            and not (company_terms - _BROAD_NEWS_WORDS - _GENERIC_QUERY_TERMS - _QUERY_STOP_WORDS)
+            and not (_query_terms(query) - _BROAD_NEWS_WORDS)
+        )
+        explicit_latest = re.search(
+            r"\b(?:moi nhat|latest|most recent)\b", fold_text(query.question),
+        )
+        if broad_issuer or explicit_latest:
+            def recency_key(document: NewsDocument):
+                tier = 0
+                if broad_issuer:
+                    headline = fold_text(document.title)
+                    headline_issuers = resolve_tickers(document.title)
+                    if headline_issuers == query.tickers and _CORPORATE_HEADLINE.search(headline):
+                        tier = 3
+                    elif not (_SCHOOL.search(headline) or _EDUCATION_HEADLINE.search(headline)):
+                        tier = 2 if headline_issuers == query.tickers else 1
+                return tier, _window_anchor(document)
+
+            # A freshly downloaded older article is still an older article.
+            ordered.sort(key=recency_key, reverse=True)
+            for document in ordered:
+                add_if_allowed(document, first_per_event=True)
+            for document in ordered:
+                add_if_allowed(document, first_per_event=False)
+            return sorted(selected, key=recency_key, reverse=True)
+
     # First pass prefers new events and, among them, origins not already
     # represented. This makes the limited result set cover distinct reporting
     # and independent publishers before using an event's second evidence slot.
@@ -1152,7 +1277,7 @@ def _evolution_retrieval(
     normal lane. A prior source outside the requested publication window can
     explain a matching recent source, but is labelled historical context.
     """
-    intent = news_research_intent(query.question)
+    intent = query_news_intent(query)
     warnings = []
     if any(document.published_at is None for document in documents):
         warnings.append("publication_time_unknown_excluded")
@@ -1205,6 +1330,25 @@ def _evolution_retrieval(
                 doc = max(group, key=lambda item: (_assertion_time(item), item.id))
                 seeds.append(doc)
                 seeded_ids.add(doc.id)
+    if not query.explicit_window and not intent.compare_previous and _query_terms(query):
+        # An explicit request for event history is not a latest-news request.
+        # A coarse matching recent article must not suppress an older, genuinely
+        # linked chronology for the requested topic. Keep existing PIT guards,
+        # ranker and document cap; only admit a matching endpoint for each known
+        # multi-stage event, then let normal ranking and grouping decide.
+        matching_ids = {doc.id for doc in matching}
+        seeded_ids = {doc.id for doc in seeds}
+        historical_scores = _bm25_scores(query, known)
+        for component, _basis in _history_components(known):
+            if len({_assertion_time(doc) for doc in component}) < 2:
+                continue
+            relevant = [doc for doc in component if doc.id in matching_ids]
+            if not relevant or any(doc.id in seeded_ids for doc in component):
+                continue
+            endpoint = max(relevant, key=lambda doc: (historical_scores.get(doc.id, 0),
+                                                       _assertion_time(doc), doc.id))
+            seeds.append(endpoint)
+            seeded_ids.add(endpoint.id)
     ranked = ranker.rank(query, seeds)
     seed_order = {doc.id: index for index, doc in enumerate(ranked) if doc in seeds}
     scores = _bm25_scores(query, known)
@@ -1214,10 +1358,22 @@ def _evolution_retrieval(
         if not relevant_seeds:
             continue
         # Do not cross an explicit publication end when adding related context.
+        focus = query_news_focus(query)
         component = [
             doc for doc in component
             if not query.explicit_window or _assertion_time(doc) < query.window_end
         ]
+        if focus.event_anchors or focus.required_topic_groups:
+            # Named events and fiscal programs should not borrow stages from
+            # another scope, even when a source has linked annotations.
+            component = [
+                doc for doc in component if doc in matching and (
+                    not query.explicit_window
+                    or _window_contains(
+                        query, _window_anchor(doc), query.window_start, query.window_end,
+                    )
+                )
+            ]
         if not component:
             continue
         # Reprints of identical retained text from one origin are not new
@@ -1230,6 +1386,29 @@ def _evolution_retrieval(
             "documents": ordered, "link_basis": basis,
             "priority": min(seed_order[doc.id] for doc in relevant_seeds),
         })
+    focus = query_news_focus(query)
+    related_updates = []
+    if (focus.event_anchors or focus.required_topic_groups) and not intent.compare_previous:
+        # A matching name alone does not make an article another stage of a
+        # verified chronology. Prefer linked, on-topic stages where available.
+        linked = [
+            group for group in groups
+            if len({_assertion_time(doc) for doc in group["documents"]}) > 1
+        ]
+        if linked:
+            if len(focus.event_anchors) >= 2:
+                # A separately published project update can be relevant without
+                # supplying an explicit link to the earlier source series.
+                related_updates = sorted(
+                    (group for group in groups if group not in linked),
+                    key=lambda group: (
+                        sum(phrase_in(fold_text(group["documents"][-1].title), anchor)
+                            for anchor in focus.event_anchors),
+                        _assertion_time(group["documents"][-1]),
+                    ),
+                    reverse=True,
+                )[:1]
+            groups = linked
     groups.sort(key=lambda group: group["priority"])
     selected: list[NewsDocument] = []
 
@@ -1243,6 +1422,9 @@ def _evolution_retrieval(
         ordered = group["documents"]
         add(ordered[0])
         add(ordered[-1])
+    for group in related_updates:
+        add(group["documents"][-1])
+    groups.extend(related_updates)
     for group in groups:
         for doc in group["documents"]:
             add(doc)
@@ -1328,7 +1510,7 @@ def retrieve_news(
     """Filter as-of candidates, rank them, then enforce event/source limits."""
     active_ranker = ranker or BM25Retriever()
     if (
-        news_research_intent(query.question).mode == "evolution"
+        query_news_intent(query).mode == "evolution"
         and not _is_historical_current_status_query(query)
     ):
         return _evolution_retrieval(query, documents, active_ranker)

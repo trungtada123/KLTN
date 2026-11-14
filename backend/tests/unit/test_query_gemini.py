@@ -129,9 +129,11 @@ async def test_live_query_cache_reuses_recent_data_but_refresh_bypasses_it(monke
     refreshed = await query_api._live_rows("Giá FPT?", "telegram:1", object(), force_refresh=True)
 
     assert first == second == refreshed
-    assert load.await_count == 2
+    # Recent prices and long history have separate source windows/cache keys.
+    assert load.await_count == 3
     assert load.await_args_list[0].args[0] == "Giá FPT?"
-    assert load.await_args_list[1].args[0] == "Giá FPT?"
+    assert load.await_args_list[1].args[0] == "Lịch sử FPT"
+    assert load.await_args_list[2].args[0] == "Giá FPT?"
 
 
 @pytest.mark.asyncio

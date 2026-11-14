@@ -11,7 +11,7 @@ import {
 import { queryApi } from "../../api/queryApi";
 import { MarkdownAnswer } from "../chat/ChatConversationPage";
 import { ClaimEvidence } from "../news/ClaimEvidence";
-import { newsWarningLabel } from "../news/newsWarnings";
+import { newsWarningLabel, sectionWarnings } from "../news/newsWarnings";
 import { nonSynthesisWarnings } from "../news/newsPresentation";
 
 export function EvidencePage() {
@@ -56,7 +56,7 @@ export function EvidencePage() {
   }
 
   const result = trace.data;
-  const visibleWarnings = nonSynthesisWarnings(result.warnings);
+  const visibleWarnings = nonSynthesisWarnings([...result.warnings, ...(result.sections ?? []).flatMap(sectionWarnings)]);
 
   return (
     <main className="page-shell evidence-page concept-page concept-evidence-page">
@@ -72,7 +72,9 @@ export function EvidencePage() {
 
       <div className="notice concept-evidence-link-notice" role="note">
         <Database size={16} />
-        <span>Đường dẫn này có thể được mở bởi bất kỳ ai có URL. Hãy cân nhắc trước khi chia sẻ nội dung nghiên cứu.</span>
+        <span>{result.owner_scoped
+          ? "Nguồn của cuộc trò chuyện riêng. Chỉ phiên có quyền truy cập cuộc trò chuyện mới mở được đường dẫn này."
+          : "Đường dẫn này có thể được mở bởi bất kỳ ai có URL. Hãy cân nhắc trước khi chia sẻ nội dung nghiên cứu."}</span>
       </div>
 
       <section className="panel concept-evidence-answer" aria-label="Câu trả lời đầy đủ">

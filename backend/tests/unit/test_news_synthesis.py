@@ -78,6 +78,53 @@ class Gateway:
 
 
 @pytest.mark.asyncio
+async def test_targeted_news_renders_source_and_explains_the_missing_requested_item():
+    data = result()
+    data["_news_answer_coverage"] = {
+        "dividend_amount": [data["claims"][0]["id"]],
+        "payment_date": [],
+    }
+    data["status"] = "partial"
+    gateway = Gateway()
+    final = await synthesize_news_result("Tin tức FPT", data, gateway, user_id="test")
+    assert "Mức cổ tức" in final["answer"] and "https://example.test/0" in final["answer"]
+    assert "Lịch thanh toán cổ tức** — Chưa tìm được" in final["answer"]
+    assert "https://example.test/1" not in final["answer"]
+    assert final["status"] == "partial"
+    gateway.synthesize_news.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dividend_answer_prefers_explicit_fiscal_basis_over_payment_year():
+    data = result()
+    lines = [
+        "Năm 2025, FPT sẽ chia cổ tức bằng tiền mặt với tỷ lệ 20%.",
+        "FPT chia cổ tức từ nguồn lợi nhuận năm 2024 với tỷ lệ 20% bằng tiền mặt.",
+    ]
+    for claim, line in zip(data["claims"], lines, strict=True):
+        claim["statement"] = line
+        claim["evidence"][0].update(quote=line, char_end=len(line))
+    data["_news_answer_coverage"] = {"dividend_amount": [claim["id"] for claim in data["claims"]]}
+    final = await synthesize_news_result(
+        "Cổ tức tiền mặt năm 2024 của FPT là bao nhiêu?", data, Gateway(), user_id="test",
+    )
+    assert lines[1] in final["answer"]
+    assert lines[0] not in final["answer"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_news_shows_one_excerpt_for_two_supported_items():
+    data = result()
+    claim = data["claims"][0]
+    data["_news_answer_coverage"] = {
+        "dividend_amount": [claim["id"]], "payment_date": [claim["id"]],
+    }
+    final = await synthesize_news_result("Tin tức FPT", data, Gateway(), user_id="test")
+    assert "Mức cổ tức và lịch thanh toán cổ tức" in final["answer"]
+    assert final["answer"].count(claim["statement"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_rules_final_agent_composes_all_articles_without_altering_evidence():
     data = result()
     original = deepcopy(data["claims"])
@@ -366,7 +413,7 @@ def test_editor_cannot_group_distinct_events_or_drop_an_article():
 
 
 def test_synthesis_cache_prompt_version_is_bumped_for_new_contract():
-    assert PROMPT_VERSION == "news-final-v8"
+    assert PROMPT_VERSION == "news-final-v10-calendar-months"
 
 
 def test_conditional_analysis_is_topic_specific_and_does_not_call_every_share_story_a_price_story():

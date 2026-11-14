@@ -83,6 +83,7 @@ def ingest_market_snapshot(
                         str(bar.low),
                         str(bar.close),
                         bar.volume,
+                        str(bar.value) if bar.value is not None else None,
                     ]
                     for bar in bars
                 ],
@@ -156,6 +157,7 @@ def ingest_market_snapshot(
                 "low": bar.low,
                 "close": bar.close,
                 "volume": bar.volume,
+                "value": bar.value,
                 "available_at": bar.available_at,
             }
             sqlite_id = _sqlite_id(session, PriceBarRecord)

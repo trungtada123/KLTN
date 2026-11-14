@@ -8,6 +8,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings, split_csv
+from app.core.gemini_pool_budget import GeminiPoolBudgetMiddleware
 from app.integrations.financial_reports import FinancialReports
 from app.integrations.telegram_bot import run_telegram_bot
 
@@ -51,6 +52,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+app.add_middleware(GeminiPoolBudgetMiddleware)
 app.add_middleware(
     TrustedHostMiddleware,
     allowed_hosts=split_csv(settings.allowed_hosts),

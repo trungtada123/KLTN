@@ -1,4 +1,4 @@
-import type { NewsLibraryResponse, QueryProgressEvent, QueryResponse } from "../types/api";
+import type { NewsLibraryResponse, PlanFollowup, QueryProgressEvent, QueryResponse } from "../types/api";
 
 import { apiBase } from "./apiBase";
 import { conversationKeyHeader } from "./conversationApi";
@@ -10,6 +10,7 @@ type QueryStreamOptions = ConversationQueryOptions & {
   signal?: AbortSignal;
   financialFollowup?: FinancialFollowup;
   financialNewQuestion?: true;
+  planFollowup?: PlanFollowup;
 };
 
 function queryHeaders(conversation?: ConversationQueryOptions, accept?: string) {
@@ -46,7 +47,9 @@ export const queryApi = {
     return (await response.json()) as QueryResponse;
   },
   async trace(traceId: string): Promise<QueryResponse> {
-    const response = await fetch(`${apiBase}/traces/${encodeURIComponent(traceId)}`);
+    const response = await fetch(`${apiBase}/traces/${encodeURIComponent(traceId)}`, {
+      headers: conversationKeyHeader(),
+    });
     if (!response.ok) throw new Error(`Trace failed with status ${response.status}`);
     return (await response.json()) as QueryResponse;
   },
@@ -69,6 +72,7 @@ export const queryApi = {
           news_mode: selection?.newsMode,
           financial_followup: options.financialFollowup,
           financial_new_question: options.financialNewQuestion,
+          plan_followup: options.planFollowup,
         },
         ...conversationFields(options),
       }),

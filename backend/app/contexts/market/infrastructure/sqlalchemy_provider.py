@@ -165,6 +165,7 @@ class SqlAlchemyMarketDataProvider:
                     close=row.close,
                     volume=row.volume,
                     available_at=self._utc(row.available_at),
+                    value=row.value,
                 )
                 for row in unique.values()
             ]

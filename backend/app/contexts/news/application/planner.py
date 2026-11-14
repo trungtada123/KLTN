@@ -8,6 +8,7 @@ import unicodedata
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
 from app.contexts.news.application.research_intent import (
     news_research_intent,
@@ -34,6 +35,7 @@ def _slug(value: str) -> str:
 _UNIVERSE_ROWS = tuple(UNIVERSE)
 _TICKER_NAMES = {ticker.upper(): name for ticker, _exchange, name, _sector in _UNIVERSE_ROWS}
 _TICKER_SECTORS = {ticker.upper(): sector for ticker, _exchange, _name, sector in _UNIVERSE_ROWS}
+AMBIGUOUS_TICKER_WORDS = frozenset({"BID", "CEO", "DIG", "GAS", "HAG", "PAN", "POW"})
 
 # Names and sectors are sourced from the same supported-symbol universe used by
 # the market context. The compact aliases below cover common Vietnamese query
@@ -56,6 +58,8 @@ _COMPANY_ALIASES.update(
         "vingroup": "VIC",
         "mb": "MBB",
         "mb bank": "MBB",
+        "ngan hang quan doi": "MBB",
+        "ngan hang tmcp quan doi": "MBB",
         "techcombank": "TCB",
         "vietinbank": "CTG",
         "bidv": "BID",
@@ -260,6 +264,8 @@ def _is_vnd_currency_occurrence(question: str, start: int, end: int) -> bool:
         return True
     if re.search(r"\b(?:in|using|denominated in|currency)\s*$", before):
         return True
+    if re.search(r"\b(?:bao nhieu|how much|tinh bang|tinh theo|don vi(?: la)?)\s*$", before):
+        return True
     if re.search(r"\busd\s*$", before):
         return True
     return bool(re.match(r"\s*(?:currency|denominated|equivalent|balance|value)\b", after))
@@ -324,11 +330,10 @@ def _extract_entities(
     # ordinary words such as "bid" and "gas" must not create issuer evidence.
     # Even in a query, ambiguous lowercase words need an instrument cue.
     flags = re.IGNORECASE if user_query else 0
-    ambiguous_words = {"BID", "CEO", "DIG", "GAS", "HAG", "PAN", "POW"}
     for match in re.finditer(ticker_pattern, question, flags):
         candidate = _known_ticker(match.group(0))
         if (
-            candidate in ambiguous_words
+            candidate in AMBIGUOUS_TICKER_WORDS
             and not match.group(0).isupper()
             and not _is_explicit_vnd_instrument(question, match.start(), match.end())
         ):
@@ -400,6 +405,29 @@ def resolve_tickers(
 ) -> list[str]:
     """Resolve only supported ticker symbols and unambiguous company aliases."""
     return _extract_entities(text, context_ticker, user_query=user_query)[0]
+
+
+def news_search_focus(question: str, tickers=()):
+    """Use server-owned issuer aliases, never a guessed company from a model."""
+    from app.contexts.news.application.search_focus import build_search_focus
+    from app.contexts.news.infrastructure.sources import NEWS_SOURCES
+
+    groups = [source.subject_aliases for source in NEWS_SOURCES if source.subject_aliases]
+    for ticker in tickers:
+        groups.append((ticker, *(alias for alias, owner in _COMPANY_ALIASES.items()
+                                if owner == ticker and alias != ticker.casefold())))
+    return build_search_focus(question, tickers=tickers, subject_alias_groups=groups)
+
+
+def query_news_focus(query, fallback_question: str = ""):
+    """Reuse a single typed request focus across discovery and evidence checks."""
+    from app.contexts.news.application.search_focus import SearchFocus
+
+    focus = getattr(query, "search_focus", None)
+    if focus is not None:
+        return SearchFocus(**focus.model_dump())
+    question = query if isinstance(query, str) else getattr(query, "question", fallback_question)
+    return news_search_focus(question, getattr(query, "tickers", ()))
 
 
 def _parse_date(raw: str) -> date | None:
@@ -545,6 +573,30 @@ _SAVED_NEWS_PHRASES = (
     r"saved(?: only)?|stored(?: only)?)\b"
 )
 _LIVE_NEWS_PHRASES = r"\b(?:live|moi nhat|cap nhat|latest|up to date|fresh)\b"
+_NEWS_SOURCE_CONTEXT = re.compile(
+    r"\b(?:tin|news|articles?|bai bao|bai viet|thu vien tin|"
+    r"co (?:thong tin |cap nhat )?gi moi)\b"
+)
+_SAVED_NEWS_ONLY = re.compile(
+    r"\b(?:chi (?:doc|tra|xem|dung|su dung|tim trong)(?: (?:tin|cac bai|nguon))?"
+    r" (?:kho(?: tin)?|(?:da )?luu)"
+    r"|(?:khong(?: can)?|dung) (?:tim(?: kiem)?|tra(?: cuu)?|doc|dung|cap nhat|len)"
+    r" (?:(?:them|tin(?: tuc)?(?: moi(?: nhat)?)?) )*(?:tren |tu )?(?:web|internet|online)"
+    r"|(?:no|without) (?:a )?(?:web (?:search|lookup)|browsing))\b"
+)
+_EXPLICIT_WEB_NEWS = re.compile(
+    r"\b(?:(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: (?:tin(?: tuc)?|bai bao))?"
+    r" (?:tren |tu )?(?:web|internet|online)"
+    r"|(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat) (?:tin(?: tuc)?|bai bao)"
+    r"(?: [a-z0-9]+){0,10} (?:tren|tu) (?:web|internet|online)"
+    r"|(?:tin(?: tuc)?|bai bao) (?:tren |tu )(?:web|internet|online)"
+    r"|search (?:the )?(?:web|internet)|(?:web|online) news)\b"
+)
+_NEWS_FRESHNESS = re.compile(
+    r"\b(?:tin(?: tuc| gi)? moi|co (?:thong tin |cap nhat )?gi moi|"
+    r"hom nay|tuan nay|today|this week|(?:last|past) \d{1,3} days"
+    r"|\d{1,3} ngay qua)\b"
+)
 _CITATION_PRESENTATION = re.compile(
     r"(^|[?!.;]\s*)(?:vui long )?(?:dan|kem|trich dan|cho biet|cho xem|neu) "
     r"(?:nguon(?: tin| bai bao)?|duong dan|lien ket)"
@@ -562,15 +614,22 @@ _NEWS_REQUEST_FRAMING = re.compile(
 )
 
 
-def infer_news_mode(question: str) -> str | None:
+def infer_news_mode(question: str, *, assume_news: bool = False) -> str | None:
     """Recognize explicit news-source intent when the UI selector is automatic."""
     folded = _slug(question)
-    if not re.search(r"\b(?:tin|news|articles?|bai bao|kho tin|thu vien tin)\b", folded):
+    if not assume_news and not _NEWS_SOURCE_CONTEXT.search(folded):
         return None
+    if _SAVED_NEWS_ONLY.search(folded):
+        return "snapshot"
+    # A reference to saved articles can be the comparison target of a live search.
+    if _EXPLICIT_WEB_NEWS.search(folded):
+        return "live"
     # "Latest saved news" still asks to read the saved corpus.
     if re.search(_SAVED_NEWS_PHRASES, folded):
         return "snapshot"
-    if re.search(_LIVE_NEWS_PHRASES, folded):
+    if news_research_intent(question).compare_previous:
+        return None
+    if _NEWS_FRESHNESS.search(folded) or re.search(_LIVE_NEWS_PHRASES, folded):
         return "live"
     return None
 
@@ -699,12 +758,24 @@ def plan_news_query(
     )
 
 
+def _has_price_lookup(question: str) -> bool:
+    # Vietnamese "giá" is a price cue; "đánh giá" and similar ordinary
+    # compounds are not. No issuer is required: Market can ask for the ticker.
+    folded = re.sub(
+        r"\b(?:danh gia|chuyen gia|tham gia|quoc gia|gia dinh)\b", "", _slug(question)
+    )
+    return parse_price_request(folded).is_price_request
+
+
 def requires_news(question: str) -> bool:
     """Return whether the question asks for news or an event-driven explanation."""
     folded = _slug(question)
-    if news_research_intent(question).mode != "latest":
+    focus = news_search_focus(question, resolve_tickers(question, user_query=True))
+    if focus.verification and focus.subject_groups:
         return True
-    if infer_news_mode(question) is not None:
+    if re.search(r"\bco (?:tin |thong tin |cap nhat )?gi moi\b", folded):
+        return True
+    if news_research_intent(question).mode != "latest":
         return True
     explicit_news = (
         "news",
@@ -722,7 +793,6 @@ def requires_news(question: str) -> bool:
         "cong bo",
         "thong bao",
         "ke hoach",
-        "cap nhat",
         "dien bien",
         "co gi moi",
         "tin ve",
@@ -730,11 +800,16 @@ def requires_news(question: str) -> bool:
     has_explicit_news = any(phrase in folded for phrase in explicit_news)
     if has_explicit_news:
         return True
-    tickers, topics = _extract_entities(question, None)
+    tickers, topics = _extract_entities(question, None, user_query=True)
+    price_lookup = _has_price_lookup(question)
     # Vietnamese users often ask for a subject directly as “tin ngân hàng”,
     # “tin lãi suất”, or “tin FPT” without adding “tức”. Treat that as a News
     # request only when an issuer or known topic follows the news noun.
-    if re.search(r"\btin\b", folded) and (tickers or topics):
+    if re.search(r"\btin\b", folded) and (tickers or topics or price_lookup):
+        return True
+    if price_lookup:
+        return False
+    if "cap nhat" in folded or infer_news_mode(question) is not None:
         return True
     temporal = (
         "latest",
@@ -763,6 +838,8 @@ def requires_news(question: str) -> bool:
 def requires_market(question: str) -> bool:
     """Return whether the question asks for a numerical market-data answer."""
     folded = _slug(question)
+    if _has_price_lookup(question):
+        return True
     explicit_news = any(
         phrase in folded
         for phrase in (
@@ -806,9 +883,6 @@ def requires_market(question: str) -> bool:
         "gia cao nhat",
     )
     if any(phrase in folded for phrase in phrases):
-        return True
-    tickers, _topics = _extract_entities(question, None)
-    if "gia" in folded.split() and tickers:
         return True
     financial_metric = any(
         term in folded for term in ("revenue", "doanh thu", "profit", "loi nhuan")

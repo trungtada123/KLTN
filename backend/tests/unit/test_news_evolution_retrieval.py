@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 
 from app.contexts.news.application.planner import plan_news_query
-from app.contexts.news.domain.models import NewsDocument
+from app.contexts.news.domain.models import NewsDocument, NewsQueryFocus
 from app.contexts.news.infrastructure.retrieval import retrieve_news
 
 AS_OF = datetime(2026, 11, 8, 12, tzinfo=UTC)
@@ -46,6 +46,45 @@ def test_evolution_keeps_three_same_publisher_stages_outside_recent_window():
         "latest",
     ]
     assert group["has_linked_history"] and not group["history_truncated"]
+
+
+def test_named_old_history_is_not_suppressed_by_a_coarse_recent_news_match():
+    initial = article("factory-plan", "FPT NVIDIA AI Factory Vietnam announced investment.",
+                      300, event_id="factory")
+    operating = article("factory-operation", "FPT NVIDIA AI Factory Vietnam started service.",
+                        200, event_id="factory")
+    recent = article("factory-award", "FPT AI Factory nhận giải thưởng mới.", 1)
+    question = "Diễn biến FPT AI Factory hợp tác NVIDIA tại Việt Nam như thế nào?"
+    request = plan_news_query(question, context_as_of=AS_OF)
+    selected = retrieve_news(request, [initial, operating, recent])
+    assert {"factory-plan", "factory-operation"} <= {d.id for d in selected.documents}
+    assert any(g["has_linked_history"] for g in selected.research_context["groups"])
+    latest = plan_news_query("Tin FPT AI Factory mới nhất", context_as_of=AS_OF)
+    latest_ids = {d.id for d in retrieve_news(latest, [initial, operating, recent]).documents}
+    assert "factory-plan" not in latest_ids
+    previous = plan_news_query(
+        "So với lần xem trước FPT AI Factory có gì mới?", context_as_of=AS_OF,
+    )
+    previous_ids = {d.id for d in retrieve_news(previous, [initial, operating, recent]).documents}
+    assert "factory-plan" not in previous_ids
+
+
+def test_exact_project_partner_update_keeps_its_own_source_group():
+    initial = article("plan", "FPT NVIDIA AI Factory Vietnam announced investment.", 300,
+                      event_id="factory")
+    operating = article("operation", "FPT NVIDIA AI Factory Vietnam started service.", 200,
+                        event_id="factory")
+    update = article("upgrade", "FPT NVIDIA AI Factory deployed new GPUs.", 20)
+    recap = article("recap", "FPT NVIDIA AI Factory was announced last year.", 2,
+                    title="FPT announces general technology strategy")
+    unrelated = article("award", "FPT AI Factory nhận giải thưởng mới.", 1)
+    request = evolution_query(
+        window_start=AS_OF - timedelta(days=366),
+        search_focus=NewsQueryFocus(event_anchors=("AI Factory", "NVIDIA")),
+    )
+    response = retrieve_news(request, [initial, operating, update, unrelated, recap])
+    assert [doc.id for doc in response.documents] == ["plan", "operation", "upgrade"]
+    assert response.research_context["unlinked_document_ids"] == ["upgrade"]
 
 
 def test_unannotated_explicit_source_program_reference_connects_stages():

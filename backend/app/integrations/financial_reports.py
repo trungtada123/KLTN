@@ -4,21 +4,27 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 from _thread import LockType
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from runpy import run_path
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
+from app.contexts.query.application.domain_requests import financial_question_from_task
 from app.contexts.query.application.progress import report_progress
+from app.contexts.query.application.query_plan import QueryTask
 from app.core.config import Settings
+from app.core.gemini_pool_budget import remaining_budget
+from app.core.gemini_pool_config import worker_pool_environment
 from app.integrations.financial_answer_parts import independent_lookup_parts
 from app.integrations.financial_exact_lookup import (
     ExactLookup,
@@ -26,6 +32,10 @@ from app.integrations.financial_exact_lookup import (
     exact_date_option,
 )
 from app.integrations.financial_explicit_intent import explicit_disclosure
+from app.integrations.financial_narrative_source import (
+    find_registered_disclosure,
+    registered_quote_box,
+)
 from app.integrations.financial_report_selection import (
     COMPANY_NOT_REGISTERED,
     COMPANY_REQUIRED,
@@ -287,6 +297,7 @@ class FinancialReports:
         self._factory = factory or self._new_worker
         self._bundle = settings.financial_reports_bundle
         self._client: Any = None
+        self._pool_deadline_path: Path | None = None
         self._generation = 0
         self._work = Lock()
         self._state = Lock()
@@ -367,18 +378,26 @@ class FinancialReports:
         root = self._root()
         python = self.settings.financial_reports_python
         key = self.settings.financial_reports_gemini_api_key.get_secret_value().strip()
+        pool_environment = worker_pool_environment(self.settings)
+        if not key and pool_environment:
+            key = json.loads(pool_environment["FINAGENT_GEMINI_POOL_CONFIG"])[0]["key"]
         if python is None or not key:
             raise unavailable()
         # Load the standalone client without changing sys.path or caching a
         # bytecode file alongside the pinned research sources.
         client_class = run_path(str(root / "integration/client.py"))["FinAgentClient"]
         runtime = root / "workspace/finagent_v1_1/.runtime_cache/handoff" / uuid4().hex
+        if pool_environment:
+            runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._pool_deadline_path = runtime / "pool-deadline.json"
+            pool_environment["FINAGENT_GEMINI_POOL_DEADLINE_FILE"] = str(self._pool_deadline_path)
         return client_class(
             python,
             root,
             runtime_dir=runtime,
             env={
                 "GEMINI_API_KEY": key,
+                **pool_environment,
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -391,6 +410,7 @@ class FinancialReports:
 
     def _drop_worker(self) -> None:
         client, self._client = self._client, None
+        self._pool_deadline_path = None
         if client is not None:
             try:
                 client.close()
@@ -455,6 +475,21 @@ class FinancialReports:
         _ensure_waiting()
         if waiting and method in _WORKER_PROGRESS:
             report_progress("financial", "running", _WORKER_PROGRESS[method])
+        if self._pool_deadline_path is not None:
+            remaining = remaining_budget(self.settings.financial_reports_answer_wait_seconds)
+            if waiting:
+                remaining = min(remaining, waiting[0] - monotonic())
+            if remaining <= 0:
+                raise ReportError(504, "FINANCIAL_REPORT_WORKER_TIMEOUT")
+            path = self._pool_deadline_path
+            staging = path.with_suffix(".tmp")
+            try:
+                descriptor = os.open(staging, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    json.dump({"deadline_epoch": time() + remaining}, stream)
+                staging.replace(path)
+            except OSError:
+                raise unavailable() from None
         try:
             response = getattr(self._client, method)(*args)
             status, payload = response["http_status"], response["payload"]
@@ -554,6 +589,218 @@ class FinancialReports:
             }
         by_id = {source["citation"]["source_id"]: source for source in sources}
         return self._save(turn_id, ExactTurn(owner, document, by_id, public))
+
+    def answer_registered_cell(
+        self, owner: str, document: str, source_id: str, *, include_source_catalog: bool = False,
+    ) -> dict | None:
+        """Publish one server-selected pinned cell without re-parsing prose.
+
+        Only the typed internal adapter calls this method. The source identity
+        is looked up again in the registered index and its PDF bytes checked;
+        no value, unit, citation address or permissions come from the caller.
+        """
+        self._enabled()
+        exact = self._exact
+        if exact is None or not exact._registered():
+            return None
+        selected = self._document(document)
+        entry = exact.documents.get(document)
+        if not entry or entry.get("sha256") != selected["sha256"]:
+            return None
+        rows = [row for kind in ("rows", "duration_rows") for row in entry.get(kind, [])
+                if row.get("source_id") == source_id]
+        if not rows and include_source_catalog:
+            from app.integrations.financial_publication_validator import registered_source_rows
+
+            rows = [
+                row for row in registered_source_rows(self, selected)
+                if row.get("source_id") == source_id and row.get("period_status") == "VERIFIED"
+            ]
+        if (
+            len(rows) != 1 or not (row := rows[0]).get("box") or not row.get("table_box")
+            or not exact._valid_cell(row)
+        ):
+            return None
+        units = {"vnd": "đồng", "million_vnd": "triệu VND"}
+        if row.get("unit") not in units or not row.get("day"):
+            return None
+        period = (f"lũy kế {row['duration_months']} tháng kết thúc ngày {row['day']}"
+                  if row.get("duration_months") else f"tại ngày {row['day']}")
+        answer = (f"{row['label']} của {selected.get('ticker') or selected['title']} "
+                  f"{period}: {row['quote']} {units[row['unit']]}. "
+                  f"Nguồn: {row['heading']}.")
+        source = exact._source_row(row, entry, answer, row["heading"])
+        exact.pdf(source)
+        turn_id = uuid4().hex
+        public = dict(turn_id=turn_id, document_id=document, revision=1, status="draft",
+                      answer=answer, options=[], citations=[source["citation"]])
+        return self._save(turn_id, ExactTurn(owner, document, {source_id: source}, public))
+
+    def lookup_passages(self, document: str, question: str) -> list[dict]:
+        """Read the registered PDF's Top 5 without requesting a second model draft."""
+        self._enabled()
+        with self._operation():
+            _ensure_waiting()
+            data = self._call("search", document, question, 5)
+        result = data.get("result")
+        if data.get("document_id") != document or not isinstance(result, dict):
+            raise unavailable()
+        return _candidate_sources(result, document)
+
+    def ask_planned(
+        self, owner: str, document: str, task: QueryTask, operands: tuple[QueryTask, ...] = (),
+    ) -> dict:
+        """Execute a confirmed source request through the worker's private intent ticket.
+
+        This internal API accepts a typed, already resolved request. It does not
+        invoke either the legacy prose router or the worker's AI classifier.
+        The existing worker still creates its real session/revision, retrieves
+        source material, drafts and validates citations through ``_finish``.
+        It grants no document/turn/source access beyond the supplied owner.
+        """
+        self._enabled()
+        if (
+            not isinstance(task, QueryTask) or task.service != "financial"
+            or task.operation not in {"narrative", "lookup", "calculate"} or task.missing_fields
+            or len(task.entities) != 1
+            or not task.interpreted_question.strip()
+        ):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_CONTRACT_INVALID")
+        selected = self._document(document)
+        if (
+            task.entities[0].ticker != selected.get("ticker")
+            or task.constraints.document_id not in {None, document}
+        ):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
+        window = task.time_scope
+        if task.operation == "lookup" and not (
+            window.date or (window.start and window.end)
+        ):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_NUMERIC_PERIOD_UNRESOLVED")
+        if task.operation == "calculate":
+            order = task.parameters.operands or task.depends_on
+            if (not task.parameters.formula or len(operands) != 2
+                    or [item.task_id for item in operands] != order
+                    or any(item.service != "financial" or item.missing_fields
+                           or len(item.entities) != 1
+                           or item.entities[0].ticker != task.entities[0].ticker
+                           or item.constraints.document_id not in {None, document}
+                           or not (item.time_scope.date or
+                                   item.time_scope.start and item.time_scope.end)
+                           for item in operands)):
+                raise ReportError(422, "FINANCIAL_REPORT_PLAN_OPERANDS_UNRESOLVED")
+        elif operands:
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_CONTRACT_INVALID")
+        exact = self._exact
+        entry = (exact.documents.get(document) if exact and exact._registered() else None)
+        if not isinstance(entry, dict) or entry.get("sha256") != selected["sha256"]:
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONTEXT_UNRESOLVED")
+        rows = [row for kind in ("rows", "duration_rows") for row in entry.get(kind, [])]
+        scopes = {row.get("scope") for row in rows if row.get("scope")}
+        requested_scope = task.constraints.scope
+        if requested_scope != "unspecified" and scopes != {requested_scope}:
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
+        report_period = entry.get("report_period") or {}
+        period = report_period.get("value") or {}
+        witnesses = report_period.get("witnesses") or []
+        if not any(
+            isinstance(witness, dict) and witness.get("kind") == "CANONICAL_REPORT_COVER"
+            and witness.get("page") == 1 and witness.get("source_unit_id")
+            and witness.get("exact_quote")
+            for witness in witnesses
+        ):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONTEXT_UNRESOLVED")
+        try:
+            end = date.fromisoformat(period["end"])
+            start = date.fromisoformat(period.get("start") or period["end"])
+        except (ValueError, KeyError, TypeError):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONTEXT_UNRESOLVED") from None
+        window = task.time_scope
+        if task.operation == "narrative" and (
+            start > end
+            or (window.date is not None and window.date != end)
+            or (window.start is not None and (window.start, window.end) != (start, end))
+            or window.kind not in {"unspecified", "latest_available", "date",
+                                   "date_range", "calendar_period"}
+        ):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
+        if start > end:
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONTEXT_UNRESOLVED")
+        if task.operation == "lookup" and any(
+            value is not None and value > end for value in (window.date, window.start, window.end)
+        ):
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
+        # Recheck the registered PDF, not merely its model-visible title.
+        pdf_source = exact.registered_pdf(selected)
+        exact.pdf(pdf_source)
+        question = financial_question_from_task(task)
+        # This is report-selection context, not a new user choice or numeric
+        # operand interval. Explicit typed dates remain exactly as supplied.
+        if task.operation == "narrative":
+            question += (
+                "\nNgữ cảnh tài liệu đã xác minh "
+                "(metadata, không phải kỳ số liệu người dùng chọn): "
+                f"báo cáo từ {start:%d/%m/%Y} đến {end:%d/%m/%Y}. "
+                "Đọc đúng chính sách/thuyết minh được hỏi trong tài liệu này; "
+                "không đổi thành tra cứu một con số kế toán. "
+                "Trả lời trực tiếp, bằng tiếng Việt dễ đọc. Nếu có nhiều ý, "
+                "trình bày mỗi ý được hỏi thành một đoạn ngắn theo đúng thứ tự, "
+                "kèm nguồn hỗ trợ cho ý đó. Gộp nội dung trùng và nêu rõ phần "
+                "chưa xác minh được từ nguồn."
+            )
+        elif task.operation == "calculate":
+            question += f"\nPhép tính theo đúng thứ tự: {task.parameters.formula}."
+            for index, operand in enumerate(operands, 1):
+                question += f"\nToán hạng {index}: {financial_question_from_task(operand)}"
+            question += "\nGiữ dấu âm, đơn vị và dẫn cả hai ô nguồn."
+        try:
+            with self._operation():
+                _ensure_waiting()
+                self._ensure_worker()
+                methods = getattr(self._client, "ready", {}).get("methods", ())
+                if "interpret_explicit" not in methods:
+                    raise ReportError(503, "FINANCIAL_REPORT_PLANNED_PROTOCOL_UNAVAILABLE")
+                interpreted = self._call("interpret_explicit", document, question)
+                if interpreted.get("action") != "SEARCH":
+                    raise ReportError(503, "FINANCIAL_REPORT_PLANNED_PROTOCOL_INVALID")
+                public = self._finish(owner, uuid4().hex, document, interpreted)
+        except ReportError as error:
+            if task.operation != "narrative" or error.status not in {429, 503, 504}:
+                raise
+            public = self._registered_disclosure_after_error(owner, selected, task, pdf_source)
+            if public is None:
+                raise
+        public["request_context"] = {
+            "intent_origin": "HOST_CONFIRMED_QUERY_PLAN", "operation": task.operation,
+            "typed_time_scope": task.time_scope.model_dump(mode="json"),
+            "report_context": {
+                "document_id": document, "scope": next(iter(scopes)) if len(scopes) == 1 else None,
+                "period_start": start.isoformat(), "period_end": end.isoformat(),
+                "provenance": "verified_registered_report", "used_as_numeric_period": False,
+            },
+        }
+        return public
+
+    def _registered_disclosure_after_error(self, owner, document, task, pdf_source) -> dict | None:
+        _ensure_waiting()
+        try:
+            passage = find_registered_disclosure(self._exact, document, task.interpreted_question)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if passage is None:
+            return None
+        identity = _identifier(passage["source_id"])
+        turn_id, document_id = uuid4().hex, document["document_id"]
+        quote = passage["quote"]
+        public = dict(
+            turn_id=turn_id, document_id=document_id, revision=1, status="partial",
+            answer=(f"Dịch vụ diễn giải đang gián đoạn. Báo cáo có đoạn thuyết minh sau "
+                    f"(trang PDF {passage['page']}):\n\n{quote}"),
+            options=[], citations=[dict(source_id=identity, page=passage["page"], quote=quote)],
+            coverage={"verified_parts": 1, "unverified_requested_parts": ["Phần diễn giải của AI"]},
+        )
+        source = {**pdf_source, "page": passage["page"], "box": passage["box"]}
+        return self._save(turn_id, ExactTurn(owner, document_id, {identity: source}, public))
 
     def _exact_period_prompt(
         self, owner: str, turn_id: str, document: str, question: str, *, revision: int = 1,
@@ -1012,7 +1259,7 @@ class FinancialReports:
                 raise unavailable() from None
         if not isinstance(turn, Turn) or not turn.draft or citation is None:
             raise ReportError(404, "FINANCIAL_REPORT_SOURCE_NOT_FOUND")
-        digest = self._document(turn.document)["sha256"]
+        document = self._document(turn.document)
         with self._operation():
             self._active_session(turn)
             located = self._call("highlight", turn.document, turn.draft, source_id)
@@ -1023,13 +1270,26 @@ class FinancialReports:
                 or located.get("draft_id") != turn.draft
                 or located.get("source_id") != source_id
                 or located.get("pdf_page") != page
-                or located.get("document_sha256") != digest
+                or located.get("document_sha256") != document["sha256"]
                 or located.get("coordinate_system") != "NORMALIZED_TOP_LEFT"
             ):
                 raise unavailable()
             boxes = _boxes(located.get("boxes", []))
             if located["status"] == "LOCATED" and not boxes:
                 raise unavailable()
+            if not boxes and self._exact is not None and (
+                citation.get("row") is None and citation.get("col") is None
+            ):
+                try:
+                    box = registered_quote_box(self._exact, document, page, citation["quote"])
+                    if box is not None:
+                        pdf = self._exact.registered_pdf(document)
+                        preview = self._exact.source({**pdf, "page": page, "box": box})
+                        if preview["boxes"]:
+                            return preview
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+                    # Keep the worker's page preview when the pin or exact span is unavailable.
+                    pass
             context = [
                 box
                 for region in located.get("context_regions", [])

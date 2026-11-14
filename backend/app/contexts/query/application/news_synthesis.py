@@ -17,6 +17,10 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.contexts.news.application.evidence_coverage import (
+    TARGET_LABELS,
+    matches_dividend_fiscal_year,
+)
 from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.application.service import (
     _contains_prompt_injection,
@@ -25,6 +29,7 @@ from app.contexts.news.application.service import (
     _number_tokens,
     _safe_markdown_text,
 )
+from app.contexts.news.application.source_status import source_status_lines
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     MAX_NEWS_SYNTHESIS_FACTS,
@@ -35,7 +40,7 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
 )
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-PROMPT_VERSION = "news-final-v8"
+PROMPT_VERSION = "news-final-v10-calendar-months"
 MAX_SYNTHESIS_FACTS = MAX_NEWS_SYNTHESIS_FACTS
 MAX_SYNTHESIS_INPUT_CHARS = MAX_NEWS_SYNTHESIS_INPUT_CHARS
 MAX_SYNTHESIS_PARAGRAPHS = 24
@@ -91,9 +96,68 @@ _QUERY_PERIOD = re.compile(
     r"days?|weeks?|months?|years?|sessions?)(?![a-z0-9])"
 )
 _ISO_DATE_NUMBER_SEQUENCE = re.compile(r"\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b")
+_MONTH_NAMES = {
+    name: number for number, name in enumerate((
+        "january", "february", "march", "april", "may", "june", "july", "august",
+        "september", "october", "november", "december",
+    ), start=1)
+}
+_MONTH_YEAR = re.compile(
+    r"(?<![\w/.-])(?:"
+    r"thang[ \t]+(?P<vi_month>\d{1,2})(?:[ \t]*[/.-][ \t]*|[ \t]+(?:nam[ \t]+)?)"
+    r"(?P<vi_year>(?:19|20)\d{2})|"
+    rf"(?P<en_month>{'|'.join(_MONTH_NAMES)})[ \t]+(?P<en_year>(?:19|20)\d{{2}})|"
+    r"(?P<short_month>0?[1-9]|1[0-2])/(?P<short_year>(?:19|20)\d{2})|"
+    r"(?P<iso_year>(?:19|20)\d{2})-(?P<iso_month>0[1-9]|1[0-2])"
+    r")(?![\w/-]|\.\d)"
+)
+_BARE_YEAR_AS_MONTH = re.compile(
+    r"\b(?:(?P<duration>\d+|mot|hai|ba|bon|nam|bay|tam|chin|muoi)[ \t]+)?"
+    r"thang[ \t]+(?:19|20)\d{2}\b(?![-/])"
+)
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?;])[ \t]+|\n+")
+_PROJECTED_MILESTONE = re.compile(
+    r"\b(?:se|du kien|ke hoach|tien toi|muc tieu|phan dau|will|would|"
+    r"plans? to|is expected to|is scheduled to|aims? to)\b"
+)
+_CONDITIONAL_COMPLETION = re.compile(r"\bsau khi hoan thanh\b")
+_MONTH_LEAD_IN = re.compile(r"\s*(?:(?:tu|vao|ke tu|den|in|by|from)\s+)?")
+_OBSERVED_MILESTONE = re.compile(
+    r"\b(?:da (?:chinh thuc |duoc )?(?:hoan thanh|van hanh|khai truong|cung cap|"
+    r"dua vao hoat dong)|(?:has been |was )?(?:completed|launched)|"
+    r"(?:has )?(?:begun|started) (?:operations|providing services))\b"
+)
+_BOARD_RESIGNATION_FILED = re.compile(r"\b(?:xin|don) tu nhiem\b")
+_BOARD_ROLE = re.compile(r"\b(?:hdqt|hoi dong quan tri)\b")
+_BOARD_RESIGNATION_COMPLETE = re.compile(
+    r"\b(?:da (?:chinh thuc )?|chinh thuc )(?:tu nhiem|"
+    r"roi (?:chuc vu|hdqt|hoi dong quan tri)|thoi (?:giu )?chuc)\b"
+)
+_BOARD_RESIGNATION_APPROVED = re.compile(
+    r"\b(?:chap nhan|chap thuan|thong qua|phe duyet) (?:viec |don )?tu nhiem\b"
+)
 _SIGNED_NUMBER_TOKEN = re.compile(
     r"(?<![a-z0-9])(?P<sign>[+\-−]?)(?P<number>\d[\d.,]*)"
     r"(?:\s?(?P<unit>%|percent|billion|million|bn|mn|vnd|usd|ty|trieu))?"
+)
+_MONEY_CURRENCIES = (
+    ("usd", r"us\$|usd|u\.?s\.? dollars?|do la my|do my|dollars? my"),
+    ("vnd", r"vnd|vndong|vietnamese dong|dong viet nam|dong"),
+    ("eur", r"eur|euros?|€"),
+    ("jpy", r"jpy|japanese yen|yen nhat|yen"),
+    ("gbp", r"gbp|british pounds?|pounds? sterling|£"),
+    # A bare dollar sign/name does not establish which dollar is meant.
+    ("dollars", r"dollars?|do la|dola|do|\$"),
+)
+_MONEY_CURRENCY_PATTERN = "(?:" + "|".join(
+    pattern for _currency, pattern in _MONEY_CURRENCIES
+) + ")(?![a-z])"
+_MONEY_NUMBER_MENTION = re.compile(
+    rf"(?<![a-z0-9])(?:(?P<prefix>{_MONEY_CURRENCY_PATTERN})\s*)?"
+    r"(?P<sign>[+\-−]?)(?P<number>\d[\d.,]*)"
+    r"(?:\s*(?P<scale>nghin ty|ngan ty|trillion|billion|million|thousand|"
+    r"trieu|nghin|ngan|ty|ti|bn|mn)(?![a-z0-9]))?"
+    rf"(?:\s*(?P<suffix>{_MONEY_CURRENCY_PATTERN}))?"
 )
 _STAGES = {
     "news_final_synthesis_rules",
@@ -501,11 +565,20 @@ def _research_mode(question: str, context: dict | None = None) -> str:
     )
 
 
+def _wants_event_history(question: str, compare_previous: bool) -> bool:
+    return not compare_previous or bool(re.search(
+        r"\b(?:dien bien|dong thoi gian|timeline|tien trien|tu luc cong bo|"
+        r"tu khi cong bo|cac giai doan|ket qua thuc hien)\b", _fold(question),
+    ))
+
+
 def _research_notices(question: str, facts: list[dict], context: dict | None) -> list[str]:
     context = context or {}
     intent = news_research_intent(question)
     notes: list[str] = []
-    if context.get("compare_previous") or intent.compare_previous:
+    compare_previous = bool(context.get("compare_previous") or intent.compare_previous)
+    source_status = context.get("source_status") or {}
+    if compare_previous:
         baseline = context.get("comparison_baseline")
         if isinstance(baseline, dict) and baseline.get("as_of") and baseline.get("snapshot_id"):
             notes.append(
@@ -513,37 +586,60 @@ def _research_notices(question: str, facts: list[dict], context: dict | None) ->
                 "Bài mới có trong kho từ sau mốc đọc không tự chứng minh sự kiện vừa xảy ra."
             )
             new_ids = set(context.get("new_document_ids", baseline.get("new_document_ids", [])))
+            updated_annotations = set(context.get("updated_annotation_ids", []))
             if new_ids:
                 notes.append(
                     f"Có {len(new_ids)} phiên bản nguồn trong lượt này được hệ thống thu nhận "
                     "sau mốc đối chiếu; ngày đăng và diễn biến thực tế vẫn được ghi riêng."
                 )
-            else:
+            elif updated_annotations:
                 notes.append(
-                    "Các nguồn được chọn trong lượt này chưa chứng minh có thông tin "
-                    "hệ thống mới thu nhận sau mốc đọc trước."
+                    f"Có {len(updated_annotations)} nguồn cũ được bổ sung liên kết hoặc chú giải "
+                    "sau lần đọc trước. Đây là cập nhật cách đối chiếu nguồn, không phải bài mới "
+                    "hay bằng chứng sự kiện vừa xảy ra."
                 )
+            else:
+                if source_status.get("status") in {"failed", "partial"}:
+                    notes.append(
+                        "Chưa có nguồn mới được chọn so với lần đọc trước, nhưng lượt cập nhật "
+                        "chưa hoàn tất; mình chưa thể kết luận không có tin mới."
+                        + (" Dưới đây là phần thông tin đã có nguồn." if facts else "")
+                    )
+                elif source_status.get("status") in {"historical", "not_requested"}:
+                    notes.append(
+                        "Trong các nguồn đã lưu được chọn, chưa có phiên bản mới được thu nhận "
+                        "sau lần đọc trước. Lượt này không kiểm tra tin mới trên web."
+                    )
+                else:
+                    notes.append(
+                        "Chưa có nguồn mới được chọn so với lần đọc trước trong phạm vi đã kiểm. "
+                        "Kết quả chỉ áp dụng cho các nguồn đã kiểm."
+                    )
         else:
             notes.append(
                 "Chưa có mốc đọc trước trong hội thoại để xác định tin nào mới so với lần bạn xem. "
                 "Đây là phần tổng hợp đầu theo nguồn hiện có; "
                 "bạn có thể chỉ rõ ngày muốn đối chiếu."
             )
-    if context.get("missing_linked_history"):
+    # A request for new items since a prior read does not require a complete
+    # plan -> execution history. Retain that notice when history is explicitly
+    # requested as well, rather than presenting every comparison as an error.
+    wants_history = _wants_event_history(question, compare_previous)
+    if context.get("missing_linked_history") and wants_history:
         notes.append(
             "Kho hiện có chưa đủ các mốc nguồn liên kết để xác minh toàn bộ diễn biến. "
             "Chưa tìm thấy cập nhật không có nghĩa kế hoạch chưa thực hiện, đã hoàn tất hay bị hủy."
         )
-    if context.get("no_recent_update"):
+    if context.get("no_recent_update") and wants_history:
         notes.append(
             "Chỉ tìm được mốc nguồn cũ trong kho; "
             "chưa có cập nhật mới đủ điều kiện trong phạm vi hỏi."
         )
-    if any(group.get("history_truncated") for group in context.get("groups", [])):
+    if wants_history and any(group.get("history_truncated") for group in context.get("groups", [])):
         notes.append(
             "Một số mốc nguồn chưa nằm trong lượt truy hồi này; đây chưa phải lịch sử đầy đủ."
         )
-    if context.get("unlinked_document_ids"):
+    if context.get("unlinked_document_ids") and wants_history:
         notes.append(
             "Các bài chưa có căn cứ liên kết được trình bày riêng; cùng doanh nghiệp không đủ "
             "để kết luận đó là các giai đoạn của cùng một dự án hoặc giao dịch."
@@ -554,6 +650,59 @@ def _research_notices(question: str, facts: list[dict], context: dict | None) ->
             "Cần công bố chính thức hoặc đính chính để xác nhận."
         )
     return notes
+
+
+def _final_source_status(result: dict) -> dict:
+    """Display operational provenance after editing, never as an LLM fact."""
+    discovery = result.get("_news_discovery")
+    if not isinstance(discovery, dict):
+        return result
+    lines = source_status_lines(discovery)
+    if subject := result.get("_news_corrected_subject"):
+        lines.append(f"Mình hiểu tên bạn nhập là **{_safe_markdown_text(subject)}**.")
+    focus = result.get("_news_search_focus") or {}
+    if focus.get("verification"):
+        if result.get("claims"):
+            lines.append(
+                "**Đang đối chiếu thông tin bạn nêu.** Các đoạn bên dưới liên quan đến "
+                "chủ thể và diễn biến được hỏi."
+            )
+            if focus.get("unverified_amount_literals"):
+                lines.append(
+                    "Số tiền bạn nhớ là chi tiết cần kiểm chứng; không tự coi đó là tiền "
+                    "doanh nghiệp thực chi, mất vốn hóa hay tài sản cá nhân."
+                )
+            result["answer"] = str(result.get("answer") or "").replace(
+                "### Tin đáng chú ý", "### Nguồn liên quan đến thông tin cần kiểm chứng",
+            )
+        else:
+            result["answer"] = (
+                "**Chưa xác minh được thông tin bạn nêu.** Mình chưa tìm được đoạn nguồn "
+                "đồng thời khớp chủ thể và sự kiện để đối chiếu. Đây chưa phải kết luận tin "
+                "đúng hay sai. Bạn có thể gửi link, tên người được nhắc hoặc ngày của tin "
+                "để thu hẹp việc kiểm tra."
+            )
+    warnings = result.get("warnings", [])
+    if "news_final_synthesis_unavailable" in warnings:
+        lines.append(
+            "**Cách tổng hợp:** Mô hình đang gián đoạn; mình trình bày phần bằng chứng "
+            "đã kiểm bằng phản hồi dự phòng theo nguồn."
+        )
+    elif "news_final_synthesis_rejected" in warnings:
+        lines.append(
+            "**Cách tổng hợp:** Bản tổng hợp AI chưa đạt kiểm tra bằng chứng; "
+            "phần trả lời dưới đây dùng phản hồi dự phòng theo nguồn đã kiểm."
+        )
+    elif "news_synthesis_budget" in warnings:
+        lines.append(
+            "**Cách tổng hợp:** Khối nguồn vượt ngân sách tổng hợp AI; "
+            "mình giữ phản hồi dự phòng theo bằng chứng đã kiểm."
+        )
+    elif "news_final_synthesis_rules" in warnings and result.get("claims"):
+        lines.append("**Cách tổng hợp:** Theo nguồn và quy tắc đã kiểm; không dùng tổng hợp AI.")
+    if lines:
+        result["answer"] = "\n\n".join([*lines, str(result.get("answer") or "")])
+    return result
 
 
 def _brief_intro(facts: list[dict]) -> str:
@@ -579,6 +728,32 @@ def _fact_links(fact: dict, ordinals: dict[str, int]) -> str:
         _source_link(item, ordinals[str(item["source_document_id"])])
         for item in fact.get("evidence", []) if str(item.get("source_document_id")) in ordinals
     ))
+
+
+def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> str:
+    """Give each requested item its own verified passage or explicit limitation."""
+    ordinals = _source_ordinals(facts)
+    missing = []
+    by_passage: dict[str, tuple[dict, list[str]]] = {}
+    for target, claim_ids in coverage.items():
+        label = TARGET_LABELS[target]
+        matching = [fact for fact in facts if fact.get("claim_id") in claim_ids]
+        if not matching:
+            missing.append(f"- **{label.capitalize()}** — Chưa tìm được đoạn nguồn đủ căn cứ.")
+            continue
+        fact = min(matching, key=lambda item: (
+            target == "dividend_amount"
+            and not matches_dividend_fiscal_year(question, item["statement"]),
+            target == "dividend_amount" and len(_number_tokens(item["statement"])),
+            len(item["statement"]),
+        ))
+        by_passage.setdefault(fact["id"], (fact, []))[1].append(label)
+    lines = []
+    for fact, labels in by_passage.values():
+        quote = _safe_markdown_text(fact["statement"])
+        label = " và ".join(labels).capitalize()
+        lines.append(f"- **{label}** — “{quote}” {_fact_links(fact, ordinals)}")
+    return "\n".join([*lines, *missing])
 
 
 def _fact_publication(fact: dict) -> str:
@@ -611,11 +786,14 @@ def _compose_research_rules(
     notices = _research_notices(question, facts, context)
     if mode == "evolution":
         lines.extend(notices)
-        lines.append("### Diễn biến từ nguồn đã lưu")
-        lines.append(
-            "Các mốc dưới đây theo ngày đăng nguồn; mốc cũ là thông tin lịch sử. "
-            "Nguồn đăng sau không tự xác nhận trạng thái ở hiện tại."
-        )
+        if _wants_event_history(question, bool(context.get("compare_previous"))):
+            lines.append("### Diễn biến từ nguồn đã lưu")
+            lines.append(
+                "Các mốc dưới đây theo ngày đăng nguồn; mốc cũ là thông tin lịch sử. "
+                "Nguồn đăng sau không tự xác nhận trạng thái ở hiện tại."
+            )
+        else:
+            lines.append("### Nguồn đã đối chiếu")
     elif mode == "impact":
         lines.append("### Dữ kiện làm căn cứ")
     else:
@@ -866,7 +1044,44 @@ def _support_text(fact: dict, market_answer: str | None) -> str:
             parts.append(str(fact["market_answer"]))
         elif market_answer:
             parts.append(market_answer)
-    return " ".join(parts)
+    return "\n".join(parts)
+
+
+def _money_mention_parts(match: re.Match) -> tuple[tuple[str, str], str | None]:
+    number = re.sub(r"[.,]+$", "", match.group("number"))
+    sign = "-" if match.group("sign") in {"-", "−"} else ""
+    scale = match.group("scale") or ""
+    currency = match.group("prefix") or match.group("suffix")
+    denomination = next((
+        name for name, pattern in _MONEY_CURRENCIES
+        if currency and re.fullmatch(pattern, currency)
+    ), None)
+    return (sign + number, scale), denomination
+
+
+def _validate_money_units(text: str, source: str) -> None:
+    """A cited monetary amount must retain its explicit source denomination."""
+    def without_dates(value: str) -> str:
+        folded = _ISO_DATE_NUMBER_SEQUENCE.sub(" ", _fold_synthesis(value))
+        folded = re.sub(r"(?<!\d)\d{1,2}[/-]\d{1,2}[/-](?:19|20)\d{2}(?!\d)", " ", folded)
+        return _MONTH_YEAR.sub(" ", folded)
+
+    source_units: dict[tuple[str, str], set[str]] = {}
+    for match in _MONEY_NUMBER_MENTION.finditer(without_dates(source)):
+        amount, currency = _money_mention_parts(match)
+        if currency:
+            source_units.setdefault(amount, set()).add(currency)
+    for match in _MONEY_NUMBER_MENTION.finditer(without_dates(text)):
+        amount, currency = _money_mention_parts(match)
+        if amount in source_units and currency not in source_units[amount]:
+            raise ValueError("unsupported number monetary unit")
+
+
+def _canonical_money_mention(match: re.Match) -> str:
+    amount, currency = _money_mention_parts(match)
+    if not currency:
+        return match.group()
+    return " ".join(part for part in (*amount, currency) if part)
 
 
 def _synthesis_number_tokens(value: str) -> set[str]:
@@ -874,6 +1089,10 @@ def _synthesis_number_tokens(value: str) -> set[str]:
     normalized: set[str] = set()
     folded = _fold(value).replace("đ", "d")
     folded = _ISO_DATE_NUMBER_SEQUENCE.sub(" ", folded)
+    # The calendar gate checks the month and year together. Compare equivalent spellings here.
+    folded = _MONTH_YEAR.sub(lambda match: str(_month_year(match)[0]), folded)
+    # Equivalent explicit currency names share the old number/sign/date gate.
+    folded = _MONEY_NUMBER_MENTION.sub(_canonical_money_mention, folded)
     for match in _SIGNED_NUMBER_TOKEN.finditer(folded):
         number = re.sub(r"[.,]+$", "", match.group("number"))
         if not number:
@@ -887,6 +1106,47 @@ def _synthesis_number_tokens(value: str) -> set[str]:
 def _fold_synthesis(value: str) -> str:
     # The shared folding helper removes accents but preserves Vietnamese đ.
     return _fold(value).replace("đ", "d")
+
+
+def _month_year(match: re.Match[str]) -> tuple[int, int]:
+    year = match["vi_year"] or match["en_year"] or match["short_year"] or match["iso_year"]
+    month = match["vi_month"] or match["short_month"] or match["iso_month"]
+    return int(year), int(month) if month else _MONTH_NAMES[match["en_month"]]
+
+
+def _month_milestones(source: str) -> list[tuple[tuple[int, int], str]]:
+    milestones: list[tuple[tuple[int, int], str]] = []
+    for sentence in _SENTENCE_BOUNDARY.split(source):
+        for match in _MONTH_YEAR.finditer(sentence):
+            # A future marker in a different clause may describe another milestone.
+            preceding = sentence[:match.start()].rsplit(",", 1)[-1]
+            following = sentence[match.end():]
+            clause = following if _MONTH_LEAD_IN.fullmatch(preceding) else preceding
+            if _PROJECTED_MILESTONE.search(clause) or (
+                _CONDITIONAL_COMPLETION.search(preceding) and _PROJECTED_MILESTONE.search(following)
+            ):
+                status = "projected"
+            elif _OBSERVED_MILESTONE.search(clause):
+                status = "observed"
+            else:
+                status = "unknown"
+            milestones.append((_month_year(match), status))
+    return milestones
+
+
+def _check_month_years(text: str, source: str) -> None:
+    if any(not match["duration"] for match in _BARE_YEAR_AS_MONTH.finditer(text)):
+        raise ValueError("malformed time: month is missing")
+    source_milestones = _month_milestones(source)
+    source_dates = {date for date, _status in source_milestones}
+    projected_only = {date for date, status in source_milestones if status == "projected"} - {
+        date for date, status in source_milestones if status == "observed"
+    }
+    for date, status in _month_milestones(text):
+        if not 1 <= date[1] <= 12 or date not in source_dates:
+            raise ValueError("invented time: unsupported calendar month")
+        if date in projected_only and status != "projected":
+            raise ValueError("unsupported status: projected calendar milestone")
 
 
 def _query_period_phrases(question: str) -> set[str]:
@@ -985,19 +1245,25 @@ def _validate_edit(
         ) or len(set(ids)) != len(ids):
             raise ValueError("uncited synthesis paragraph")
         cited = [by_id[key] for key in ids]
-        source = " ".join(_support_text(fact, market_answer) for fact in cited)
+        source = "\n".join(_support_text(fact, market_answer) for fact in cited)
         folded_text = _fold_synthesis(text)
+        folded_source = _fold_synthesis(source)
+        _check_month_years(folded_text, folded_source)
+        if _BOARD_ROLE.search(folded_source) and _BOARD_RESIGNATION_FILED.search(folded_source):
+            for stage in (_BOARD_RESIGNATION_COMPLETE, _BOARD_RESIGNATION_APPROVED):
+                if stage.search(folded_text) and not stage.search(folded_source):
+                    raise ValueError("unsupported status: board resignation request")
         number_check_text = folded_text
         for query_period in _query_period_phrases(question):
             number_check_text = number_check_text.replace(query_period, " ")
         if _contains_prompt_injection(text) or re.search(r"https?://|\]\(|<[^>]+>", text):
             raise ValueError("unsafe generated citation")
+        _validate_money_units(text, source)
         if _synthesis_number_tokens(number_check_text) - _synthesis_number_tokens(source):
             raise ValueError("invented number")
         if _date_tokens(text) - _date_tokens(source):
             raise ValueError("invented time")
         _validate_entities(text, source, cited)
-        folded_source = _fold_synthesis(source)
         if any(term in folded_text and term not in folded_source for term in _TEMPORAL_LOOKAHEAD):
             raise ValueError("unsupported current-time claim")
         if any(
@@ -1257,6 +1523,7 @@ async def synthesize_news_result(
     cache_root: Path | None = None,
     market_answer: str | None = None,
     interpretation_context: dict | None = None,
+    allow_model: bool = True,
 ) -> dict:
     report_progress(
         "synthesis",
@@ -1267,8 +1534,26 @@ async def synthesize_news_result(
     research_context = result.get("_news_research")
     research_context = research_context if isinstance(research_context, dict) else {}
     interpretation_context = {**(interpretation_context or {}), "news_research": research_context}
+    coverage = result.get("_news_answer_coverage")
     facts = evidence_facts(result, market_answer)
     baseline = compose_rules(result, facts, market_answer, question)
+    if coverage and market_answer is None:
+        # Canonical claim IDs belong to this result; don't put them in the
+        # reusable synthesis input or its cross-turn cache key.
+        cited_claims = (claim for claim in result["claims"] if claim.get("evidence"))
+        focused_facts = [
+            {**fact, "claim_id": claim["id"]}
+            for fact, claim in zip(
+                (fact for fact in facts if fact.get("evidence")), cited_claims, strict=True,
+            )
+        ]
+        focused_answer = _requested_news_answer(coverage, focused_facts, question)
+        if not any(coverage.values()) and not facts:
+            focused_answer = f"{focused_answer}\n\n{baseline}"
+        baseline = focused_answer
+        # This rendering keeps each supported requested item visible, including
+        # when other requested items could not be confirmed.
+        allow_model = False
     result["answer"] = baseline
     warnings = [str(item) for item in result.get("warnings", []) if item not in _STAGES]
     if not facts:
@@ -1279,16 +1564,16 @@ async def synthesize_news_result(
             "Chưa có claim để tổng hợp",
             "Giữ nguyên câu trả lời hiện có vì không có claim tin tức hoặc SSI.",
         )
-        return result
-    if not gateway.enabled():
+        return _final_source_status(result)
+    if not allow_model or not gateway.enabled():
         result["warnings"] = [*warnings, "news_final_synthesis_rules"]
         report_progress(
             "synthesis",
             "completed",
             "Đã tổng hợp theo quy tắc",
-            "Mô hình LLM đang tắt; câu trả lời dùng bằng chứng đã kiểm tra.",
+            "Câu trả lời dùng bằng chứng đã kiểm tra trong lượt này.",
         )
-        return result
+        return _final_source_status(result)
     payload = {
         "version": PROMPT_VERSION,
         "question": question,
@@ -1316,7 +1601,7 @@ async def synthesize_news_result(
             "Đã tổng hợp theo quy tắc",
             "Khối bằng chứng vượt giới hạn của bước tổng hợp LLM.",
         )
-        return result
+        return _final_source_status(result)
     key = sha256(serialized_payload.encode()).hexdigest()
     path = cache_root / f"{key}.json" if cache_root else None
     try:
@@ -1398,4 +1683,4 @@ async def synthesize_news_result(
         if fallback
         else "Câu trả lời được đối chiếu với các bằng chứng đã chọn.",
     )
-    return result
+    return _final_source_status(result)

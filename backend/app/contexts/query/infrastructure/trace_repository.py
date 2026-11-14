@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 
 from app.contexts.news.infrastructure.models import SourceDocumentRecord
+from app.contexts.query.application.service import is_private_query_result
 from app.db.models import (
     ClaimEvidenceRecord,
     ClaimRecord,
@@ -25,6 +26,11 @@ def persist_result(
     user_id: str | None,
     as_of: datetime | None,
 ) -> None:
+    # This repository is the public Market/News store. A supplied user_id does
+    # not turn it into an owner-authorized report store. Skip before touching
+    # users, questions, claims, source spans or any other public table.
+    if is_private_query_result(result):
+        return
     trace_id = str(result["trace_id"])
     if db.get(QueryTraceRecord, trace_id) is not None:
         return
@@ -183,13 +189,28 @@ def persist_result(
 
 
 def load_result(db: Session, trace_id: str) -> dict[str, object] | None:
+    if trace_id.startswith("aq_"):
+        return None
     trace = db.get(QueryTraceRecord, trace_id)
     if trace is None:
+        return None
+    if is_private_query_result({
+        "trace_id": trace.id,
+        "intent": trace.intent,
+        "dataset_snapshot_id": trace.dataset_snapshot_id,
+        "warnings": trace.warnings,
+    }):
         return None
     claims = []
     rows = db.scalars(
         select(ClaimRecord).where(ClaimRecord.trace_id == trace_id).order_by(ClaimRecord.ordinal)
     ).all()
+    # Legacy/contaminated rows can predate the persistence guard. Check all
+    # claim payloads before loading their evidence or returning any answer.
+    if any(is_private_query_result({
+        "claim_type": row.claim_type, "payload": row.payload or {},
+    }) for row in rows):
+        return None
     for row in rows:
         claim = dict(row.payload or {})
         claim.update(
@@ -243,6 +264,8 @@ def load_result(db: Session, trace_id: str) -> dict[str, object] | None:
         result["conversation_id"] = trace.conversation_id
     if trace.conversation_turn_id is not None:
         result["turn_id"] = trace.conversation_turn_id
+    if is_private_query_result(result):
+        return None
     return result
 
 

@@ -31,20 +31,22 @@ import { Link, useLocation, useNavigate } from "react-router";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
 import { AstroFiLogo } from "../../components/AstroFiLogo";
 import { conversationApi, isConversationNotFound, readChatDraft, saveChatDraft, saveSelectedConversationId, selectedConversationId as readSelectedConversationId } from "../../api/conversationApi";
-import { financialReportsApi, type FinancialFollowup } from "../../api/financialReportsApi";
+import { financialReportsApi, type FinancialFollowup, type FinancialReportDocument, type FinancialReportTurn } from "../../api/financialReportsApi";
 import { queryApi } from "../../api/queryApi";
-import { FinancialReportResult } from "./FinancialReportChat";
+import { FinancialReportGroup, FinancialReportResult } from "./FinancialReportChat";
+import { PlanClarificationForm } from "./PlanClarificationForm";
 import { latestStages } from "./queryProgress";
 import { readChatNavigationIntent, restoreConversationQuerySettings } from "./conversationSettings";
-import type { ConversationTurn, QueryClaim, QueryProgressEvent, QueryResponse } from "../../types/api";
+import type { ConversationTurn, PlanFollowup, QueryClaim, QueryProgressEvent, QueryResponse, QuerySection } from "../../types/api";
 import { ClaimEvidence } from "../news/ClaimEvidence";
-import { newsWarningLabel } from "../news/newsWarnings";
+import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
 import { finalSynthesisMode, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
 import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
 
 export { MarkdownAnswer } from "./AnswerMarkdown";
 
 type TurnStatus = "accepted" | "connecting" | "processing" | "success" | "partial" | "error" | "cancelled";
+type FinancialRetry = { label: string; submit: () => void };
 
 type ChatTurn = {
   id: string;
@@ -214,10 +216,19 @@ function sourceCount(claims: QueryClaim[]) {
   return new Set(claims.flatMap((claim) => (claim.evidence ?? []).map((item) => item.source_document_id).filter(Boolean))).size;
 }
 
+const incompleteStatuses: Record<string, string> = {
+  clarify: "Cần làm rõ",
+  review_required: "Cần rà soát nguồn",
+};
+
 function AssistantAnswer({ result }: { result: QueryResponse }) {
   const newsCounts = uniqueNewsCounts(result.claims);
   const synthesisMode = finalSynthesisMode(result.warnings);
   const visibleWarnings = warningsWithoutSynthesisMarkers(result.warnings);
+  const issue = primaryQueryIssue(visibleWarnings);
+  const warningLabels = [...new Set(visibleWarnings.map(newsWarningLabel))];
+  const warningHeading = issue || visibleWarnings.includes("ai_query_planner_fallback") ? "Lưu ý" : "Giới hạn dữ liệu";
+  const incompleteStatus = issue?.title ?? incompleteStatuses[result.status] ?? "Có giới hạn dữ liệu";
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [selectedClaimIndex, setSelectedClaimIndex] = useState<number | undefined>();
   const claimRefs = useRef<Array<HTMLElement | null>>([]);
@@ -264,15 +275,15 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
         <div>
           <p className="chat-answer-kicker">Astro Fi · Kết quả nghiên cứu</p>
           <span className={`chat-result-pill ${result.status === "success" ? "is-success" : "is-partial"}`}>
-            {result.status === "success" ? <><CheckCircle2 size={13} /> Hoàn thành</> : <><TriangleAlert size={13} /> {result.status === "error" ? "Lỗi xử lý" : "Có giới hạn dữ liệu"}</>}
+            {result.status === "success" ? <><CheckCircle2 size={13} /> Hoàn thành</> : <><TriangleAlert size={13} /> {result.status === "error" ? "Lỗi xử lý" : incompleteStatus}</>}
           </span>
         </div>
       </div>
 
-      {visibleWarnings.length > 0 && (
-        <div className="chat-answer-warnings" role="note" aria-label="Giới hạn dữ liệu">
+      {warningLabels.length > 0 && (
+        <div className="chat-answer-warnings" role="note" aria-label={warningHeading}>
           <AlertCircle size={16} aria-hidden="true" />
-          <div><strong>Giới hạn dữ liệu</strong><ul>{visibleWarnings.map((warning) => <li key={warning}>{newsWarningLabel(warning)}</li>)}</ul></div>
+          <div><strong>{warningHeading}</strong><ul>{warningLabels.map((warning) => <li key={warning}>{warning}</li>)}</ul></div>
         </div>
       )}
 
@@ -377,6 +388,182 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
       </AccessibleDialog>
     </section>
   );
+}
+
+function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
+  if (section.status !== "complete" || !section.calculation) return false;
+  const { operand_proofs: proofs, comparison } = section.calculation;
+  if (comparison !== undefined && (
+    !comparison || typeof comparison !== "object" || !("kind" in comparison) || comparison.kind !== "equals"
+    || !("matches" in comparison) || typeof comparison.matches !== "boolean"
+  )) return false;
+
+  const arity = comparison === undefined ? 2 : 3;
+  return Array.isArray(proofs) && proofs.length === arity && proofs.every((proof: unknown) => (
+    proof !== null && typeof proof === "object" && "kind" in proof && proof.kind === "registered_source_cell"
+  ));
+}
+
+function financialSectionSources(section: QuerySection): FinancialReportTurn[] {
+  return section.source_turns?.length ? section.source_turns : section.financial ? [section.financial] : [];
+}
+
+function responseFinancialSources(response?: QueryResponse): FinancialReportTurn[] {
+  return response?.financial ? [response.financial] : (response?.sections ?? []).flatMap(financialSectionSources);
+}
+
+type PlannedResultBlock = {
+  sections: [QuerySection, ...QuerySection[]];
+  sources?: FinancialReportTurn[];
+  documentId?: string | null;
+};
+
+function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
+  const blocks: PlannedResultBlock[] = [];
+  const reportBlocks = new Map<string, PlannedResultBlock>();
+  const taskBlocks = new Map<string, PlannedResultBlock>();
+  const plan = result.query_plan?.tasks;
+  for (const section of result.sections ?? []) {
+    if (section.service !== "financial" || !result.conversation_id) {
+      blocks.push({ sections: [section] });
+      reportBlocks.clear();
+      taskBlocks.clear();
+      continue;
+    }
+    const sources = financialSectionSources(section);
+    const first = sources[0];
+    if (!first) {
+      if (section.reason === "dependency_not_complete" && Array.isArray(plan)) {
+        const task = plan.find((candidate) => candidate?.task_id === section.task_id);
+        if (task?.operation === "calculate" && Array.isArray(task.depends_on)) {
+          const inputs = task.depends_on.map((id: string) => taskBlocks.get(id));
+          const block = inputs[0];
+          if (block && inputs.every((input: PlannedResultBlock | undefined) => input === block)) {
+            block.sections.push(section);
+            continue;
+          }
+        }
+      }
+      blocks.push({ sections: [section] });
+      continue;
+    }
+    const documentId = first.document_id;
+    const sameReport = documentId && sources.every((source) => source.document_id === documentId);
+    let block = sameReport ? reportBlocks.get(documentId) : undefined;
+    if (!block) {
+      block = { sections: [section], sources: [], documentId: sameReport ? documentId : null };
+      blocks.push(block);
+      if (sameReport) reportBlocks.set(documentId, block);
+    } else {
+      block.sections.push(section);
+    }
+    const blockSources = block.sources ?? (block.sources = []);
+    for (const source of sources) {
+      if (!blockSources.some((item) => item.turn_id === source.turn_id && item.revision === source.revision)) {
+        blockSources.push(source);
+      }
+    }
+    taskBlocks.set(section.task_id, block);
+  }
+  return blocks;
+}
+
+function financialGroupStatus(sections: QuerySection[], sources: FinancialReportTurn[]): FinancialReportTurn["status"] {
+  const [first] = sources;
+  if (sections.every((section) => section.status === "complete")) return "draft";
+  if (first && sources.every((source) => source.status === first.status)) return first.status;
+  return "partial";
+}
+
+function financialConclusions(sections: QuerySection[], sources: FinancialReportTurn[]): string[] {
+  const normalize = (answer: string) => answer.trim().replace(/\r\n/g, "\n");
+  const sourceParagraphs = new Set(sources.flatMap((source) => normalize(source.answer).split(/\n\s*\n/)));
+  const added = new Set<string>();
+  const conclusions: string[] = [];
+  for (const section of sections) {
+    if (section.reason === "dependency_not_complete") continue;
+    const text = normalize(section.answer ?? "");
+    const sectionSources = financialSectionSources(section);
+    if (text === sectionSources.map((source) => normalize(source.answer)).join("\n")) continue;
+    const answer = text.split(/\n\s*\n/).filter((paragraph) => paragraph && !sourceParagraphs.has(paragraph)).join("\n\n");
+    if (answer && !added.has(answer)) {
+      added.add(answer);
+      conclusions.push(answer);
+    }
+  }
+  return conclusions;
+}
+
+export function PlanQueryResult({ result, current, disabled = false, documents = [], onFinancialReply, onPlanReply, financialRetry }: {
+  result: QueryResponse;
+  current: boolean;
+  disabled?: boolean;
+  documents?: FinancialReportDocument[];
+  onFinancialReply: (text: string, followup: FinancialFollowup) => void;
+  onPlanReply: (text: string, followup?: PlanFollowup) => void;
+  financialRetry?: (source: FinancialReportTurn) => FinancialRetry | undefined;
+}) {
+  const synthesisAnswer = result.synthesis?.answer.trim();
+  const plannerPartialFallback = "ai_query_planner_partial_fallback";
+  const shownFinancialOutages = new Set<string>();
+  return <>
+    {synthesisAnswer && <section className="chat-answer" aria-label="Tổng hợp">
+      <h3 className="chat-answer-kicker">Tổng hợp</h3>
+      <div className="markdown-answer">
+        {synthesisAnswer.split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
+      </div>
+    </section>}
+    {result.warnings.includes(plannerPartialFallback) && <div className="chat-answer-warnings" role="note">
+      <AlertCircle size={16} aria-hidden="true" />
+      {newsWarningLabel(plannerPartialFallback)}
+    </div>}
+    {plannedResultBlocks(result).map(({ sections, sources, documentId }) => {
+      const section = sections[0];
+      const warnings = sectionWarnings(section);
+      if (section.service === "financial" && section.status === "unavailable" && !sources?.length && !section.claims?.length) {
+        const outage = JSON.stringify([section.reason, section.answer, [...new Set(warnings)].sort()]);
+        if (shownFinancialOutages.has(outage)) return null;
+        shownFinancialOutages.add(outage);
+      }
+      if (result.conversation_id && sources?.length) {
+        const notices = new Set<string>();
+        for (const item of sections) {
+          if (item.reason === "dependency_not_complete") {
+            notices.add("Chưa thể hoàn tất phép tính vì chưa xác minh đủ số liệu nguồn.");
+          } else {
+            const issue = primaryQueryIssue(sectionWarnings(item));
+            if (issue) notices.add(issue.detail);
+            else if (item.calculation && !hasVerifiedFinancialCalculation(item)) {
+              notices.add("Chưa xác nhận kết quả tính. Cần đối chiếu các ô nguồn.");
+            }
+          }
+        }
+        const conclusions = financialConclusions(sections, sources);
+        const titleFor = (id: string | null) =>
+          id ? documents.find((item) => item.document_id === id)?.title : undefined;
+        return <FinancialReportGroup key={section.task_id}
+          results={sources} conversationId={result.conversation_id}
+          reportTitle={titleFor(documentId ?? null)}
+          reportTitleFor={documentId ? undefined : (source) => titleFor(source.document_id)}
+          status={financialGroupStatus(sections, sources)}
+          pending={current} disabled={disabled} onReply={onFinancialReply}
+          retryFor={current ? financialRetry : undefined}
+          notices={[...notices].map((notice) => <p key={notice} className="financial-report-status" role="note">{notice}</p>)}
+          conclusion={conclusions.map((answer) => <MarkdownAnswer key={answer} text={answer} />)}
+        />;
+      }
+      return <AssistantAnswer key={section.task_id} result={{
+        ...result, status: section.status === "complete" ? "success" : section.status,
+        answer: section.answer ?? "", claims: section.claims ?? [], warnings,
+        dataset_snapshot_id: section.dataset_snapshot_id ?? result.dataset_snapshot_id,
+        financial: undefined, sections: undefined, clarification: undefined,
+      }} />;
+    })}
+    {result.clarification && <PlanClarificationForm
+      clarification={result.clarification} turnId={result.turn_id ?? ""}
+      disabled={disabled || !current || !result.turn_id}
+      onReply={onPlanReply} />}
+  </>;
 }
 
 function turnStatusLabel(status: TurnStatus) {
@@ -598,7 +785,9 @@ export function ChatConversationPage() {
   const latestTurn = turns.at(-1);
   const latestCompletedTurn = turns.filter((turn) => (turn.status === "success" || turn.status === "partial")
     && turn.response?.financial?.status !== "temporarily_unavailable").at(-1);
-  const previousFinancial = latestCompletedTurn?.response?.financial;
+  const latestFinancialSources = responseFinancialSources(latestCompletedTurn?.response);
+  const previousFinancial = latestCompletedTurn?.response?.financial
+    ?? latestFinancialSources.find((source) => source.status === "clarify");
   const clarificationNeedsRestart = latestCompletedTurn && turns.slice(turns.indexOf(latestCompletedTurn) + 1)
     .some((turn) => turn.response?.financial?.restart_from_turn_id === previousFinancial?.turn_id);
   const pendingClarification = previousFinancial?.status === "clarify"
@@ -738,7 +927,7 @@ export function ChatConversationPage() {
     setHistoryOpen(false);
   }
 
-  async function handleAsk(queryText: string, financialFollowup?: FinancialFollowup, retry = false) {
+  async function handleAsk(queryText: string, financialFollowup?: FinancialFollowup, retry = false, planFollowup?: PlanFollowup) {
     const prompt = queryText.trim();
     if (!prompt || activeTurnRef.current || preparingRef.current || restoringConversation || remoteTurnPending) return;
     preparingRef.current = true;
@@ -796,7 +985,8 @@ export function ChatConversationPage() {
           conversationId,
           clientTurnId: id,
           financialFollowup,
-          financialNewQuestion: financialFollowup ? undefined : true,
+          planFollowup,
+          financialNewQuestion: financialFollowup || planFollowup ? undefined : true,
           onProgress: (event) => {
             if (controller.signal.aborted) return;
             sawProgress = true;
@@ -961,14 +1151,20 @@ export function ChatConversationPage() {
             const financial = turn.response?.financial;
             const conversationId = turn.response?.conversation_id;
             const reportTitle = financial?.document_id ? financialCatalog.data?.documents.find((item) => item.document_id === financial.document_id)?.title : undefined;
-            let retry: { label: string; submit: () => void } | undefined;
-            if (turn.id === latestTurn?.id && financial?.status === "temporarily_unavailable") {
-              const followup = financial.retry_followup;
-              const restartId = financial.restart_from_turn_id;
+            const sections = turn.response?.sections ?? [];
+            const plannedUnavailable = !turn.response?.clarification && sections.every((section) => section.service === "financial")
+              ? sections.flatMap(financialSectionSources).filter((source) => source.status === "temporarily_unavailable") : [];
+            const retrySource = financial ?? (plannedUnavailable.length === 1 ? plannedUnavailable[0] : undefined);
+            let retry: FinancialRetry | undefined;
+            if (turn.id === latestTurn?.id && retrySource?.status === "temporarily_unavailable") {
+              const followup = retrySource.retry_followup;
+              const restartId = retrySource.restart_from_turn_id;
               if (restartId) {
-                const original = turns.find((prior) => prior.response?.financial?.turn_id === restartId);
+                const original = turns.find((prior) => (financial || prior.response?.sections?.every((section) => section.service === "financial"))
+                  && responseFinancialSources(prior.response).some((source) => source.turn_id === restartId));
                 if (original) retry = { label: "Hỏi lại câu gốc", submit: () => void handleAsk(original.question, undefined, true) };
-              } else if (!followup || (pendingClarification && previousFinancial?.turn_id === followup.turn_id && previousFinancial.revision === followup.revision)) {
+              } else if ((!followup && (financial || !turn.financialReply))
+                || (financial && followup && pendingClarification && previousFinancial?.turn_id === followup.turn_id && previousFinancial.revision === followup.revision)) {
                 retry = { label: "Thử lại", submit: () => void handleAsk(turn.question, followup, true) };
               }
             }
@@ -985,7 +1181,15 @@ export function ChatConversationPage() {
                   <div className="chat-assistant-avatar chat-assistant-avatar-large" aria-hidden="true"><img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" /></div>
                   <div className="chat-assistant-content">
                     <ProgressPanel turn={turn} now={now} active={active} onCancel={cancelActive} />
-                    {financial && conversationId ? (
+                    {turn.response?.sections?.length || turn.response?.clarification || turn.response?.synthesis?.answer ? <PlanQueryResult
+                      result={{ ...turn.response!, turn_id: turn.response!.turn_id ?? turn.id }}
+                      current={latestCompletedTurn?.id === turn.id && latestTurn?.id === turn.id}
+                      disabled={composerBlocked}
+                      documents={financialCatalog.data?.documents}
+                      onFinancialReply={(text, followup) => void handleAsk(text, followup)}
+                      onPlanReply={(text, followup) => void handleAsk(text, undefined, false, followup)}
+                       financialRetry={(source) => source === retrySource ? retry : undefined}
+                    /> : financial && conversationId ? (
                       <FinancialReportResult
                         result={financial}
                         conversationId={conversationId}

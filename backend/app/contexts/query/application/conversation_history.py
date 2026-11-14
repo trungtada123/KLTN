@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.news.application.planner import (
     infer_news_mode,
     plan_news_query,
@@ -277,14 +278,22 @@ def delete_conversation(db: Session, capability_hash: str, conversation_id: str)
 
 def _fold(text: str) -> str:
     decomposed = unicodedata.normalize("NFD", text.casefold())
-    return "".join(char for char in decomposed if unicodedata.category(char) != "Mn")
+    return "".join(char for char in decomposed if unicodedata.category(char) != "Mn").replace(
+        "đ", "d"
+    )
 
 
 def _entities_and_topics(
     question: str, context_ticker: str | None = None
 ) -> tuple[list[str], list[str]]:
     try:
-        plan = plan_news_query(question, context_ticker=context_ticker)
+        # Normalize only sequences of single letters for query entity lookup.
+        # Ordinary lowercase words still pass through the planner's ambiguity
+        # guards; article evidence extraction is unaffected.
+        entity_question = re.sub(
+            r"(?<=\b[A-Z])\s+(?=[A-Z]\b)", "", question, flags=re.IGNORECASE
+        )
+        plan = plan_news_query(entity_question, context_ticker=context_ticker)
     except (TypeError, ValueError):
         return [], []
     return list(plan.tickers), list(plan.topics)
@@ -330,7 +339,12 @@ def _detect_task(question: str) -> str | None:
     ):
         if any(term in folded for term in terms):
             return key
-    if any(term in folded for term in ("gia", "price", "quote", "close", "dong cua")):
+    price_request = parse_price_request(question)
+    if price_request.explicit_close:
+        return "close_price"
+    if price_request.is_price_request and price_request.wants_intraday:
+        return "current_price"
+    if price_request.is_price_request:
         return "latest_price"
     if any(term in folded for term in ("vi sao", "why", "nguyen nhan")):
         return "why"
@@ -347,8 +361,7 @@ def _detect_task(question: str) -> str | None:
 def _time_scope(question: str, context: dict[str, object]) -> dict[str, object]:
     folded = _fold(question)
     dates = _DATE_TOKEN.findall(question)
-    range_phrase = any(term in folded for term in (" tu ", " den ", "between", " from ", " to "))
-    if len(dates) >= 2 and range_phrase:
+    if len(dates) >= 2:
         return {"kind": "date_range", "value": [dates[0], dates[1]]}
     if dates:
         return {"kind": "date", "value": dates[0]}
@@ -422,6 +435,8 @@ def _render_task(
         "high": f"Giá cao nhất gần nhất của {ticker}",
         "low": f"Giá thấp nhất gần nhất của {ticker}",
         "latest_price": f"Giá gần nhất của {ticker}",
+        "close_price": f"Giá đóng cửa gần nhất của {ticker}",
+        "current_price": f"Giá hiện tại của {ticker}",
     }
     question = phrases[task]
     scope_kind = time_scope.get("kind")
@@ -444,7 +459,7 @@ def _render_task(
         relative = scope_phrases.get(scope_value)
         if relative is None and scope_value.endswith("_days"):
             relative = f"trong {scope_value.removesuffix('_days')} ngày qua"
-        if relative:
+        if relative and not (task == "current_price" and scope_value == "now"):
             question += f" {relative}"
     return question
 
@@ -592,6 +607,8 @@ def resolve_followup(
         "high",
         "low",
         "latest_price",
+        "close_price",
+        "current_price",
         "compare",
     }:
         return FollowupResolution(
@@ -603,6 +620,24 @@ def resolve_followup(
             },
             effective_snapshot,
         )
+
+    if not current_entities and previous_task in {
+        "latest_price", "close_price", "current_price", "open", "high", "low", "history",
+    }:
+        # A reply to "which symbol?" may name an SSI symbol outside the
+        # dashboard's display universe. It remains a provider query candidate;
+        # the source must prove the actual symbol before answering.
+        from app.contexts.query.application.service import QueryService
+
+        literal_reply = re.sub(r"\s+", "", question.strip())
+        candidate_question = (
+            "Giá " + literal_reply
+            if re.fullmatch(r"[A-Za-z]{3}", literal_reply)
+            else question
+        )
+        candidate = QueryService().live_ticker_for(candidate_question)
+        if candidate:
+            current_entities = [candidate]
 
     pronoun_only = not current_entities and any(
         token in current_folded.split()

@@ -21,6 +21,9 @@ class NewsSource:
     feed_urls: tuple[str, ...] = ()
     search_enabled: bool = True
     full_text_retention: bool = False
+    issuer_tickers: tuple[str, ...] = ()
+    subject_aliases: tuple[str, ...] = ()
+    country: str = "VN"
 
     def __post_init__(self) -> None:
         if self.source_type not in {"primary", "media"}:
@@ -84,12 +87,40 @@ NEWS_SOURCES: tuple[NewsSource, ...] = (
         full_text_retention=True,
     ),
     NewsSource(
+        id="hoaphat",
+        name="Hoa Phat Group",
+        source_type="primary",
+        origin_group="hoa-phat-group",
+        domains=("hoaphat.com.vn",),
+        full_text_retention=True,
+        issuer_tickers=("HPG",),
+    ),
+    NewsSource(
+        id="techcombank",
+        name="Techcombank",
+        source_type="primary",
+        origin_group="techcombank",
+        domains=("techcombank.com",),
+        full_text_retention=True,
+        issuer_tickers=("TCB",),
+    ),
+    NewsSource(
         id="hose",
         name="Ho Chi Minh Stock Exchange",
         source_type="primary",
         origin_group="hose",
         domains=("hsx.vn",),
         full_text_retention=True,
+    ),
+    NewsSource(
+        id="nvidia",
+        name="NVIDIA Newsroom and Blog",
+        source_type="primary",
+        origin_group="nvidia",
+        domains=("nvidianews.nvidia.com", "blogs.nvidia.com"),
+        feed_urls=("https://nvidianews.nvidia.com/rss.xml",),
+        subject_aliases=("nvidia", "nvda"),
+        country="international",
     ),
     NewsSource(
         id="ssc",

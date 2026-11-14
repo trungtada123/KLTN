@@ -6,6 +6,41 @@ import { queryApi } from "../../src/api/queryApi";
 afterEach(() => vi.unstubAllGlobals());
 
 describe("workspace smoke", () => {
+  it("sends an owned plan option by prior conversation turn and index only", async () => {
+    const capability = "owned_plan_capability_for_testing_01234567890";
+    vi.stubGlobal("localStorage", { getItem: () => capability });
+    const response = { trace_id: "trace-plan", status: "partial", answer: "Cần làm rõ", claims: [], warnings: [], dataset_snapshot_id: "" };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(`event: result\ndata: ${JSON.stringify(response)}\n\n`));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await queryApi.askStream("Báo cáo riêng", undefined, {
+      conversationId: "conversation-a", clientTurnId: "new-turn",
+      planFollowup: { turn_id: "prior-conversation-turn", option_index: 1 },
+    });
+
+    const request = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string);
+    expect(request).toMatchObject({ conversation_id: "conversation-a", client_turn_id: "new-turn" });
+    expect(request.options.plan_followup).toEqual({ turn_id: "prior-conversation-turn", option_index: 1 });
+    expect(request.options).not.toHaveProperty("financial_followup");
+    expect(request.options.plan_followup).not.toHaveProperty("value");
+    expect(fetchMock.mock.calls[0]?.[1]?.headers["X-Conversation-Key"]).toBe(capability);
+  });
+
+  it("opens traces with the current conversation capability and preserves owner scope", async () => {
+    const capability = "owned_trace_capability_for_testing_0123456789";
+    vi.stubGlobal("localStorage", { getItem: () => capability });
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({
+      trace_id: "trace/a", owner_scoped: true, status: "success", answer: "Private result",
+      claims: [], warnings: [], dataset_snapshot_id: "snapshot-a",
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(queryApi.trace("trace/a")).resolves.toMatchObject({ owner_scoped: true });
+    expect(fetchMock).toHaveBeenCalledWith(`${apiBase}/traces/trace%2Fa`, {
+      headers: { "X-Conversation-Key": capability },
+    });
+  });
+
   it("keeps the API contract versioned", () => {
     expect(apiBase).toContain("/api/v1");
   });

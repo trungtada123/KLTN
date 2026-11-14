@@ -10,13 +10,16 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from app.contexts.market.application.data_catalog import render_query_dictionary
 from app.core.config import get_settings
+from app.core.gemini_pool_config import configured_pool, pool_requested
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
@@ -31,63 +34,7 @@ class GeminiUnavailable(RuntimeError):
 
 # Public chat may query shared market data. Private portfolio tables are
 # deliberately excluded until the API has a trusted authenticated identity.
-QUERY_SCHEMA = """FinAgent market database (read-only; PostgreSQL/SQLite compatible)
-
-Mục đích: trả lời câu hỏi về dữ liệu thị trường đã lưu. Đây là data dictionary,
-không phải danh sách cột để đoán. Chỉ dùng cột thật bên dưới và chỉ kết luận từ
-các dòng SQL trả về.
-
-TABLES
-1) instruments (một dòng/mã):
-   id PK, ticker, exchange, company_name, sector, currency, active.
-2) price_bars (OHLCV lịch sử):
-   id PK, revision_id, instrument_id FK -> instruments.id, timeframe (ví dụ 1d),
-   ts, open, high, low, close, volume, value, timezone, adjustment_type,
-   available_at. Giá/giá trị theo đơn vị nguồn (thường VND), volume là số lượng.
-3) quote_events (báo giá/sự kiện gần thời gian thực):
-   id PK, event_id, provider, revision_id, instrument_id FK, event_time, price,
-   volume, channel, available_at.
-4) market_fundamentals (snapshot chỉ tiêu cơ bản theo ngày):
-   id PK, provider, revision_id, instrument_id FK, as_of, revision_hash,
-   market_cap, pe, pb, eps, roe, dividend_yield, available_at.
-5) market_features (chỉ báo đã tính từ price_bars):
-   id PK, feature_build_id, instrument_id FK, timeframe, ts, sma20, sma50,
-   sma200, rsi14, macd, signal, return_1d, volatility20, available_at.
-6) market_data_revisions (nguồn/phiên bản dữ liệu):
-   id PK, provider, channel, source_hash, content_hash, retrieved_at,
-   availability_policy, status. Nối bằng revision_id khi cần truy vết nguồn.
-
-RELATIONSHIPS AND SEMANTICS
-- Luôn nối bảng dữ liệu với instruments bằng
-  data_table.instrument_id = instruments.id rồi lọc instruments.ticker = 'FPT'.
-- Câu hỏi giá/lịch sử/biến động dùng price_bars; giá tức thời dùng quote_events;
-  P/E, P/B, EPS, ROE, vốn hóa, cổ tức dùng market_fundamentals; RSI/SMA/MACD
-  và biến động đã tính dùng market_features.
-- ts/event_time/as_of là thời điểm dữ liệu; available_at là thời điểm hệ thống
-  nhận dữ liệu. Không nhầm hai loại thời gian và không tự đổi múi giờ.
-- Chọn bản ghi mới nhất bằng ORDER BY thời gian DESC khi người dùng hỏi “gần
-  nhất”. Với tổng hợp, dùng COUNT/SUM/AVG/MIN/MAX/ROUND/ABS/COALESCE/NULLIF.
-- Không tự tạo dữ liệu, không coi dữ liệu thiếu là 0, không suy ra fundamentals
-  từ giá. Nếu bảng/cột cần thiết không có dòng, trả kết quả rỗng.
-
-PUBLIC SCOPE
-Chỉ 6 bảng thị trường trên được truy vấn. users, credentials, portfolio_snapshots,
-holding_snapshots, portfolio_transactions và dữ liệu tài khoản cá nhân là private,
-không được truy vấn qua chat công khai.
-
-QUERY SHAPE
-Sinh một SELECT read-only có LIMIT (tối đa 100 dòng), dùng alias rõ ràng và chỉ
-chọn các cột cần thiết. Có thể JOIN nhiều bảng thị trường và GROUP BY/ORDER BY.
-Không cần trả lời theo một mẫu câu cố định. Nếu câu hỏi mơ hồ, ưu tiên truy vấn
-ít dữ liệu để xác định mã/thời gian; nếu không thể xác định an toàn thì trả SQL
-rỗng có chủ đích (SELECT ticker FROM instruments WHERE 1=0).
-
-EXAMPLES
-Giá đóng cửa FPT gần nhất: JOIN instruments i với price_bars p, WHERE i.ticker='FPT'
-AND p.timeframe='1d', ORDER BY p.ts DESC LIMIT 1.
-So sánh P/E theo mã: JOIN instruments i với market_fundamentals f, chọn i.ticker,f.pe
-WHERE i.ticker IN (...) ORDER BY f.as_of DESC LIMIT 100.
-"""
+QUERY_SCHEMA = render_query_dictionary()
 
 
 PLANNER_INSTRUCTIONS = """Bạn là bộ lập kế hoạch truy vấn cho FinAgent. Đọc data
@@ -498,7 +445,9 @@ class GeminiTextToSql:
 
     def enabled(self) -> bool:
         settings = get_settings()
-        return bool(settings.llm_enabled and settings.gemini_api_key.strip())
+        return bool(
+            settings.llm_enabled and (settings.gemini_api_key.strip() or pool_requested(settings))
+        )
 
     def _allow(self, user_id: str, calls: int = 3) -> None:
         settings = get_settings()
@@ -514,19 +463,22 @@ class GeminiTextToSql:
             raise ValueError("calls must be positive")
         # The legacy route/plan flow reserves three calls; the current Chat
         # flow passes calls=1 because routing and data selection are local.
-        if (
-            len(state.minute) + calls > settings.gemini_requests_per_minute
-            or len(global_state.minute) + calls > settings.gemini_requests_per_minute
+        use_pool = bool(pool_requested(settings))
+        if len(state.minute) + calls > settings.gemini_requests_per_minute or (
+            not use_pool and len(global_state.minute) + calls > settings.gemini_requests_per_minute
         ):
-            raise GeminiRateLimitError("Gemini rate limit: tối đa 15 request/phút")
-        if (
-            len(state.day) + calls > settings.gemini_requests_per_day
-            or len(global_state.day) + calls > settings.gemini_requests_per_day
+            raise GeminiRateLimitError(
+                f"Gemini rate limit: tối đa {settings.gemini_requests_per_minute} request/phút"
+            )
+        if len(state.day) + calls > settings.gemini_requests_per_day or (
+            not use_pool and len(global_state.day) + calls > settings.gemini_requests_per_day
         ):
-            raise GeminiRateLimitError("Gemini rate limit: tối đa 500 request/ngày")
+            raise GeminiRateLimitError(
+                f"Gemini rate limit: tối đa {settings.gemini_requests_per_day} request/ngày"
+            )
         state.minute.extend([now] * calls)
         state.day.extend([now] * calls)
-        if user_id != "__global__":
+        if user_id != "__global__" and not use_pool:
             global_state.minute.extend([now] * calls)
             global_state.day.extend([now] * calls)
 
@@ -556,6 +508,33 @@ class GeminiTextToSql:
             if max_output_tokens is not None:
                 generation_config["maxOutputTokens"] = max_output_tokens
             body["generationConfig"] = generation_config
+        try:
+            pool = configured_pool(settings)
+        except (OSError, ValueError, sqlite3.Error):
+            raise GeminiUnavailable("Gemini credential configuration unavailable") from None
+        if pool is not None:
+            from app.core.gemini_pool_http import (
+                PoolProviderUnavailable,
+                PoolRateLimited,
+                generate_with_pool,
+            )
+
+            try:
+                payload = await generate_with_pool(
+                    pool,
+                    model=settings.gemini_model,
+                    body=body,
+                    timeout_seconds=settings.gemini_pool_request_timeout_seconds,
+                )
+            except PoolRateLimited:
+                raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời") from None
+            except (PoolProviderUnavailable, OSError, ValueError, sqlite3.Error):
+                raise GeminiUnavailable("Gemini provider unavailable") from None
+        else:
+            payload = await self._generate_legacy(url, body, settings)
+        return self._response_text(payload)
+
+    async def _generate_legacy(self, url: str, body: dict, settings) -> dict:
         last_error: Exception | None = None
         for attempt in range(2):
             try:
@@ -568,9 +547,7 @@ class GeminiTextToSql:
                     if response.status_code == 429:
                         raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời")
                     if 400 <= response.status_code < 500:
-                        raise GeminiUnavailable(
-                            f"Gemini request rejected ({response.status_code})"
-                        )
+                        raise GeminiUnavailable(f"Gemini request rejected ({response.status_code})")
                     if response.status_code >= 500 and attempt < 1:
                         await asyncio.sleep(0.25)
                         continue
@@ -591,6 +568,10 @@ class GeminiTextToSql:
                 raise GeminiUnavailable("Gemini provider unavailable") from exc
         else:
             raise GeminiUnavailable("Gemini provider unavailable") from last_error
+        return payload
+
+    @staticmethod
+    def _response_text(payload: dict) -> str:
         try:
             if payload.get("promptFeedback", {}).get("blockReason"):
                 raise GeminiUnavailable("Gemini blocked the request")
@@ -607,9 +588,7 @@ class GeminiTextToSql:
                 raise GeminiUnavailable("Gemini response exceeded its output budget")
             parts = candidate["content"]["parts"]
             text = "".join(
-                str(part["text"])
-                for part in parts
-                if isinstance(part, dict) and "text" in part
+                str(part["text"]) for part in parts if isinstance(part, dict) and "text" in part
             )
             if not text.strip():
                 raise GeminiUnavailable("Gemini response was empty")
@@ -742,10 +721,7 @@ class GeminiTextToSql:
             market_answer=market_answer,
             interpretation_context=interpretation_context,
         )
-        if (
-            len(facts) > MAX_NEWS_SYNTHESIS_FACTS
-            or len(prompt) > MAX_NEWS_SYNTHESIS_INPUT_CHARS
-        ):
+        if len(facts) > MAX_NEWS_SYNTHESIS_FACTS or len(prompt) > MAX_NEWS_SYNTHESIS_INPUT_CHARS:
             raise GeminiUnavailable("News synthesis input exceeded its budget")
         self._allow(user_id, calls=1)
         raw = await self._generate(
@@ -784,9 +760,7 @@ class GeminiTextToSql:
             market_answer=market_answer,
             interpretation_context=interpretation_context,
         )
-        prompt = _NEWS_SYNTHESIS_REVIEW_INSTRUCTIONS + json.dumps(
-            request_data, ensure_ascii=False
-        )
+        prompt = _NEWS_SYNTHESIS_REVIEW_INSTRUCTIONS + json.dumps(request_data, ensure_ascii=False)
         cited_facts = request_data.get("facts", [])
         cited_fact_count = len(cited_facts) if isinstance(cited_facts, list) else 0
         if (

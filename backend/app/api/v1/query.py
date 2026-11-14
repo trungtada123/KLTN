@@ -4,14 +4,15 @@ import logging
 import os
 import re
 import time
+from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, get_ident
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import String, cast, func, or_, select
@@ -23,9 +24,17 @@ from app.api.v1.financial_reports import Identity, conversation_report_owner
 from app.api.v1.market import provider as market_provider
 from app.api.v1.news_query import answer_news_request
 from app.contexts.identity.application.credential_vault import ProviderService
+from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.market.application.service import MarketService
+from app.contexts.market.infrastructure.live_price_data import (
+    MarketPriceRequestError,
+    append_price_freshness,
+    attach_price_metadata,
+    cache_scope,
+    read_price_rows,
+    request_window,
+)
 from app.contexts.market.infrastructure.ssi_client import SsiFcDataClient
-from app.contexts.market.infrastructure.ssi_normalizers import normalize_daily_summary
 from app.contexts.news.application.planner import (
     plan_news_query,
     requires_market,
@@ -62,6 +71,11 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
     execute_readonly_sql,
     gemini_text_to_sql,
 )
+from app.contexts.query.infrastructure.owned_query_traces import (
+    OWNED_TRACE_HEADERS,
+    OWNED_TRACE_PREFIX,
+    owned_query_trace,
+)
 from app.contexts.query.infrastructure.trace_repository import (
     associate_conversation,
     load_result,
@@ -87,8 +101,8 @@ class _LiveCacheEntry:
     rows: list[dict[str, object]]
 
 
-_live_cache: dict[tuple[str, str], _LiveCacheEntry] = {}
-_live_locks: dict[tuple[str, str], asyncio.Lock] = {}
+_live_cache: dict[tuple[str, str, str], _LiveCacheEntry] = {}
+_live_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _LIVE_CACHE_SECONDS = 15.0
 
 
@@ -110,9 +124,10 @@ async def _load_live_rows(
     user_id: str,
     vault: object,
 ) -> tuple[str, list[dict[str, object]]]:
-    ticker = service.ticker_for(question)
+    ticker = service.live_ticker_for(question)
     if ticker is None:
         raise LookupError("ticker_required")
+    request_window(question, datetime.now(UTC))
     session_id = _chat_sessions.get(user_id)
     token = vault.access_token(session_id, user_id, ProviderService.FCDATA) if session_id else None  # type: ignore[attr-defined]
     if token is None:
@@ -122,16 +137,10 @@ async def _load_live_rows(
         token = vault.access_token(session_id, user_id, ProviderService.FCDATA)  # type: ignore[attr-defined]
     if not token:
         raise LookupError("fcdata_session_unavailable")
-    end = datetime.now(UTC)
-    start = end - timedelta(days=1000)
-    # securitiesSummary accepts a bounded page and, unlike the OHLC contract,
-    # is available for every equity in the FCData entitlement. The first
-    # 1000-row page contains the current sessions; normalize and sort below.
-    payload = await asyncio.wait_for(
-        SsiFcDataClient(token).securities_summary(ticker, start, end, page_index=1, page_size=1000),
+    rows = await asyncio.wait_for(
+        read_price_rows(SsiFcDataClient(token), ticker, question),
         timeout=28,
     )
-    rows = normalize_daily_summary(payload, ticker=ticker)
     return ticker, rows
 
 
@@ -142,16 +151,20 @@ async def _live_rows(
     *,
     force_refresh: bool = False,
 ) -> tuple[str, list[dict[str, object]]]:
-    ticker = service.ticker_for(question)
+    ticker = service.live_ticker_for(question)
     if ticker is None:
         raise LookupError("ticker_required")
-    cache_key = (user_id, ticker)
+    cache_key = (user_id, ticker, cache_scope(question))
     lock = _live_locks.setdefault(cache_key, asyncio.Lock())
     async with lock:
-        now = datetime.now(UTC).timestamp()
+        now = time.monotonic()
         cached = _live_cache.get(cache_key)
-        if cached is not None and not force_refresh and cached.expires_at > now:
-            return cached.ticker, cached.rows
+        refresh = force_refresh or parse_price_request(question).force_refresh
+        if cached is not None and not refresh and cached.expires_at > now:
+            return cached.ticker, [
+                {**row, "_market_cache_hit": True} if "_market_received_at" in row else row
+                for row in cached.rows
+            ]
         resolved_ticker, rows = await _load_live_rows(
             question,
             user_id,
@@ -163,7 +176,7 @@ async def _live_rows(
         if len(_live_cache) >= 1024:
             _live_cache.pop(next(iter(_live_cache)))
         _live_cache[cache_key] = _LiveCacheEntry(
-            expires_at=now + _LIVE_CACHE_SECONDS,
+            expires_at=time.monotonic() + _LIVE_CACHE_SECONDS,
             ticker=resolved_ticker,
             rows=rows,
         )
@@ -178,9 +191,14 @@ async def _compare_live_tickers(
     tickers = service.tickers_for(request.question)
     if len(tickers) < 2 or not any(term in lowered for term in comparison_terms):
         return None
+
+    def ticker_question(ticker: str) -> str:
+        pattern = r"\b(?:" + "|".join(re.escape(item) for item in tickers) + r")\b"
+        return re.sub(pattern, ticker, request.question, flags=re.I)
+
     first_ticker = tickers[0]
     first_rows = await _live_rows(
-        f"Giá gần nhất {first_ticker}",
+        ticker_question(first_ticker),
         user_id,
         vault,
         force_refresh=request.options.force_refresh,
@@ -188,7 +206,7 @@ async def _compare_live_tickers(
     other_results = await asyncio.gather(
         *(
             _live_rows(
-                f"Giá gần nhất {ticker}",
+                ticker_question(ticker),
                 user_id,
                 vault,
                 force_refresh=request.options.force_refresh,
@@ -200,11 +218,15 @@ async def _compare_live_tickers(
     claims: list[dict[str, object]] = []
     lines: list[str] = []
     base_result: dict[str, object] | None = None
+    partial = False
     for ticker, (_, rows) in zip(tickers, live_results, strict=True):
-        ticker_request = request.model_copy(update={"question": f"Giá gần nhất {ticker}"})
+        ticker_request = request.model_copy(update={"question": ticker_question(ticker)})
         ticker_result = service.answer_from_live_rows(ticker_request, rows, ticker)
-        if ticker_result.get("status") != "success":
+        attach_price_metadata(ticker_result, rows)
+        if ticker_result.get("status") not in {"success", "partial"}:
+            partial = True
             continue
+        partial = partial or ticker_result.get("status") == "partial"
         ticker_claims = ticker_result.get("claims", [])
         if not isinstance(ticker_claims, list) or not ticker_claims:
             continue
@@ -218,6 +240,12 @@ async def _compare_live_tickers(
     if base_result is None:
         return service.live_unavailable(request.question, None)
     base_result["answer"] = "### So sánh giá gần nhất\n\n" + "\n".join(lines)
+    if partial:
+        base_result["status"] = "partial"
+        base_result["answer"] += (
+            "\n\nMột phần nguồn hoặc thời điểm được hỏi chưa được xác minh; "
+            "các số hiện có giữ đúng phiên và loại nguồn bên dưới."
+        )
     base_result["claims"] = claims
     base_result["warnings"] = ["live_comparison", "ssi_securities_summary"]
     return base_result
@@ -337,6 +365,7 @@ class QueryContext(BaseModel):
     period: str | None = None
     as_of: datetime | None = None
     portfolio_id: str | None = None
+    document_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("as_of")
     @classmethod
@@ -352,6 +381,11 @@ class FinancialFollowup(BaseModel):
     option_id: Identity | None = None
 
 
+class PlanFollowup(BaseModel):
+    turn_id: UUID
+    option_index: int = Field(ge=0, le=2, strict=True)
+
+
 class QueryOptions(BaseModel):
     include_trace: bool = True
     top_k: int = Field(default=8, ge=1, le=50)
@@ -359,6 +393,7 @@ class QueryOptions(BaseModel):
     news_mode: Literal["live", "snapshot"] | None = None
     financial_followup: FinancialFollowup | None = None
     financial_new_question: bool = False
+    plan_followup: PlanFollowup | None = None
 
 
 class QueryRequest(BaseModel):
@@ -371,6 +406,11 @@ class QueryRequest(BaseModel):
     client_turn_id: UUID | None = None
 
 
+class QuerySynthesis(BaseModel):
+    answer: str
+    source_refs: list[str]
+
+
 class QueryResponse(BaseModel):
     trace_id: str
     status: str
@@ -381,6 +421,11 @@ class QueryResponse(BaseModel):
     conversation_id: UUID | None = None
     turn_id: UUID | None = None
     financial: dict | None = None
+    owner_scoped: bool | None = None
+    query_plan: dict | None = None
+    sections: list[dict] | None = None
+    clarification: dict | None = None
+    synthesis: QuerySynthesis | None = None
 
 
 async def _query_market(
@@ -515,13 +560,19 @@ async def _query_market(
                     force_refresh=request.options.force_refresh,
                 )
                 result = service.answer_from_live_rows(request, rows, ticker)
+                attach_price_metadata(result, rows)
+        except MarketPriceRequestError as exc:
+            result = service.live_unavailable(
+                request.question, service.live_ticker_for(request.question)
+            )
+            result["answer"] = str(exc)
+            result["warnings"] = [exc.code]
         except LookupError as exc:
             if str(exc) == "ticker_required":
                 result = service.live_unavailable(request.question, None)
                 result["answer"] = (
-                    "Ở chế độ SSI live, hãy nêu rõ mã cổ phiếu. Truy vấn tổng quan "
-                    "thị trường chưa được nối với SSI indexSummary; không thay bằng "
-                    "dữ liệu mẫu."
+                    "Bạn muốn xem giá của công ty hoặc mã cổ phiếu nào? "
+                    "Bạn có thể nhập như HPG, FPT hoặc SHS."
                 )
                 result["warnings"] = ["ticker_required_for_live_market_query"]
             else:
@@ -529,10 +580,10 @@ async def _query_market(
         except Exception:
             # Live mode must never silently substitute fixture data.
             logger.exception(
-                "SSI live query failed for ticker=%s", service.ticker_for(request.question)
+                "SSI live query failed for ticker=%s", service.live_ticker_for(request.question)
             )
             result = service.live_unavailable(
-                request.question, service.ticker_for(request.question)
+                request.question, service.live_ticker_for(request.question)
             )
         if (
             result.get("status") == "success"
@@ -595,10 +646,20 @@ async def _compose_final_answer(
     market_answer: str | None = None,
 ) -> dict:
     """Apply the same evidence-bound final composer to web and bot requests."""
+    market_claims = result.get("claims", [])
+    if market_claims and all(
+        isinstance(claim.get("market_data"), dict)
+        and claim.get("metric") in {"close", "open", "high", "low"}
+        for claim in market_claims
+    ):
+        # Simple price/date answers are already complete. An extra editor can
+        # change the session or confuse fetch time with trade time, and adds
+        # two provider calls to a lookup that needs no generated prose.
+        return append_price_freshness(result)
     artifact_root = Path(get_settings().news_artifact_dir)
     if not artifact_root.is_absolute():
         artifact_root = Path(__file__).resolve().parents[4] / artifact_root
-    return await synthesize_news_result(
+    final = await synthesize_news_result(
         request.question,
         result,
         gemini_text_to_sql,
@@ -619,6 +680,7 @@ async def _compose_final_answer(
             "news_research": result.get("_news_research"),
         },
     )
+    return append_price_freshness(final)
 
 
 async def _execute_query(
@@ -626,14 +688,20 @@ async def _execute_query(
     vault: Annotated[Vault, Depends(request_vault)],
     db: Session = Depends(get_db),  # noqa: B008
     x_user_id: str | None = Header(default=None),
-    *, news_comparison_baseline: dict | None = None,
+    *,
+    news_comparison_baseline: dict | None = None,
 ) -> QueryResponse:
     report_progress("routing", "running", "Đang xác định nhu cầu và chọn agent")
+    market_intent = requires_market(request.question)
     use_news = get_settings().news_enabled and (
-        requires_news(request.question) or request.options.news_mode is not None
+        requires_news(request.question)
+        or (request.options.news_mode is not None and not market_intent)
     )
+    # news_mode controls where News reads its sources. A persisted source
+    # preference must not turn a new price-only question into a News request.
+    # Keep the setting intact for later news questions and historical guards.
     agents = ["news"] if use_news else ["market"]
-    if use_news and requires_market(request.question):
+    if use_news and market_intent:
         agents.append("market")
     agents.append("synthesis")
     report_progress(
@@ -676,25 +744,21 @@ async def _execute_query(
             if isinstance(research, dict):
                 research["comparison_baseline"] = news_comparison_baseline
                 boundary = datetime.fromisoformat(news_comparison_baseline["as_of"])
-                research["new_document_ids"] = sorted({
-                    str(e["source_document_id"])
-                    for claim in result.get("claims", [])
-                    for e in claim.get("evidence", [])
-                    if e.get("source_document_id") and e.get("available_at")
-                    and datetime.fromisoformat(str(e["available_at"]).replace("Z", "+00:00"))
-                    > boundary
-                })
+                research.update(_news_evidence_changes(result.get("claims", []), boundary))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     market_answer = None
     if requires_market(request.question):
         market_request = request.model_copy(update={"dataset_snapshot_id": None})
-        snapshot_only = resolve_news_mode(
-            request.question,
-            request.options.news_mode,
-            get_settings().news_mode,
-            historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
-        ) == "snapshot"
+        snapshot_only = (
+            resolve_news_mode(
+                request.question,
+                request.options.news_mode,
+                get_settings().news_mode,
+                historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
+            )
+            == "snapshot"
+        )
         if snapshot_only:
             report_progress(
                 "market",
@@ -788,7 +852,9 @@ _NEW_REPORT_QUESTION = re.compile(
 
 
 def _financial_route(
-    db: Session, request: QueryRequest, conversation_id: str,
+    db: Session,
+    request: QueryRequest,
+    conversation_id: str,
 ) -> _FinancialRoute | None:
     intent = classify_financial_intent(request.question)
     choice = request.options.financial_followup
@@ -810,11 +876,16 @@ def _financial_route(
     previous = latest.response.get("financial") if latest and latest.response else None
     if choice is not None:
         if not isinstance(previous, dict) or (
-            previous.get("status"), previous.get("turn_id"), previous.get("revision")
+            previous.get("status"),
+            previous.get("turn_id"),
+            previous.get("revision"),
         ) != ("clarify", choice.turn_id, choice.revision):
             return _FinancialRoute("stale")
         return _FinancialRoute(
-            "clarify", choice.turn_id, choice.revision, choice.option_id,
+            "clarify",
+            choice.turn_id,
+            choice.revision,
+            choice.option_id,
             document_bound=bool(previous.get("document_id")),
         )
     text = " ".join(fold(request.question).split())
@@ -826,12 +897,19 @@ def _financial_route(
             and (intent == "ordinary" or not _NEW_REPORT_QUESTION.search(text))
         ):
             return _FinancialRoute(
-                "clarify", previous_id, revision, document_bound=bool(previous.get("document_id")),
+                "clarify",
+                previous_id,
+                revision,
+                document_bound=bool(previous.get("document_id")),
             )
         if (
             previous.get("document_id")
-            and previous.get("status") in {
-                "draft", "partial", "insufficient_evidence", "review_required",
+            and previous.get("status")
+            in {
+                "draft",
+                "partial",
+                "insufficient_evidence",
+                "review_required",
             }
             and FOLLOWUP.fullmatch(text)
         ):
@@ -872,7 +950,9 @@ def _financial_unavailable(route: _FinancialRoute, status: int, message: str) ->
             result["answer"] += " Hãy đặt lại câu hỏi gốc để tiếp tục."
         else:
             result["retry_followup"] = FinancialFollowup(
-                turn_id=route.previous_id, revision=route.revision, option_id=route.option_id,
+                turn_id=route.previous_id,
+                revision=route.revision,
+                option_id=route.option_id,
             ).model_dump(exclude_none=True)
     return result
 
@@ -910,12 +990,20 @@ async def _execute_financial(
             elif route.action == "clarify":
                 assert route.previous_id is not None and route.revision is not None
                 financial = await asyncio.to_thread(
-                    reports.clarify, owner, route.previous_id, route.revision,
-                    route.option_id, None if route.option_id else question,
+                    reports.clarify,
+                    owner,
+                    route.previous_id,
+                    route.revision,
+                    route.option_id,
+                    None if route.option_id else question,
                 )
             else:
                 financial = await asyncio.to_thread(
-                    reports.ask, owner, None, question, route.previous_id,
+                    reports.ask,
+                    owner,
+                    None,
+                    question,
+                    route.previous_id,
                 )
     except TimeoutError:
         financial = _financial_unavailable(route, 504, _REPORT_ERRORS[504])
@@ -935,7 +1023,9 @@ async def _execute_financial(
         status = "partial"
     elif financial_status == "partial":
         report_progress(
-            "financial", "warning", "Đã trả lời phần có nguồn; còn chỉ tiêu chưa xác minh",
+            "financial",
+            "warning",
+            "Đã trả lời phần có nguồn; còn chỉ tiêu chưa xác minh",
         )
         status = "partial"
     else:
@@ -959,8 +1049,30 @@ def _report_service(request: Request) -> FinancialReports | None:
 ReportService = Annotated[FinancialReports | None, Depends(_report_service)]
 
 
+def _news_evidence_changes(claims: list, boundary: datetime) -> dict:
+    acquired, annotated = set(), set()
+    for claim in claims:
+        for evidence in claim.get("evidence", []):
+            identity = evidence.get("source_document_id")
+            if not identity or not evidence.get("available_at"):
+                continue
+            available = datetime.fromisoformat(str(evidence["available_at"]).replace("Z", "+00:00"))
+            if available > boundary:
+                acquired.add(str(identity))
+            elif evidence.get("annotation_known_at"):
+                known = datetime.fromisoformat(
+                    str(evidence["annotation_known_at"]).replace("Z", "+00:00")
+                )
+                if known > boundary:
+                    annotated.add(str(identity))
+    return {"new_document_ids": sorted(acquired), "updated_annotation_ids": sorted(annotated)}
+
+
 def _owned_news_comparison_baseline(
-    db: Session, request: QueryRequest, conversation_id: str, capability_hash: str,
+    db: Session,
+    request: QueryRequest,
+    conversation_id: str,
+    capability_hash: str,
 ) -> dict | None:
     """Only prior news evidence from this already-owned conversation is a baseline."""
     if not news_research_intent(request.question).compare_previous:
@@ -968,10 +1080,13 @@ def _owned_news_comparison_baseline(
     ensure_owned_conversation(db, capability_hash, conversation_id)
     requested = plan_news_query(request.question, context_ticker=request.context.ticker)
     previous = db.scalars(
-        select(ConversationTurnRecord).where(
+        select(ConversationTurnRecord)
+        .where(
             ConversationTurnRecord.conversation_id == conversation_id,
             ConversationTurnRecord.status.in_(("success", "partial")),
-        ).order_by(ConversationTurnRecord.started_at.desc()).limit(6)
+        )
+        .order_by(ConversationTurnRecord.started_at.desc())
+        .limit(6)
     )
     for turn in previous:
         response = turn.response or {}
@@ -995,14 +1110,148 @@ def _owned_news_comparison_baseline(
         if request.context.as_of is not None and boundary > request.context.as_of:
             continue
         return {
-            "as_of": boundary.isoformat(), "snapshot_id": snapshot.id,
-            "document_ids": sorted({
-                str(e["source_document_id"])
-                for claim in claims for e in claim.get("evidence", [])
-                if e.get("source_document_id")
-            }),
+            "as_of": boundary.isoformat(),
+            "snapshot_id": snapshot.id,
+            "document_ids": sorted(
+                {
+                    str(e["source_document_id"])
+                    for claim in claims
+                    for e in claim.get("evidence", [])
+                    if e.get("source_document_id")
+                }
+            ),
         }
     return None
+
+
+async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_id, http_request):
+    from app.contexts.query.infrastructure.ai_query_runtime import execute_owned_ai_query
+    from app.contexts.query.infrastructure.market_task_service import (
+        MarketRefreshCoordinator,
+        MarketTaskService,
+    )
+
+    settings = get_settings()
+    identity = user_id or "demo-user"
+    followup = request.options.financial_followup
+    if followup is not None:
+        if reports is None or not reports.unified_chat_enabled:
+            raise HTTPException(status_code=503, detail="Bộ xử lý báo cáo chưa sẵn sàng.")
+        # A worker continuation is an explicit capability, never a second NLP
+        # classification. Check the latest owned conversation response too.
+        latest = db.scalar(
+            select(ConversationTurnRecord)
+            .where(
+                ConversationTurnRecord.conversation_id == str(request.conversation_id),
+                ConversationTurnRecord.id != turn_id,
+                ConversationTurnRecord.status.in_(("success", "partial")),
+            )
+            .order_by(ConversationTurnRecord.started_at.desc(), ConversationTurnRecord.id.desc())
+            .limit(1)
+        )
+        saved = latest.response if latest and isinstance(latest.response, dict) else {}
+        sources = [saved.get("financial")]
+        for section in saved.get("sections", []):
+            sources.extend([section.get("financial"), *section.get("source_turns", [])])
+        if not any(
+            isinstance(source, dict)
+            and source.get("status") == "clarify"
+            and source.get("turn_id") == followup.turn_id
+            and source.get("revision") == followup.revision
+            for source in sources
+        ):
+            raise HTTPException(status_code=409, detail="Lượt làm rõ báo cáo đã thay đổi.")
+        response = await _execute_financial(
+            reports,
+            _FinancialRoute(
+                "clarify",
+                followup.turn_id,
+                followup.revision,
+                followup.option_id,
+                document_bound=True,
+            ),
+            request.question,
+            owner,
+        )
+        response.trace_id, response.owner_scoped = f"aq_{uuid4().hex}", True
+        response.query_plan = saved.get("query_plan")
+        if saved.get("sections") and response.financial is not None:
+            sections = deepcopy(saved["sections"])
+            for section in sections:
+                source = section.get("financial") or {}
+                if source.get("turn_id") == followup.turn_id:
+                    section.update(
+                        financial=response.financial,
+                        answer=response.financial["answer"],
+                        status="complete" if response.status == "success" else "partial",
+                    )
+            # Completed independent sections retain their original source date
+            # and trace. Resolving a worker choice never re-runs Market/News.
+            response.sections = sections
+            response.financial = None
+            response.answer = "\n\n".join(section.get("answer", "") for section in sections)
+            response.status = (
+                "success"
+                if all(section["status"] == "complete" for section in sections)
+                else "partial"
+            )
+            response.claims = [claim for section in sections for claim in section.get("claims", [])]
+            response.dataset_snapshot_id = saved.get("dataset_snapshot_id", "owned-multi-source")
+        return response
+
+    async def client_provider():
+        session_id = _chat_sessions.get(identity)
+        token = (
+            vault.access_token(session_id, identity, ProviderService.FCDATA) if session_id else None
+        )
+        if token is None:
+            session = await start_fcdata_session(vault, identity)
+            _chat_sessions[identity] = session.session_id
+            token = vault.access_token(session.session_id, identity, ProviderService.FCDATA)
+        if not token:
+            raise LookupError("fcdata_session_unavailable")
+        from app.workers.market import _new_market_client, _protocol
+
+        return _new_market_client(_protocol(settings), settings, token)
+
+    # Testing hooks supply a server-owned frozen scope/clock, never an expected
+    # answer or a plan. The normal application always uses its actual clock.
+    state = http_request.app.state if http_request is not None else None
+    coordinator = getattr(state, "ai_market_refresh_coordinator", None) if state else None
+    if coordinator is None:
+        coordinator = MarketRefreshCoordinator()
+        if state:
+            state.ai_market_refresh_coordinator = coordinator
+    factory = getattr(state, "ai_market_service_factory", None) if state else None
+    market = (
+        factory(client_provider)
+        if factory
+        else MarketTaskService(
+            settings=settings,
+            sync_engine=db.get_bind(),
+            gateway=gemini_text_to_sql,
+            client_provider=client_provider,
+            refresh_coordinator=coordinator,
+        )
+    )
+    clock = getattr(state, "ai_calendar_clock", None) if state else None
+    try:
+        result = await execute_owned_ai_query(
+            request,
+            db=db,
+            reports=reports,
+            owner=owner,
+            user_id=identity,
+            current_turn_id=turn_id,
+            settings=settings,
+            gateway=gemini_text_to_sql,
+            market_service=market,
+            now=clock() if callable(clock) else None,
+            news_replay=getattr(state, "ai_news_replay", None) if state else None,
+        )
+        return QueryResponse.model_validate(result)
+    finally:
+        await market.close()
 
 
 @router.post("", response_model=QueryResponse, response_model_exclude_none=True)
@@ -1013,17 +1262,32 @@ async def query(
     x_user_id: str | None = Header(default=None),
     x_conversation_key: str | None = Header(default=None),
     reports: ReportService = None,
+    http_request: Request = None,
+    http_response: Response = None,
 ) -> QueryResponse:
     """Run the ordinary query path and optionally persist its conversation turn."""
     financial_enabled = (
         reports is not None and reports.unified_chat_enabled and request.channel == "web"
     )
+    settings = get_settings()
+    ai_enabled = request.channel == "web" and settings.query_router_mode == "ai"
+    if http_response is not None and (ai_enabled or financial_enabled):
+        http_response.headers.update(OWNED_TRACE_HEADERS)
+    if ai_enabled and settings.market_query_engine != "text_to_sql":
+        raise HTTPException(
+            status_code=503, detail="AI router cần engine Text-to-SQL được cấu hình."
+        )
     if request.conversation_id is None:
         if request.client_turn_id is not None:
             raise HTTPException(status_code=422, detail="client_turn_id cần có conversation_id.")
+        if ai_enabled:
+            raise HTTPException(
+                status_code=422, detail="Hãy mở cuộc trò chuyện để sử dụng AI query."
+            )
         if financial_enabled and classify_financial_intent(request.question) != "ordinary":
             raise HTTPException(
-                status_code=422, detail="Hãy mở cuộc trò chuyện để hỏi báo cáo tài chính.",
+                status_code=422,
+                detail="Hãy mở cuộc trò chuyện để hỏi báo cáo tài chính.",
             )
         return await _execute_query(request, vault, db, x_user_id)
     if x_conversation_key is None:
@@ -1041,19 +1305,30 @@ async def query(
         request_options.pop("financial_followup", None)
     if not request.options.financial_new_question:
         request_options.pop("financial_new_question", None)
+    if request.options.plan_followup is None:
+        request_options.pop("plan_followup", None)
     try:
         ensure_owned_conversation(db, capability_hash, conversation_id)
         financial_route = None
-        if financial_enabled:
+        if financial_enabled and not ai_enabled:
             financial_route = _financial_route(db, request, conversation_id)
-        if financial_route:
+        if ai_enabled or financial_route:
             resolution = FollowupResolution(
-                request.question, {"context": raw_context, "followup": {"task": "financial"}}, None,
+                request.question,
+                {
+                    "context": raw_context,
+                    "followup": {"task": "ai_plan" if ai_enabled else "financial"},
+                },
+                request.dataset_snapshot_id if ai_enabled else None,
             )
         else:
             resolution = resolve_followup(
-                db, conversation_id, request.question, raw_context,
-                request.dataset_snapshot_id, request_options,
+                db,
+                conversation_id,
+                request.question,
+                raw_context,
+                request.dataset_snapshot_id,
+                request_options,
             )
         turn, is_new = begin_turn(
             db,
@@ -1078,7 +1353,7 @@ async def query(
             duplicate_response = response_for_duplicate(turn)
         except ConversationConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if "financial" not in duplicate_response:
+        if "financial" not in duplicate_response and not duplicate_response.get("owner_scoped"):
             service.register_result(duplicate_response)
         return QueryResponse.model_validate(duplicate_response)
 
@@ -1106,21 +1381,40 @@ async def query(
             }
         )
         try:
-            if financial_route:
+            if ai_enabled:
+                response = await _execute_owned_plan(
+                    effective_request,
+                    vault,
+                    db,
+                    x_user_id,
+                    reports,
+                    conversation_report_owner(capability_hash, conversation_id),
+                    str(turn.id),
+                    http_request,
+                )
+            elif financial_route:
                 assert reports is not None
                 response = await _execute_financial(
-                    reports, financial_route, request.question,
+                    reports,
+                    financial_route,
+                    request.question,
                     conversation_report_owner(capability_hash, conversation_id),
                 )
             else:
                 baseline = _owned_news_comparison_baseline(
-                    db, effective_request, conversation_id, capability_hash,
+                    db,
+                    effective_request,
+                    conversation_id,
+                    capability_hash,
                 )
                 if baseline is None:
                     response = await _execute_query(effective_request, vault, db, x_user_id)
                 else:
                     response = await _execute_query(
-                        effective_request, vault, db, x_user_id,
+                        effective_request,
+                        vault,
+                        db,
+                        x_user_id,
                         news_comparison_baseline=baseline,
                     )
         except asyncio.CancelledError:
@@ -1160,7 +1454,7 @@ async def query(
     response.conversation_id = request.conversation_id
     response.turn_id = UUID(turn.id)
     response_payload = response.model_dump(mode="json", exclude_none=True)
-    if response.financial is None:
+    if response.financial is None and not response.owner_scoped:
         service.register_result(response_payload)
         try:
             associate_conversation(
@@ -1191,7 +1485,7 @@ async def query(
             dict.fromkeys([*response.warnings, "history_persistence_unavailable"])
         )
         response_payload = response.model_dump(mode="json", exclude_none=True)
-        if response.financial is None:
+        if response.financial is None and not response.owner_scoped:
             service.register_result(response_payload)
         logger.warning("Conversation response could not be saved")
     return response
@@ -1205,6 +1499,7 @@ async def query_stream(
     x_user_id: str | None = Header(default=None),
     x_conversation_key: str | None = Header(default=None),
     reports: ReportService = None,
+    http_request: Request = None,
 ) -> StreamingResponse:
     """Stream real operation events, followed by the unchanged validated result."""
 
@@ -1240,7 +1535,13 @@ async def query_stream(
             token = progress_sink.set(publish)
             try:
                 response = await query(
-                    request, vault, db, x_user_id, x_conversation_key, reports,
+                    request,
+                    vault,
+                    db,
+                    x_user_id,
+                    x_conversation_key,
+                    reports,
+                    http_request,
                 )
                 await queue.put(("result", response.model_dump(mode="json", exclude_none=True)))
             except HTTPException as exc:
@@ -1273,8 +1574,11 @@ async def query_stream(
             await asyncio.gather(task, return_exceptions=True)
 
     cache_control = "no-cache, no-transform"
-    if (
-        reports is not None and reports.unified_chat_enabled and request.conversation_id is not None
+    if request.conversation_id is not None and (
+        reports is not None
+        and reports.unified_chat_enabled
+        or request.channel == "web"
+        and get_settings().query_router_mode == "ai"
     ):
         cache_control = "private, no-store, no-transform"
     return StreamingResponse(
@@ -1283,12 +1587,27 @@ async def query_stream(
         headers={
             "Cache-Control": cache_control,
             "X-Accel-Buffering": "no",
+            "Vary": "X-Conversation-Key",
         },
     )
 
 
 @router.get("/traces/{trace_id}", response_model=QueryResponse, response_model_exclude_none=True)
-def get_trace(trace_id: str, db: Session = Depends(get_db)) -> QueryResponse:  # noqa: B008
+def get_trace(
+    trace_id: str,
+    response: Response,
+    x_conversation_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> QueryResponse:
+    if trace_id.startswith(OWNED_TRACE_PREFIX):
+        response.headers.update(OWNED_TRACE_HEADERS)
+        try:
+            return QueryResponse.model_validate(owned_query_trace(db, trace_id, x_conversation_key))
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise HTTPException(
+                503, "trace storage unavailable", headers=OWNED_TRACE_HEADERS
+            ) from exc
     result = service.trace(trace_id)
     if result is None and (
         get_settings().news_enabled
@@ -1306,7 +1625,28 @@ def get_trace(trace_id: str, db: Session = Depends(get_db)) -> QueryResponse:  #
 
 
 @router.get("/evidence/{trace_id}")
-def get_evidence(trace_id: str, db: Session = Depends(get_db)) -> dict[str, object]:  # noqa: B008
+def get_evidence(
+    trace_id: str,
+    response: Response,
+    x_conversation_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> dict[str, object]:
+    if trace_id.startswith(OWNED_TRACE_PREFIX):
+        response.headers.update(OWNED_TRACE_HEADERS)
+        try:
+            result = owned_query_trace(db, trace_id, x_conversation_key)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise HTTPException(
+                503, "trace storage unavailable", headers=OWNED_TRACE_HEADERS
+            ) from exc
+        return {
+            "trace_id": trace_id,
+            "owner_scoped": True,
+            "dataset_snapshot_id": result.get("dataset_snapshot_id"),
+            "claims": result.get("claims", []),
+            "warnings": result.get("warnings", []),
+        }
     result = service.trace(trace_id)
     if result is None and (
         get_settings().news_enabled

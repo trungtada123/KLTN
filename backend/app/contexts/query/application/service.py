@@ -1,6 +1,12 @@
+import math
 import re
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import UTC, datetime
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+from app.contexts.market.application.price_request import fold_price_text, parse_price_request
 from app.contexts.market.application.service import MarketService
 from app.contexts.market.infrastructure.fixture_provider import (
     UNIVERSE,
@@ -11,6 +17,57 @@ _TICKER_RE = re.compile(r"\b[A-Z]{2,5}\b")
 _KNOWN_TICKERS = {row[0] for row in UNIVERSE}
 
 
+def is_private_query_result(result: Mapping[str, object]) -> bool:
+    """Keep owner envelopes and report sources out of all public trace stores.
+
+    Inspect structured routing/source labels, not question or article wording:
+    public News may discuss financial results without containing private report
+    evidence. Walk nested sections/plans/claims as well as legacy envelopes.
+    Malformed non-false ownership flags fail closed at this public boundary.
+    """
+    pending: list[object] = [result]
+    seen: set[int] = set()
+    label_keys = {
+        "service", "agent", "intent", "claim_type", "source", "source_type",
+        "dataset_snapshot_id", "provider_label",
+    }
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, (Mapping, list, tuple)) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if not isinstance(item, Mapping):
+            pending.extend(item)
+            continue
+        if str(item.get("trace_id", "")).startswith("aq_"):
+            return True
+        if "owner_scoped" in item and item["owner_scoped"] is not None:
+            if item["owner_scoped"] is not False:
+                return True
+        if "financial" in item and item["financial"] is not None:
+            return True
+        for key in label_keys:
+            value = item.get(key)
+            if not isinstance(value, str):
+                continue
+            label = value.strip().casefold()
+            if label.startswith("provider_label:"):
+                label = label.removeprefix("provider_label:")
+            if label == "financial" or label.startswith(("financial_", "financial-")):
+                return True
+        # Persisted traces retain provider labels as warnings. Do not classify
+        # free-form answer/question text or arbitrary warning prose.
+        warnings = item.get("warnings")
+        if isinstance(warnings, (list, tuple)):
+            for warning in warnings:
+                if isinstance(warning, str) and warning.casefold().startswith(
+                    ("provider_label:financial_", "provider_label:financial-")
+                ):
+                    return True
+        pending.extend(item.values())
+    return False
+
+
 class QueryService:
     """Deterministic rule router for structured market questions in P0."""
 
@@ -19,30 +76,97 @@ class QueryService:
         self._traces: dict[str, dict[str, object]] = {}
 
     def register_result(self, result: dict[str, object]) -> None:
-        """Keep news and multi-source envelopes available to the trace endpoint."""
+        """Register a detached public envelope; private results are safely skipped."""
+        if is_private_query_result(result):
+            if "trace_id" in result:
+                self._traces.pop(str(result["trace_id"]), None)
+            return
+        trace_id = str(result["trace_id"])
         if len(self._traces) >= 1024:
             self._traces.pop(next(iter(self._traces)))
-        self._traces[str(result["trace_id"])] = result
+        self._traces[trace_id] = deepcopy(result)
+
+    @staticmethod
+    def _query_tickers(question: str) -> list[str]:
+        # Use the same issuer names/ambiguity guards as conversation planning.
+        # Keep article matching separate; this is user-query interpretation.
+        from app.contexts.news.application.planner import resolve_tickers
+
+        normalized = re.sub(r"(?<=\b[A-Z])\s+(?=[A-Z]\b)", "", question, flags=re.IGNORECASE)
+        return resolve_tickers(normalized, user_query=True)
 
     @staticmethod
     def _ticker(question: str, requested: str | None) -> str | None:
         if requested:
             candidate = re.sub(r"\s+", "", requested).upper()
             return candidate if candidate in _KNOWN_TICKERS else None
-        # Users often type a ticker with spaces ("F P T") in Telegram.
-        normalized = re.sub(r"(?<=\b[A-Z])\s+(?=[A-Z]\b)", "", question.upper())
-        return next(
-            (
-                candidate
-                for candidate in _TICKER_RE.findall(normalized)
-                if candidate in _KNOWN_TICKERS
-            ),
-            None,
-        )
+        candidates = QueryService._query_tickers(question)
+        return candidates[0] if len(candidates) == 1 else None
 
     def ticker_for(self, question: str, requested: str | None = None) -> str | None:
         """Resolve a supported ticker without exposing the router internals."""
         return self._ticker(question, requested)
+
+    def live_ticker_for(self, question: str, requested: str | None = None) -> str | None:
+        """A dashboard display list must not restrict SSI's searchable symbols.
+
+        An extra literal symbol is only a provider query candidate. SSI's
+        returned symbol/date/value must validate before it becomes evidence.
+        Do not interpret arbitrary Vietnamese filler words as new instruments.
+        """
+        known = self.ticker_for(question, requested) if requested else self.ticker_for(question)
+        if known:
+            return known
+        if requested and re.fullmatch(r"[A-Za-z]{3}", requested):
+            return requested.upper()
+        if len(self._query_tickers(question)) > 1:
+            return None
+        if not parse_price_request(question).is_price_request:
+            return None
+        words = {
+            "GIA",
+            "MOI",
+            "BAO",
+            "HOM",
+            "NAY",
+            "THI",
+            "CON",
+            "CHO",
+            "TUI",
+            "TOI",
+            "XIN",
+            "BAN",
+            "CAO",
+            "LUC",
+            "LOW",
+            "USD",
+            "VND",
+            "CEO",
+            "CUA",
+            "TAI",
+            "NHA",
+            "TEN",
+        }
+        literal = [
+            word
+            for word in re.findall(r"\b[A-Z]{3}\b", question)
+            if word not in words and word not in _KNOWN_TICKERS
+        ]
+        if len(set(literal)) == 1:
+            return literal[0]
+        # Match raw letters here so Vietnamese “nhà” does not become the
+        # unrelated symbol NHA merely because accent folding removed its tone.
+        matches = re.findall(
+            r"\b(?:giá|gia|mã|ma|cổ phiếu|co phieu|price(?: of)?)\s+([a-z]{3})\b",
+            question,
+            flags=re.IGNORECASE,
+        )
+        candidates = {
+            word.upper()
+            for word in matches
+            if word.upper() not in words and word.upper() not in _KNOWN_TICKERS
+        }
+        return next(iter(candidates)) if len(candidates) == 1 else None
 
     @staticmethod
     def tickers_for(question: str) -> list[str]:
@@ -79,27 +203,157 @@ class QueryService:
         """Build a user-facing market answer from normalized SSI rows."""
         trace_id = f"tr_{uuid4().hex}"
         question = request.question.strip()  # type: ignore[attr-defined]
-        lowered = question.lower()
+        lowered = question.lower() + " " + fold_price_text(question)
+        intent = parse_price_request(question)
+        vn = ZoneInfo("Asia/Ho_Chi_Minh")
+        today = datetime.now(vn).date()
+
+        def unavailable(message: str, code: str):
+            result = QueryService.live_unavailable(question, ticker)
+            result["answer"] = message
+            result["warnings"] = [code]
+            return result
+
+        if intent.invalid_date:
+            return unavailable(
+                "Ngày trong câu hỏi không hợp lệ. Bạn kiểm tra lại ngày/tháng/năm nhé.",
+                "market_invalid_date",
+            )
+        requested_dates = [
+            datetime.strptime(token, "%d/%m/%Y" if "/" in token else "%Y-%m-%d").date()
+            for token in intent.date_tokens
+        ]
+        if any(day > today for day in requested_dates):
+            return unavailable(
+                "Ngày bạn hỏi ở tương lai nên chưa có dữ liệu giao dịch. "
+                "Mình không dùng giá hiện tại để trả thay.",
+                "market_future_date",
+            )
         parsed: list[dict[str, object]] = []
-        from datetime import datetime
 
         for row in rows:
             raw_date = str(row.get("trading_date") or "")
             try:
-                date = datetime.strptime(raw_date.replace("-", "/"), "%Y/%m/%d").date()
+                date = datetime.fromisoformat(
+                    raw_date.replace("/", "-").replace("Z", "+00:00")
+                ).date()
                 close = float(row.get("close") or 0)
+                opened = float(row.get("open") or 0)
                 high = float(row.get("high") or 0)
                 low = float(row.get("low") or 0)
                 volume = float(row.get("volume") or 0)
             except (TypeError, ValueError):
                 continue
-            if close > 0:
+            if (
+                close > 0
+                and all(math.isfinite(value) for value in (close, opened, high, low, volume))
+                and date <= today
+            ):
                 parsed.append(
-                    {"date": date, "close": close, "high": high, "low": low, "volume": volume}
+                    {
+                        "date": date,
+                        "open": opened,
+                        "close": close,
+                        "high": high,
+                        "low": low,
+                        "volume": volume,
+                        "packet": row,
+                    }
                 )
+        if intent.requested_date:
+            parsed = [item for item in parsed if item["date"] == intent.requested_date]
+        elif requested_dates:
+            parsed = [
+                item
+                for item in parsed
+                if requested_dates[0]
+                <= item["date"]
+                <= (requested_dates[-1] if len(requested_dates) > 1 else today)
+            ]
         parsed.sort(key=lambda item: item["date"])
         if not parsed:
-            return QueryService.live_unavailable(question, ticker)
+            return unavailable(
+                f"Chưa tìm thấy dữ liệu SSI của {ticker} đúng ngày "
+                "hoặc khoảng thời gian bạn yêu cầu. Mình không lấy phiên khác để trả thay.",
+                "market_requested_date_missing",
+            )
+        if (
+            intent.is_price_request
+            and not intent.requires_history
+            and not any(
+                term in lowered for term in ("p/e", "p/b", "eps", "roe", "phan tich", "phân tích")
+            )
+        ):
+            item = parsed[-1]
+            packet = item["packet"]
+            kind = packet.get("_market_kind", "daily_summary")
+            field = (
+                "open"
+                if any(term in lowered for term in ("mở cửa", "mo cua", "open"))
+                else (
+                    "high"
+                    if any(term in lowered for term in ("cao nhất", "cao nhat", "high"))
+                    else "low"
+                    if any(term in lowered for term in ("thấp nhất", "thap nhat", "low"))
+                    else "close"
+                )
+            )
+            if item[field] <= 0:
+                return unavailable(
+                    f"Nguồn SSI chưa có giá {field} hợp lệ cho {ticker} trong phiên được hỏi.",
+                    "market_requested_field_missing",
+                )
+            day_label = item["date"].strftime("%d/%m/%Y")
+            label = {
+                "open": "Giá mở cửa",
+                "high": "Giá cao nhất",
+                "low": "Giá thấp nhất",
+                "close": "Giá đóng cửa",
+            }[field]
+            if kind == "minute_candle":
+                label = (
+                    "Giá kết thúc nến một phút" if field == "close" else label + " của nến một phút"
+                )
+            value = {field: item[field], "date": day_label}
+            status = "success"
+            raw_price = str(packet.get(field) or item[field])
+            from decimal import Decimal
+
+            price = format(Decimal(raw_price).normalize(), ",f")
+            price = price.replace(",", "_").replace(".", ",").replace("_", ".")
+            answer = f"**{label} của {ticker}:** {price} VND (phiên **{day_label}**)."
+            warnings = ["live_data", "ssi_securities_summary"]
+            if kind == "minute_candle":
+                warnings = ["live_data", "ssi_minute_candle"]
+                if packet.get("_market_intraday_note"):
+                    status = "partial"
+                    warnings.append("market_intraday_delayed")
+            elif intent.wants_intraday or (intent.wants_today and item["date"] != today):
+                status = "partial"
+                answer = (
+                    "Chưa đọc được giá đúng thời điểm trong ngày bạn hỏi. "
+                    "Nguồn hiện có cho biết:\n\n"
+                    + answer
+                )
+                warnings.append("market_intraday_not_verified")
+            return {
+                "trace_id": trace_id,
+                "status": status,
+                "answer": answer,
+                "claims": [
+                    {
+                        "id": f"cl_{trace_id}",
+                        "ticker": ticker,
+                        "metric": field,
+                        "value": value,
+                        "available_at": packet.get("_market_received_at")
+                        or datetime.now(UTC).isoformat(),
+                        "source": "SSI FCData OHLC 1m" if kind == "minute_candle" else "SSI FCData",
+                    }
+                ],
+                "warnings": warnings,
+                "dataset_snapshot_id": "ssi-fcdata-live",
+            }
         technical_requested = any(
             term in lowered
             for term in (
@@ -332,7 +586,9 @@ class QueryService:
             elif any(term in lowered for term in one_year_terms):
                 selected = parsed[-252:] if len(parsed) >= 252 else parsed
                 metric = "year"
-            elif any(term in lowered for term in ("lịch sử", "lich su", "history")):
+            elif intent.is_date_range or any(
+                term in lowered for term in ("lịch sử", "lich su", "history")
+            ):
                 metric = "history"
             elif "khối lượng" in lowered or "volume" in lowered:
                 metric = "volume"
@@ -839,11 +1095,20 @@ class QueryService:
         result = self._answer(request)
         # Fixture mode keeps a bounded in-process trace index. Production can
         # replace this with the SQL trace repository without changing the API.
-        self._traces[str(result["trace_id"])] = result
+        self.register_result(result)
         if len(self._traces) > 1000:
             oldest = next(iter(self._traces))
             del self._traces[oldest]
         return result
 
     def trace(self, trace_id: str) -> dict[str, object] | None:
-        return self._traces.get(trace_id)
+        if trace_id.startswith("aq_"):
+            self._traces.pop(trace_id, None)
+            return None
+        result = self._traces.get(trace_id)
+        if result is None:
+            return None
+        if is_private_query_result(result):
+            self._traces.pop(trace_id, None)
+            return None
+        return deepcopy(result)

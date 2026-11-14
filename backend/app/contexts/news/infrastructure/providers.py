@@ -13,6 +13,7 @@ import sqlite3
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -24,13 +25,29 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
-from app.contexts.news.application.planner import resolve_tickers
+from app.contexts.news.application.focus_matching import (
+    event_anchors_match,
+    event_match,
+    focus_match,
+    focus_score,
+    phrase_in,
+    subject_match,
+)
+from app.contexts.news.application.planner import _STOP_WORDS, query_news_focus, resolve_tickers
 from app.contexts.news.application.ports import SearchProvider
-from app.contexts.news.domain.models import NewsDocument, content_sha256
+from app.contexts.news.application.search_focus import SearchFocus, fold_text
+from app.contexts.news.domain.models import NewsDocument, NewsQuery, content_sha256
+from app.contexts.news.infrastructure.archive_discovery import discover_archive
 from app.contexts.news.infrastructure.artifacts import (
     EventAnnotations,
     NewsArtifactStore,
     extract_event_annotations,
+)
+from app.contexts.news.infrastructure.retrieval import (
+    _exact_status_quote,
+    _matches_query,
+    _window_anchor,
+    _window_contains,
 )
 from app.contexts.news.infrastructure.sources import (
     NEWS_SOURCES,
@@ -52,7 +69,7 @@ MAX_REFERENCE_URLS = 2
 MAX_REFERENCE_DEPTH = 2
 RSS_CACHE_SECONDS = 300
 ARTICLE_CACHE_SECONDS = 300
-ARTICLE_INGESTION_RULES_VERSION = "news-v2-verified-dates-entities-lineage"
+ARTICLE_INGESTION_RULES_VERSION = "news-v3-bounded-lead-and-conclusion-excerpt"
 _USER_AGENT = "FinAgentNewsReader/1.0 (+https://finagent.local/news-ingestion)"
 _SUPPORTED_TICKERS = frozenset(row[0] for row in UNIVERSE)
 
@@ -69,6 +86,7 @@ class DiscoveryResult:
     summary: str = ""
     published_at: datetime | None = None
     updated_at: datetime | None = None
+    subject_requires_article_check: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,16 +426,41 @@ def _clean_plain_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _retained_excerpt(text: str, limit: int = 2000) -> str:
+    """Retain exact whole-sentence spans from lead and conclusion, not only lead.
+
+    This representation is deterministic and independent of the user query.
+    Changing the ingestion version creates a new immutable capture; it never
+    overwrites an earlier excerpt or implies that the publisher edited its story.
+    """
+    value = _clean_plain_text(text)
+    if len(value) <= limit:
+        return value
+    marker = "\n[… Phần giữa bài đã được lược …]\n"
+    room = (limit-len(marker))//2
+    boundaries = [m.end() for m in re.finditer(r"(?<=[.!?])\s+", value)]
+    head_end = max((end for end in boundaries if end <= room), default=room)
+    tail_start = min((end for end in boundaries if end >= len(value)-room),
+                     default=len(value)-room)
+    return value[:head_end].strip() + marker + value[tail_start:].strip()
+
+
 def _fold(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text.casefold())
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
 
 
 def _query_tickers(query: str) -> list[str]:
-    candidates = re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9&]{1,5}(?![A-Za-z0-9])", query)
+    # Capitalized request framing is not an unknown stock symbol. Reuse the
+    # same language stop words as planning instead of treating e.g. TIN/TUC/
+    # MOI/NHAT as issuer requirements simply because a user typed all caps.
+    # Unicode boundaries also avoid extracting ASCII suffixes from ĐANG, etc.
+    candidates = re.findall(r"(?<!\w)[A-Z][A-Z0-9&]{1,5}(?!\w)", query)
     return list(
         dict.fromkeys(
-            ticker for ticker in candidates if ticker not in _COMMON_UPPERCASE and len(ticker) <= 5
+            ticker for ticker in candidates
+            if ticker not in _COMMON_UPPERCASE and len(ticker) <= 5
+            and _fold(ticker) not in _VN_STOPWORDS | _STOP_WORDS
         )
     )
 
@@ -461,6 +504,65 @@ def _relevance(result: DiscoveryResult, query: str) -> int:
         ):
             return 2
     return 0
+
+
+def _scoped_discovery(focus: SearchFocus) -> bool:
+    return bool(focus.event_anchors or focus.required_topic_groups)
+
+
+def _focused_queries(focus: SearchFocus) -> tuple[str, ...]:
+    if focus.required_phrases or _scoped_discovery(focus) or (
+        focus.verification and focus.subject_groups
+    ):
+        return focus.search_queries
+    return ()
+
+
+def _discovery_matches(focus: SearchFocus, item: DiscoveryResult) -> bool:
+    text = f"{item.title} {item.summary}"
+    return focus_match(focus, text, event_required=focus.verification)
+
+
+def _needs_topic_body_check(focus: SearchFocus, item: DiscoveryResult) -> bool:
+    """Reserve a small probe budget for snippets with only partial topic wording."""
+    text = f"{item.title} {item.summary}"
+    if not subject_match(focus, text):
+        return False
+    if focus.event_anchors and event_anchors_match(focus, text, excerpt=True):
+        return True
+    folded = fold_text(text)
+    words = set(folded.split())
+    terms = focus.event_anchors or (
+        focus.required_topic_groups[0] if focus.required_topic_groups else ()
+    )
+    for term in terms:
+        distinctive = {
+            word for word in fold_text(term).split()
+            if word not in _VN_STOPWORDS and len(word) >= 3 and not word.isdecimal()
+        }
+        if phrase_in(folded, term) or len(words & distinctive) >= 2:
+            return True
+    return False
+
+
+def _matches_collection_window(query: NewsQuery, document: NewsDocument) -> bool:
+    anchor = _window_anchor(document)
+    if anchor is None or not _window_contains(
+        query, anchor, query.window_start, query.window_end,
+    ):
+        return False
+    # Match the answer path for old articles recently edited by the publisher.
+    return document.published_at is None or (
+        document.published_at >= query.window_start or _exact_status_quote(document)
+    )
+
+
+def _unscoped_candidate_with_topic(focus: SearchFocus, item: DiscoveryResult) -> bool:
+    text = f"{item.title} {item.summary}"
+    folded = fold_text(text)
+    return subject_match(focus, text) and any(
+        phrase_in(folded, alias) for group in focus.required_topic_groups for alias in group
+    )
 
 
 def _event_values(annotations: EventAnnotations) -> dict[str, object]:
@@ -645,7 +747,13 @@ class _BoundedSourceFetcher:
         if not host_is_allowed(host, source):
             raise UnapprovedNewsSourceError(f"redirect host is outside source allowlist: {host}")
         await _assert_public_dns(host, self.dns_resolver, self.dns_timeout_seconds)
-        return canonical
+        # Canonical URLs identify stored articles, but are not necessarily the
+        # publisher's transport URL. In particular, stripping a trailing slash
+        # at every redirect turns a valid /article -> /article/ redirect into a
+        # loop. Preserve the requested path only; scheme/host/query and every
+        # redirect still pass the same source, HTTPS and public-DNS validation.
+        parts = urlsplit(canonical)
+        return urlunsplit((parts.scheme, parts.netloc, urlsplit(url).path or "/", parts.query, ""))
 
     async def _read_response(self, response: httpx.Response, max_bytes: int) -> bytes:
         declared_size = response.headers.get("content-length")
@@ -834,13 +942,13 @@ class SearxNGSearchProvider:
         results: list[DiscoveryResult] = []
         warnings: list[str] = []
         for (_, group), outcome in zip(task_specs, outcomes, strict=True):
+            group_name = "official sources" if group[0].source_type == "primary" else "publishers"
             if isinstance(outcome, BaseException):
-                group_name = (
-                    "official sources" if group[0].source_type == "primary" else "publishers"
-                )
                 warnings.append(f"SearxNG discovery failed for {group_name}.")
             else:
                 results.extend(outcome)
+                if getattr(outcome, "search_incomplete", False):
+                    warnings.append(f"SearxNG discovery incomplete for {group_name}.")
         return results, warnings
 
     async def _search_group(
@@ -852,7 +960,7 @@ class SearxNGSearchProvider:
         domain_clause = " OR ".join(
             f"site:{domain}" for source in sources for domain in source.domains
         )
-        search_text = f"{domain_clause} ({query})"
+        search_text = f"({domain_clause}) ({query})"
         params = urlencode(
             {
                 "q": search_text,
@@ -872,9 +980,16 @@ class SearxNGSearchProvider:
                     raise NewsProviderError(f"SearxNG returned HTTP {response.status_code}")
                 body = await _bounded_response_body(response, 512 * 1024)
         payload = json.loads(body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise NewsProviderError("SearxNG returned an invalid result envelope")
         raw_results = payload.get("results", [])
         if not isinstance(raw_results, list):
             raise NewsProviderError("SearxNG returned an invalid result list")
+        # SearxNG may return HTTP200 while every upstream engine is blocked.
+        # An empty successful HTTP envelope is not proof that the search ran.
+        # Never expose engine messages (which may contain arbitrary payloads).
+        engine_failures = payload.get("unresponsive_engines", [])
+        incomplete = not isinstance(engine_failures, list) or bool(engine_failures)
         results: list[DiscoveryResult] = []
         registered_ids = {source.id for source in sources}
         for item in raw_results[: self.max_results_per_source * 2]:
@@ -901,6 +1016,16 @@ class SearxNGSearchProvider:
             )
             if len(results) >= self.max_results_per_source:
                 break
+        if incomplete:
+            if not results:
+                raise NewsProviderError("SearxNG search engines unavailable")
+
+            class PartialSearchResults(list):
+                # List-compatible metadata remains local to this result, so
+                # concurrent searches cannot overwrite a provider-wide flag.
+                search_incomplete = True
+
+            return PartialSearchResults(results)
         return results
 
 
@@ -1069,6 +1194,30 @@ def _extract_article(
     return text, title, published, updated
 
 
+_COLLECTION_STATS: ContextVar[dict[str, int] | None] = ContextVar(
+    "news_collection_stats", default=None
+)
+_DISCOVERY_SHORTLIST: ContextVar[list[dict] | None] = ContextVar(
+    "news_discovery_shortlist", default=None,
+)
+
+
+def _collection_stat(name: str, count: int = 1) -> None:
+    stats = _COLLECTION_STATS.get()
+    if stats is not None:
+        stats[name] = stats.get(name, 0) + count
+
+
+class CollectionResult(tuple):
+    """Legacy two-value result with per-call diagnostics, safe across asyncio tasks."""
+
+    def __new__(cls, documents, warnings, stats, shortlist=()):
+        result = super().__new__(cls, (documents, warnings))
+        result.stats = dict(stats)
+        result.shortlist = list(shortlist)
+        return result
+
+
 class LiveNewsCollector:
     """Collect relevant, full-text articles from the allowlisted Vietnamese sources."""
 
@@ -1105,12 +1254,48 @@ class LiveNewsCollector:
             transport=transport,
         )
 
+    async def _discover(self, queries, sources, focus, *, public_query=None):
+        results, warnings = await self.search_provider.search(queries[0], sources, queries[1:])
+        has_relevant_results = any(_discovery_matches(focus, item) for item in results)
+        if public_query:
+            has_relevant_results = has_relevant_results or any(
+                _unscoped_candidate_with_topic(focus, item) for item in results
+            )
+        if (
+            not has_relevant_results and warnings and self.searxng_url
+            and (focus.subject_groups or _scoped_discovery(focus))
+            and isinstance(self.search_provider, SearxNGSearchProvider)
+        ):
+            # Use a separate public RSS discovery service when the configured
+            # engines report failure. Do not reset CAPTCHA/engine cooldowns or
+            # treat the HTTP200 error envelope as a verified empty search.
+            fallback, fallback_warnings = await self._discover_public(
+                focus, sources, public_query,
+            )
+            results.extend(fallback)
+            warnings.extend(fallback_warnings)
+        return results, list(dict.fromkeys(warnings))
+
+    async def _discover_public(self, focus, sources, query=None):
+        from app.contexts.news.infrastructure.search_fallback import PublicNewsSearch
+
+        _collection_stat("public_search_fallback_attempted")
+        results, warnings = await PublicNewsSearch(
+            timeout_seconds=min(4.5, self.request_timeout_seconds),
+            transport=self.transport, dns_resolver=self.dns_resolver,
+        ).search(focus, sources, query_override=query)
+        _collection_stat("public_search_fallback_results", len(results))
+        return results, warnings
+
     @staticmethod
     def _search_queries(
         query: str | object,
         question: str,
         existing_documents: Sequence[NewsDocument],
     ) -> list[str]:
+        focus = query_news_focus(query, question)
+        if focused := _focused_queries(focus):
+            return list(focused)
         tickers = list(getattr(query, "tickers", ()) or ()) if not isinstance(query, str) else []
         if not tickers:
             tickers = _query_tickers(question)
@@ -1154,6 +1339,18 @@ class LiveNewsCollector:
         tickers = set(getattr(query, "tickers", ()) or ()) if not isinstance(query, str) else set()
         tickers.update(_query_tickers(question))
         selected_primary: set[str] = set()
+        selected_primary.update(
+            source.id for source in NEWS_SOURCES
+            if source.source_type == "primary"
+            and set(source.issuer_tickers) & {str(ticker).upper() for ticker in tickers}
+        )
+        selected_primary.update(
+            source.id for source in NEWS_SOURCES
+            if source.source_type == "primary" and any(
+                re.search(r"(?<!\w)" + re.escape(_fold(alias)) + r"(?!\w)", folded)
+                for alias in source.subject_aliases
+            )
+        )
         if "FPT" in {str(item).upper() for item in tickers} and "fpt telecom" not in folded:
             selected_primary.add("fpt")
         if any(
@@ -1179,15 +1376,35 @@ class LiveNewsCollector:
         ]
         return [*media, *primary]
 
-    async def collect(
+    async def collect(self, query, existing_documents=()) -> CollectionResult:
+        stats: dict[str, int] = {}
+        token = _COLLECTION_STATS.set(stats)
+        shortlist: list[dict] = []
+        shortlist_token = _DISCOVERY_SHORTLIST.set(shortlist)
+        try:
+            documents, warnings = await self._collect(query, existing_documents)
+            stats["saved_versions"] = len({document.id for document in documents})
+            return CollectionResult(documents, warnings, stats, shortlist)
+        finally:
+            _DISCOVERY_SHORTLIST.reset(shortlist_token)
+            _COLLECTION_STATS.reset(token)
+
+    async def _collect(
         self,
         query: str | object,
         existing_documents: Sequence[NewsDocument] = (),
     ) -> tuple[list[NewsDocument], list[str]]:
         question = query if isinstance(query, str) else str(getattr(query, "question", ""))
+        ranking_question = question
         if not isinstance(query, str):
             requested_tickers = getattr(query, "tickers", ()) or ()
             requested_keywords = getattr(query, "keywords", ()) or ()
+            # Request framing such as "mới nhất" is not an article subject.
+            # Use the planner's semantic terms to allocate bounded downloads,
+            # retaining the original question for discovery/provenance.
+            ranking_question = " ".join(
+                str(item) for item in (*requested_tickers, *requested_keywords)
+            ).strip() or question
             question = " ".join(
                 [
                     question,
@@ -1207,8 +1424,23 @@ class LiveNewsCollector:
         deadline = loop.time() + self.timeout_seconds
         search_sources = self._search_sources(query, question)
         query_variants = self._search_queries(query, question, existing_documents)
+        focus = query_news_focus(query, question)
+        if focused := _focused_queries(focus):
+            ranking_question = focused[0]
         reference_sink: dict[str, _Fetched] = {}
-        feeds = [(source, feed_url) for source in NEWS_SOURCES for feed_url in source.feed_urls]
+        # On-demand refresh reads the query's registered sources. A newly
+        # configured foreign issuer feed must not be downloaded for every
+        # unrelated Vietnamese company question.
+        feeds = [(source, feed_url) for source in search_sources for feed_url in source.feed_urls]
+        archives = [
+            source for source in search_sources if source.id == "fpt"
+            and isinstance(query, NewsQuery) and query.explicit_window
+            and query.window_end.date() < query.as_of.date()
+        ]
+        _collection_stat(
+            "attempted_discovery_provider_count",
+            len(feeds) + len(archives) + bool(self.searxng_url),
+        )
         try:
             async with _BoundedSourceFetcher(
                 timeout_seconds=self.request_timeout_seconds,
@@ -1221,11 +1453,16 @@ class LiveNewsCollector:
                     for source, feed_url in feeds
                 ]
                 search_task = asyncio.create_task(
-                    self.search_provider.search(question, search_sources, query_variants[1:])
+                    self._discover(query_variants, search_sources, focus)
                 )
+                archive_tasks = [
+                    asyncio.create_task(discover_archive(fetcher, source, query.question))
+                    for source in archives
+                ]
                 discovery_tasks: set[asyncio.Task[object]] = {
                     *feed_tasks,
                     search_task,
+                    *archive_tasks,
                 }
                 discovery_budget = min(14.0, self.timeout_seconds * 0.4)
                 done, pending = await asyncio.wait(
@@ -1235,6 +1472,7 @@ class LiveNewsCollector:
                 for task in pending:
                     task.cancel()
                 if pending:
+                    _collection_stat("discovery_failures", len(pending))
                     warnings.append(
                         "Some news discovery providers did not finish within their time budget."
                     )
@@ -1245,84 +1483,122 @@ class LiveNewsCollector:
                     try:
                         outcome = task.result()
                     except Exception:
+                        _collection_stat("discovery_failures")
                         warnings.append(f"RSS discovery failed for {source.name}.")
                         continue
                     if isinstance(outcome, BaseException):
+                        _collection_stat("discovery_failures")
                         warnings.append(f"RSS discovery failed for {source.name}.")
                     else:
+                        _collection_stat("successful_discovery_provider_count")
                         discovered.extend(outcome)
                 if search_task in done and not search_task.cancelled():
-                    search_result = search_task.result()
-                    if isinstance(search_result, BaseException):
+                    try:
+                        searched, search_warnings = search_task.result()
+                    except Exception:
+                        _collection_stat("discovery_failures")
                         warnings.append("SearxNG discovery provider failed.")
                     else:
-                        searched, search_warnings = search_result
+                        if self.searxng_url:
+                            _collection_stat(
+                                "discovery_failures" if search_warnings
+                                else "successful_discovery_provider_count"
+                            )
                         discovered.extend(searched)
                         warnings.extend(search_warnings)
+                for source, task in zip(archives, archive_tasks, strict=True):
+                    if task.cancelled() or task not in done:
+                        continue
+                    try:
+                        hits = task.result()
+                    except (httpx.HTTPError, OSError, NewsProviderError, ValueError):
+                        _collection_stat("discovery_failures")
+                        warnings.append(f"Archive discovery failed for {source.name}.")
+                        continue
+                    _collection_stat("successful_discovery_provider_count")
+                    _collection_stat("archive_candidates", len(hits))
+                    discovered.extend(
+                        DiscoveryResult(source_id=source.id, url=url, title=title)
+                        for url, title in hits
+                    )
 
-                relevant = self._rank_discovery(discovered, question, existing_documents)
-                warm_candidates = [
-                    result
-                    for result in relevant
-                    if self._existing_article_is_fresh(result, existing_documents)
-                ]
-                reused_count = len(warm_candidates)
-                fetchable = [result for result in relevant if result not in warm_candidates]
-                remaining_seconds = deadline - loop.time()
-                if fetchable and remaining_seconds > 0.25:
-                    request_budget = self.request_timeout_seconds * 2
-                    fetch_capacity = max(
-                        1,
-                        int(remaining_seconds / request_budget * self.max_concurrent),
+                retry_query = focus.fallback_search_query
+                scoped_query = query if isinstance(query, NewsQuery) and (
+                    retry_query or archives
+                ) else None
+                can_retry = bool(retry_query) and scoped_query is not None and all(
+                    fold_text(retry_query) != fold_text(variant) for variant in query_variants
+                )
+                direct_limit = max(1, self.max_articles - MAX_REFERENCE_URLS)
+                # Reserve a small share of the existing budget for a single
+                # focused retry on requests that have a safe shorter query.
+                reserve = min(2, direct_limit // 2) if can_retry else 0
+                first_deadline = deadline
+                if can_retry:
+                    first_deadline -= min(6.0, self.timeout_seconds * 0.2)
+                handled: set[str] = set()
+                first, warm, attempted = await self._collect_discoveries(
+                    fetcher, discovered, ranking_question, focus, existing_documents,
+                    reference_sink, handled, warnings, deadline=deadline,
+                    limit=direct_limit, scoped_query=scoped_query,
+                    reserve_for_retry=reserve, retry_deadline=first_deadline,
+                )
+                documents.extend(first)
+                reused_count = len(warm)
+                if (
+                    can_retry and scoped_query is not None and attempted < direct_limit
+                    and not any(
+                        _matches_collection_window(scoped_query, item)
+                        for item in (*first, *warm)
                     )
-                    direct_limit = max(
-                        1,
-                        self.max_articles - min(MAX_REFERENCE_URLS, self.max_articles - 1),
-                    )
-                    # Already-current saved articles do not consume the bounded
-                    # download slots intended for new or stale candidates.
-                    selected = fetchable[: min(direct_limit, fetch_capacity)]
-                    download_tasks = [
-                        asyncio.create_task(
-                            self._download_candidate(
-                                fetcher,
-                                result,
-                                existing_documents,
-                                reference_sink=reference_sink,
-                                store_artifact=False,
+                ):
+                    retry_budget = min(4.0, deadline - loop.time() - 0.75)
+                    if retry_query and retry_budget >= 0.25:
+                        _collection_stat("topic_search_retry_attempted")
+                        # Don't spend the retry on configured engines that
+                        # already failed to produce an admissible result.
+                        provider_unavailable = bool(
+                            self.searxng_url
+                            and isinstance(self.search_provider, SearxNGSearchProvider)
+                            and (
+                                search_task in pending
+                                or any("searxng" in warning.casefold() for warning in warnings)
                             )
                         )
-                        for result in selected
-                    ]
-                    done_downloads, pending_downloads = await asyncio.wait(
-                        download_tasks,
-                        timeout=max(0.0, deadline - loop.time()),
-                    )
-                    for task in pending_downloads:
-                        task.cancel()
-                    if pending_downloads:
-                        warnings.append(
-                            "Some article downloads exceeded the remaining collection time."
+                        retry = (
+                            self._discover_public(focus, search_sources, retry_query)
+                            if provider_unavailable else self._discover(
+                                [retry_query], search_sources, focus, public_query=retry_query,
+                            )
                         )
-                        await asyncio.gather(*pending_downloads, return_exceptions=True)
-                    for result, task in zip(selected, download_tasks, strict=True):
-                        if task.cancelled() or task not in done_downloads:
-                            continue
                         try:
-                            outcome = task.result()
-                        except Exception as error:
-                            warnings.append(
-                                f"Article retrieval failed for {result.source_id}: "
-                                f"{type(error).__name__}."
+                            retried, retry_warnings = await asyncio.wait_for(
+                                retry, timeout=retry_budget,
                             )
-                            continue
-                        if isinstance(outcome, BaseException):
-                            warnings.append(
-                                f"Article retrieval failed for {result.source_id}: "
-                                f"{type(outcome).__name__}."
+                        except TimeoutError:
+                            warnings.append("Focused news search retry exceeded its time budget.")
+                            _collection_stat("discovery_failures")
+                        except (httpx.HTTPError, OSError, ValueError, NewsProviderError):
+                            warnings.append("Focused news search retry provider failed.")
+                            _collection_stat("discovery_failures")
+                        else:
+                            warnings.extend(retry_warnings)
+                            # Carry RSS publication metadata into matching
+                            # search hits, and let new ranking pick an untried hit.
+                            extra, reused, _attempted = await self._collect_discoveries(
+                                fetcher, [*discovered, *retried], retry_query, focus,
+                                existing_documents, reference_sink, handled, warnings,
+                                deadline=deadline, limit=direct_limit - attempted,
+                                scoped_query=scoped_query,
                             )
-                        elif outcome is not None:
-                            documents.append(outcome)
+                            discovered.extend(retried)
+                            documents.extend(extra)
+                            reused_count += len(reused)
+                            _collection_stat("topic_search_retry_accepted", sum(
+                                _matches_collection_window(scoped_query, item)
+                                for item in (*extra, *reused)
+                            ))
+                _collection_stat("discovered_candidates", len(discovered))
                 if documents:
                     referenced, reference_warnings = await self._backfill_references(
                         fetcher,
@@ -1340,6 +1616,7 @@ class LiveNewsCollector:
                     )
                     self._store_artifacts(documents)
         except (httpx.HTTPError, NewsProviderError, UnapprovedNewsSourceError) as error:
+            _collection_stat("discovery_failures")
             warnings.append(f"News collection stopped: {type(error).__name__}.")
         if not discovered and not warnings:
             warnings.append("No relevant RSS or search discoveries were available.")
@@ -1354,7 +1631,177 @@ class LiveNewsCollector:
             )
         return documents, list(dict.fromkeys(warnings))
 
-    async def collect_urls(
+    async def _collect_discoveries(
+        self,
+        fetcher: _BoundedSourceFetcher,
+        discovered: Sequence[DiscoveryResult],
+        ranking_question: str,
+        focus: SearchFocus,
+        existing_documents: Sequence[NewsDocument],
+        reference_sink: dict[str, _Fetched],
+        handled: set[str],
+        warnings: list[str],
+        *,
+        deadline: float,
+        limit: int,
+        scoped_query: NewsQuery | None,
+        reserve_for_retry: int = 0,
+        retry_deadline: float | None = None,
+    ) -> tuple[list[NewsDocument], list[NewsDocument], int]:
+        ranked = self._rank_discovery(
+            [item for item in discovered if item.url not in handled],
+            ranking_question, existing_documents, focus=focus,
+        )
+        shortlist = _DISCOVERY_SHORTLIST.get()
+        if shortlist is not None and len(shortlist) < 2:
+            shortlist.append({
+                "candidate_count": len(ranked),
+                "top_before_focus": [
+                    {"title": item.title, "url": item.url, "source_id": item.source_id}
+                    for item in ranked[:5]
+                ],
+            })
+            shortlist_entry = shortlist[-1]
+        else:
+            shortlist_entry = None
+        topic_probes: list[DiscoveryResult] = []
+        if focus.subject_groups or focus.required_phrases or _scoped_discovery(focus):
+            exact = [item for item in ranked if _discovery_matches(focus, item)]
+            verification_probes = [
+                item for item in ranked
+                if item not in exact and item.subject_requires_article_check
+                and focus.verification and not focus.required_phrases
+                and event_match(focus, f"{item.title} {item.summary}")
+            ]
+            if _scoped_discovery(focus) and not focus.required_phrases:
+                candidates_for_probe = [
+                    item for item in ranked if item not in exact and (
+                        _needs_topic_body_check(focus, item)
+                        or scoped_query is not None and _unscoped_candidate_with_topic(focus, item)
+                    )
+                ]
+
+                def probe_priority(item):
+                    folded = fold_text(f"{item.title} {item.summary}")
+                    return (
+                        sum(
+                            any(phrase_in(folded, alias) for alias in group)
+                            for group in focus.required_topic_groups
+                        ),
+                        item.published_at or datetime.min.replace(tzinfo=UTC),
+                    )
+
+                topic_probes = sorted(
+                    candidates_for_probe, key=probe_priority, reverse=True,
+                )[:2]
+            ranked = [*exact, *verification_probes]
+            if focus.verification:
+                ranked.sort(key=lambda item: focus_score(
+                    focus, f"{item.title} {item.summary}",
+                ), reverse=True)
+            ranked = list(dict.fromkeys([*ranked, *topic_probes]))
+        if scoped_query and scoped_query.explicit_window:
+            ranked = [
+                item for item in ranked
+                if not (anchor := item.updated_at or item.published_at)
+                or _window_contains(scoped_query, anchor, scoped_query.window_start,
+                                    scoped_query.window_end)
+            ]
+        _collection_stat("eligible_candidates", len(ranked))
+        if shortlist_entry is not None:
+            shortlist_entry["top_after_focus"] = [
+                {"title": item.title, "url": item.url, "source_id": item.source_id}
+                for item in ranked[:5]
+            ]
+
+        warm: list[NewsDocument] = []
+        fetchable: list[DiscoveryResult] = []
+        for item in ranked:
+            saved = self._fresh_existing_article(item, existing_documents)
+            if saved is None:
+                fetchable.append(item)
+            else:
+                handled.add(item.url)
+                _collection_stat("reused_cached")
+                if scoped_query is None or _matches_query(saved, scoped_query):
+                    warm.append(saved)
+
+        if scoped_query is not None and not any(
+            _matches_collection_window(scoped_query, item) for item in warm
+        ):
+            limit -= reserve_for_retry
+            deadline = retry_deadline if retry_deadline is not None else deadline
+        loop = asyncio.get_running_loop()
+        remaining_seconds = deadline - loop.time()
+        if not fetchable or remaining_seconds <= 0.25 or limit <= 0:
+            return [], warm, 0
+        request_budget = self.request_timeout_seconds * 2
+        fetch_capacity = max(1, int(remaining_seconds / request_budget * self.max_concurrent))
+        selected = fetchable[: min(limit, fetch_capacity)]
+        handled.update(item.url for item in selected)
+        _collection_stat("direct_candidates", len(selected))
+        download_tasks = [
+            asyncio.create_task(self._download_candidate(
+                fetcher, item, existing_documents,
+                reference_sink=reference_sink, store_artifact=False,
+            ))
+            for item in selected
+        ]
+        try:
+            done, pending = await asyncio.wait(
+                download_tasks, timeout=max(0.0, deadline - loop.time()),
+            )
+        except asyncio.CancelledError:
+            for task in download_tasks:
+                task.cancel()
+            await asyncio.gather(*download_tasks, return_exceptions=True)
+            raise
+        for task in pending:
+            task.cancel()
+        if pending:
+            _collection_stat("article_failures", len(pending))
+            warnings.append("Some article downloads exceeded the remaining collection time.")
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        documents = []
+        for item, task in zip(selected, download_tasks, strict=True):
+            if task.cancelled() or task not in done:
+                continue
+            try:
+                document = task.result()
+            except Exception as error:
+                _collection_stat("article_failures")
+                warnings.append(
+                    f"Article retrieval failed for {item.source_id}: {type(error).__name__}."
+                )
+                continue
+            if document is None:
+                # An unchanged HTTP response may have refreshed its validator.
+                saved = self._fresh_existing_article(item, existing_documents)
+                if saved is not None and (
+                    scoped_query is None or _matches_query(saved, scoped_query)
+                ):
+                    warm.append(saved)
+            elif scoped_query is not None:
+                if _matches_query(document, scoped_query):
+                    documents.append(document)
+            elif item not in topic_probes or focus_match(
+                focus, f"{document.title} {document.text}", event_required=focus.verification,
+            ):
+                documents.append(document)
+        return documents, warm, len(selected)
+
+    async def collect_urls(self, urls, existing_documents=()) -> CollectionResult:
+        stats: dict[str, int] = {}
+        token = _COLLECTION_STATS.set(stats)
+        try:
+            documents, warnings = await self._collect_urls(urls, existing_documents)
+            stats["saved_versions"] = len({document.id for document in documents})
+            return CollectionResult(documents, warnings, stats)
+        finally:
+            _COLLECTION_STATS.reset(token)
+
+    async def _collect_urls(
         self,
         urls: Sequence[str],
         existing_documents: Sequence[NewsDocument] = (),
@@ -1368,6 +1815,7 @@ class LiveNewsCollector:
                 source = source_for_url(url)
                 canonical = canonicalize_url(url, source=source)
             except (UnapprovedNewsSourceError, ValueError):
+                _collection_stat("rejected_articles")
                 warnings.append(
                     "An input URL was rejected because it is outside the approved source registry."
                 )
@@ -1418,6 +1866,7 @@ class LiveNewsCollector:
                 for task in pending:
                     task.cancel()
                 if pending:
+                    _collection_stat("article_failures", len(pending))
                     warnings.append("Some approved URLs exceeded the collection time budget.")
                     await asyncio.gather(*pending, return_exceptions=True)
                 for candidate, task in zip(candidates, tasks, strict=True):
@@ -1426,6 +1875,7 @@ class LiveNewsCollector:
                     try:
                         document = task.result()
                     except Exception as error:
+                        _collection_stat("article_failures")
                         warnings.append(
                             f"Article retrieval failed for {candidate.source_id}: "
                             f"{type(error).__name__}."
@@ -1450,6 +1900,7 @@ class LiveNewsCollector:
                     )
                     self._store_artifacts(documents)
         except (httpx.HTTPError, NewsProviderError, UnapprovedNewsSourceError) as error:
+            _collection_stat("article_failures")
             warnings.append(f"Approved URL collection stopped: {type(error).__name__}.")
         if candidates and not documents and not warnings:
             warnings.append("Approved URLs yielded no permitted full article text.")
@@ -1572,10 +2023,21 @@ class LiveNewsCollector:
         results: Sequence[DiscoveryResult],
         query: str,
         existing_documents: Sequence[NewsDocument],
+        *,
+        focus: SearchFocus | None = None,
     ) -> list[DiscoveryResult]:
         unique: dict[str, tuple[int, DiscoveryResult]] = {}
         for result in results:
             score = _relevance(result, query)
+            if focus and _scoped_discovery(focus):
+                # A validated topic can match without the usual ticker or
+                # token length heuristic (for example the two-letter term AI).
+                if _discovery_matches(focus, result):
+                    score += 20
+                elif _needs_topic_body_check(focus, result) or (
+                    focus.fallback_search_query and _unscoped_candidate_with_topic(focus, result)
+                ):
+                    score += 1
             if score <= 0:
                 continue
             prior = unique.get(result.url)
@@ -1613,12 +2075,14 @@ class LiveNewsCollector:
         reference_sink: dict[str, _Fetched] | None = None,
         expected_anchor: str | None = None,
         store_artifact: bool = True,
+        prefer_article_dates: bool = False,
     ) -> NewsDocument | None:
         source = SOURCE_BY_ID.get(result.source_id)
         if source is None:
             raise UnapprovedNewsSourceError(f"unregistered source: {result.source_id}")
         canonical_url = canonicalize_url(result.url, source=source)
         if not is_article_url(canonical_url):
+            _collection_stat("rejected_articles")
             return None
         previous = [
             document
@@ -1640,7 +2104,9 @@ class LiveNewsCollector:
             can_reuse_validator
             and self._cache_record_is_fresh(record, ARTICLE_CACHE_SECONDS)
         ):
+            _collection_stat("reused_cached")
             return None
+        _collection_stat("article_requests")
         fetched = await fetcher.get(
             canonical_url,
             source,
@@ -1651,6 +2117,7 @@ class LiveNewsCollector:
         if fetched.status_code == 304:
             if not can_reuse_validator or latest is None or record is None:
                 raise NewsProviderError("publisher returned 304 without a saved article revision")
+            _collection_stat("reused_cached")
             self.fetch_cache.put(
                 "article",
                 cache_key,
@@ -1668,6 +2135,7 @@ class LiveNewsCollector:
             allow_pdf=source.source_type == "primary",
         )
         if len(full_text) < 120:
+            _collection_stat("rejected_articles")
             # RSS and search excerpts identify articles; only full-text extraction
             # can become a source document used for factual claims.
             return None
@@ -1676,10 +2144,14 @@ class LiveNewsCollector:
         ):
             # A link is followed only when its informative body anchor resolves
             # to the fetched article's own title, excluding unrelated links.
+            _collection_stat("rejected_articles")
             return None
         # A source revision includes publisher metadata; metadata-only edits
         # must not silently reuse the old version or overwrite frozen snapshots.
-        published_at = result.published_at or article_published
+        published_at = (
+            article_published or result.published_at
+            if prefer_article_dates else result.published_at or article_published
+        )
         updated_at = article_updated or result.updated_at
         source_hash = content_sha256(
             json.dumps(
@@ -1709,15 +2181,18 @@ class LiveNewsCollector:
                 checked_at=self._now_utc(),
                 content_hash=source_hash,
             )
+            _collection_stat("reused_cached")
             return None
         retention = (
             "full" if source.source_type == "primary" and source.full_text_retention else "excerpt"
         )
         retained_text = full_text
         if retention == "excerpt":
-            retained_text = full_text[:2000]
-        retained_text = _clean_plain_text(retained_text)
+            retained_text = _retained_excerpt(full_text)
+        else:
+            retained_text = _clean_plain_text(retained_text)
         if not retained_text:
+            _collection_stat("rejected_articles")
             return None
         stored_hash = content_sha256(retained_text)
         document_id = "news_" + content_sha256(f"{source.id}\0{canonical_url}\0{source_hash}")
@@ -1739,9 +2214,9 @@ class LiveNewsCollector:
             f"{extracted_title or result.title} {retained_text}", tickers
         )
         if source.source_type == "primary":
-            # The registered primary adapters are all verified Vietnamese issuers,
-            # exchanges or regulators; publisher language alone is not a cue.
-            country = "VN"
+            # Do not relabel a foreign issuer's own announcement as Vietnamese
+            # merely because it uses the same primary-source adapter.
+            country = source.country
         event_id, related_ids = _event_lineage(
             canonical_url, retained_text, fetched.body, existing_documents, previous
         )
@@ -1808,18 +2283,18 @@ class LiveNewsCollector:
             or (result.updated_at is not None and result.updated_at != latest.updated_at)
         )
 
-    def _existing_article_is_fresh(
+    def _fresh_existing_article(
         self,
         result: DiscoveryResult,
         existing_documents: Sequence[NewsDocument],
-    ) -> bool:
+    ) -> NewsDocument | None:
         source = SOURCE_BY_ID.get(result.source_id)
         if source is None:
-            return False
+            return None
         try:
             canonical_url = canonicalize_url(result.url, source=source)
         except (UnapprovedNewsSourceError, ValueError):
-            return False
+            return None
         latest = max(
             (
                 document
@@ -1830,17 +2305,19 @@ class LiveNewsCollector:
             default=None,
         )
         if latest is None or self._discovery_metadata_changed(result, latest):
-            return False
+            return None
         record = self.fetch_cache.get(
             "article", self._article_cache_key(source.id, canonical_url)
         )
-        return bool(
+        if (
             record is not None
             and record.payload == self._article_cache_payload()
             and record.content_hash
             == getattr(latest, "source_content_hash", latest.content_hash)
             and self._cache_record_is_fresh(record, ARTICLE_CACHE_SECONDS)
-        )
+        ):
+            return latest
+        return None
 
     async def _backfill_references(
         self,
@@ -1907,6 +2384,7 @@ class LiveNewsCollector:
             for task in pending:
                 task.cancel()
             if pending:
+                _collection_stat("article_failures", len(pending))
                 warnings.append(
                     "Some approved original-article references exceeded the time budget."
                 )
@@ -1918,6 +2396,7 @@ class LiveNewsCollector:
                 try:
                     document = task.result()
                 except Exception as error:
+                    _collection_stat("article_failures")
                     warnings.append(
                         f"Original-article backfill failed for {result.source_id}: "
                         f"{type(error).__name__}."

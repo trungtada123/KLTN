@@ -9,8 +9,27 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.contexts.news.application.evidence_coverage import (
+    answer_target_context,
+    asks_final_dividend_amount,
+    coverage_requirements,
+    is_offering_term_continuation,
+    matching_news_answer_targets,
+)
+from app.contexts.news.application.focus_matching import (
+    article_sentence_breaks,
+    event_anchors_match,
+    focus_match,
+    focus_score,
+    phrase_in,
+    private_placement_issuer_match,
+    requires_private_placement_issuer,
+    scoped_topic_passages,
+    subject_match,
+)
+from app.contexts.news.application.planner import query_news_focus
 from app.contexts.news.application.ports import NewsRanker
-from app.contexts.news.application.research_intent import news_research_intent
+from app.contexts.news.application.research_intent import query_news_intent
 from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidence, NewsQuery
 from app.contexts.news.infrastructure.retrieval import (
     document_matches_ticker,
@@ -190,16 +209,7 @@ def _contains_prompt_injection(value: str) -> bool:
 def _quote_spans(text: str) -> list[tuple[int, int, str]]:
     spans: list[tuple[int, int, str]] = []
     start = 0
-    for match in re.finditer(r"(?<=[.!?])\s+|\n+", text):
-        # Some publishers insert whitespace after a numeric grouping dot when
-        # extracting HTML. Keep the amount intact rather than citing only its
-        # leading digit (for example, ``6. 270 tỷ đồng``).
-        if match.start() and text[match.start() - 1] == ".":
-            previous = text[match.start() - 2] if match.start() >= 2 else ""
-            following_index = match.end()
-            following = text[following_index] if following_index < len(text) else ""
-            if previous.isdecimal() and following.isdecimal():
-                continue
+    for match in article_sentence_breaks(text):
         end = match.start()
         left = start
         right = end
@@ -224,13 +234,27 @@ def _quote_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def _trusted_event_fields(document: NewsDocument) -> dict[str, object]:
+def _trusted_event_fields(
+    document: NewsDocument, question: NewsQuery | str = "",
+) -> dict[str, object]:
     """Keep immutable annotations out of claims when their quote is malformed."""
     status_quote = document.event_status_quote
     trusted = bool(
         status_quote_span(document.text, status_quote) is not None
         and not is_related_story_span(status_quote or "")
     )
+    if trusted and question:
+        focus = query_news_focus(question)
+        if (focus.required_phrases or focus.verification and focus.subject_groups) and not (
+            focus_match(focus, status_quote)
+        ):
+            trusted = False
+        if not event_anchors_match(focus, status_quote, excerpt=True):
+            trusted = False
+        if focus.require_topic_passage and not scoped_topic_passages(
+            focus, document.title, [status_quote],
+        ):
+            trusted = False
     return {
         "event_status": document.event_status if trusted else "unknown",
         "event_status_quote": status_quote if trusted else None,
@@ -265,31 +289,95 @@ def _select_quotes(
     # date-prefixed recommendation cards embedded between an article's lead and
     # body. The body after those cards remains eligible for exact quotation.
     spans = [span for span in _quote_spans(document.text) if not is_related_story_span(span[2])]
+    focus = query_news_focus(query)
+    focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
+    requirements = coverage_requirements(query.question)
+    offering = any(target.startswith(("offering_", "placement_")) for target in requirements)
+    terms_only = offering or "bond_vote_record_date" in requirements or (
+        requirements == ("dividend_amount",) and asks_final_dividend_amount(query.question)
+    )
+    target_matches = {
+        span[0]: matching_news_answer_targets(
+            requirements, span[2], context=answer_target_context(document, *span[:2]),
+            question=query.question,
+        )
+        for span in spans
+    } if requirements else {}
+    if focus.require_topic_passage:
+        supported = scoped_topic_passages(focus, document.title, [span[2] for span in spans])
+        # The relevant article already matched the requested offering. A clause
+        # headed "registration period" can use the issuer from that headline.
+        placement_issuer = requires_private_placement_issuer(focus)
+        issuer_in_title = (
+            private_placement_issuer_match(focus, document.title) if placement_issuer
+            else bool(focus.subject_groups and subject_match(focus, document.title))
+        )
+        spans = [
+            span for index, span in enumerate(spans)
+            if index in supported or (
+                offering and issuer_in_title and target_matches.get(span[0]) and (
+                    (not placement_issuer and subject_match(focus, span[2]))
+                    or is_offering_term_continuation(span[2])
+                )
+            )
+        ]
+    elif focused:
+        spans = [span for span in spans if focus_match(focus, span[2])]
+    elif focus.event_anchors:
+        spans = [
+            span for span in spans
+            if event_anchors_match(focus, span[2], excerpt=True)
+            or target_matches.get(span[0])
+            and event_anchors_match(
+                focus, answer_target_context(document, *span[:2]), excerpt=True
+            )
+        ]
+    if terms_only:
+        spans = [span for span in spans if target_matches.get(span[0])]
     if not spans:
         return []
 
     selected: list[tuple[int, int, str]] = []
     status_span = status_quote_span(document.text, document.event_status_quote)
-    if status_span and document.event_status_quote and not is_related_story_span(
-        document.event_status_quote
+    status_quote = document.event_status_quote
+    if (
+        status_span and status_quote and (not focused or focus_match(focus, status_quote))
+        and event_anchors_match(focus, status_quote, excerpt=True)
+        and (not focus.require_topic_passage or bool(
+            scoped_topic_passages(focus, document.title, [status_quote])
+        ))
+        and not is_related_story_span(status_quote)
     ):
         offset, status_end = status_span
-        if not _contains_prompt_injection(document.event_status_quote):
-            selected.append(
-                (
-                    offset,
-                    status_end,
-                    document.event_status_quote,
-                )
-            )
+        if not terms_only and not _contains_prompt_injection(status_quote):
+            selected.append((offset, status_end, status_quote))
     if len(selected) >= limit:
         return selected
 
     ranked = sorted(
         spans,
-        key=lambda span: (_quote_span_score(span, query), -span[0]),
+        key=lambda span: (
+            len(target_matches.get(span[0], ())),
+            sum(
+                any(phrase_in(_fold(span[2]).replace("đ", "d"), phrase) for phrase in group)
+                for group in focus.required_topic_groups
+            ),
+            focus_score(focus, span[2]),
+            _quote_span_score(span, query),
+            -span[0],
+        ),
         reverse=True,
     )
+    if requirements:
+        # Give each requested item a chance before filling the budget with
+        # multiple passages about an item already covered.
+        preferred = [
+            span for key in requirements
+            if (span := next(
+                (item for item in ranked if key in target_matches[item[0]]), None,
+            )) is not None
+        ]
+        ranked = list(dict.fromkeys([*preferred, *ranked]))
     for span in ranked:
         if any(span[0] < prior[1] and prior[0] < span[1] for prior in selected):
             continue
@@ -359,7 +447,7 @@ def _make_claim(
     start, end, quote = selected
     if document.text[start:end] != quote:
         return None
-    event_fields = _trusted_event_fields(document)
+    event_fields = _trusted_event_fields(document, query)
     claim_type = _claim_type(quote)
     status = _claim_status(document, quote, claim_type, str(event_fields["event_status"]))
     evidence_id = f"ev_{document.content_hash[:16]}_{start}_{end}"
@@ -668,7 +756,7 @@ def validate_claim(
     documents: Mapping[str, NewsDocument] | Sequence[NewsDocument],
     as_of,
     *,
-    question: str | None = None,
+    question: NewsQuery | str | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate candidate source spans, entity tags, numbers, and knowledge time.
 
@@ -699,6 +787,7 @@ def validate_claim(
 
     quoted_texts: list[str] = []
     cited_documents: list[NewsDocument] = []
+    question_text = question.question if isinstance(question, NewsQuery) else question
     for raw in raw_evidence:
         evidence = raw.model_dump(mode="python") if isinstance(raw, NewsEvidence) else raw
         if not isinstance(evidence, Mapping):
@@ -720,7 +809,7 @@ def validate_claim(
         ):
             supplied = evidence.get(field)
             actual = (
-                _trusted_event_fields(document)[field]
+                _trusted_event_fields(document, question)[field]
                 if field in {"event_status", "event_status_quote", "effective_from", "effective_to"}
                 else getattr(document, field)
             )
@@ -788,7 +877,7 @@ def validate_claim(
         ticker
         and cited_documents
         and not any(
-            document_matches_ticker(document, ticker, question)
+            document_matches_ticker(document, ticker, question_text)
             for document in cited_documents
         )
     ):
@@ -816,7 +905,7 @@ def validate_claim(
             if field in {"effective_from", "effective_to"}:
                 supplied = _coerce_datetime(supplied)
             actual = (
-                _trusted_event_fields(cited_documents[0])[field]
+                _trusted_event_fields(cited_documents[0], question)[field]
                 if field in {"event_status", "event_status_quote", "effective_from", "effective_to"}
                 else getattr(cited_documents[0], field)
             )
@@ -835,7 +924,7 @@ def validate_claim(
     if (
         status == "disputed"
         and not any(
-            _trusted_event_fields(document)["event_status"] == "retracted"
+            _trusted_event_fields(document, question)["event_status"] == "retracted"
             or any(term in _fold(" ".join(quoted_texts)) for term in _RETRACTION_TERMS)
             for document in cited_documents
         )
@@ -948,7 +1037,7 @@ def _build_answer(
             continue
         evidence = claim.evidence[0]
         document = by_id.get(evidence.source_document_id)
-        event_fields = _trusted_event_fields(document) if document else {}
+        event_fields = _trusted_event_fields(document, query) if document else {}
         event_status = event_fields.get("event_status", "unknown")
         effective_from = event_fields.get("effective_from")
         effective_to = event_fields.get("effective_to")
@@ -1076,11 +1165,15 @@ class NewsService:
         documents: Sequence[NewsDocument],
         snapshot_id: str | None = None,
         warnings: Sequence[str] | None = None,
+        *,
+        include_trace: bool = False,
     ) -> dict[str, object]:
         trace_id = f"tr_{uuid4().hex[:12]}"
         retrieval = retrieve_news(query, documents, self.ranker)
         all_warnings = list(warnings or []) + retrieval.warnings
         claims: list[NewsClaim] = []
+        requirements = () if query.compare_previous else coverage_requirements(query.question)
+        quote_limit = max(3, len(requirements))
         for ordinal, document in enumerate(retrieval.documents):
             ticker = next(
                 (
@@ -1098,11 +1191,11 @@ class NewsService:
                 ]
                 if len(text_verified) == 1:
                     ticker = text_verified[0]
-            selected_quotes = _select_quotes(document, query, limit=3)
+            selected_quotes = _select_quotes(document, query, limit=quote_limit)
             for span_ordinal, selected in enumerate(selected_quotes):
                 claim = _make_claim(
                     trace_id=trace_id,
-                    ordinal=ordinal * 3 + span_ordinal,
+                    ordinal=ordinal * quote_limit + span_ordinal,
                     document=document,
                     query=query,
                     ticker=ticker,
@@ -1113,7 +1206,7 @@ class NewsService:
         source_map = {document.id: document for document in retrieval.documents}
         if any(_contains_prompt_injection(document.text) for document in retrieval.documents):
             all_warnings.append("instruction_like_source_quote_excluded")
-        intent = news_research_intent(query.question)
+        intent = query_news_intent(query)
         disputed_ids = _claim_conflict_pairs(
             claims, source_map, chronological=intent.mode == "evolution",
         )
@@ -1126,7 +1219,7 @@ class NewsService:
             validated: list[NewsClaim] = []
             for claim in claims:
                 valid, _reason_codes = validate_claim(
-                    claim, source_map, query.as_of, question=query.question
+                    claim, source_map, query.as_of, question=query,
                 )
                 if valid:
                     validated.append(claim)
@@ -1134,6 +1227,22 @@ class NewsService:
                     all_warnings.append("claim_validation_failed")
             claims = validated
         news_claims = list(claims)
+        coverage: dict[str, list[str]] = {target: [] for target in requirements}
+        if requirements:
+            for claim in news_claims:
+                if claim.support_status in {"disputed", "insufficient"}:
+                    continue
+                for evidence in claim.evidence:
+                    document = source_map[evidence.source_document_id]
+                    targets = matching_news_answer_targets(
+                        requirements, evidence.quote,
+                        context=answer_target_context(
+                            document, evidence.char_start, evidence.char_end,
+                        ),
+                        question=query.question,
+                    )
+                    for target in targets:
+                        coverage[target].append(claim.id)
         claims.extend(_impact_hypotheses(query, trace_id))
         if not news_claims:
             all_warnings.append("no_citable_news_evidence")
@@ -1154,7 +1263,7 @@ class NewsService:
             has_news=bool(news_claims),
             warnings=all_warnings,
         )
-        return {
+        result = {
             "trace_id": trace_id,
             "status": "success" if news_claims else "insufficient_evidence",
             "answer": answer,
@@ -1166,3 +1275,27 @@ class NewsService:
                 "include_impact": intent.include_impact,
             },
         }
+        if include_trace:
+            result["_news_retrieval_top"] = [
+                {"title": document.title, "url": document.canonical_url,
+                 "source_id": document.source_id}
+                for document in retrieval.documents[:5]
+            ]
+        if coverage:
+            result["_news_answer_coverage"] = coverage
+            if any(not claim_ids for claim_ids in coverage.values()):
+                result["status"] = "partial" if any(coverage.values()) else "insufficient_evidence"
+                result["warnings"].append("news_answer_coverage_incomplete")
+        focus = query_news_focus(query)
+        if focus.corrected_subject:
+            result["_news_corrected_subject"] = focus.corrected_subject
+        if focus.verification and (focus.subject_groups or focus.required_phrases):
+            result["_news_search_focus"] = {
+                "verification": True,
+                "subject_alias_groups": [list(group) for group in focus.subject_groups],
+                "unverified_amount_literals": list(focus.amount_literals),
+                "amount_is_user_hint_not_verified_fact": True,
+                "source_claims_found": bool(news_claims),
+            }
+            result["_news_research"]["search_focus"] = result["_news_search_focus"]
+        return result

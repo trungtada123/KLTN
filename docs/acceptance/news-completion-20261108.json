@@ -1,0 +1,170 @@
+{
+  "completed_utc": "2026-11-08T07:38:57.699393+00:00",
+  "version": "news-B-20261108",
+  "base_head": "bcdb98cf71b99d0cf5c673245853780eebede52a",
+  "functional_acceptance": {
+    "review_method": "AI-assisted functional evidence review, not human acceptance or accuracy estimate",
+    "checks": [
+      {
+        "id": "N01",
+        "passed": true,
+        "evidence": [
+          "candidate_b_live/N01.json"
+        ],
+        "scope": "live API/SSE, real saved sources",
+        "limitations": []
+      },
+      {
+        "id": "N02",
+        "passed": true,
+        "evidence": [
+          "controlled_acceptance/N02.json"
+        ],
+        "scope": "actual API handlers with explicit controlled acquisition; N03 also real live collection",
+        "limitations": []
+      },
+      {
+        "id": "N03",
+        "passed": true,
+        "evidence": [
+          "controlled_acceptance/N03.json",
+          "N03-live-simple-additional.json",
+          "candidate_b_live/N03.json"
+        ],
+        "scope": "actual API handlers with explicit controlled acquisition; N03 also real live collection",
+        "limitations": [
+          "Long wording containing source-checking instructions matched no claim; retained as a limitation"
+        ]
+      },
+      {
+        "id": "N04",
+        "passed": true,
+        "evidence": [
+          "controlled_acceptance/N04.json"
+        ],
+        "scope": "actual API handlers with explicit controlled acquisition; N03 also real live collection",
+        "limitations": []
+      },
+      {
+        "id": "N05",
+        "passed": true,
+        "evidence": [
+          "candidate_b_live/N05.json",
+          "backend/tests/unit/test_news_research_context.py"
+        ],
+        "scope": "live owned conversation + foreign-owner guard test",
+        "limitations": []
+      },
+      {
+        "id": "N06",
+        "passed": true,
+        "evidence": [
+          "candidate_b_live/N06.json"
+        ],
+        "scope": "live same conversation, saved mode",
+        "limitations": []
+      },
+      {
+        "id": "N07",
+        "passed": true,
+        "evidence": [
+          "controlled_acceptance/N07.json",
+          "backend/tests/unit/test_news_source_status.py"
+        ],
+        "scope": "actual API handler, isolated controlled source revision; annotation-only update tested separately",
+        "limitations": []
+      },
+      {
+        "id": "N08",
+        "passed": true,
+        "evidence": [
+          "history_import_001/receipt.json",
+          "history_live_review.json",
+          "candidate_b_live/H01.json",
+          "candidate_b_live/H02.json",
+          "candidate_b_live/H03.json",
+          "candidate_b_live/H04.json",
+          "candidate_b_live/H05.json",
+          "candidate_b_live/H06.json"
+        ],
+        "scope": "real fetched sources + curated event relationships + six live API answers",
+        "limitations": [
+          "Related stories can make answers long; HPG dividend answer covers two of three stored stages and reports truncation",
+          "Relationships were curated with exact source identity passages, not automatically discovered by an evaluated model"
+        ]
+      },
+      {
+        "id": "N09",
+        "passed": true,
+        "evidence": [
+          "candidate_b_live/N09-past.json",
+          "candidate_b_live/N09-pinned.json",
+          "pinned_integrity.json"
+        ],
+        "scope": "live historical cutoff excludes new backfill; full pinned membership/version hashes verified",
+        "limitations": []
+      },
+      {
+        "id": "N10",
+        "passed": true,
+        "evidence": [
+          "worker_final_cycles.json",
+          "backend/tests/unit/test_news_worker_cycle.py"
+        ],
+        "scope": "two actual default-interval RSS cycles; source revision rules checked with controlled inputs",
+        "limitations": []
+      },
+      {
+        "id": "N11",
+        "passed": true,
+        "evidence": [
+          "worker_chat_concurrency.json",
+          "worker_stopped_chat.json",
+          "worker_duplicate_guard.json",
+          "backend/tests/unit/test_news_worker_cycle.py"
+        ],
+        "scope": "real scheduler child overlaps live chat; chat tested after owned worker stop; fault-loop tests controlled",
+        "limitations": []
+      },
+      {
+        "id": "N12",
+        "passed": true,
+        "evidence": [
+          "controlled_acceptance/N12.json",
+          "candidate_b_live/H01.json"
+        ],
+        "scope": "controlled provider outage + actual rejected LLM synthesis; source fallback preserved",
+        "limitations": []
+      },
+      {
+        "id": "R01",
+        "passed": true,
+        "evidence": [
+          "candidate_b_live/R01.json"
+        ],
+        "scope": "actual SSI market query",
+        "limitations": []
+      },
+      {
+        "id": "R02",
+        "passed": true,
+        "evidence": [
+          "candidate_b_live/R02.json",
+          "candidate_b_live/R02-access.json"
+        ],
+        "scope": "actual unified chat + source/PDF authorization",
+        "limitations": []
+      }
+    ],
+    "passed": 14,
+    "total": 14,
+    "locked_live_requests": 14,
+    "locked_live_provider_attempts": 17
+  },
+  "real_provider_attempts_in_cycle": 23,
+  "same_models_and_config": true,
+  "human_acceptance_claimed": false,
+  "browser_acceptance_claimed": false,
+  "production_certified": false,
+  "evidence_directory": "D:/experiments/news_completion_20261108"
+}
