@@ -1,0 +1,78 @@
+"""Bounded async HTTP attempts using the shared credential admission ledger."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import httpx
+
+from app.core.gemini_pool import PoolUnavailable
+from app.core.gemini_pool_budget import remaining_budget
+
+
+class PoolRateLimited(RuntimeError):
+    pass
+
+
+class PoolProviderUnavailable(RuntimeError):
+    pass
+
+
+async def generate_with_pool(pool, *, model: str, body: dict, timeout_seconds: float) -> dict:
+    deadline = time.monotonic() + remaining_budget(timeout_seconds)
+    # Conservative admission estimate, not a claim about provider token usage.
+    estimate = max(1, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 3)
+    attempts = pool.attempts()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            lease = attempts.acquire(
+                pool,
+                model=model,
+                workload="main",
+                estimated_tokens=estimate,
+                lease_seconds=remaining + 2,
+            )
+        except PoolUnavailable as exc:
+            if attempts.last_reason is None and exc.retry_after_seconds:
+                raise PoolRateLimited("Gemini credentials temporarily unavailable") from None
+            break
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                async with httpx.AsyncClient(timeout=min(12, remaining)) as client:
+                    response = await client.post(
+                        url, headers={"x-goog-api-key": lease.key}, json=body
+                    )
+        except BaseException as exc:
+            outcome = pool.finish(lease, status_code=None)
+            if not isinstance(exc, (httpx.HTTPError, TimeoutError)):
+                raise
+        else:
+            try:
+                payload = response.json()
+            except (ValueError, TypeError):
+                payload = {}
+            outcome = pool.finish(
+                lease, status_code=response.status_code, headers=response.headers,
+                error_payload=payload,
+            )
+            if response.status_code == 200:
+                if not isinstance(payload, dict) or not payload:
+                    raise PoolProviderUnavailable("Gemini response invalid")
+                return payload
+        delay = attempts.retry_delay(lease, outcome)
+        if delay is None or deadline - time.monotonic() <= delay:
+            break
+        if delay:
+            await asyncio.sleep(delay)
+    if attempts.quota_rejected:
+        raise PoolRateLimited("Gemini credentials temporarily unavailable")
+    raise PoolProviderUnavailable("Gemini provider unavailable")

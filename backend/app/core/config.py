@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -15,6 +16,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
     market_data_mode: str = "fixture"
     query_trace_mode: str = "fixture"
+    query_router_mode: Literal["legacy", "shadow", "ai"] = "legacy"
+    market_query_engine: Literal["legacy", "text_to_sql"] = "legacy"
+    query_mixed_financial_enabled: bool = False
+    query_synthesis_enabled: bool = False
     credential_storage_mode: str = "memory"
     valkey_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
@@ -25,6 +30,7 @@ class Settings(BaseSettings):
     financial_reports_unified_chat_enabled: bool = False
     financial_reports_prewarm: bool = False
     financial_reports_explicit_fast_path: bool = False
+    financial_reports_targeted_retry: bool = False
     financial_reports_answer_wait_seconds: float = Field(default=45, gt=0, le=180)
     financial_reports_bundle: Path | None = None
     financial_reports_exact_index: Path | None = None
@@ -47,11 +53,36 @@ class Settings(BaseSettings):
     news_embedding_model: str = "BAAI/bge-m3"
     news_reranker_model: str = "BAAI/bge-reranker-v2-m3"
     news_model_device: str = "cpu"
+    news_worker_interval_seconds: int = Field(default=1800, ge=60, le=86400)
+    news_worker_max_articles: int = Field(default=16, ge=1, le=32)
+    news_worker_cycle_timeout_seconds: float = Field(default=60, ge=1, le=120)
+    news_worker_state_dir: Path = Path(".runtime/news-worker")
     llm_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_requests_per_minute: int = 15
     gemini_requests_per_day: int = 500
+    # Empty numbered slots leave the existing single-key transports unchanged.
+    gemini_pool_enabled: bool = False
+    gemini_pool_state_path: Path = Path(".runtime/gemini-pool.sqlite3")
+    gemini_pool_request_timeout_seconds: float = Field(default=24, ge=1, le=60)
+    gemini_pool_turn_timeout_seconds: float = Field(default=40, ge=1, le=120)
+    gemini_pool_requests_per_minute: int = Field(default=10, ge=1, le=10000)
+    gemini_pool_requests_per_day: int = Field(default=250, ge=1, le=1000000)
+    gemini_pool_input_tokens_per_minute: int = Field(default=180000, ge=1)
+    gemini_pool_include_legacy: bool = True
+    gemini_pool_legacy_main_project: str = ""
+    gemini_pool_legacy_financial_project: str = ""
+    gemini_pool_key_1: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_1: str = ""
+    gemini_pool_key_2: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_2: str = ""
+    gemini_pool_key_3: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_3: str = ""
+    gemini_pool_key_4: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_4: str = ""
+    gemini_pool_key_5: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_5: str = ""
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_requests_per_minute: int = Field(default=30, ge=1, le=10000)
