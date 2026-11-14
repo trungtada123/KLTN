@@ -1,4 +1,5 @@
 """Verify the actual disclosure normalizer without model calls or source edits."""
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -12,7 +13,10 @@ ADAPTER = run_path(str(ROOT / "scripts/financial-r2/disclosure_intent.py"))
 
 @pytest.fixture(scope="module")
 def normalizer():
-    bundle = Path("/root/.local/kltn-main-financial-r2-20261107/catalog")
+    bundle_path = os.getenv("FINAGENT_R2_TEST_CATALOG")
+    if not bundle_path:
+        pytest.skip("Set FINAGENT_R2_TEST_CATALOG to run against the staged R2 catalog")
+    bundle = Path(bundle_path)
     revision = bundle.parent / "assets/revision"
     if not bundle.is_dir() or not revision.is_dir():
         pytest.skip("Staged R2 source registry is not installed")

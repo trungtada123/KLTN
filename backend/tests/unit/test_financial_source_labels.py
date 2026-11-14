@@ -1,6 +1,7 @@
 """No-network checks using admitted source payloads, never answer fixtures."""
 import hashlib
 import json
+import os
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -48,7 +49,10 @@ def payload():
     snapshot = base / "ACB-total.json"
     if not snapshot.is_file():
         pytest.skip("Local admitted-payload artifact is not installed")
-    runtime = Path("/root/.local/kltn-main-financial-r2-20261107/catalog")
+    catalog = os.getenv("FINAGENT_R2_TEST_CATALOG")
+    if not catalog:
+        pytest.skip("Set FINAGENT_R2_TEST_CATALOG to run against the staged R2 catalog")
+    runtime = Path(catalog)
     if not runtime.is_dir():
         pytest.skip("Pinned source registry is not installed")
     sys.path.insert(0, str(runtime))

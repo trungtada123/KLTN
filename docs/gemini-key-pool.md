@@ -120,6 +120,9 @@ Kiểm adapter BCTC bằng Python 3.11 đã có requests:
 PYTHONPATH="$PWD/backend" "$WORKER_PYTHON" -m pytest backend/tests/unit/test_financial_worker_pool.py -q -o addopts=
 ```
 
+Để chạy thêm các test cần bộ R2 đã cài, đặt `FINAGENT_R2_TEST_CATALOG` thành
+đường dẫn tới thư mục `catalog` trong `home` đã cấu hình ở `machine.json`.
+
 Test giả lập kiểm round-robin, chung quota project, 429, key hỏng, 503, giới
 hạn thời gian, khởi động lại và nhiều tiến trình tranh lượt. Đây không phải
 bằng chứng mọi key bạn sẽ điền còn quota; cần lượt thử thật nhỏ sau khi điền.
