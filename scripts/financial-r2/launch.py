@@ -1,4 +1,4 @@
-"""Run the main repository with opt-in financial R2, preserving its .env modes."""
+"""Run the integrated web query and financial R2 from this checkout."""
 from __future__ import annotations
 
 import argparse
@@ -39,12 +39,16 @@ def configure(repo: Path, runtime: Path, financial: bool) -> dict:
     base = Settings()
     cfg = config(runtime)
     os.environ.update(
+        QUERY_ROUTER_MODE="ai",
+        MARKET_QUERY_ENGINE="text_to_sql",
+        QUERY_MIXED_FINANCIAL_ENABLED=str(financial).lower(),
         TELEGRAM_ENABLED="false",
         NEWS_ARTIFACT_DIR=linux_artifacts(base.news_artifact_dir, cfg["distro"]),
         FINANCIAL_REPORTS_ENABLED=str(financial).lower(),
         FINANCIAL_REPORTS_UNIFIED_CHAT_ENABLED=str(financial).lower(),
-        FINANCIAL_REPORTS_PREWARM=str(financial).lower(),
+        FINANCIAL_REPORTS_PREWARM=str(financial and cfg["prewarm"]).lower(),
         FINANCIAL_REPORTS_EXPLICIT_FAST_PATH=str(financial and cfg["explicit_fast_path"]).lower(),
+        FINANCIAL_REPORTS_TARGETED_RETRY=str(financial).lower(),
     )
     if financial:
         home = cfg["home"]
@@ -66,6 +70,10 @@ def configure(repo: Path, runtime: Path, financial: bool) -> dict:
             private = dotenv_values(cfg["gemini_env"], interpolate=False)
             key = private.get("GEMINI_API_KEY") or ""
         key = key or base.gemini_api_key
+        if not key and base.gemini_pool_enabled:
+            key = next((getattr(base, f"gemini_pool_key_{i}").get_secret_value().strip()
+                        for i in range(1, 6)
+                        if getattr(base, f"gemini_pool_key_{i}").get_secret_value().strip()), "")
         if not key:
             raise ValueError("Financial Gemini credentials are not configured")
         os.environ["FINANCIAL_REPORTS_GEMINI_API_KEY"] = key
@@ -74,7 +82,11 @@ def configure(repo: Path, runtime: Path, financial: bool) -> dict:
         if getattr(base, field) != getattr(effective, field):
             raise ValueError("A non-financial service mode changed")
     return {
-        "repo": str(repo), "source": "main repository", "financial_reports_enabled": financial,
+        "repo": str(repo), "financial_reports_enabled": financial,
+        "query_router_mode": effective.query_router_mode,
+        "market_query_engine": effective.market_query_engine,
+        "query_mixed_financial_enabled": effective.query_mixed_financial_enabled,
+        "financial_reports_prewarm": effective.financial_reports_prewarm,
         "market_data_mode": effective.market_data_mode, "news_mode": effective.news_mode,
         "news_retrieval": effective.news_retrieval, "news_use_qdrant": effective.news_use_qdrant,
         "llm_enabled": effective.llm_enabled, "gemini_model": effective.gemini_model,
@@ -93,13 +105,22 @@ def main() -> None:
     report = configure(args.repo.resolve(), runtime, args.financial == "true")
     if args.mode == "check":
         from app.core.config import Settings
-        from sqlalchemy import create_engine, text
-        with create_engine(Settings().database_url, connect_args={"connect_timeout": 5}).connect() as connection:
-            report["postgresql_version"] = connection.execute(text("show server_version")).scalar_one()
-            heads = connection.execute(text("select version_num from alembic_version")).scalars().all()
-        if heads != ["0015_conversation_history"]:
-            raise ValueError("Unexpected database schema; migrate separately after review")
-        report["migration_heads"] = heads
+        from alembic.config import Config
+        from alembic.migration import MigrationContext
+        from alembic.script import ScriptDirectory
+        from sqlalchemy import create_engine
+
+        scripts = ScriptDirectory.from_config(Config("alembic.ini"))
+        expected = set(scripts.get_heads())
+        engine = create_engine(Settings().database_url, connect_args={"connect_timeout": 5})
+        with engine.connect() as connection:
+            report["postgresql_version"] = connection.exec_driver_sql("show server_version").scalar_one()
+            heads = set(MigrationContext.configure(connection).get_current_heads())
+        if heads != expected:
+            print("Database schema differs from this checkout. Run alembic upgrade head on the configured database.",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        report["migration_heads"] = sorted(heads)
         print(json.dumps(report, ensure_ascii=False))
     else:
         import uvicorn

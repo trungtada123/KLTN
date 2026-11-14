@@ -16,8 +16,9 @@ if (@(Get-NetTCPConnection -State Listen -LocalPort 8000 -ErrorAction SilentlyCo
     throw 'Port 8000 belongs to another application. Stop the previous main launcher separately.'
 }
 $taskNode = (Get-Command node.exe -ErrorAction Stop).Source
-if (-not (Test-Path -LiteralPath (Join-Path $taskContext.Frontend 'node_modules\vite\package.json'))) {
-    throw 'Install main frontend dependencies from its lockfile before starting.'
+& $taskNode -e "require.resolve('vite', { paths: [process.argv[1]] })" $taskContext.Frontend 2>$null
+if ($LASTEXITCODE -ne 0) {
+    throw 'Run pnpm install --frozen-lockfile in the repository root before starting.'
 }
 $taskBackendStartedHere = $false
 $taskFrontendStartedHere = $false
@@ -63,5 +64,5 @@ try {
     throw $taskStartupError
 }
 Write-Host 'Main chat ready: http://127.0.0.1:5173/chat'
-if ($taskFinancial) { Write-Host 'BCTC R2 enabled. Wait for worker readiness before a report question.' } else { Write-Host 'BCTC disabled; other main services retain their .env configuration.' }
+if ($taskFinancial) { Write-Host 'BCTC R2 enabled. The first question may load the worker.' } else { Write-Host 'BCTC disabled; market and news retain their .env source configuration.' }
 Write-Host 'No Telegram, tunnel, periodic collector or database migration was started.'

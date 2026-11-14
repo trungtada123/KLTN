@@ -20,16 +20,12 @@ EXPECTED = {
     "revision/statement_overlay.py": "cf52d21eb93c9923e9ba48f2fcdf18ea7c85144e6d2e0f613f2f2feab8a3ad97",
 }
 DEFAULTS = {
-    "distro": "FinAgentFinalV1",
-    "host_python": "/root/.local/finagent-kltn-runtime/host-venv/bin/python",
-    "worker_python": "/root/.local/finagent-demo-latency-20261106/wsl-venv/bin/python",
-    "home": "/root/.local/kltn-main-financial-r2-20261107",
-    "assets_release": "/mnt/d/experiments/exports/KLTN_BCTC_R2_20261107",
-    "embedding_cache": "/root/.local/finagent-demo-latency-20261106/sentence_transformers",
-    "tokenizer_cache": "/root/.local/finagent-demo-latency-20261106/tiktoken",
-    "gemini_env": "/mnt/d/experiments/finagent_final/.env",
+    "gemini_env": None,
     "explicit_fast_path": True,
+    "prewarm": False,
 }
+HOST_PATHS = ("host_python", "home")
+WORKER_PATHS = ("worker_python", "assets_release", "embedding_cache", "tokenizer_cache")
 
 
 def digest(path: Path) -> str:
@@ -39,20 +35,25 @@ def digest(path: Path) -> str:
 
 def config(runtime: Path) -> dict:
     local = runtime / "local/machine.json"
-    supplied = json.loads(local.read_text(encoding="utf-8-sig")) if local.is_file() else {}
-    if not isinstance(supplied, dict) or set(supplied) - set(DEFAULTS):
+    if not local.is_file():
+        raise ValueError("Create scripts/financial-r2/local/machine.json from machine.example.json")
+    supplied = json.loads(local.read_text(encoding="utf-8-sig"))
+    if not isinstance(supplied, dict) or set(supplied) - {
+        "distro", *HOST_PATHS, *WORKER_PATHS, *DEFAULTS,
+    }:
         raise ValueError("Unknown local machine settings; compare machine.example.json")
     result = {**DEFAULTS, **supplied}
-    if type(result["explicit_fast_path"]) is not bool:
-        raise ValueError("explicit_fast_path must be boolean")
-    for key in DEFAULTS:
-        if key in {"distro", "explicit_fast_path"}:
+    if not isinstance(result.get("distro"), str) or not result["distro"].strip():
+        raise ValueError("Configure the WSL distro in machine.json")
+    for key in ("explicit_fast_path", "prewarm"):
+        if type(result[key]) is not bool:
+            raise ValueError(f"{key} must be boolean")
+    for key in (*HOST_PATHS, *WORKER_PATHS, "gemini_env"):
+        value = result.get(key)
+        if value is None and key not in HOST_PATHS:
             continue
-        value = result[key]
-        if key == "gemini_env" and value is None:
-            continue
-        if not isinstance(value, str) or not value.startswith("/"):
-            raise ValueError("Runtime paths must be absolute Linux paths")
+        if not isinstance(value, str) or not value.startswith(("/", "~/")):
+            raise ValueError(f"Set {key} to an absolute Linux path or a path under ~/ in machine.json")
         # Following a venv/bin/python symlink loses its virtual environment.
         result[key] = Path(value).expanduser().absolute() if key.endswith("python") else Path(value).expanduser().resolve()
     return result
@@ -122,9 +123,34 @@ def extract_catalog(archive: Path, destination: Path) -> None:
             shutil.rmtree(staging)
 
 
+def write_worker_shim(
+    shim: Path, worker_python: Path, adapter: Path, original_worker: Path,
+) -> None:
+    if not all(path.is_file() for path in (worker_python, adapter, original_worker)):
+        raise ValueError("Financial worker launcher dependency is missing")
+    content = (
+        "#!/bin/sh\nset -eu\n"
+        '[ "$#" -ge 3 ] && [ "$1" = -I ] && [ "$2" = -B ] || exit 2\n'
+        "shift 2\n"
+        'if [ -n "${FINAGENT_GEMINI_POOL_CONFIG:-}" ]; then\n'
+        "  exec " + shlex.quote(str(worker_python)) + " -I -B "
+        + shlex.quote(str(adapter)) + " --original-worker "
+        + shlex.quote(str(original_worker)) + ' "$@"\nfi\n'
+        "exec " + shlex.quote(str(worker_python)) + " -I -B "
+        + shlex.quote(str(original_worker)) + ' "$@"\n'
+    )
+    if shim.is_symlink():
+        raise ValueError("Unsafe worker launcher")
+    if not shim.exists() or shim.read_text() != content:
+        shim.write_text(content, encoding="utf-8", newline="\n")
+    shim.chmod(0o700)
+
+
 def stage(runtime: Path) -> dict:
     cfg = config(runtime)
     os.umask(0o077)
+    if missing := [key for key in WORKER_PATHS if not cfg.get(key)]:
+        raise ValueError("Set R2 worker paths in machine.json: " + ", ".join(missing))
     for key in ("host_python", "worker_python"):
         if not cfg[key].is_file():
             raise ValueError("Missing runtime dependency: " + key)
@@ -165,17 +191,10 @@ def stage(runtime: Path) -> dict:
     if index["source_manifest_sha256"] != digest(manifest):
         raise ValueError("The exact lookup index belongs to another catalog")
     shim = home / "worker-python"
-    content = (
-        "#!/bin/sh\nset -eu\n"
-        '[ "$#" -ge 3 ] && [ "$1" = -I ] && [ "$2" = -B ] || exit 2\n'
-        "shift 2\nexec " + shlex.quote(str(cfg["worker_python"])) + " -I -B "
-        + shlex.quote(str(assets / "revision/revision_worker.py")) + ' "$@"\n'
+    write_worker_shim(
+        shim, cfg["worker_python"], runtime / "worker_pool.py",
+        assets / "revision/revision_worker.py",
     )
-    if shim.is_symlink():
-        raise ValueError("Unsafe worker launcher")
-    if not shim.exists() or shim.read_text() != content:
-        shim.write_text(content, encoding="utf-8", newline="\n")
-    shim.chmod(0o700)
     return {"catalog": str(catalog), "worker_python": str(shim),
             "exact_index": str(assets / "exact-lookup.json"),
             "exact_sha256": EXPECTED["exact-lookup.json"]}

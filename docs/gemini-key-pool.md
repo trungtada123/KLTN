@@ -42,15 +42,16 @@ Thứ tự ưu tiên cấu hình: biến môi trường tiến trình → `backe
 Chờ lượt hỏi hiện tại kết thúc, rồi chạy trong PowerShell:
 
 ```powershell
-& D:\KLTN\scripts\financial-r2\Stop.ps1
-& D:\KLTN\scripts\financial-r2\Start.ps1
+& .\scripts\financial-r2\Stop.ps1
+& .\scripts\financial-r2\Start.ps1
 ```
 
 Kiểm cấu hình có hiệu lực bằng lệnh sau. Lệnh chỉ in tên slot, project và số
 lượt đã đặt chỗ; không in key và không gọi Gemini:
 
-```powershell
-wsl -d FinAgentFinalV1 -u root -- /root/.local/finagent-kltn-runtime/host-venv/bin/python /mnt/d/KLTN/scripts/financial-r2/check_pool.py --repo /mnt/d/KLTN
+```bash
+# Từ thư mục clone trong WSL, với môi trường Python backend đã kích hoạt.
+python scripts/financial-r2/check_pool.py --repo "$PWD"
 ```
 
 Không đưa đầu ra của `.env`, environment dump hoặc traceback chứa cấu hình
@@ -108,14 +109,15 @@ chỉ mục hay file trạng thái pool.
 
 Chạy kiểm thử không mạng/không đọc `.env` bằng host Python:
 
-```powershell
-wsl -d FinAgentFinalV1 -u root -- /root/.local/finagent-kltn-runtime/host-venv/bin/python /mnt/d/KLTN/backend/scripts/check_gemini_pool.py
+```bash
+python backend/scripts/check_gemini_pool.py
 ```
 
 Kiểm adapter BCTC bằng Python 3.11 đã có requests:
 
-```powershell
-wsl -d FinAgentFinalV1 -u root -- env PYTHONPATH=/mnt/d/KLTN/backend /root/.local/finagent-demo-latency-20261106/wsl-venv/bin/python -m pytest /mnt/d/KLTN/backend/tests/unit/test_financial_worker_pool.py -q -o addopts=
+```bash
+# WORKER_PYTHON là đường dẫn worker Python trong machine.json.
+PYTHONPATH="$PWD/backend" "$WORKER_PYTHON" -m pytest backend/tests/unit/test_financial_worker_pool.py -q -o addopts=
 ```
 
 Test giả lập kiểm round-robin, chung quota project, 429, key hỏng, 503, giới

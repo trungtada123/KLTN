@@ -1,39 +1,88 @@
-# Chạy hệ thống chính có Báo cáo tài chính R2
+# Chạy bản tích hợp có Báo cáo tài chính R2
 
-Các script này chạy **mã nguồn trong repo hiện tại**, không chạy bản chụp ứng dụng ở thư mục exports. Chat dùng cổng 5173; backend dùng cổng 8000. Backend Python 3.12 và worker Python 3.11 cùng chạy trong WSL để mở được cùng PDF và vùng nguồn. Frontend vẫn chạy bằng Node trên Windows.
+Các script chạy mã nguồn từ thư mục Git đang mở. Chat dùng cổng 5173, backend dùng cổng 8000. Backend Python 3.12 và worker Python 3.11 cùng chạy trong WSL để mở được cùng PDF và vùng nguồn. Frontend dùng Node trên Windows.
 
-## Trên máy đã chuẩn bị
+## Chuẩn bị từ bản clone
+
+1. Dùng WSL2, `uv`, PostgreSQL riêng cho dự án, Node 24 và pnpm theo `package.json`. Chạy `pnpm install --frozen-lockfile` ở thư mục gốc trên Windows. Trong WSL, mở thư mục `backend` của bản clone và chạy `uv sync --locked --python 3.12 --extra news --extra dev`.
+2. Tạo `.env` ở thư mục gốc từ `.env.example` hoặc nhận cấu hình riêng. Đổi `DATABASE_URL` để trỏ đến PostgreSQL của máy mình và khai báo thông tin dịch vụ cần dùng. Với dữ liệu giá SSI thật, đặt `SSI_LIVE_ENABLED=true` và cấp thông tin FCData. Tin đã lưu cần được nhập vào kho của máy nhận. Cơ sở dữ liệu mới bắt đầu với kho rỗng.
+3. Trong WSL ở thư mục `backend`, chạy migration sau khi xác nhận `DATABASE_URL` trỏ đến database dự định dùng. Lệnh sau lấy URL từ cùng cấu hình với backend:
+
+   ```bash
+   .venv/bin/python -c 'from app.core.config import Settings; from alembic import command; from alembic.config import Config; cfg = Config("alembic.ini"); cfg.set_main_option("sqlalchemy.url", Settings().database_url.replace("%", "%%")); command.upgrade(cfg, "head")'
+   ```
+
+4. Nhận `KLTN_BCTC_R2_20261107.zip` và tệp `.sha256`, đối chiếu bằng `Get-FileHash -Algorithm SHA256`, rồi giải nén. Để cài thư viện worker, lấy công thức đã khóa từ catalog trong WSL, thay `/path/to/...` bằng đường dẫn thực:
+
+   ```bash
+   tar -xOzf /path/to/KLTN_BCTC_R2_20261107/worker/catalog.tar.gz integration/runtime-requirements.txt > /tmp/finagent-r2-requirements.txt
+   uv venv --python 3.11 "$HOME/.local/share/finagent-r2/worker-venv"
+   uv pip install --python "$HOME/.local/share/finagent-r2/worker-venv/bin/python" -r /tmp/finagent-r2-requirements.txt
+   tar -xOzf /path/to/KLTN_BCTC_R2_20261107/worker/catalog.tar.gz integration/download_embedding_model.py > /tmp/finagent-r2-download-model.py
+   "$HOME/.local/share/finagent-r2/worker-venv/bin/python" /tmp/finagent-r2-download-model.py --cache-dir "$HOME/.cache/finagent-r2/sentence_transformers" --download
+   mkdir -p "$HOME/.cache/finagent-r2/tiktoken"
+   TIKTOKEN_CACHE_DIR="$HOME/.cache/finagent-r2/tiktoken" "$HOME/.local/share/finagent-r2/worker-venv/bin/python" -c 'import tiktoken; tiktoken.get_encoding("cl100k_base")'
+   ```
+
+   Chọn bản Torch CPU/CUDA theo ghi chú trong công thức worker và máy nhận. Gói R2 chứa catalog và chỉ mục ô nguồn. Model BGE-M3 và tokenizer được chuẩn bị riêng theo các lệnh trên.
+5. Trên Windows, tạo `scripts/financial-r2/local/machine.json` từ `machine.example.json`. Sửa tên distro, đường dẫn tuyệt đối Linux tới Python 3.12 của bản clone và đường dẫn tới thư mục gói R2 đã giải nén. Thư mục gói phải chứa `worker/`. Giữ `gemini_env: null` nếu dùng khóa từ `.env`. Dùng `home` riêng cho từng bản chạy để tách trạng thái và log. Nếu chỉ thử Thị trường/Tin tức bằng `-DisableFinancialReports`, có thể bỏ các đường dẫn dành riêng cho worker.
+
+## Nạp dữ liệu cho database mới
+
+Trong WSL ở thư mục `backend`, với cấu hình riêng của bản clone, chạy một lượt đồng bộ SSI để tạo tập mã và dữ liệu giá cho Text-to-SQL:
+
+```bash
+.venv/bin/python -m app.workers --market --once --history-days 400 --tickers HPG FPT TCB ACB VCB
+```
+
+Lệnh cần thông tin SSI FCData hợp lệ và kết thúc sau lượt đồng bộ. Kiểm trạng thái `ready` và số phiên nhận được. Muốn tạo dữ liệu cho câu hỏi chỉ dùng kho tin, chạy một lượt lấy RSS:
+
+```bash
+.venv/bin/python -m app.workers --news --once
+```
+
+Kho mới chỉ có những bài thu được trên máy nhận. Nếu cần kiểm câu hỏi lịch sử cụ thể, dùng [hướng dẫn nạp dữ liệu tin lịch sử](../../docs/news-completion-20261108.md) và cấu hình đường dẫn theo bản clone.
+
+## Khởi động và dừng
 
 Trước lần chuyển launcher, dừng đúng bản chính đang dùng cổng 8000/5173 bằng script dừng của bản đó. Dừng bản chụp R2 nếu đang chạy để tránh hai worker cùng nạp BGE lên GPU 4 GB. Không tắt PostgreSQL. Script dưới đây từ chối chiếm cổng của ứng dụng khác, không tự tắt ứng dụng theo tên.
 
 ```powershell
-& 'D:\KLTN\scripts\financial-r2\Start.ps1'
+& .\scripts\financial-r2\Start.ps1
 ```
 
-Mở `http://127.0.0.1:5173/chat`. Đợi worker báo sẵn sàng rồi hỏi BCTC. API healthy chưa đồng nghĩa model đã nạp xong hoặc Gemini đang phục vụ tốt.
+Mở `http://127.0.0.1:5173/chat`. Mặc định worker nạp model khi có câu hỏi BCTC đầu tiên. Có thể đặt `prewarm: true` trong `machine.json` khi máy có đủ bộ nhớ. Health check xác nhận web gọi được API; câu hỏi có dữ liệu thật giúp kiểm tra Gemini và worker.
 
 Để dùng tìm tin mới trên máy này, khởi động thêm helper riêng (đã cài):
 
 ```powershell
-& 'D:\KLTN\scripts\news-search\Start.ps1'
+& .\scripts\news-search\Start.ps1
 ```
 
 Helper dùng SearxNG cùng commit với compose news, chạy riêng trong WSL cổng localhost8888; không yêu cầu Docker Desktop. Lần dựng máy khác cần `-Bootstrap` và dependencies theo [hướng dẫn helper](../news-search/README.md). Không chạy đồng thời helper và container cùng cổng8888. Dừng web không tự dừng helper; dùng `scripts/news-search/Stop.ps1` khi muốn dừng riêng. Câu hỏi “tin đã lưu” hoặc thời điểm lịch sử không chạy tìm kiếm bên ngoài; chế độ live vẫn có thể báo giới hạn nếu một nguồn lỗi.
 
 ```powershell
-& 'D:\KLTN\scripts\financial-r2\Stop.ps1'
+& .\scripts\financial-r2\Stop.ps1
 ```
 
 Lệnh dừng chỉ dừng frontend/backend do chính launcher ghi nhận, gồm worker con trong nhóm process riêng của backend. Nó đợi cả worker thoát, không chỉ đợi API thoát; nếu cần buộc dừng thì kiểm lại các process đã xác minh trước khi gửi tín hiệu. Database được giữ. Nếu ID process đã được hệ điều hành dùng lại hoặc không còn đủ căn cứ sở hữu nhóm process, script báo cần kiểm tra và không gửi tín hiệu sang ứng dụng khác.
 
 ## Cấu hình và dữ liệu
 
-- `.env` gốc tiếp tục cấp PostgreSQL, SSI, tin tức và LLM cho hệ thống chính. Launcher không ghi `.env`, không đổi các chế độ thị trường/tin tức/model. Kho tin viết dạng UNC Windows được dịch thành đường dẫn Linux tương ứng trong tiến trình WSL.
+- `.env` gốc cấp PostgreSQL, SSI, tin tức và LLM. Launcher đặt `QUERY_ROUTER_MODE=ai` và `MARKET_QUERY_ENGINE=text_to_sql` cho tiến trình web, giữ các chế độ nguồn thị trường, tin tức và model trong `.env`. Kho tin dạng UNC Windows được dịch sang đường dẫn Linux tương ứng trong tiến trình WSL.
 - Cấu hình máy có thể đặt ở `scripts/financial-r2/local/machine.json`, dựa theo `machine.example.json`. Các đường dẫn Python/cache/assets trong JSON là đường dẫn Linux của WSL. File này chỉ chứa đường dẫn và lựa chọn công khai, không chứa API key/mật khẩu; thư mục `local` được Git bỏ qua.
 - Lần đầu cần `worker` của gói `KLTN_BCTC_R2_20261107` tại đường dẫn `assets_release`. Bootstrap kiểm SHA-256 của đúng 7 assets đã đo, giải nén catalog có kiểm đường dẫn và manifest, rồi lưu ở `home` riêng. Các lần sau dùng bộ assets đã staged và xác minh lại, không cần dùng source ứng dụng trong gói exports.
-- Backend dùng `FINANCIAL_REPORTS_ENABLED`, `FINANCIAL_REPORTS_UNIFIED_CHAT_ENABLED`, `FINANCIAL_REPORTS_PREWARM` và fast path trong **môi trường tiến trình**. Mặc định trong Settings vẫn tắt. Exact index được kiểm bằng hash và đối chiếu manifest nguồn.
+- Launcher bật các cờ BCTC, `QUERY_MIXED_FINANCIAL_ENABLED` và `FINANCIAL_REPORTS_TARGETED_RETRY` theo chế độ BCTC. Exact index được kiểm bằng hash và đối chiếu manifest nguồn.
 - Khóa BCTC lấy theo thứ tự: `FINANCIAL_REPORTS_GEMINI_API_KEY` đã cấu hình, file riêng được `gemini_env` trỏ tới, rồi khóa Gemini của Settings gốc. JSON và source không chứa khóa. Đặt `gemini_env: null` nếu muốn chỉ dùng khóa trong cấu hình gốc.
-- Database cần chạy sẵn và có migration `0015_conversation_history`. Preflight kiểm kết nối/schema nhưng không migrate, reset, tạo mới hoặc đổi mật khẩu database. Nó không chuyển sang fixture nếu database lỗi.
+- Muốn luân phiên nhiều key cho cả backend và BCTC: điền các slot `GEMINI_POOL_KEY_1..5` và project trong `.env`, theo [hướng dẫn pool](../../docs/gemini-key-pool.md). Slot còn trống thì đường chạy cũ giữ nguyên. Không sửa assets R2 để thay key.
+- Pool đã kích hoạt dùng ngân sách từng câu và quota project/model bền vững;
+  worker không tự hết hạn sau 90 phút mở ứng dụng hoặc 100 lượt của phiên
+  nghiên cứu. Phiên làm rõ của từng người dùng vẫn có thời hạn riêng.
+- Adapter dịch vụ giữ nguyên source registry: khớp tên dòng khi người dùng
+  lược chữ “của”, phân biệt hỏi cách xác định giá trị hợp lý với hỏi số tiền.
+  Không thay model, Top5 hoặc số liệu trong nguồn. Runtime lưu phiên bản/hash
+  adapter riêng ở `service-adapters.json`; các assets R2 đã đo không bị sửa.
+- Database cần chạy sẵn và khớp đầu Alembic của bản clone. Đầu migration hiện tại là `0016_market_query_scopes`. Preflight chỉ kiểm kết nối và schema.
 - Các virtualenv, model cache, assets đã staged, log riêng và credentials không được đóng vào commit. Máy khác cần dựng Python 3.12/3.11, dependencies backend/worker, Node và cache BGE theo gói bàn giao rồi đổi `machine.json`.
 
 Worker dùng stdin/stdout nội bộ, không có cổng HTTP riêng để mọi ứng dụng cùng gọi. Mỗi backend giữ worker và phiên làm rõ riêng; không chia sẻ worker giữa bản gốc và bản chụp.
@@ -41,7 +90,7 @@ Worker dùng stdin/stdout nội bộ, không có cổng HTTP riêng để mọi 
 ## Tắt BCTC / quay lui vận hành
 
 ```powershell
-& 'D:\KLTN\scripts\financial-r2\Rollback.ps1'
+& .\scripts\financial-r2\Rollback.ps1
 ```
 
 Lệnh này dừng đúng bản đang quản lý rồi mở lại **cùng source, cùng branch** với BCTC tắt. Nếu dừng lỗi thì không tiếp tục khởi động. Nó không reset/switch Git hoặc xóa dữ liệu. Có thể chạy `Start.ps1 -DisableFinancialReports` sau khi dừng để đạt cùng kết quả. Muốn bật BCTC lại: Stop rồi Start bình thường.
