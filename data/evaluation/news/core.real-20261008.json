@@ -1,0 +1,505 @@
+{
+  "purpose": "15 actual Vietnamese user questions bound to a frozen 135-document public-news corpus. Mechanical/issuer/topic smoke expectations only. Not human gold; cannot be used for retrieval promotion.",
+  "corpus_hash": "4ddf498147f9411d292b391a005a686caa3f965248d32f886a350bef328f6362",
+  "cases": [
+    {
+      "id": "fpt_recent",
+      "question": "Tin tức FPT trong 7 ngày gần đây và ảnh hưởng cần theo dõi?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 2,
+        "excluded_documents": [
+          "news_f04319c9b233ba28b7fad58ed160deb703e3d06134225a6979cdfbb1dd28369b",
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "fpt_today",
+      "question": "Tin tức FPT hôm nay có gì mới?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 0,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "abstain": true
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "vcb_recent",
+      "question": "Tin tức VCB trong 7 ngày gần đây?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315",
+          "news_b9f8e898c456f824bea6b7570cc9418cd4727ef680d11583bfd55b9edf4512a1"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "stb_recent",
+      "question": "Tin tức Sacombank gần đây và lưu ý gì?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "required_documents": [
+          "news_b9f8e898c456f824bea6b7570cc9418cd4727ef680d11583bfd55b9edf4512a1"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "hdb_recent",
+      "question": "Tin tức HDBank trong tuần này?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315",
+          "news_b9f8e898c456f824bea6b7570cc9418cd4727ef680d11583bfd55b9edf4512a1"
+        ],
+        "required_documents": [
+          "news_390c515358ed4ac1bbc54a1f102834555de21aab13f62d5c90cdcc473bd220aa"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "market_recent",
+      "question": "Tin tức thị trường chứng khoán Việt Nam trong 7 ngày gần đây?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 3,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "rates_recent",
+      "question": "Tin tức lãi suất ngân hàng gần đây ảnh hưởng thế nào?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "required_documents": [
+          "news_74852ec11bc113170185abed0106828ddeae992f74157dfbb56fc43e10992936"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "fx_recent",
+      "question": "Tin tức tỷ giá và chính sách NHNN gần đây?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "required_documents": [
+          "news_74852ec11bc113170185abed0106828ddeae992f74157dfbb56fc43e10992936"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "carbon_recent",
+      "question": "Tin tức phí carbon ảnh hưởng đến doanh nghiệp Việt Nam gần đây?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_02580f9c4fcb745ece2cc75acdbd502dfc0f066c6f6bd32a2a166f17d536d7c0",
+          "news_02e51a27864e50ed8f3612d57160492ee075d650d04aea0cdda7841369d73128",
+          "news_08b8a6c4c894578730d6c2156f68cb5ab2747fd5d6696fe7a7e79ef02baee783",
+          "news_0cd35b0a2d91ea7d939a656ddc8799ebbfe465ed9f41f5628edcd15120270fd3",
+          "news_0e384d1e948cc7b0b0fb710e18c133b1e6c2adc9dfbfe1ec310c9c0ba82fbf5f",
+          "news_0f53ce309bf2c7681daa4a6dc149051dac2c2dce472447c21e526743e76387cd",
+          "news_0f9a8bf0dba99d8565590216a4148d32822dd761e2af82c8348961ba48f84c87",
+          "news_10a4936dfb1940489b5d9b1d41ac97e6e86dcb4626c4b1ce2ccc581b4d5e995d",
+          "news_10b7930adbe6278f3f948f5ce791198601d6307d9973ac8f0c72149c94d96550",
+          "news_11c48432c06216c3217d7c517162c7b85f61fc74e2ff21aaff45c6c3204da1f3",
+          "news_16602b9a633f5af260bc370e1121c9d22ffeaff4c54717ce55bef1012a6c69eb",
+          "news_1b27936fe151721e450f3c53aa5e6fcf4354f624282fceb528a83146d14e01c3",
+          "news_1c1122548e69217f287aed616d26ac2c8b9f6a560b54e77ed202a22cfd3e62b1",
+          "news_1c218730b82372b6a529cc2c8ff2e3f9e57a6897c69d110e628fa6aef9dabc1c",
+          "news_1ebff6ba71533b6d57007dc683eb0abc10406ca76b973496c9630080a028db31",
+          "news_21ecea27f96988c8e9cff99c6ae05ce67943495bcb5db6783e23f95c614065b9",
+          "news_244f29f82193e86556e4ea1a1b676a73297ad8a1d380b38cd6850fae771a9367",
+          "news_28ed760b4c3715a0e63a3b44cdf63ef19bffa6a7f984246f5299ccda2a032909",
+          "news_28edfa07c837c8c9a0fd08884838ce375c6a61754b9764e7253aa525f4a9892c",
+          "news_2960566d7d994c1a93bd769abad4b4d91c3a0d73e1b91cc50c04a39ab0f5324c",
+          "news_2bf11cbd7bdfb9855ef101bcc80344b95ba44eee54534ac8ef6eb43d3bb5b3e9",
+          "news_2c662b341d6b7aaf1dc47c79b1771ec8b574025bca580323598664b6ffa4678a",
+          "news_2ee86eb9e24b94b99f2c357f70b6b82eb8d249e2b50b2a46870339be227fb0f3",
+          "news_3031a465600589550a02dab9ba636387b7694b410823ccf21e22fc45a29de846",
+          "news_30b7426188e22fa6386db48b5e9498eb64f84108a1ea4216ca221dcfc0354aa9",
+          "news_36decb30df3cee0124c409d494b9a0412bf0c5454c8f1c30e71f41bd8d2831f9",
+          "news_37af5e081bafba33411149cb76c744936bb23a6332ea6a8e22ddafd6a64db33d",
+          "news_38e185865e03a37a49f84487ccab51aafb00cacb4c78d4ba4536d8608a36f646",
+          "news_390c515358ed4ac1bbc54a1f102834555de21aab13f62d5c90cdcc473bd220aa",
+          "news_3b7c53ba029f555572e96116b02960634902f012388487b8cd8cbd2655216ddd",
+          "news_3ce18335c8aaeb05008df5bd07adcbff5376ffd96a4df54cad979a7969eb19c6",
+          "news_3debc2c1c44b2224a4ab73a0fa66917f257043acdc64703b1efa257de04fb7d7",
+          "news_3fedff1488696be37c6c6bfe20835c2eefe0b6c28188ec928a1926e8f81298a7",
+          "news_3ff64586579d3efa373d8566d1332e939ba56792c49a0c5c373eb879b3c2d54b",
+          "news_44e32e358bd12568202b1313352cd2d1ef2b311e615582d3e10e56e5f9451725",
+          "news_46e85d09024e56fbb520765fef0d2a887a0320ebf9598929ed033b460ce1a65e",
+          "news_472ad4f46f5585b55e926000cf3a4089794e45e2ae501dbc7130b55cc88407e4",
+          "news_4bab7cb5f06023fd1a19df63b97f150f7f19fce6cb3d0bd37f39b90dcc2b9a23",
+          "news_4e297f6f49167f94f2e6eacddeb68344edaca10e70eb9a7cc34591f4525ffc40",
+          "news_4f257e03c8837edf2720ba0f2c121b79a7ce6dfa121b2f5403493ec5cf414855",
+          "news_4f6fad745c793a2c3d78f2094d3e3c87e526de2bce0a34d25db1752f1698d7f8",
+          "news_4fc90d7faacbb4922ae36f9363cae6f8007f457c16a8917fee7a5a5d4cb6250d",
+          "news_4fc9d6b80c843f0970ba2d3bc0e3939b7df5d7bdb0044d09520b2c6c4196b9ca",
+          "news_58ca467fa290300ef3f24f60f053599e5f241ab8ff3781cfd618bde5e9767cb5",
+          "news_59331caac7d7db8b6db24cbe1fe32da58e445d8c59e82b381cafeb32f9b92625",
+          "news_5b7a9c4f42a3f9de21fcc8dbdb69627f85f3587859b47b1f00bde10551ac3be8",
+          "news_5d29155df79f3810222ff08a2739846b086129a9579f6712445253e0e524d90a",
+          "news_5d59ded168ccff2645366483e8462ca2ee25c93b6e67608919fa0d4b3031f229",
+          "news_5e676301080b684673eeabac2600654df5fa6be1310847cab2bd59c6e04e315d",
+          "news_5f64161fc209407496f94a55c95391baf6f965d3c20ff31d0cf3c70878285fd0",
+          "news_607106373151ff0ee6228b3a737c669e58753c2bda2e45c11ca85386539c16fd",
+          "news_60cbfa92b6181a1f494cd6c295b15397b826e69b1eb8421d4d61b1d588864698",
+          "news_6c89ff6aec7ae405890e065782da65b059ba433dd5b3c655d6064420a44e94c2",
+          "news_6d493e5be885752187257980cf28899af8d0ee99f5ca5b5d3f381f89b4c78b86",
+          "news_6e8a3ca6b0d8112d7a7cad27c5a0e729a575b31b238ec27aebded290b51a069d",
+          "news_7036404e1df80b48646cd85b2179a9d5687ba55996068b0070f283a8ed7b60c5",
+          "news_74852ec11bc113170185abed0106828ddeae992f74157dfbb56fc43e10992936",
+          "news_7712a3dcd290ad0602107729279db20158bfc18d9fd6f01ab8c71b4fb0fe2ef0",
+          "news_776a07a6858c44a887be13be25dc8b8c9927ef931a94ced02081c78ee01ad479",
+          "news_787155969fabe1fb351a344ff699b46e8648aeddc9a252256b377cac15fcb11d",
+          "news_7873b0667120335e1388a77e2023b365ce47b0c50e2552793cc44bbd4b3d8640",
+          "news_7940ef8ac27956149080c2c50569e3b98b7e6b1ad34ad24c881cd824e7deea68",
+          "news_796582369f6c838d9ff1b9beb08e27b74dfad957159154f71b02aedafbb4993f",
+          "news_7a86c31e6e49f7264a3a5dac4e1da24a0b7ab924175ca43b5ea9add1a614b3d0",
+          "news_7de4aa2ace4c20168ef4db55807177329255012ba8e5aa733e13447ed54bacb0",
+          "news_7ffbee318c7dfbc8ccab2318706f79012278cf0b614dd5dffab61006beab9118",
+          "news_86a17178e06dec17c3afd9c940dfee150b2b021c15c82a2494d40453f2f6165b",
+          "news_8f5c8de08b9e1a07d25ddcb63eb525bf5b3142f058ad80b2dde4886bd39d275a",
+          "news_92021c676e7595e33b90e968b7c843aa6fcbae6f93514afb0f3acc529d1f555d",
+          "news_92c1b77ea2552010c1efc729f0159628486ec70255b40153d35d8b2f5f94719b",
+          "news_942be6012f9d4897134aa2d51cafa0a2931a3b70fd65983d6a8fa5a2d492d76e",
+          "news_96adfc2798b2c0d2308351f889c0f14a69cc99493fa832d028e2eb85cad575df",
+          "news_9710d3a98ecd0fd72877f1374af9cf9c39473f3900a41fc9ac8dd2c879691e97",
+          "news_9737b6ef6cb44f9d336eabcce21d8c33c6a417420e456b35ec9db7692d1f5b30",
+          "news_988f0738456c524681b2633696caf08a686848bba84b5033cf82cb0a9e319bd6",
+          "news_992dd43817eeca7709c16774763c384efd1508b03ac68d95b41dbfac6cccbbbe",
+          "news_99abd0fbaf70d5fc6d8fa016c936d6bb07a3aaa458fffe7ebb4cf5c50c8a518d",
+          "news_9ae0786c1e9b84e00771730826049c9050906e2abb8258169bfdd9356b5cb250",
+          "news_9c02f290bb113c0a76d9be2230aa19539b6859af557e642472c0ef65e1b961c9",
+          "news_9d7251745e38c46792d9e9f83fc9ded01ffafdd899bacddb361f19dc3eb7bee3",
+          "news_9d8e5bfdd5e48ce1b9b419a3812689e281f56c74d3a5d49e3c4d8cc6da30bff6",
+          "news_9efa27b1165b75be87adb20864ed526c3562d85c5824a4c617d9389bb038fe5b",
+          "news_a2bd4a8486826fbc2540e0b416f64e1d42f64ecac9d29527d5eb572efa32184d",
+          "news_a6b3627278fd029cac776704e742b12dd501f34d57fe0e609a7c9cf851509774",
+          "news_a6b64b78e52b16f51bf5d21b5a4556b272a108e86160bf8ab678f550a7447a49",
+          "news_a9fe7f48059073e64444ba1d21452177f002e815baa72a410ce128ef562bef38",
+          "news_aa938187c55eac9b124f0c2d7c32737a22a042599653acf8bb8827d417a8c772",
+          "news_ae0727bb2bf23467cc04ea50d46c274d37df5c4a1eab0b3a239fcd662ed1ceeb",
+          "news_aebf0992fb3c03c1730510ac643f5002ff2b00acea9b72cc82e373e8f9afa402",
+          "news_b20287de9acdd45feee554370aa6cca2d2159eb3b991a7186d3c7d2144354624",
+          "news_b2961bcb7ae9a31698a52ebcc1ab465ba0551fc7d35d72d602b211dfd362ab46",
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315",
+          "news_b6279752b12a256c8939e888ac9e4b3454db9b82b37ddd8183624decd545dab0",
+          "news_b9c64cc5b22fd08a3bfc75594d046ab374297c6560dc8f768af8fe16403f2e26",
+          "news_b9f8e898c456f824bea6b7570cc9418cd4727ef680d11583bfd55b9edf4512a1",
+          "news_bb161101289eceab353eb919499046b457670dbcb8cdaeeb2f5120cbe701b068",
+          "news_bb511473315f5ff7502c46214e434029ee387791fa2cdc72de3c562585685d50",
+          "news_bbf2935e95b4b44e16b9e8c147eba689b3bd8167303dfcd26bbce45148a7e639",
+          "news_bfe1bef5cec25d1acf035067c620952617da93fcd803e5846095d4f68bc73941",
+          "news_c0a20012eb36655e35a71f3f1554e3bbba6d6d4180add57601eabc477f136076",
+          "news_c60f58a5e78fac54133a2ff14090e8652774e2135d79894e2872bc941c582f41",
+          "news_c6d9a8eb96f3e4efa277ff07d4f455642d2229fd5b8303256caf5860c0b780ca",
+          "news_c718afd15030802490162529c48b8c94598bba8c43daa1b492a9210a44397344",
+          "news_c780023588a2ef08073e490770a5255daab5009e15d6f009525d1256b3c8938f",
+          "news_c791a73b35d485c200fda4ba31af873739f1328731a6bb9c9f175e11f628aa88",
+          "news_c8845f0f39212cc744aa49b4bee61a24305ffbb981dc3648a506d158c0d93159",
+          "news_c8a7abb1db9d7a1cd133f5fe1187be793822335f7c86b51c0c5a999ffefb9778",
+          "news_c90c365279c811416e0dc5170b045625368524e4b13eb3ea292f82fdb1cf54c1",
+          "news_cec0677f2bb3780705bbacb75beb0f21b5825f8ba59290f3cdcfdfdf9f33b3b4",
+          "news_cf157ef2005630a10bd17685193a2e3d429a3d46957184c62bf7284768508b81",
+          "news_d29766ed8300acd5e65865dea3306864f6602dc848ad59d99c4b3dcca6b71089",
+          "news_d32fa6b8c19fc13cbe05ead5a47e4ba83c71a0234097762ef347c46f33f2aa52",
+          "news_d511dd7680ad57660268386f7f0a6f7044f46133a49e8d838ff0e533e8ce0def",
+          "news_d52015e296505cec0596e2a885889ca0e8421aae1eb95d421cef601085600281",
+          "news_d6cbd05d356bce507f143f07c1e6325aa57e4c881d250c15e67b4150861e5538",
+          "news_d7a7e8d5ecedf9ee6522e3e71fe4423f3ca4613a69dad63a6634584c8d03b1f9",
+          "news_dc27c8383afa40d04fd991c6c9ce67bc38a571e2491131fffa0a0cfa7d9554dd",
+          "news_dd2ce75990655f1df987775d347406fab1cf82171d6636045100d2c7efc07b27",
+          "news_e654fbb4776e4fef237820feba0095b2666c4fe93326e465556ea6ff4ca0dffb",
+          "news_e67d07304537b2442cf92aca6f5c37247219ec754c5248634cf85b0fcb0ebd1c",
+          "news_e72cd16743f8b7f4b3fb4b4c321dd4369c16b33f18f00d35594afb9002100916",
+          "news_ebc59a6fc9df79950e901ddc1d2e6e5cb87257395520d803ba40685acfe8a7d4",
+          "news_ee15e022e0f66a01cef67693125381e4fef31d8287b7b34a0ac1bc79e5ef8f33",
+          "news_ee94d2a4260f0dc279d1f1f26a0d484767d4b06be6c2a2c670a54ac8560be04c",
+          "news_ef78ba369bdddcb0445d75349a987a9f357508531e8a8501ec040862d1efe67d",
+          "news_f04319c9b233ba28b7fad58ed160deb703e3d06134225a6979cdfbb1dd28369b",
+          "news_f1c43a77c90ad963793c12053b2970b4fa48a591796e040f83a44ffc44078831",
+          "news_f50a232180bfb56fd5b200a0340cae6d8b7f90789243d85cc59f28ffcfc7c432",
+          "news_f801f885fd458f178fa7aa497916030aaad47bd89aaa7fd6c739c5b831722ccd",
+          "news_f999511db929ee56af5361aca28a0c9157d5a519d09163fc8175a4d942c49e44",
+          "news_fc8aa894beb5d3beee8c068b984892ab9a9c38ef3143dc131b89852520f3a8c6",
+          "news_fd85663b767b42a449e29652b1a29b82b2d75245446c971e627905f037537a63"
+        ],
+        "required_documents": [
+          "news_a8610c77f19e753ef809fd5a71e1f7b957a4131a0f762011076e459b00e5688a"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "vic_metro",
+      "question": "Tin tức Vingroup về các đoàn tàu metro gần đây?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 2,
+        "excluded_documents": [
+          "news_02580f9c4fcb745ece2cc75acdbd502dfc0f066c6f6bd32a2a166f17d536d7c0",
+          "news_02e51a27864e50ed8f3612d57160492ee075d650d04aea0cdda7841369d73128",
+          "news_08b8a6c4c894578730d6c2156f68cb5ab2747fd5d6696fe7a7e79ef02baee783",
+          "news_0cd35b0a2d91ea7d939a656ddc8799ebbfe465ed9f41f5628edcd15120270fd3",
+          "news_0e384d1e948cc7b0b0fb710e18c133b1e6c2adc9dfbfe1ec310c9c0ba82fbf5f",
+          "news_0f53ce309bf2c7681daa4a6dc149051dac2c2dce472447c21e526743e76387cd",
+          "news_0f9a8bf0dba99d8565590216a4148d32822dd761e2af82c8348961ba48f84c87",
+          "news_10a4936dfb1940489b5d9b1d41ac97e6e86dcb4626c4b1ce2ccc581b4d5e995d",
+          "news_10b7930adbe6278f3f948f5ce791198601d6307d9973ac8f0c72149c94d96550",
+          "news_16602b9a633f5af260bc370e1121c9d22ffeaff4c54717ce55bef1012a6c69eb",
+          "news_1b27936fe151721e450f3c53aa5e6fcf4354f624282fceb528a83146d14e01c3",
+          "news_1c1122548e69217f287aed616d26ac2c8b9f6a560b54e77ed202a22cfd3e62b1",
+          "news_1c218730b82372b6a529cc2c8ff2e3f9e57a6897c69d110e628fa6aef9dabc1c",
+          "news_1ebff6ba71533b6d57007dc683eb0abc10406ca76b973496c9630080a028db31",
+          "news_21ecea27f96988c8e9cff99c6ae05ce67943495bcb5db6783e23f95c614065b9",
+          "news_244f29f82193e86556e4ea1a1b676a73297ad8a1d380b38cd6850fae771a9367",
+          "news_28ed760b4c3715a0e63a3b44cdf63ef19bffa6a7f984246f5299ccda2a032909",
+          "news_28edfa07c837c8c9a0fd08884838ce375c6a61754b9764e7253aa525f4a9892c",
+          "news_2960566d7d994c1a93bd769abad4b4d91c3a0d73e1b91cc50c04a39ab0f5324c",
+          "news_2bf11cbd7bdfb9855ef101bcc80344b95ba44eee54534ac8ef6eb43d3bb5b3e9",
+          "news_2c662b341d6b7aaf1dc47c79b1771ec8b574025bca580323598664b6ffa4678a",
+          "news_2ee86eb9e24b94b99f2c357f70b6b82eb8d249e2b50b2a46870339be227fb0f3",
+          "news_3031a465600589550a02dab9ba636387b7694b410823ccf21e22fc45a29de846",
+          "news_30b7426188e22fa6386db48b5e9498eb64f84108a1ea4216ca221dcfc0354aa9",
+          "news_36decb30df3cee0124c409d494b9a0412bf0c5454c8f1c30e71f41bd8d2831f9",
+          "news_37af5e081bafba33411149cb76c744936bb23a6332ea6a8e22ddafd6a64db33d",
+          "news_38e185865e03a37a49f84487ccab51aafb00cacb4c78d4ba4536d8608a36f646",
+          "news_390c515358ed4ac1bbc54a1f102834555de21aab13f62d5c90cdcc473bd220aa",
+          "news_3b7c53ba029f555572e96116b02960634902f012388487b8cd8cbd2655216ddd",
+          "news_3ce18335c8aaeb05008df5bd07adcbff5376ffd96a4df54cad979a7969eb19c6",
+          "news_3debc2c1c44b2224a4ab73a0fa66917f257043acdc64703b1efa257de04fb7d7",
+          "news_3fedff1488696be37c6c6bfe20835c2eefe0b6c28188ec928a1926e8f81298a7",
+          "news_3ff64586579d3efa373d8566d1332e939ba56792c49a0c5c373eb879b3c2d54b",
+          "news_44e32e358bd12568202b1313352cd2d1ef2b311e615582d3e10e56e5f9451725",
+          "news_46e85d09024e56fbb520765fef0d2a887a0320ebf9598929ed033b460ce1a65e",
+          "news_472ad4f46f5585b55e926000cf3a4089794e45e2ae501dbc7130b55cc88407e4",
+          "news_4bab7cb5f06023fd1a19df63b97f150f7f19fce6cb3d0bd37f39b90dcc2b9a23",
+          "news_4e297f6f49167f94f2e6eacddeb68344edaca10e70eb9a7cc34591f4525ffc40",
+          "news_4f257e03c8837edf2720ba0f2c121b79a7ce6dfa121b2f5403493ec5cf414855",
+          "news_4f6fad745c793a2c3d78f2094d3e3c87e526de2bce0a34d25db1752f1698d7f8",
+          "news_4fc90d7faacbb4922ae36f9363cae6f8007f457c16a8917fee7a5a5d4cb6250d",
+          "news_4fc9d6b80c843f0970ba2d3bc0e3939b7df5d7bdb0044d09520b2c6c4196b9ca",
+          "news_58ca467fa290300ef3f24f60f053599e5f241ab8ff3781cfd618bde5e9767cb5",
+          "news_59331caac7d7db8b6db24cbe1fe32da58e445d8c59e82b381cafeb32f9b92625",
+          "news_5b7a9c4f42a3f9de21fcc8dbdb69627f85f3587859b47b1f00bde10551ac3be8",
+          "news_5d29155df79f3810222ff08a2739846b086129a9579f6712445253e0e524d90a",
+          "news_5d59ded168ccff2645366483e8462ca2ee25c93b6e67608919fa0d4b3031f229",
+          "news_5e676301080b684673eeabac2600654df5fa6be1310847cab2bd59c6e04e315d",
+          "news_5f64161fc209407496f94a55c95391baf6f965d3c20ff31d0cf3c70878285fd0",
+          "news_607106373151ff0ee6228b3a737c669e58753c2bda2e45c11ca85386539c16fd",
+          "news_60cbfa92b6181a1f494cd6c295b15397b826e69b1eb8421d4d61b1d588864698",
+          "news_62fb5877c0041974eda11a1b28a780df712e9fcdc222184c45f8a9e9ee445f1c",
+          "news_6c89ff6aec7ae405890e065782da65b059ba433dd5b3c655d6064420a44e94c2",
+          "news_6d493e5be885752187257980cf28899af8d0ee99f5ca5b5d3f381f89b4c78b86",
+          "news_6e8a3ca6b0d8112d7a7cad27c5a0e729a575b31b238ec27aebded290b51a069d",
+          "news_7036404e1df80b48646cd85b2179a9d5687ba55996068b0070f283a8ed7b60c5",
+          "news_74852ec11bc113170185abed0106828ddeae992f74157dfbb56fc43e10992936",
+          "news_7712a3dcd290ad0602107729279db20158bfc18d9fd6f01ab8c71b4fb0fe2ef0",
+          "news_776a07a6858c44a887be13be25dc8b8c9927ef931a94ced02081c78ee01ad479",
+          "news_7873b0667120335e1388a77e2023b365ce47b0c50e2552793cc44bbd4b3d8640",
+          "news_7940ef8ac27956149080c2c50569e3b98b7e6b1ad34ad24c881cd824e7deea68",
+          "news_796582369f6c838d9ff1b9beb08e27b74dfad957159154f71b02aedafbb4993f",
+          "news_7a86c31e6e49f7264a3a5dac4e1da24a0b7ab924175ca43b5ea9add1a614b3d0",
+          "news_7de4aa2ace4c20168ef4db55807177329255012ba8e5aa733e13447ed54bacb0",
+          "news_7ffbee318c7dfbc8ccab2318706f79012278cf0b614dd5dffab61006beab9118",
+          "news_86a17178e06dec17c3afd9c940dfee150b2b021c15c82a2494d40453f2f6165b",
+          "news_8f5c8de08b9e1a07d25ddcb63eb525bf5b3142f058ad80b2dde4886bd39d275a",
+          "news_92021c676e7595e33b90e968b7c843aa6fcbae6f93514afb0f3acc529d1f555d",
+          "news_92c1b77ea2552010c1efc729f0159628486ec70255b40153d35d8b2f5f94719b",
+          "news_942be6012f9d4897134aa2d51cafa0a2931a3b70fd65983d6a8fa5a2d492d76e",
+          "news_943caf6984bd83721e18bc848431fe4fc7d42fa1ab07b213398930c8f460400a",
+          "news_96adfc2798b2c0d2308351f889c0f14a69cc99493fa832d028e2eb85cad575df",
+          "news_9710d3a98ecd0fd72877f1374af9cf9c39473f3900a41fc9ac8dd2c879691e97",
+          "news_9737b6ef6cb44f9d336eabcce21d8c33c6a417420e456b35ec9db7692d1f5b30",
+          "news_988f0738456c524681b2633696caf08a686848bba84b5033cf82cb0a9e319bd6",
+          "news_992dd43817eeca7709c16774763c384efd1508b03ac68d95b41dbfac6cccbbbe",
+          "news_99abd0fbaf70d5fc6d8fa016c936d6bb07a3aaa458fffe7ebb4cf5c50c8a518d",
+          "news_9ae0786c1e9b84e00771730826049c9050906e2abb8258169bfdd9356b5cb250",
+          "news_9c02f290bb113c0a76d9be2230aa19539b6859af557e642472c0ef65e1b961c9",
+          "news_9d7251745e38c46792d9e9f83fc9ded01ffafdd899bacddb361f19dc3eb7bee3",
+          "news_9d8e5bfdd5e48ce1b9b419a3812689e281f56c74d3a5d49e3c4d8cc6da30bff6",
+          "news_9efa27b1165b75be87adb20864ed526c3562d85c5824a4c617d9389bb038fe5b",
+          "news_a2bd4a8486826fbc2540e0b416f64e1d42f64ecac9d29527d5eb572efa32184d",
+          "news_a6b3627278fd029cac776704e742b12dd501f34d57fe0e609a7c9cf851509774",
+          "news_a8610c77f19e753ef809fd5a71e1f7b957a4131a0f762011076e459b00e5688a",
+          "news_a9fe7f48059073e64444ba1d21452177f002e815baa72a410ce128ef562bef38",
+          "news_aa938187c55eac9b124f0c2d7c32737a22a042599653acf8bb8827d417a8c772",
+          "news_ae0727bb2bf23467cc04ea50d46c274d37df5c4a1eab0b3a239fcd662ed1ceeb",
+          "news_aebf0992fb3c03c1730510ac643f5002ff2b00acea9b72cc82e373e8f9afa402",
+          "news_b20287de9acdd45feee554370aa6cca2d2159eb3b991a7186d3c7d2144354624",
+          "news_b2961bcb7ae9a31698a52ebcc1ab465ba0551fc7d35d72d602b211dfd362ab46",
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315",
+          "news_b6279752b12a256c8939e888ac9e4b3454db9b82b37ddd8183624decd545dab0",
+          "news_b9c64cc5b22fd08a3bfc75594d046ab374297c6560dc8f768af8fe16403f2e26",
+          "news_b9f8e898c456f824bea6b7570cc9418cd4727ef680d11583bfd55b9edf4512a1",
+          "news_bb161101289eceab353eb919499046b457670dbcb8cdaeeb2f5120cbe701b068",
+          "news_bb511473315f5ff7502c46214e434029ee387791fa2cdc72de3c562585685d50",
+          "news_bbf2935e95b4b44e16b9e8c147eba689b3bd8167303dfcd26bbce45148a7e639",
+          "news_bfe1bef5cec25d1acf035067c620952617da93fcd803e5846095d4f68bc73941",
+          "news_c0a20012eb36655e35a71f3f1554e3bbba6d6d4180add57601eabc477f136076",
+          "news_c60f58a5e78fac54133a2ff14090e8652774e2135d79894e2872bc941c582f41",
+          "news_c6d9a8eb96f3e4efa277ff07d4f455642d2229fd5b8303256caf5860c0b780ca",
+          "news_c718afd15030802490162529c48b8c94598bba8c43daa1b492a9210a44397344",
+          "news_c780023588a2ef08073e490770a5255daab5009e15d6f009525d1256b3c8938f",
+          "news_c791a73b35d485c200fda4ba31af873739f1328731a6bb9c9f175e11f628aa88",
+          "news_c8845f0f39212cc744aa49b4bee61a24305ffbb981dc3648a506d158c0d93159",
+          "news_c8a7abb1db9d7a1cd133f5fe1187be793822335f7c86b51c0c5a999ffefb9778",
+          "news_c90c365279c811416e0dc5170b045625368524e4b13eb3ea292f82fdb1cf54c1",
+          "news_cec0677f2bb3780705bbacb75beb0f21b5825f8ba59290f3cdcfdfdf9f33b3b4",
+          "news_d29766ed8300acd5e65865dea3306864f6602dc848ad59d99c4b3dcca6b71089",
+          "news_d32fa6b8c19fc13cbe05ead5a47e4ba83c71a0234097762ef347c46f33f2aa52",
+          "news_d511dd7680ad57660268386f7f0a6f7044f46133a49e8d838ff0e533e8ce0def",
+          "news_d52015e296505cec0596e2a885889ca0e8421aae1eb95d421cef601085600281",
+          "news_d6cbd05d356bce507f143f07c1e6325aa57e4c881d250c15e67b4150861e5538",
+          "news_d7a7e8d5ecedf9ee6522e3e71fe4423f3ca4613a69dad63a6634584c8d03b1f9",
+          "news_dc27c8383afa40d04fd991c6c9ce67bc38a571e2491131fffa0a0cfa7d9554dd",
+          "news_dd2ce75990655f1df987775d347406fab1cf82171d6636045100d2c7efc07b27",
+          "news_e654fbb4776e4fef237820feba0095b2666c4fe93326e465556ea6ff4ca0dffb",
+          "news_e67d07304537b2442cf92aca6f5c37247219ec754c5248634cf85b0fcb0ebd1c",
+          "news_e72cd16743f8b7f4b3fb4b4c321dd4369c16b33f18f00d35594afb9002100916",
+          "news_ebc59a6fc9df79950e901ddc1d2e6e5cb87257395520d803ba40685acfe8a7d4",
+          "news_ee15e022e0f66a01cef67693125381e4fef31d8287b7b34a0ac1bc79e5ef8f33",
+          "news_ee94d2a4260f0dc279d1f1f26a0d484767d4b06be6c2a2c670a54ac8560be04c",
+          "news_ef78ba369bdddcb0445d75349a987a9f357508531e8a8501ec040862d1efe67d",
+          "news_f04319c9b233ba28b7fad58ed160deb703e3d06134225a6979cdfbb1dd28369b",
+          "news_f1c43a77c90ad963793c12053b2970b4fa48a591796e040f83a44ffc44078831",
+          "news_f50a232180bfb56fd5b200a0340cae6d8b7f90789243d85cc59f28ffcfc7c432",
+          "news_f801f885fd458f178fa7aa497916030aaad47bd89aaa7fd6c739c5b831722ccd",
+          "news_f999511db929ee56af5361aca28a0c9157d5a519d09163fc8175a4d942c49e44",
+          "news_fc8aa894beb5d3beee8c068b984892ab9a9c38ef3143dc131b89852520f3a8c6",
+          "news_fd85663b767b42a449e29652b1a29b82b2d75245446c971e627905f037537a63"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "fpt_retail",
+      "question": "Tin tức FPT Retail Nguyễn Bạch Điệp trong tuần này?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 1,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315",
+          "news_59331caac7d7db8b6db24cbe1fe32da58e445d8c59e82b381cafeb32f9b92625"
+        ],
+        "required_documents": [
+          "news_f04319c9b233ba28b7fad58ed160deb703e3d06134225a6979cdfbb1dd28369b"
+        ]
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "hcm_city",
+      "question": "Tin tức cổ phiếu HCM trong 7 ngày gần đây?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 0,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "abstain": true
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "old_policy",
+      "question": "Chính sách công bố sáu tháng trước nào còn hiệu lực với ngân hàng?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 0,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "abstain": true
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "absent_company",
+      "question": "Tin tức cổ phiếu DGC hôm nay?",
+      "as_of": "2026-10-08T12:24:09.126053+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 0,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "abstain": true
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    },
+    {
+      "id": "historical_no_lookahead",
+      "question": "Tin tức FPT hôm nay?",
+      "as_of": "2026-09-01T00:00:00+00:00",
+      "annotation_status": "agent_review_pending_human",
+      "expectation": "Verify exact spans, knowledge time, issuer relevance and abstain honestly when coverage is absent.",
+      "expectations": {
+        "min_articles": 0,
+        "excluded_documents": [
+          "news_b56d244763641cab4d374f064e650d93893339b52682f05da16d572bb085c315"
+        ],
+        "abstain": true
+      },
+      "coverage_notes": "Expectations are agent-authored mechanical regression checks on retained public source text, pending human semantic review. Empty coverage does not prove absence of news."
+    }
+  ],
+  "human_review_complete": false
+}

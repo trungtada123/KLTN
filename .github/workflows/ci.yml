@@ -25,10 +25,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install backend development dependencies
-        run: uv sync --project backend --extra dev
+        run: uv sync --locked --project backend --extra dev --extra news
       - name: Run backend tests
         working-directory: backend
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
   frontend:
     runs-on: ubuntu-latest

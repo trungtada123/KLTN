@@ -1,0 +1,432 @@
+"""Typed Market task: bounded SSI ingestion, fixed DB scope, generated SQL."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+from app.contexts.market.application.data_catalog import resolve_market_scope
+from app.contexts.query.application.market_sql_results import requested_metric
+from app.contexts.query.application.query_plan import QueryTask
+from app.contexts.query.infrastructure.market_scope_store import (
+    load_market_query_scope,
+    publish_market_query_scope,
+)
+from app.contexts.query.infrastructure.market_sql_execution import execute_market_sql_task
+from app.core.gemini_pool_budget import remaining_budget
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import Session
+
+VN = ZoneInfo("Asia/Ho_Chi_Minh")
+_REFRESH_SECONDS = 20
+_MAX_HISTORY_DAYS = 3660
+
+
+@dataclass
+class _RefreshSlot:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
+class MarketRefreshCoordinator:
+    """Bounded per-event-loop single-flight and successful-refresh receipts.
+
+    Hosts may inject one coordinator from app state into per-request services.
+    It stores no answer, question, credential or SQL, and is not global across
+    event loops. Closing a service does not discard a shared coordinator.
+    """
+
+    def __init__(self, *, max_entries=128, ttl_seconds=15, max_parallel=4, clock=None):
+        if max_entries < 1 or ttl_seconds <= 0 or max_parallel < 1:
+            raise ValueError("Refresh resource limits must be positive")
+        self.max_entries, self.ttl_seconds = max_entries, ttl_seconds
+        self.clock = clock or time.monotonic
+        self.completed: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+        self.slots: dict[tuple, _RefreshSlot] = {}
+        self.parallel = asyncio.Semaphore(max_parallel)
+
+    def recent(self, key) -> dict | None:
+        now = self.clock()
+        for expired in [
+            item for item, (at, _) in self.completed.items() if now - at >= self.ttl_seconds
+        ]:
+            self.completed.pop(expired, None)
+        if key not in self.completed:
+            return None
+        at, receipt = self.completed[key]
+        self.completed.move_to_end(key)
+        return {
+            **deepcopy(receipt),
+            "mode": "recent_refresh_reused",
+            "attempted": False,
+            "cache_age_seconds": max(0, now - at),
+            "max_age_seconds": self.ttl_seconds,
+        }
+
+    def remember(self, key, receipt):
+        if receipt.get("coverage_complete") is not True:
+            return
+        self.completed[key] = self.clock(), deepcopy(receipt)
+        self.completed.move_to_end(key)
+        while len(self.completed) > self.max_entries:
+            self.completed.popitem(last=False)
+
+    @asynccontextmanager
+    async def hold(self, key):
+        slot = self.slots.get(key)
+        if slot is None:
+            if len(self.slots) >= self.max_entries:
+                raise RuntimeError("market_refresh_capacity_exhausted")
+            slot = self.slots[key] = _RefreshSlot()
+        slot.users += 1
+        try:
+            async with slot.lock:
+                yield
+        finally:
+            slot.users -= 1
+            if not slot.users:
+                self.slots.pop(key, None)
+
+
+def _history_days(task: QueryTask, now: datetime) -> int:
+    """Convert typed retrieval requirements into a bounded provider lookback."""
+    today = now.astimezone(VN).date()
+    days = 400
+    padding = 10
+    if task.operation == "indicator":
+        padding = max(400, (task.parameters.period or 0) * 2 + 30)
+    boundaries = [task.time_scope.start, task.time_scope.date]
+    boundaries += [item.date or item.start for item in task.time_scope.intervals]
+    for boundary in filter(None, boundaries):
+        days = max(days, (today - boundary).days + padding)
+    if task.time_scope.count:
+        count = task.time_scope.count
+        window_padding = padding
+        if task.time_scope.unit == "trading_sessions":
+            window_padding = max(window_padding, count * 2 + 30)
+        elif task.time_scope.unit == "calendar_days":
+            window_padding = max(window_padding, count + 10)
+        days = max(days, window_padding)
+        if task.time_scope.kind == "rolling":
+            anchor = task.time_scope.end or task.time_scope.date
+            if anchor is not None:
+                days = max(days, (today - anchor).days + window_padding)
+    return max(days, padding)
+
+
+class MarketTaskService:
+    def __init__(
+        self,
+        *,
+        settings,
+        sync_engine,
+        gateway,
+        client_provider: Callable[[], Awaitable[object]],
+        pinned_scope=None,
+        now=None,
+        refresh_coordinator: MarketRefreshCoordinator | None = None,
+    ):
+        self.settings = settings
+        self.sync_engine = sync_engine
+        self.async_engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+        self.gateway = gateway
+        self.client_provider = client_provider
+        self.pinned_scope = pinned_scope
+        self.now = now or (lambda: datetime.now(UTC))
+        self.refresh_coordinator = refresh_coordinator or MarketRefreshCoordinator()
+
+    async def close(self):
+        await self.async_engine.dispose()
+
+    async def _refresh(self, task: QueryTask, *, progress: dict | None = None) -> dict:
+        """Reuse worker normalization/persistence; cache only a fully read window.
+
+        A cancelled persistence thread can still finish its idempotent DB write.
+        Its result never becomes a successful-refresh receipt after cancellation.
+        Stored data keeps actual availability timestamps when later queried.
+        """
+        if self.pinned_scope is not None:
+            return {"mode": "fixed_source_replay", "attempted": False}
+        tickers = tuple(sorted({entity.ticker for entity in task.entities if entity.ticker}))
+        if not tickers:
+            return {"mode": "unavailable", "attempted": False, "reason": "unresolved_instrument"}
+        if not self.settings.ssi_live_enabled:
+            return {"mode": "stored", "attempted": False, "reason": "live_source_disabled"}
+        table, _metric = requested_metric(task)
+        if table == "market_fundamentals":
+            return {
+                "mode": "stored",
+                "attempted": False,
+                "reason": "fundamental_refresh_not_supported",
+            }
+        if task.parameters.adjustment == "adjusted":
+            return {
+                "mode": "stored",
+                "attempted": False,
+                "reason": "adjusted_source_refresh_not_supported",
+            }
+        if task.quote_kind in {"minute_close", "matched_trade"}:
+            return {
+                "mode": "stored",
+                "attempted": False,
+                "reason": "requested_intraday_refresh_not_supported",
+            }
+        from app.workers.market import (
+            _fetch_histories,
+            _persist_history,
+            _protocol,
+            _provider,
+            _sync_initial_quotes,
+        )
+
+        now = self.now()
+        days = _history_days(task, now)
+        if days > _MAX_HISTORY_DAYS:
+            return {
+                "mode": "stored",
+                "attempted": False,
+                "reason": "requested_backfill_exceeds_source_budget",
+                "maximum_calendar_days": _MAX_HISTORY_DAYS,
+                "required_calendar_days": days,
+            }
+        protocol = _protocol(self.settings)
+        provider = _provider(protocol)
+        source_kind = "daily_summary_snapshot" if table == "quote_events" else "daily_history"
+        database_identity = hashlib.sha256(self.settings.database_url.encode()).hexdigest()
+        key = (
+            database_identity,
+            protocol,
+            provider,
+            tickers,
+            source_kind,
+            days,
+            now.astimezone(VN).date().isoformat(),
+        )
+        attempted = False
+        failures, outcome = {}, {}
+        received = None
+        try:
+            async with asyncio.timeout(remaining_budget(_REFRESH_SECONDS)):
+                async with self.refresh_coordinator.hold(key):
+                    cached = self.refresh_coordinator.recent(key)
+                    if not task.constraints.refresh and cached is not None:
+                        return cached
+                    async with self.refresh_coordinator.parallel:
+                        self.refresh_coordinator.completed.pop(key, None)
+                        attempted = True
+                        if progress is not None:
+                            progress.update(mode="refresh_in_progress", attempted=True)
+                        client = await self.client_provider()
+                        received = self.now()
+                        histories, failures = await _fetch_histories(
+                            client, tickers, history_days=days, available_at=received
+                        )
+
+                        def persist():
+                            with Session(
+                                self.sync_engine, autoflush=False, expire_on_commit=False
+                            ) as db:
+                                return _persist_history(
+                                    db,
+                                    histories=histories,
+                                    tickers=tickers,
+                                    history_days=days,
+                                    retrieved_at=received,
+                                    failed_tickers=failures,
+                                    provider=provider,
+                                    protocol=protocol,
+                                )
+
+                        outcome = await asyncio.to_thread(persist)
+                        quote = None
+                        if table == "quote_events":
+                            quote = await _sync_initial_quotes(
+                                self.sync_engine, client, tickers, provider=provider
+                            )
+                        complete = (
+                            outcome.get("coverage_complete") is True
+                            and not failures
+                            and not outcome.get("failed_tickers")
+                            and set(outcome.get("successful_tickers", ())) == set(tickers)
+                            and (
+                                quote is None
+                                or (
+                                    not quote.get("quote_failures")
+                                    and set(quote.get("quote_tickers", ())) == set(tickers)
+                                )
+                            )
+                        )
+                        receipt = {
+                            "mode": "updated" if complete else "refresh_failed",
+                            "attempted": True,
+                            "received_at": received.isoformat(),
+                            "revision_id": outcome.get("revision_id"),
+                            "provider": provider,
+                            "protocol": protocol,
+                            "source_kind": source_kind,
+                            "history_days": days,
+                            "coverage_complete": complete,
+                            "failed_tickers": sorted(
+                                set(failures)
+                                | set(outcome.get("failed_tickers", ()))
+                                | set((quote or {}).get("quote_failures", ()))
+                            ),
+                            "quote_update": quote,
+                        }
+                        if not complete:
+                            receipt["reason"] = "incomplete_provider_refresh"
+                        self.refresh_coordinator.remember(key, receipt)
+                        return receipt
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {
+                "mode": "refresh_failed",
+                "attempted": attempted,
+                "error_type": type(exc).__name__,
+                "coverage_complete": False,
+                "provider": provider,
+                "protocol": protocol,
+                "source_kind": source_kind,
+                "history_days": days,
+                "revision_id": outcome.get("revision_id"),
+                "received_at": received.isoformat() if received else None,
+                "failed_tickers": sorted(set(failures) | set(outcome.get("failed_tickers", ()))),
+            }
+
+    async def execute(
+        self, task: QueryTask, *, user_id: str, as_of=None, snapshot_id=None, deadline=None,
+        prefer_scoped_sql: bool = False,
+    ) -> dict:
+        if as_of is not None and as_of.tzinfo is None:
+            raise ValueError("Market knowledge boundary must be timezone-aware")
+        budget = remaining_budget(self.settings.gemini_pool_turn_timeout_seconds)
+        if deadline is not None:
+            budget = min(budget, max(0, deadline - time.monotonic()))
+        refresh = {"mode": "not_started", "attempted": False}
+        trace = {"task": task.model_dump(mode="json"), "status": "STARTED"}
+        try:
+            async with asyncio.timeout(budget):
+                return await self._execute(
+                    task, user_id, as_of, snapshot_id, refresh, trace, prefer_scoped_sql,
+                )
+        except TimeoutError:
+            if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
+                refresh.update(
+                    mode="refresh_failed",
+                    error_type="TaskDeadlineExceeded",
+                    coverage_complete=False,
+                )
+            trace.update(status="TIMED_OUT", error_type="TimeoutError")
+            return {
+                "status": "unavailable",
+                "reason": "market_task_deadline_exhausted",
+                "answer": "Chưa hoàn tất truy vấn thị trường trong thời gian cho phép.",
+                "source_update": refresh,
+                "sql_trace": trace,
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            trace.update(status="FAILED", error_type=type(exc).__name__)
+            return {
+                "status": "review_required" if isinstance(exc, ValueError) else "unavailable",
+                "reason": "market_sql_or_scope_failed",
+                "error_type": type(exc).__name__,
+                "answer": "Chưa xác minh được truy vấn và kết quả thị trường cho yêu cầu này.",
+                "source_update": refresh,
+                "sql_trace": trace,
+            }
+
+    async def _execute(
+        self, task, user_id, as_of, snapshot_id, refresh, trace, prefer_scoped_sql=False,
+    ):
+        if self.pinned_scope is not None:
+            pin = self.pinned_scope
+            if (
+                (snapshot_id is not None and snapshot_id != pin.snapshot_id)
+                or (as_of is not None and as_of != pin.as_of)
+                or (
+                    task.parameters.adjustment != "unspecified"
+                    and task.parameters.adjustment != pin.adjustment_type
+                )
+            ):
+                return {
+                    "status": "source_limited",
+                    "reason": "pinned_scope_context_mismatch",
+                    "source_update": {"mode": "fixed_source_replay", "attempted": False},
+                }
+            refresh.update(mode="fixed_source_replay", attempted=False)
+            scope = pin
+        else:
+            # Old snapshot hashes pin cutoff/revisions/builds but NOT universe.
+            # Until a versioned universe pin exists, never resolve today's (or a
+            # backdated replacement) universe under an old snapshot's name.
+            if snapshot_id is not None and not snapshot_id.startswith("market-sql-"):
+                return {
+                    "status": "source_limited",
+                    "reason": "snapshot_universe_pin_required",
+                    "answer": "Bộ dữ liệu này chưa cố định universe cho Text-to-SQL.",
+                    "source_update": {"mode": "historical", "attempted": False},
+                }
+            if as_of is not None or snapshot_id is not None:
+                refresh.update(mode="historical", attempted=False)
+            else:
+                refresh.update(await self._refresh(task, progress=refresh))
+            from app.workers.market import _protocol, _provider
+
+            async with AsyncSession(self.async_engine) as db:
+                scope = await db.run_sync(
+                    lambda session: (
+                        load_market_query_scope(session, snapshot_id, as_of=as_of)
+                        if snapshot_id
+                        else resolve_market_scope(
+                            session,
+                            providers=[_provider(_protocol(self.settings))],
+                            as_of=as_of or self.now(),
+                            adjustment_type=(
+                                task.parameters.adjustment
+                                if task.parameters.adjustment != "unspecified"
+                                else "unadjusted"
+                            ),
+                        )
+                    )
+                )
+        # Daily bars/indicators get a durable universe+revision pin before SQL.
+        # Live quote observations without revision IDs cannot be promised as
+        # equivalent immutable snapshots; retain their exact rows in the trace.
+        dataset_id = snapshot_id
+        if requested_metric(task)[0] != "quote_events" and scope.snapshot_id is None:
+            async with AsyncSession(self.async_engine) as db:
+                dataset_id = await db.run_sync(
+                    lambda session: publish_market_query_scope(session, scope)
+                )
+                await db.commit()
+                scope = await db.run_sync(
+                    lambda session: load_market_query_scope(session, dataset_id)
+                )
+        result = await execute_market_sql_task(
+            task,
+            engine=self.async_engine,
+            scope=scope,
+            gateway=self.gateway,
+            user_id=user_id,
+            calendar_anchor=self.now(),
+            prefer_scoped_sql=prefer_scoped_sql,
+            trace=trace,
+        )
+        return {
+            "status": "complete" if result["status"] == "COMPLETE" else "source_limited",
+            "market": result,
+            "sql_trace": trace,
+            "source_update": refresh,
+            "dataset_snapshot_id": dataset_id or scope.snapshot_id or "ssi-live-observation",
+        }

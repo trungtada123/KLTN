@@ -1,0 +1,237 @@
+"""SQL boundary controls use model queries, not answer/query templates."""
+
+import sqlite3
+
+import pytest
+import sqlglot
+from app.contexts.query.infrastructure.market_sql_ast import prepare_market_sql
+
+SCHEMA = {
+    "price_bars": {
+        "id": "BIGINT",
+        "instrument_id": "TEXT",
+        "ts": "TIMESTAMP",
+        "close": "DECIMAL",
+        "volume": "BIGINT",
+    },
+    "instruments": {"id": "TEXT", "ticker": "TEXT"},
+}
+PROJECTIONS = {
+    "price_bars": "SELECT id, instrument_id, ts, close, volume FROM raw_bars WHERE visible = 1",
+    "instruments": "SELECT id, ticker FROM raw_instruments WHERE permitted = 1",
+}
+
+
+def prepare(sql, **kwargs):
+    return prepare_market_sql(sql, PROJECTIONS, schema=SCHEMA, **kwargs)
+
+
+def execute(sql):
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE raw_bars(id INTEGER, instrument_id TEXT, ts TEXT,
+                                  close REAL, volume INTEGER, visible INTEGER);
+            INSERT INTO raw_bars VALUES
+              (1, 'a', '2025-01-01', 10.0, 100, 1),
+              (2, 'a', '2025-01-02', 20.0, 200, 1),
+              (3, 'a', '2025-01-03', 30.0, 300, 1),
+              (4, 'a', '2025-01-04', 999.0, 9999, 0);
+            CREATE TABLE raw_instruments(id TEXT, ticker TEXT, permitted INTEGER);
+            INSERT INTO raw_instruments VALUES ('a', 'AAA', 1), ('b', 'BBB', 0);
+        """)
+        return db.execute(sql).fetchall()
+
+
+def test_model_cte_averages_last_n_scoped_rows_before_outer_limit():
+    raw = """WITH recent AS (
+        SELECT close FROM price_bars ORDER BY ts DESC LIMIT 2
+    ) SELECT AVG(close) AS average_close FROM recent"""
+    result = prepare(raw, max_rows=4)
+    assert result.raw_sql == raw
+    assert execute(result.executed_sql) == [(25.0,)]
+    assert result.referenced_tables == ("price_bars",)
+    assert result.output_columns == ("average_close",)
+    assert result.column_lineage == {"average_close": ("price_bars.close",)}
+    assert "LIMIT 5" in result.executed_sql
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("close >= 20 AND volume < 400", [20.0, 30.0]),
+        ("close = 10 OR volume = 300", [10.0, 30.0]),
+        ("(close >= 20 AND volume < 400) OR close = 10", [10.0, 20.0, 30.0]),
+    ],
+)
+def test_boolean_filters_are_syntax_not_unsafe_database_functions(predicate, expected):
+    result = prepare(f"SELECT close FROM price_bars WHERE {predicate} ORDER BY ts")
+    assert [row[0] for row in execute(result.executed_sql)] == expected
+
+
+def test_boolean_filter_does_not_hide_unsafe_function():
+    with pytest.raises(ValueError):
+        prepare("SELECT close FROM price_bars WHERE close > 1 AND pg_sleep(10) IS NULL")
+
+
+def test_model_window_return_formula_survives_scope_substitution():
+    raw = """SELECT ts, (close / LAG(close) OVER (ORDER BY ts) - 1) * 100 AS pct
+             FROM price_bars ORDER BY ts"""
+    result = prepare(raw)
+    rows = execute(result.executed_sql)
+    assert [row[1] for row in rows] == [None, 100.0, 50.0]
+    assert "price_bars.close" in result.column_lineage["pct"]
+    assert "price_bars.ts" in result.column_lineage["pct"]
+
+
+def test_join_and_nested_subquery_keep_original_aliases_and_filters():
+    result = prepare("""SELECT i.ticker, p.close FROM instruments AS i
+        JOIN (SELECT instrument_id, close FROM price_bars WHERE volume >= 200) AS p
+        ON i.id = p.instrument_id ORDER BY p.close DESC""")
+    assert execute(result.executed_sql) == [("AAA", 30.0), ("AAA", 20.0)]
+    assert result.column_lineage["ticker"] == ("instruments.ticker",)
+    assert result.column_lineage["close"] == ("price_bars.close",)
+
+
+def test_trusted_physical_schema_is_injected_only_after_model_validation():
+    result = prepare_market_sql(
+        "SELECT close FROM price_bars",
+        {
+            "price_bars": (
+                "SELECT close FROM actual_market_scope.price_bars WHERE revision_id = 'pinned'"
+            )
+        },
+        schema=SCHEMA,
+    )
+    assert "actual_market_scope.price_bars" in result.executed_sql
+    assert "revision_id = 'pinned'" in result.executed_sql
+    assert result.referenced_tables == ("price_bars",)
+
+
+def test_outer_limit_bounds_an_existing_large_model_limit_and_reports_extra_row():
+    result = prepare("SELECT close FROM price_bars LIMIT 9999999", max_rows=1)
+    assert len(execute(result.executed_sql)) == 2
+    ast = sqlglot.parse_one(result.executed_sql, read="postgres")
+    assert ast.args["limit"].expression.this == "2"
+
+
+def test_count_star_has_explicit_relation_row_count_lineage():
+    result = prepare("SELECT COUNT(*) AS observations FROM price_bars")
+    assert execute(result.executed_sql) == [(3,)]
+    assert result.column_lineage == {"observations": ("price_bars.*",)}
+
+
+def test_literal_string_whitespace_and_comment_characters_are_data():
+    result = prepare("SELECT 'two  spaces -- literal' AS label, close FROM price_bars")
+    assert execute(result.executed_sql)[0] == ("two  spaces -- literal", 10.0)
+
+
+def test_default_catalog_schema_validates_real_columns_without_database_access():
+    result = prepare_market_sql(
+        "SELECT close FROM price_bars", {"price_bars": "SELECT * FROM trusted_bars"}
+    )
+    assert result.column_lineage == {"close": ("price_bars.close",)}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "SELECT close INTO copied_rows FROM price_bars",
+        "SELECT close FROM price_bars FOR UPDATE",
+        "SELECT close FROM price_bars FOR SHARE",
+        "DELETE FROM price_bars",
+        "WITH changed AS (DELETE FROM price_bars RETURNING close) SELECT close FROM changed",
+        "SELECT close FROM price_bars; DROP TABLE users",
+        "SELECT close FROM price_bars -- ignored guard",
+        "SELECT /* hidden */ close FROM price_bars",
+    ],
+)
+def test_mutations_locks_multiple_statements_and_comments_are_rejected(raw):
+    with pytest.raises(ValueError):
+        prepare(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "SELECT id FROM users",
+        "SELECT close FROM public.price_bars",
+        "SELECT oid FROM pg_catalog.pg_class",
+        "SELECT p.close, (SELECT COUNT(*) FROM users u WHERE u.id = p.instrument_id) "
+        "AS n FROM price_bars p",
+        "SELECT close FROM (SELECT close FROM portfolio_snapshots) AS nested",
+        "SELECT close FROM missing_cte",
+    ],
+)
+def test_private_system_qualified_and_correlated_sources_cannot_bypass_scope(raw):
+    with pytest.raises(ValueError):
+        prepare(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "SELECT pg_sleep(2) AS wait, close FROM price_bars",
+        "SELECT pg_read_file('/tmp/file') AS data, close FROM price_bars",
+        "SELECT mystery_udf(close) AS value FROM price_bars",
+        "SELECT CURRENT_USER AS identity, close FROM price_bars",
+        "SELECT CURRENT_TIMESTAMP AS moment, close FROM price_bars",
+        "SELECT * FROM generate_series(1, 1000000)",
+        "SELECT close FROM price_bars WHERE id = :user_value",
+        "SELECT close FROM price_bars WHERE id = $1",
+    ],
+)
+def test_unsafe_functions_table_functions_and_user_placeholders_are_rejected(raw):
+    with pytest.raises(ValueError):
+        prepare(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "WITH price_bars AS (SELECT 42 AS close) SELECT close FROM price_bars",
+        "WITH PRICE_BARS AS (SELECT 42 AS close) SELECT close FROM PRICE_BARS",
+        "WITH _scope_custom AS (SELECT close FROM price_bars) SELECT close FROM _scope_custom",
+        "SELECT close AS _scope_result FROM price_bars",
+        "WITH RECURSIVE x AS (SELECT close FROM price_bars UNION ALL SELECT close FROM x) "
+        "SELECT close FROM x",
+    ],
+)
+def test_cte_shadowing_reserved_namespace_and_recursion_are_rejected(raw):
+    with pytest.raises(ValueError):
+        prepare(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "SELECT invented_metric FROM price_bars",
+        "SELECT id FROM price_bars p JOIN instruments i ON p.instrument_id = i.id",
+        "SELECT close AS value, volume AS value FROM price_bars",
+        "SELECT close, close FROM price_bars",
+        "SELECT 42 AS close FROM price_bars",
+        "WITH fake AS (SELECT 42 AS close FROM price_bars) SELECT close FROM fake",
+        "SELECT '42'::numeric AS close FROM price_bars",
+        "SELECT 'made up' AS value FROM price_bars",
+    ],
+)
+def test_unknown_ambiguous_duplicate_or_fabricated_outputs_are_rejected(raw):
+    with pytest.raises(ValueError):
+        prepare(raw)
+
+
+@pytest.mark.parametrize("max_rows", [0, 1001, True])
+def test_row_cap_must_be_a_bounded_integer(max_rows):
+    with pytest.raises(ValueError):
+        prepare("SELECT close FROM price_bars", max_rows=max_rows)
+
+
+def test_sql_text_and_ast_depth_budgets_are_enforced():
+    with pytest.raises(ValueError):
+        prepare("SELECT '" + "x" * 33000 + "' AS value FROM price_bars")
+    with pytest.raises(ValueError):
+        prepare("SELECT " + "ABS(" * 90 + "close" + ")" * 90 + " AS value FROM price_bars")
+
+
+def test_projection_mapping_cannot_expose_an_additional_table():
+    with pytest.raises(ValueError):
+        prepare_market_sql("SELECT id FROM users", {"users": "SELECT id FROM raw_users"})

@@ -1,0 +1,277 @@
+"""Project confirmed task slots into domain requests without re-routing prose."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from app.contexts.news.application.event_scope import (
+    has_only_dividend_fiscal_year,
+    named_news_scope,
+)
+from app.contexts.news.application.planner import news_search_focus, resolve_tickers
+from app.contexts.news.application.search_focus import (
+    bind_literal_subject,
+    bind_named_event,
+    bind_named_proposal,
+    bind_partner_pair,
+    bind_recent_topics,
+    bind_scoped_event,
+    bind_stake_transaction,
+    fold_text,
+    is_private_equity_offering,
+    literal_event_focus,
+)
+from app.contexts.news.domain.models import NewsQuery, NewsQueryFocus
+from app.contexts.query.application.query_plan import QueryTask
+
+VN = ZoneInfo("Asia/Ho_Chi_Minh")
+_NAMED_EVOLUTION_LOOKBACK = timedelta(days=3 * 366)
+_NEWS_REQUEST_LABELS = frozenset({"tin tuc", "tin moi", "tin moi nhat", "news", "latest news"})
+_KNOWN_NEWS_PERSON_NAMES = ("Jensen Huang",)
+
+
+def news_request_from_task(
+    task: QueryTask,
+    *,
+    as_of: datetime,
+    snapshot_id: str | None = None,
+    top_k: int = 8,
+    require_literal_event: bool = False,
+    literal_question: str | None = None,
+) -> NewsQuery:
+    """Source mode and calendar bounds come from slots, never another router."""
+    if task.service != "news" or task.missing_fields or as_of.tzinfo is None:
+        raise ValueError("News requires a confirmed task and aware source boundary")
+    window = task.time_scope
+    scope = (
+        named_news_scope(literal_question)
+        if literal_question and len(task.entities) == 1 and not task.unverified_hints
+        else None
+    )
+    explicit = False
+    start = as_of - timedelta(days=7)
+    end = as_of
+    fiscal_year = scope.fiscal_year if scope else None
+    fiscal_start = date(fiscal_year, 1, 1) if fiscal_year is not None else None
+    fiscal_year_as_publication_window = (
+        fiscal_start is not None and literal_question is not None
+        and (
+            window.kind == "date" and window.date == fiscal_start
+            or window.kind in {"date_range", "calendar_period"}
+            and window.start == fiscal_start and window.end == date(fiscal_start.year, 12, 31)
+        )
+        and has_only_dividend_fiscal_year(literal_question, fiscal_start.year)
+    )
+    if fiscal_year_as_publication_window and fiscal_start is not None:
+        start = min(datetime.combine(fiscal_start, time.min, VN).astimezone(UTC), as_of)
+        explicit = True
+    elif window.kind in {"date_range", "calendar_period"}:
+        if not window.start or not window.end:
+            raise ValueError("News date interval needs both boundaries")
+        start = datetime.combine(window.start, time.min, VN).astimezone(UTC)
+        end = min(
+            datetime.combine(window.end + timedelta(days=1), time.min, VN).astimezone(UTC), as_of
+        )
+        explicit = True
+    elif window.kind == "date":
+        start = datetime.combine(window.date, time.min, VN).astimezone(UTC)
+        end = min(start + timedelta(days=1), as_of)
+        explicit = True
+    elif window.kind == "comparison":
+        dates = [interval.date or interval.start for interval in window.intervals]
+        ends = [interval.date or interval.end for interval in window.intervals]
+        start = datetime.combine(min(dates), time.min, VN).astimezone(UTC)
+        end = min(
+            datetime.combine(max(ends) + timedelta(days=1), time.min, VN).astimezone(UTC), as_of
+        )
+        explicit = True
+    elif window.kind == "rolling":
+        if window.unit != "calendar_days" or not window.count:
+            raise ValueError("News rolling windows must resolve to calendar days")
+        start = as_of - timedelta(days=window.count)
+        explicit = True
+    elif window.kind in {"unspecified", "latest_available"} and scope and (
+        scope.fiscal_year or scope.action_year
+    ):
+        start_year = scope.action_year or scope.fiscal_year
+        start = min(datetime.combine(date(start_year, 1, 1), time.min, VN), as_of)
+        if scope.action_year:
+            end = min(datetime.combine(date(start_year + 1, 1, 1), time.min, VN), as_of)
+        # A fiscal year identifies the program; its disclosure/payment may be later.
+        explicit = True
+    elif window.kind == "unspecified" and task.operation == "verify":
+        # A rumor has no confirmed event date. Use a bounded discovery horizon,
+        # not an assertion that it occurred during the most recent week.
+        start = as_of - timedelta(days=366)
+    elif window.kind not in {"unspecified", "latest_available", "since_previous_read"}:
+        raise ValueError("Unresolved News time window")
+    mode = "live" if task.constraints.source_mode == "live" else "snapshot"
+    if snapshot_id and mode == "live":
+        raise ValueError("A pinned snapshot cannot update current web sources")
+    subjects = [entity.ticker or entity.mention for entity in task.entities]
+    # Generic channel labels emitted by the planner are request framing, not
+    # an extra subject that every article must mention.
+    topics = [
+        topic for topic in task.constraints.topics if fold_text(topic) not in _NEWS_REQUEST_LABELS
+    ]
+    keywords = list(
+        dict.fromkeys(
+            [
+                *subjects,
+                *topics,
+                *([task.constraints.event] if task.constraints.event else []),
+                *task.unverified_hints,
+            ]
+        )
+    )
+    search_text = " ".join([task.interpreted_question, *task.unverified_hints])
+    tickers = [entity.ticker for entity in task.entities if entity.ticker]
+    if not tickers and len(task.entities) == 1 and literal_question and (
+        is_private_equity_offering(literal_question)
+    ):
+        # An explicit catalog alias can survive a planner that left the ticker empty.
+        mention = task.entities[0].mention
+        if f" {fold_text(mention)} " in f" {fold_text(literal_question)} ":
+            resolved = resolve_tickers(mention, user_query=True)
+            if len(resolved) == 1:
+                tickers = resolved
+    focus = news_search_focus(search_text, tickers)
+    if require_literal_event and task.constraints.event:
+        event = task.constraints.event
+        if (
+            task.operation != "verify"
+            or f" {fold_text(event)} " not in f" {fold_text(search_text)} "
+        ):
+            raise ValueError("Literal News recovery needs an explicit event phrase")
+        focus = literal_event_focus(event, topics, focus.subject_groups)
+    elif scope:
+        focus = bind_scoped_event(
+            focus, scope.label, project=scope.project, fiscal_year=scope.fiscal_year,
+        )
+    elif literal_question and not task.unverified_hints:
+        issuer_aliases = tuple(entity.mention for entity in task.entities if entity.ticker)
+        if task.operation == "latest" and len(task.entities) <= 1:
+            focus = bind_named_proposal(
+                focus, task.constraints.event, literal_question,
+                task.entities[0].mention if task.entities else "",
+            )
+        if task.constraints.event and not focus.required_topic_groups:
+            focus = bind_named_event(
+                focus, task.constraints.event, literal_question, issuer_aliases,
+            )
+    if explicit and not focus.required_phrases and not focus.event_anchors and (
+        literal_question and task.constraints.event and not task.unverified_hints
+    ):
+        # A literal equipment or product model is more selective than the issuer alone.
+        identifiers = tuple(dict.fromkeys(re.findall(
+            r"\b[A-Z]{2,8} [A-Z]{1,4}\d{2,5}\b", literal_question,
+        )))
+        if len(identifiers) == 1 and fold_text(identifiers[0]) in fold_text(task.constraints.event):
+            subject = " ".join(group[0] for group in focus.subject_groups[:3])
+            focus = replace(
+                focus, event_anchors=identifiers,
+                search_queries=(f'{subject} "{identifiers[0]}"'.strip(),),
+            )
+    if task.operation == "latest" and literal_question:
+        if not task.unverified_hints:
+            names = tuple(entity.mention for entity in task.entities)
+            focus = bind_partner_pair(
+                focus, literal_question, names,
+            )
+            focus = bind_stake_transaction(focus, literal_question, names)
+        if (
+            not task.unverified_hints and len(task.entities) == 1
+            and not focus.subject_groups and not focus.required_phrases
+        ):
+            [entity] = task.entities
+            if not entity.entity_id and not entity.ticker:
+                focus = bind_literal_subject(
+                    focus, entity.mention, literal_question, _KNOWN_NEWS_PERSON_NAMES,
+                    topical=bool(topics or task.constraints.event),
+                )
+                if focus.required_phrases:
+                    keywords = list(focus.required_phrases)
+        issuer_aliases = tuple(
+            alias for entity in task.entities for alias in (entity.mention, entity.ticker) if alias
+        )
+        focus = bind_recent_topics(
+            focus,
+            topics,
+            literal_question,
+            issuer_aliases,
+            event=task.constraints.event if not task.unverified_hints else None,
+        )
+    if (
+        not explicit and task.operation == "evolution" and not task.constraints.compare_previous
+        and window.kind in {"unspecified", "latest_available"}
+        and (scope or task.constraints.event or focus.event_anchors)
+    ):
+        start = as_of - _NAMED_EVOLUTION_LOOKBACK
+    return NewsQuery(
+        question=task.interpreted_question,
+        tickers=tickers,
+        topics=topics,
+        keywords=keywords,
+        as_of=as_of,
+        window_start=start,
+        window_end=end,
+        explicit_window=explicit,
+        mode=mode,
+        snapshot_id=snapshot_id,
+        top_k=top_k,
+        request_operation=task.operation,
+        compare_previous=task.constraints.compare_previous,
+        unverified_hints=list(task.unverified_hints),
+        search_focus=NewsQueryFocus(
+            **{**asdict(focus), "verification": task.operation == "verify"},
+        ),
+    )
+
+
+def financial_question_from_task(task: QueryTask) -> str:
+    """Keep confirmed source constraints explicit at the existing worker boundary.
+
+    This does not grant worker/session access or confirm an answer. The adapter
+    still must bind the authorized registered document and check worker sources.
+    """
+    if task.service != "financial" or task.missing_fields:
+        raise ValueError("Financial request is not confirmed")
+    parts = [task.interpreted_question.rstrip(". ")]
+    if task.entities:
+        parts.append(
+            "Doanh nghiệp: "
+            + ", ".join(entity.ticker or entity.mention for entity in task.entities)
+        )
+    constraints = task.constraints
+    for label, value in [
+        ("Bảng được yêu cầu", constraints.table),
+        ("Mục thuyết minh", constraints.section_ref),
+        ("Cột được yêu cầu", constraints.column),
+        ("Mã dòng", constraints.row_code),
+        ("Đơn vị đầu ra", constraints.unit),
+    ]:
+        if value:
+            parts.append(f"{label}: {value}")
+    if constraints.scope != "unspecified":
+        parts.append("Phạm vi: " + ("riêng" if constraints.scope == "separate" else "hợp nhất"))
+    scope = task.time_scope
+    if scope.date:
+        parts.append("Ngày yêu cầu: " + scope.date.strftime("%d/%m/%Y"))
+    if scope.start and scope.end:
+        parts.append(f"Khoảng kỳ yêu cầu: {scope.start:%d/%m/%Y} đến {scope.end:%d/%m/%Y}")
+    if scope.intervals:
+        for interval in scope.intervals:
+            parts.append(
+                "Kỳ đối chiếu: "
+                + (
+                    interval.date.strftime("%d/%m/%Y")
+                    if interval.date
+                    else f"{interval.start:%d/%m/%Y} đến {interval.end:%d/%m/%Y}"
+                )
+            )
+    if constraints.exclude:
+        parts.append("Không dùng thay thế: " + "; ".join(constraints.exclude))
+    return ". ".join(parts) + "."

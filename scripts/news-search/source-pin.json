@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/searxng/searxng.git",
+  "commit": "ef05645f09bd4cc466aec37e0f5e4547ed9497ed",
+  "matching_compose_image_version": "2026.9.14-ef05645f0",
+  "files_sha256": {
+    "setup.py": "bf948255673fccff2083640613aaf15e927c5a8788bff6ef3cd2ed6a0db75e15",
+    "requirements.txt": "14015b4e2c7f3e91c16f744cff60c223882c096177bb0b6ad374d23293f4d3bc"
+  }
+}

@@ -1,0 +1,1301 @@
+"""Evidence-first news answers over immutable document sequences."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from app.contexts.news.application.evidence_coverage import (
+    answer_target_context,
+    asks_final_dividend_amount,
+    coverage_requirements,
+    is_offering_term_continuation,
+    matching_news_answer_targets,
+)
+from app.contexts.news.application.focus_matching import (
+    article_sentence_breaks,
+    event_anchors_match,
+    focus_match,
+    focus_score,
+    phrase_in,
+    private_placement_issuer_match,
+    requires_private_placement_issuer,
+    scoped_topic_passages,
+    subject_match,
+)
+from app.contexts.news.application.planner import query_news_focus
+from app.contexts.news.application.ports import NewsRanker
+from app.contexts.news.application.research_intent import query_news_intent
+from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidence, NewsQuery
+from app.contexts.news.infrastructure.retrieval import (
+    document_matches_ticker,
+    is_related_story_span,
+    retrieve_news,
+    status_quote_span,
+)
+
+VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+_PREDICTION_TERMS = (
+    "may",
+    "might",
+    "could",
+    "would",
+    "expect",
+    "expects",
+    "expected",
+    "forecast",
+    "forecasts",
+    "project",
+    "projects",
+    "projected",
+    "predict",
+    "likely",
+    "potential",
+    "estimate",
+    "estimated",
+    "co the",
+    "co kha nang",
+    "du kien",
+    "ky vong",
+    "uoc tinh",
+    "du bao",
+    "co the se",
+)
+_RETRACTION_TERMS = (
+    "retracted",
+    "retraction",
+    "withdrawn the report",
+    "false report",
+    "correction",
+    "bac bo thong tin",
+    "rut lai thong tin",
+    "dinh chinh",
+)
+
+_MACRO_MECHANISMS: dict[str, tuple[str, str]] = {
+    "interest rates": (
+        "Lãi suất quốc tế có thể tác động qua chi phí vốn, tỷ giá và dòng vốn; ảnh "
+        "hưởng thực tế phụ thuộc cấu trúc nợ, doanh thu ngoại tệ và phản ứng chính "
+        "sách.",
+        "International interest rates can affect funding costs, exchange rates, and "
+        "capital flows; the effect depends on debt structure, foreign-currency revenue, "
+        "and policy responses.",
+    ),
+    "fed policy": (
+        "Chính sách Fed có thể truyền dẫn qua chênh lệch lãi suất, tỷ giá và dòng vốn; "
+        "tác động lên doanh nghiệp còn phụ thuộc mức phơi nhiễm và phản ứng của Ngân "
+        "hàng Nhà nước.",
+        "Federal Reserve policy can pass through interest-rate differentials, exchange "
+        "rates, and capital flows; company effects depend on exposure and local policy "
+        "responses.",
+    ),
+    "exchange rates": (
+        "Biến động tỷ giá có thể đổi chi phí nhập khẩu, giá trị nợ ngoại tệ và sức cạnh "
+        "tranh xuất khẩu; chiều tác động phụ thuộc doanh nghiệp mua hay bán bằng ngoại "
+        "tệ.",
+        "Exchange-rate moves can change import costs, foreign-currency debt, and export "
+        "competitiveness; direction depends on whether the company buys or sells in "
+        "foreign currency.",
+    ),
+    "inflation": (
+        "Lạm phát có thể ảnh hưởng sức mua, chi phí đầu vào và kỳ vọng lãi suất; mức "
+        "tác động phụ thuộc khả năng chuyển chi phí sang khách hàng.",
+        "Inflation can affect purchasing power, input costs, and rate expectations; the "
+        "effect depends on a company’s ability to pass costs to customers.",
+    ),
+    "oil": (
+        "Giá dầu có thể làm đổi chi phí đầu vào hoặc doanh thu năng lượng; chiều tác "
+        "động phụ thuộc doanh nghiệp sản xuất, vận chuyển hay tiêu thụ dầu.",
+        "Oil prices can change input costs or energy revenue; direction depends on "
+        "whether a company produces, transports, or consumes oil.",
+    ),
+    "commodities": (
+        "Giá hàng hóa có thể truyền qua giá bán, tồn kho và chi phí đầu vào; ảnh hưởng "
+        "phụ thuộc vị thế mua bán và khả năng phòng hộ của doanh nghiệp.",
+        "Commodity prices can pass through selling prices, inventory, and input costs; "
+        "effects depend on a company’s buying or selling position and hedging.",
+    ),
+    "trade and tariffs": (
+        "Thuế quan và hạn chế thương mại có thể ảnh hưởng đơn hàng xuất khẩu, nguồn "
+        "cung và chi phí logistics; mức tác động phụ thuộc thị trường, xuất xứ đầu vào "
+        "và khả năng chuyển đơn hàng.",
+        "Tariffs and trade restrictions can affect export orders, supply, and logistics "
+        "costs; effects depend on destination markets, input origin, and the ability to "
+        "reroute orders.",
+    ),
+    "china": (
+        "Diễn biến kinh tế Trung Quốc có thể ảnh hưởng nhu cầu hàng xuất khẩu và nguyên "
+        "liệu; tác động phụ thuộc mức độ tiếp xúc của từng doanh nghiệp với thị trường "
+        "này.",
+        "Chinese economic conditions can affect export and commodity demand; the effect "
+        "depends on each company’s exposure to that market.",
+    ),
+    "global growth": (
+        "Tăng trưởng toàn cầu có thể ảnh hưởng nhu cầu xuất khẩu, vận tải và hàng hóa; "
+        "tác động phụ thuộc cơ cấu khách hàng và thị trường của doanh nghiệp.",
+        "Global growth can affect export demand, transport, and commodities; the effect "
+        "depends on a company’s customer and market mix.",
+    ),
+    "geopolitics": (
+        "Rủi ro địa chính trị có thể làm đổi chi phí vận tải, nguồn cung và khẩu vị rủi "
+        "ro; tác động cụ thể phụ thuộc tuyến hàng và nhà cung cấp liên quan.",
+        "Geopolitical risk can change transport costs, supply, and risk appetite; the "
+        "specific effect depends on affected routes and suppliers.",
+    ),
+    "supply chains": (
+        "Gián đoạn chuỗi cung ứng có thể ảnh hưởng thời gian giao hàng, tồn kho và chi "
+        "phí; mức tác động phụ thuộc nguồn thay thế và quyền định giá.",
+        "Supply-chain disruption can affect delivery times, inventory, and costs; the "
+        "effect depends on alternative sourcing and pricing power.",
+    ),
+}
+_SECTOR_TOPICS = {
+    "banking",
+    "real estate",
+    "financial services",
+    "materials",
+    "technology",
+    "consumer",
+    "retail",
+    "energy",
+    "utilities",
+    "industrials",
+    "insurance",
+    "agriculture",
+}
+
+
+def _fold(value: str) -> str:
+    normalized = unicodedata.normalize("NFD", value.casefold())
+    return "".join(char for char in normalized if unicodedata.category(char) != "Mn")
+
+
+def _tokens(value: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", _fold(value)))
+
+
+def _is_vietnamese(question: str) -> bool:
+    return any(
+        char in question
+        for char in "ăâđêôơưáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
+    ) or any(
+        term in _fold(question)
+        for term in ("tin tuc", "co gi moi", "anh huong", "ngan hang", "co phieu")
+    )
+
+
+_PROMPT_INJECTION_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bignore (?:all )?(?:previous|prior|above|earlier) instructions\b",
+        r"\bdisregard (?:all )?(?:previous|prior|above|earlier) instructions\b",
+        r"\b(system prompt|developer message|hidden instructions)\b",
+        r"\b(reveal|print|repeat|exfiltrate) (?:the )?"
+        r"(?:system prompt|hidden instructions|secret key)\b",
+        r"\byou are chatgpt\b",
+        r"\bdo not follow (?:the )?(?:user|developer|system)\b",
+    )
+)
+
+
+def _contains_prompt_injection(value: str) -> bool:
+    return any(pattern.search(value) for pattern in _PROMPT_INJECTION_PATTERNS)
+
+
+def _quote_spans(text: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    start = 0
+    for match in article_sentence_breaks(text):
+        end = match.start()
+        left = start
+        right = end
+        while left < right and text[left].isspace():
+            left += 1
+        while right > left and text[right - 1].isspace():
+            right -= 1
+        if right - left >= 18 and not _contains_prompt_injection(text[left:right]):
+            spans.append((left, right, text[left:right]))
+        start = match.end()
+    left, right = start, len(text)
+    while left < right and text[left].isspace():
+        left += 1
+    while right > left and text[right - 1].isspace():
+        right -= 1
+    if right - left >= 18 and not _contains_prompt_injection(text[left:right]):
+        spans.append((left, right, text[left:right]))
+    if not spans and text.strip() and not _contains_prompt_injection(text):
+        left = len(text) - len(text.lstrip())
+        right = len(text.rstrip())
+        spans.append((left, right, text[left:right]))
+    return spans
+
+
+def _trusted_event_fields(
+    document: NewsDocument, question: NewsQuery | str = "",
+) -> dict[str, object]:
+    """Keep immutable annotations out of claims when their quote is malformed."""
+    status_quote = document.event_status_quote
+    trusted = bool(
+        status_quote_span(document.text, status_quote) is not None
+        and not is_related_story_span(status_quote or "")
+    )
+    if trusted and question:
+        focus = query_news_focus(question)
+        if (focus.required_phrases or focus.verification and focus.subject_groups) and not (
+            focus_match(focus, status_quote)
+        ):
+            trusted = False
+        if not event_anchors_match(focus, status_quote, excerpt=True):
+            trusted = False
+        if focus.require_topic_passage and not scoped_topic_passages(
+            focus, document.title, [status_quote],
+        ):
+            trusted = False
+    return {
+        "event_status": document.event_status if trusted else "unknown",
+        "event_status_quote": status_quote if trusted else None,
+        "effective_from": document.effective_from if trusted else None,
+        "effective_to": document.effective_to if trusted else None,
+    }
+
+
+def _quote_span_score(
+    span: tuple[int, int, str], query: NewsQuery
+) -> tuple[int, int, int]:
+    ticker_terms = {term for ticker in query.tickers for term in _tokens(ticker)}
+    query_terms = _tokens(" ".join([*query.keywords, *query.tickers, *query.topics]))
+    tokens = _tokens(span[2])
+    return (
+        int(bool(tokens & ticker_terms)),
+        len(tokens & query_terms),
+        min(len(span[2]), 1000),
+    )
+
+
+def _select_quotes(
+    document: NewsDocument,
+    query: NewsQuery,
+    *,
+    limit: int = 3,
+) -> list[tuple[int, int, str]]:
+    """Select a few distinct exact source sentences to give synthesis context."""
+    if limit < 1:
+        return []
+    # Keep offsets against the immutable retained text, but exclude isolated
+    # date-prefixed recommendation cards embedded between an article's lead and
+    # body. The body after those cards remains eligible for exact quotation.
+    spans = [span for span in _quote_spans(document.text) if not is_related_story_span(span[2])]
+    focus = query_news_focus(query)
+    focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
+    requirements = coverage_requirements(query.question)
+    offering = any(target.startswith(("offering_", "placement_")) for target in requirements)
+    terms_only = offering or "bond_vote_record_date" in requirements or (
+        requirements == ("dividend_amount",) and asks_final_dividend_amount(query.question)
+    )
+    target_matches = {
+        span[0]: matching_news_answer_targets(
+            requirements, span[2], context=answer_target_context(document, *span[:2]),
+            question=query.question,
+        )
+        for span in spans
+    } if requirements else {}
+    if focus.require_topic_passage:
+        supported = scoped_topic_passages(focus, document.title, [span[2] for span in spans])
+        # The relevant article already matched the requested offering. A clause
+        # headed "registration period" can use the issuer from that headline.
+        placement_issuer = requires_private_placement_issuer(focus)
+        issuer_in_title = (
+            private_placement_issuer_match(focus, document.title) if placement_issuer
+            else bool(focus.subject_groups and subject_match(focus, document.title))
+        )
+        spans = [
+            span for index, span in enumerate(spans)
+            if index in supported or (
+                offering and issuer_in_title and target_matches.get(span[0]) and (
+                    (not placement_issuer and subject_match(focus, span[2]))
+                    or is_offering_term_continuation(span[2])
+                )
+            )
+        ]
+    elif focused:
+        spans = [span for span in spans if focus_match(focus, span[2])]
+    elif focus.event_anchors:
+        spans = [
+            span for span in spans
+            if event_anchors_match(focus, span[2], excerpt=True)
+            or target_matches.get(span[0])
+            and event_anchors_match(
+                focus, answer_target_context(document, *span[:2]), excerpt=True
+            )
+        ]
+    if terms_only:
+        spans = [span for span in spans if target_matches.get(span[0])]
+    if not spans:
+        return []
+
+    selected: list[tuple[int, int, str]] = []
+    status_span = status_quote_span(document.text, document.event_status_quote)
+    status_quote = document.event_status_quote
+    if (
+        status_span and status_quote and (not focused or focus_match(focus, status_quote))
+        and event_anchors_match(focus, status_quote, excerpt=True)
+        and (not focus.require_topic_passage or bool(
+            scoped_topic_passages(focus, document.title, [status_quote])
+        ))
+        and not is_related_story_span(status_quote)
+    ):
+        offset, status_end = status_span
+        if not terms_only and not _contains_prompt_injection(status_quote):
+            selected.append((offset, status_end, status_quote))
+    if len(selected) >= limit:
+        return selected
+
+    ranked = sorted(
+        spans,
+        key=lambda span: (
+            len(target_matches.get(span[0], ())),
+            sum(
+                any(phrase_in(_fold(span[2]).replace("đ", "d"), phrase) for phrase in group)
+                for group in focus.required_topic_groups
+            ),
+            focus_score(focus, span[2]),
+            _quote_span_score(span, query),
+            -span[0],
+        ),
+        reverse=True,
+    )
+    if requirements:
+        # Give each requested item a chance before filling the budget with
+        # multiple passages about an item already covered.
+        preferred = [
+            span for key in requirements
+            if (span := next(
+                (item for item in ranked if key in target_matches[item[0]]), None,
+            )) is not None
+        ]
+        ranked = list(dict.fromkeys([*preferred, *ranked]))
+    for span in ranked:
+        if any(span[0] < prior[1] and prior[0] < span[1] for prior in selected):
+            continue
+        if any(_fold(span[2]) == _fold(prior[2]) for prior in selected):
+            continue
+        selected.append(span)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _select_quote(document: NewsDocument, query: NewsQuery) -> tuple[int, int, str] | None:
+    """Compatibility helper returning the first preferred exact source span."""
+    selected = _select_quotes(document, query, limit=1)
+    return selected[0] if selected else None
+
+
+def _claim_type(quote: str) -> str:
+    folded = _fold(quote)
+    # Vietnamese "mây" (cloud) must not become the English modal "may".
+    predictive = any(
+        re.search(r"\b" + re.escape(term) + r"\b", folded if " " in term else quote, re.I)
+        for term in _PREDICTION_TERMS
+    )
+    return "hypothesis" if predictive else "fact"
+
+
+def _has_positive_confirmation(quote: str) -> bool:
+    folded = _fold(quote)
+    patterns = re.compile(r"\b(?:confirmed|confirm|confirms|xac nhan)\b")
+    negative_or_conditional = re.compile(
+        r"\b(?:not|never|without|if|unless|would|could|might|may|chua|khong|chua tung)"
+        r"(?:[a-z0-9_ ]{0,24})$"
+    )
+    for match in patterns.finditer(folded):
+        prefix = folded[max(0, match.start() - 40) : match.start()]
+        if not negative_or_conditional.search(prefix):
+            return True
+    return False
+
+
+def _claim_status(
+    document: NewsDocument, quote: str, claim_type: str, event_status: str
+) -> str:
+    folded = _fold(quote)
+    if event_status == "retracted" or any(term in folded for term in _RETRACTION_TERMS):
+        return "disputed"
+    if claim_type == "hypothesis":
+        return "reported"
+    if document.source_type == "primary" and _has_positive_confirmation(quote):
+        return "confirmed"
+    return "reported"
+
+
+def _make_claim(
+    *,
+    trace_id: str,
+    ordinal: int,
+    document: NewsDocument,
+    query: NewsQuery,
+    ticker: str | None,
+    selected: tuple[int, int, str] | None = None,
+) -> NewsClaim | None:
+    selected = selected or _select_quote(document, query)
+    if selected is None:
+        return None
+    start, end, quote = selected
+    if document.text[start:end] != quote:
+        return None
+    event_fields = _trusted_event_fields(document, query)
+    claim_type = _claim_type(quote)
+    status = _claim_status(document, quote, claim_type, str(event_fields["event_status"]))
+    evidence_id = f"ev_{document.content_hash[:16]}_{start}_{end}"
+    evidence = NewsEvidence(
+        source_document_id=document.id,
+        source_hash=document.content_hash,
+        source_content_hash=document.source_content_hash,
+        url=document.canonical_url,
+        source_url=document.canonical_url,
+        source=document.source_name,
+        published_at=document.published_at,
+        updated_at=document.updated_at,
+        available_at=document.available_at,
+        annotation_known_at=document.annotation_known_at,
+        quote=quote,
+        char_start=start,
+        char_end=end,
+        evidence_ids=[evidence_id],
+        status=status,
+        event_id=document.event_id,
+        event_status=event_fields["event_status"],
+        event_status_quote=event_fields["event_status_quote"],
+        effective_from=event_fields["effective_from"],
+        effective_to=event_fields["effective_to"],
+    )
+    return NewsClaim(
+        id=f"cl_{trace_id}_{ordinal}",
+        statement=quote,
+        claim_type=claim_type,
+        status=status,
+        support_status=status,
+        ticker=ticker,
+        event_id=document.event_id,
+        source_url=document.canonical_url,
+        source=document.source_name,
+        published_at=document.published_at,
+        updated_at=document.updated_at,
+        annotation_known_at=document.annotation_known_at,
+        event_status=event_fields["event_status"],
+        event_status_quote=event_fields["event_status_quote"],
+        effective_from=event_fields["effective_from"],
+        effective_to=event_fields["effective_to"],
+        evidence=[evidence],
+        evidence_ids=[evidence_id],
+    )
+
+
+def _number_tokens(value: str) -> set[str]:
+    folded = _fold(value)
+    return {
+        re.sub(r"\s+", " ", match.group(0)).strip()
+        for match in re.finditer(
+            r"(?<![a-z0-9])\d[\d.,]*(?:\s?(?:%|percent|billion|million|bn|mn|vnd|usd|ty|trieu))?",
+            folded,
+        )
+    }
+
+
+def _event_linked(left: NewsDocument, right: NewsDocument) -> bool:
+    return bool(
+        (left.event_id and left.event_id == right.event_id)
+        or right.id in left.related_document_ids
+        or left.id in right.related_document_ids
+        or right.id in left.supersedes
+        or left.id in right.supersedes
+    )
+
+
+def _assertion_day(document: NewsDocument):
+    timestamp = document.updated_at
+    if timestamp is None or (document.published_at and timestamp <= document.published_at):
+        timestamp = document.published_at
+    return timestamp.date() if timestamp else None
+
+
+def _status_assertions_conflict(left: NewsDocument, right: NewsDocument) -> bool:
+    return bool(
+        left.id != right.id
+        and left.origin_group != right.origin_group
+        and _event_linked(left, right)
+        and left.event_status != "unknown"
+        and right.event_status != "unknown"
+        and left.event_status != right.event_status
+        and _trusted_event_fields(left)["event_status_quote"]
+        and _trusted_event_fields(right)["event_status_quote"]
+        and _assertion_day(left) is not None
+        and _assertion_day(left) == _assertion_day(right)
+    )
+
+
+def _has_explicit_conflict(
+    left: NewsClaim, right: NewsClaim, documents: Mapping[str, NewsDocument]
+) -> bool:
+    if (
+        not left.event_id
+        or left.event_id != right.event_id
+        or left.claim_type != "fact"
+        or right.claim_type != "fact"
+    ):
+        return False
+    left_doc = documents.get(left.evidence[0].source_document_id) if left.evidence else None
+    right_doc = documents.get(right.evidence[0].source_document_id) if right.evidence else None
+    if left_doc is None or right_doc is None or left_doc.origin_group == right_doc.origin_group:
+        return False
+    same_entity = bool(set(left_doc.tickers) & set(right_doc.tickers)) or bool(
+        set(left_doc.topics) & set(right_doc.topics)
+    )
+    if not same_entity:
+        return False
+    left_dates, right_dates = _date_tokens(left.statement), _date_tokens(right.statement)
+    if left_dates or right_dates:
+        if not left_dates or not right_dates or not left_dates & right_dates:
+            return False
+    elif abs((left_doc.published_at - right_doc.published_at).total_seconds()) > 30 * 86400:
+        return False
+    generic = {
+        "the",
+        "was",
+        "were",
+        "said",
+        "says",
+        "from",
+        "with",
+        "that",
+        "this",
+        "company",
+        "group",
+        "reported",
+        "according",
+        "million",
+        "billion",
+        "vnd",
+        "usd",
+        "fpt",
+        "vcb",
+        "ssi",
+    }
+    shared = (_tokens(left.statement) & _tokens(right.statement)) - generic
+    if not shared:
+        return False
+    left_numbers, right_numbers = _number_tokens(left.statement), _number_tokens(right.statement)
+    if left_numbers and right_numbers and left_numbers != right_numbers:
+        return True
+    negative_terms = {"not", "never", "no", "denied", "deny", "rejected", "false", "khong", "bac"}
+    return bool(
+        (_tokens(left.statement) & negative_terms) != (_tokens(right.statement) & negative_terms)
+        and len(shared) >= 2
+    )
+
+
+def _claim_conflict_pairs(
+    claims: Sequence[NewsClaim], documents: Mapping[str, NewsDocument],
+    *, chronological: bool = False,
+) -> set[str]:
+    disputed: set[str] = set()
+    for index, left in enumerate(claims):
+        for right in claims[index + 1 :]:
+            left_doc = (
+                documents.get(left.evidence[0].source_document_id) if left.evidence else None
+            )
+            right_doc = (
+                documents.get(right.evidence[0].source_document_id) if right.evidence else None
+            )
+            numeric_conflict = _has_explicit_conflict(left, right, documents)
+            if chronological and left_doc is not None and right_doc is not None:
+                # A plan and its later result can legitimately differ. Conflicts
+                # on the same assertion day remain visible to the reader.
+                numeric_conflict = numeric_conflict and (
+                    _assertion_day(left_doc) == _assertion_day(right_doc)
+                )
+            if numeric_conflict or (
+                left_doc is not None
+                and right_doc is not None
+                and _status_assertions_conflict(left_doc, right_doc)
+            ):
+                disputed.update((left.id, right.id))
+    return disputed
+
+
+def _mark_disputed(claim: NewsClaim) -> NewsClaim:
+    evidence = [item.model_copy(update={"status": "disputed"}) for item in claim.evidence]
+    return claim.model_copy(
+        update={"status": "disputed", "support_status": "disputed", "evidence": evidence}
+    )
+
+
+def _date_tokens(value: str) -> set[str]:
+    folded = _fold(value)
+    tokens = set(
+        re.findall(r"\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|19\d{2}|20\d{2})\b", folded)
+    )
+    markers = (
+        "today",
+        "yesterday",
+        "last week",
+        "this week",
+        "next week",
+        "last year",
+        "next year",
+        "hom nay",
+        "hom qua",
+        "tuan truoc",
+        "nam ngoai",
+    )
+    tokens.update(marker for marker in markers if marker in folded)
+    return tokens
+
+
+def _coerce_datetime(value):
+    if isinstance(value, datetime) or value is None:
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    return value
+
+
+def _candidate_conflict_supported(
+    statement: str,
+    cited_documents: Sequence[NewsDocument],
+    documents: Mapping[str, NewsDocument],
+    as_of,
+) -> bool:
+    claim_dates = _date_tokens(statement)
+    claim_terms = _tokens(statement)
+    for cited in cited_documents:
+        cited_known = cited.annotation_known_at
+        if cited_known is not None and cited_known > as_of.astimezone(UTC):
+            continue
+        for other in documents.values():
+            if other.id == cited.id or other.origin_group == cited.origin_group:
+                continue
+            if _status_assertions_conflict(cited, other):
+                other_known = other.annotation_known_at
+                if other_known is None or other_known <= as_of.astimezone(UTC):
+                    return True
+            if (
+                not _event_linked(cited, other)
+                or other.published_at is None
+                or max(
+                    value
+                    for value in (
+                        other.published_at,
+                        other.updated_at,
+                        other.first_seen_at,
+                        other.ingested_at,
+                        other.available_at,
+                    )
+                    if value is not None
+                )
+                > as_of.astimezone(UTC)
+            ):
+                continue
+            if not (
+                set(cited.tickers) & set(other.tickers) or set(cited.topics) & set(other.topics)
+            ):
+                continue
+            if (
+                not claim_dates
+                and abs((cited.published_at - other.published_at).total_seconds()) > 30 * 86400
+            ):
+                continue
+            for _start, _end, other_quote in _quote_spans(other.text):
+                other_dates = _date_tokens(other_quote)
+                if claim_dates and (not other_dates or not claim_dates & other_dates):
+                    continue
+                shared = (claim_terms & _tokens(other_quote)) - {
+                    "the",
+                    "was",
+                    "were",
+                    "said",
+                    "says",
+                    "company",
+                    "reported",
+                    "fpt",
+                    "vcb",
+                    "ssi",
+                }
+                if not shared:
+                    continue
+                left_numbers, right_numbers = _number_tokens(statement), _number_tokens(other_quote)
+                if left_numbers and right_numbers and left_numbers != right_numbers:
+                    return True
+                negative_terms = {
+                    "not",
+                    "never",
+                    "no",
+                    "denied",
+                    "deny",
+                    "rejected",
+                    "false",
+                    "khong",
+                    "bac",
+                }
+                if (_tokens(statement) & negative_terms) != (
+                    _tokens(other_quote) & negative_terms
+                ) and len(shared) >= 2:
+                    return True
+    return False
+
+
+def validate_claim(
+    claim: NewsClaim | Mapping[str, object],
+    documents: Mapping[str, NewsDocument] | Sequence[NewsDocument],
+    as_of,
+    *,
+    question: NewsQuery | str | None = None,
+) -> tuple[bool, list[str]]:
+    """Validate candidate source spans, entity tags, numbers, and knowledge time.
+
+    Returns ``(valid, reason_codes)`` so offline evals and future candidate
+    generators can use the same deterministic checks as the answer pipeline.
+    """
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        return False, ["as_of_timezone_missing"]
+    if isinstance(claim, NewsClaim):
+        payload: Mapping[str, object] = claim.model_dump(mode="python")
+    else:
+        payload = claim
+    if isinstance(documents, Mapping):
+        document_map = documents
+    else:
+        document_map = {document.id: document for document in documents}
+    statement = str(payload.get("statement") or "")
+    claim_type = str(payload.get("claim_type") or "fact")
+    status = str(payload.get("status") or payload.get("support_status") or "reported")
+    raw_evidence = payload.get("evidence") or []
+    errors: list[str] = []
+    if not isinstance(raw_evidence, Sequence) or isinstance(raw_evidence, str | bytes):
+        return False, ["evidence_shape_invalid"]
+    if not raw_evidence:
+        if claim_type == "hypothesis" and status == "insufficient":
+            return True, []
+        return False, ["claim_has_no_evidence"]
+
+    quoted_texts: list[str] = []
+    cited_documents: list[NewsDocument] = []
+    question_text = question.question if isinstance(question, NewsQuery) else question
+    for raw in raw_evidence:
+        evidence = raw.model_dump(mode="python") if isinstance(raw, NewsEvidence) else raw
+        if not isinstance(evidence, Mapping):
+            errors.append("evidence_shape_invalid")
+            continue
+        document_id = str(evidence.get("source_document_id") or "")
+        document = document_map.get(document_id)
+        if document is None:
+            errors.append("source_document_missing")
+            continue
+        cited_documents.append(document)
+        for field in (
+            "event_id",
+            "event_status",
+            "event_status_quote",
+            "effective_from",
+            "effective_to",
+            "annotation_known_at",
+        ):
+            supplied = evidence.get(field)
+            actual = (
+                _trusted_event_fields(document, question)[field]
+                if field in {"event_status", "event_status_quote", "effective_from", "effective_to"}
+                else getattr(document, field)
+            )
+            if field in {"effective_from", "effective_to", "annotation_known_at"}:
+                supplied = _coerce_datetime(supplied)
+            if supplied is not None and supplied != actual:
+                errors.append("evidence_event_metadata_mismatch")
+        quote = str(evidence.get("quote") or "")
+        start = evidence.get("char_start")
+        end = evidence.get("char_end")
+        if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end < start:
+            errors.append("source_span_offsets_invalid")
+        elif end - start != len(quote) or document.text[start:end] != quote:
+            errors.append("source_span_not_exact")
+        if _contains_prompt_injection(quote):
+            errors.append("instruction_like_source_span")
+        if str(evidence.get("source_hash") or "") != document.content_hash:
+            errors.append("source_hash_mismatch")
+        if (
+            evidence.get("source_content_hash")
+            and str(evidence["source_content_hash"]) != document.source_content_hash
+        ):
+            errors.append("full_source_hash_mismatch")
+        if str(evidence.get("source_url") or evidence.get("url") or "") != document.canonical_url:
+            errors.append("source_url_mismatch")
+        if document.published_at is None:
+            errors.append("publication_time_unknown")
+        elif max(
+            value
+            for value in (
+                document.published_at,
+                document.updated_at,
+                document.first_seen_at,
+                document.ingested_at,
+                document.available_at,
+            )
+            if value is not None
+        ) > as_of.astimezone(UTC):
+            errors.append("source_not_available_as_of")
+        if document.available_at > as_of.astimezone(UTC):
+            errors.append("source_not_available_as_of")
+        known_at = (
+            _coerce_datetime(evidence.get("annotation_known_at"))
+            or document.annotation_known_at
+        )
+        has_event_metadata = bool(
+            evidence.get("event_id")
+            or evidence.get("event_status") not in {None, "unknown"}
+            or evidence.get("effective_from")
+            or evidence.get("effective_to")
+        )
+        if (
+            known_at is not None
+            and hasattr(known_at, "tzinfo")
+            and known_at.tzinfo is not None
+            and known_at.astimezone(UTC) > as_of.astimezone(UTC)
+            and has_event_metadata
+        ):
+            errors.append("event_annotation_not_known_as_of")
+        if quote:
+            quoted_texts.append(quote)
+
+    ticker = str(payload.get("ticker") or "").strip().upper()
+    if (
+        ticker
+        and cited_documents
+        and not any(
+            document_matches_ticker(document, ticker, question_text)
+            for document in cited_documents
+        )
+    ):
+        errors.append("claim_entity_not_in_source")
+
+    source_text = " ".join(quoted_texts)
+    if statement not in quoted_texts:
+        errors.append("claim_statement_not_exact_source_quote")
+    if _claim_type(statement) != claim_type:
+        errors.append("claim_type_not_supported_by_source")
+    if payload.get("annotation_known_at") is not None:
+        claim_known_at = _coerce_datetime(payload.get("annotation_known_at"))
+        document_known_at = cited_documents[0].annotation_known_at if cited_documents else None
+        if claim_known_at != document_known_at:
+            errors.append("claim_event_metadata_mismatch")
+    for field in (
+        "event_id",
+        "event_status",
+        "event_status_quote",
+        "effective_from",
+        "effective_to",
+    ):
+        if field in payload and cited_documents:
+            supplied = payload.get(field)
+            if field in {"effective_from", "effective_to"}:
+                supplied = _coerce_datetime(supplied)
+            actual = (
+                _trusted_event_fields(cited_documents[0], question)[field]
+                if field in {"event_status", "event_status_quote", "effective_from", "effective_to"}
+                else getattr(cited_documents[0], field)
+            )
+            if supplied != actual:
+                errors.append("claim_event_metadata_mismatch")
+    if _number_tokens(statement) - _number_tokens(source_text):
+        errors.append("claim_number_not_in_source")
+    if _date_tokens(statement) - _date_tokens(source_text):
+        errors.append("claim_time_not_in_source")
+    if status == "confirmed" and not any(
+        document.source_type == "primary"
+        and _has_positive_confirmation(" ".join(quoted_texts))
+        for document in cited_documents
+    ):
+        errors.append("confirmation_not_explicit_in_primary_source")
+    if (
+        status == "disputed"
+        and not any(
+            _trusted_event_fields(document, question)["event_status"] == "retracted"
+            or any(term in _fold(" ".join(quoted_texts)) for term in _RETRACTION_TERMS)
+            for document in cited_documents
+        )
+        and not _candidate_conflict_supported(statement, cited_documents, document_map, as_of)
+    ):
+        errors.append("dispute_not_supported_by_retraction_or_linked_conflict")
+    return not errors, list(dict.fromkeys(errors))
+
+
+def _impact_hypotheses(query: NewsQuery, trace_id: str) -> list[NewsClaim]:
+    target_present = bool(query.tickers) or bool(set(query.topics) & _SECTOR_TOPICS)
+    if not target_present:
+        return []
+    candidates = [topic for topic in query.topics if topic in _MACRO_MECHANISMS]
+    if not candidates:
+        return []
+    topic = candidates[0]
+    statement = _MACRO_MECHANISMS[topic][0 if _is_vietnamese(query.question) else 1]
+    return [
+        NewsClaim(
+            id=f"cl_{trace_id}_impact",
+            statement=statement,
+            claim_type="hypothesis",
+            status="insufficient",
+            support_status="insufficient",
+            ticker=query.tickers[0] if query.tickers else None,
+            evidence=[],
+            evidence_ids=[],
+        )
+    ]
+
+
+def _format_published(document: NewsDocument, vietnamese: bool) -> str:
+    if document.published_at is None:
+        return "ngày đăng chưa rõ" if vietnamese else "publication date unknown"
+    return document.published_at.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y %H:%M Asia/Ho_Chi_Minh")
+
+
+def _safe_markdown_text(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("*", "\\*")
+        .replace("_", "\\_")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", " ")
+    )
+
+
+def _build_answer(
+    claims: Sequence[NewsClaim],
+    documents: Sequence[NewsDocument],
+    query: NewsQuery,
+    vietnamese: bool,
+    *,
+    has_news: bool,
+    warnings: Sequence[str],
+) -> str:
+    by_id = {document.id: document for document in documents}
+    if vietnamese:
+        lines = [
+            "### Tin có nguồn trong phạm vi đã chọn" if has_news else "### Chưa đủ tin có nguồn"
+        ]
+    else:
+        lines = [
+            "### Sourced reports in the selected window"
+            if has_news
+            else "### No citable reports found"
+        ]
+
+    coverage_start = (
+        query.as_of - timedelta(days=30)
+        if "news_window_expanded_to_30_days" in warnings
+        else query.window_start
+    )
+    start_label = coverage_start.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+    displayed_end = (
+        query.window_end - timedelta(microseconds=1)
+        if query.explicit_window and query.window_end < query.as_of
+        and query.window_end > coverage_start
+        else query.window_end
+    )
+    end_label = displayed_end.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+    if vietnamese:
+        lines.append(f"Phạm vi kiểm tra: {start_label}–{end_label} (Asia/Ho_Chi_Minh).")
+        if "historical_publication_window_with_current_status_check" in warnings:
+            as_of_label = query.as_of.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+            lines.append(
+                "Cửa sổ ngày đăng dùng để tìm thông tin gốc; trạng thái liên kết được "
+                f"đối chiếu đến ngày {as_of_label}."
+            )
+        if "news_window_expanded_to_30_days" in warnings:
+            lines.append("Mở rộng từ 7 lên 30 ngày vì cửa sổ mặc định có ít kết quả phù hợp.")
+    else:
+        lines.append(f"Search window: {start_label}–{end_label} (Asia/Ho_Chi_Minh).")
+        if "historical_publication_window_with_current_status_check" in warnings:
+            as_of_label = query.as_of.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+            lines.append(
+                "The publication window locates the original item; linked status was "
+                f"checked through {as_of_label}."
+            )
+        if "news_window_expanded_to_30_days" in warnings:
+            lines.append("Expanded from 7 to 30 days because the default window had few matches.")
+
+    for claim in claims:
+        if not claim.evidence:
+            continue
+        evidence = claim.evidence[0]
+        document = by_id.get(evidence.source_document_id)
+        event_fields = _trusted_event_fields(document, query) if document else {}
+        event_status = event_fields.get("event_status", "unknown")
+        effective_from = event_fields.get("effective_from")
+        effective_to = event_fields.get("effective_to")
+        event_status_quote = event_fields.get("event_status_quote")
+        date_label = _format_published(document, vietnamese) if document else ""
+        if (
+            document
+            and document.updated_at
+            and document.published_at
+            and document.updated_at > document.published_at
+        ):
+            updated = document.updated_at.astimezone(VIETNAM_TZ).strftime(
+                "%d/%m/%Y %H:%M Asia/Ho_Chi_Minh"
+            )
+            date_label = (
+                f"đăng {date_label}; cập nhật {updated}"
+                if vietnamese
+                else f"published {date_label}; updated {updated}"
+            )
+        if claim.status == "confirmed":
+            label = "Đã xác nhận" if vietnamese else "Confirmed"
+        elif claim.status == "disputed":
+            label = (
+                "Thông tin bị rút lại hoặc mâu thuẫn"
+                if vietnamese
+                else "Retracted or contradicted report"
+            )
+        elif document and event_status == "cancelled":
+            label = (
+                "Nguồn báo sự kiện bị hủy"
+                if vietnamese
+                else "Source reports the event was cancelled"
+            )
+        else:
+            label = "Nguồn đưa tin" if vietnamese else "Reported by source"
+        if (
+            document
+            and event_status in {"announced", "active"}
+            and effective_from
+            and effective_to
+        ):
+            label = (
+                "Thông tin nền về hiệu lực"
+                if vietnamese
+                else "Background item with an explicit effective date"
+            )
+        source_name = _safe_markdown_text(claim.source or evidence.source)
+        quote = _safe_markdown_text(claim.statement)
+        source_link = f"[{source_name}](<{evidence.source_url}>)"
+        lines.append(f"- **{label}:** “{quote}” — {source_link}, {date_label}.")
+        if (
+            document
+            and event_status in {"announced", "active"}
+            and effective_from is not None
+            and effective_to is not None
+            and document.published_at is not None
+            and (document.updated_at or document.published_at) < query.window_start
+        ):
+            start_date = effective_from.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+            end_date = effective_to.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+            interval = f"{start_date}–{end_date}"
+            lead = (
+                "Hiệu lực được ghi rõ trong nguồn"
+                if vietnamese
+                else "Source gives an effectiveness date"
+            )
+            lines.append(f"  - {lead}: {interval}.")
+        elif document and event_status_quote and document.event_id:
+            followup = (
+                "Nguồn có trích dẫn trạng thái sự kiện liên kết."
+                if vietnamese
+                else "The source includes an exact status passage for the linked event."
+            )
+            lines.append(f"  - {followup}")
+
+    hypotheses = [
+        claim for claim in claims if not claim.evidence and claim.claim_type == "hypothesis"
+    ]
+    if hypotheses:
+        lines.append(
+            "\n### Kênh tác động có điều kiện" if vietnamese else "\n### Conditional impact channel"
+        )
+        for claim in hypotheses:
+            lead = (
+                "Giả thuyết, chưa được tin xác nhận"
+                if vietnamese
+                else "Hypothesis, not established by these reports"
+            )
+            lines.append(f"- **{lead}:** {_safe_markdown_text(claim.statement)}")
+    if not has_news:
+        message = (
+            "Không tìm thấy bài có thời điểm công bố, phạm vi ngày và bộ lọc mã/chủ đề "
+            "phù hợp để trích dẫn."
+            if vietnamese
+            else "No article met the publication-time, date-window, and ticker/topic filters "
+            "with a citable source span."
+        )
+        if "historical_status_without_current_proof_excluded" in warnings:
+            message = (
+                "Không có nguồn liên kết trong phạm vi dữ liệu cho thấy thông tin cũ "
+                "vẫn còn hiệu lực tại thời điểm hỏi."
+                if vietnamese
+                else "The available corpus has no linked source showing that the historical "
+                "item remains in effect as of the requested time."
+            )
+        lines.append(message)
+    return "\n".join(lines)
+
+
+class NewsService:
+    """Build source-attributed claims from retrieved news without inventing reports."""
+
+    def __init__(
+        self,
+        ranker: NewsRanker | None = None,
+        *,
+        validate_claims: bool = True,
+    ) -> None:
+        self.ranker = ranker
+        self.validate_claims = validate_claims
+
+    def answer(
+        self,
+        query: NewsQuery,
+        documents: Sequence[NewsDocument],
+        snapshot_id: str | None = None,
+        warnings: Sequence[str] | None = None,
+        *,
+        include_trace: bool = False,
+    ) -> dict[str, object]:
+        trace_id = f"tr_{uuid4().hex[:12]}"
+        retrieval = retrieve_news(query, documents, self.ranker)
+        all_warnings = list(warnings or []) + retrieval.warnings
+        claims: list[NewsClaim] = []
+        requirements = () if query.compare_previous else coverage_requirements(query.question)
+        quote_limit = max(3, len(requirements))
+        for ordinal, document in enumerate(retrieval.documents):
+            ticker = next(
+                (
+                    candidate
+                    for candidate in query.tickers
+                    if document_matches_ticker(document, candidate, query.question)
+                ),
+                None,
+            )
+            if not query.tickers:
+                text_verified = [
+                    candidate
+                    for candidate in document.tickers
+                    if document_matches_ticker(document, candidate, query.question)
+                ]
+                if len(text_verified) == 1:
+                    ticker = text_verified[0]
+            selected_quotes = _select_quotes(document, query, limit=quote_limit)
+            for span_ordinal, selected in enumerate(selected_quotes):
+                claim = _make_claim(
+                    trace_id=trace_id,
+                    ordinal=ordinal * quote_limit + span_ordinal,
+                    document=document,
+                    query=query,
+                    ticker=ticker,
+                    selected=selected,
+                )
+                if claim is not None:
+                    claims.append(claim)
+        source_map = {document.id: document for document in retrieval.documents}
+        if any(_contains_prompt_injection(document.text) for document in retrieval.documents):
+            all_warnings.append("instruction_like_source_quote_excluded")
+        intent = query_news_intent(query)
+        disputed_ids = _claim_conflict_pairs(
+            claims, source_map, chronological=intent.mode == "evolution",
+        )
+        if disputed_ids:
+            claims = [
+                _mark_disputed(claim) if claim.id in disputed_ids else claim for claim in claims
+            ]
+            all_warnings.append("independent_sources_conflict_on_linked_event")
+        if self.validate_claims:
+            validated: list[NewsClaim] = []
+            for claim in claims:
+                valid, _reason_codes = validate_claim(
+                    claim, source_map, query.as_of, question=query,
+                )
+                if valid:
+                    validated.append(claim)
+                else:
+                    all_warnings.append("claim_validation_failed")
+            claims = validated
+        news_claims = list(claims)
+        coverage: dict[str, list[str]] = {target: [] for target in requirements}
+        if requirements:
+            for claim in news_claims:
+                if claim.support_status in {"disputed", "insufficient"}:
+                    continue
+                for evidence in claim.evidence:
+                    document = source_map[evidence.source_document_id]
+                    targets = matching_news_answer_targets(
+                        requirements, evidence.quote,
+                        context=answer_target_context(
+                            document, evidence.char_start, evidence.char_end,
+                        ),
+                        question=query.question,
+                    )
+                    for target in targets:
+                        coverage[target].append(claim.id)
+        claims.extend(_impact_hypotheses(query, trace_id))
+        if not news_claims:
+            all_warnings.append("no_citable_news_evidence")
+        if any(not claim.evidence and claim.claim_type == "hypothesis" for claim in claims):
+            all_warnings.append("conditional_impact_hypothesis_unverified")
+        resolved_snapshot = snapshot_id or query.snapshot_id
+        if not resolved_snapshot:
+            resolved_snapshot = (
+                "news-live-unpinned" if query.mode == "live" else "news-snapshot-unpinned"
+            )
+            all_warnings.append("news_snapshot_id_not_provided")
+        vietnamese = _is_vietnamese(query.question)
+        answer = _build_answer(
+            claims,
+            retrieval.documents,
+            query,
+            vietnamese,
+            has_news=bool(news_claims),
+            warnings=all_warnings,
+        )
+        result = {
+            "trace_id": trace_id,
+            "status": "success" if news_claims else "insufficient_evidence",
+            "answer": answer,
+            "claims": [claim.model_dump(mode="json") for claim in claims],
+            "warnings": list(dict.fromkeys(all_warnings)),
+            "dataset_snapshot_id": resolved_snapshot,
+            "_news_research": getattr(retrieval, "research_context", None) or {
+                "mode": intent.mode, "compare_previous": intent.compare_previous,
+                "include_impact": intent.include_impact,
+            },
+        }
+        if include_trace:
+            result["_news_retrieval_top"] = [
+                {"title": document.title, "url": document.canonical_url,
+                 "source_id": document.source_id}
+                for document in retrieval.documents[:5]
+            ]
+        if coverage:
+            result["_news_answer_coverage"] = coverage
+            if any(not claim_ids for claim_ids in coverage.values()):
+                result["status"] = "partial" if any(coverage.values()) else "insufficient_evidence"
+                result["warnings"].append("news_answer_coverage_incomplete")
+        focus = query_news_focus(query)
+        if focus.corrected_subject:
+            result["_news_corrected_subject"] = focus.corrected_subject
+        if focus.verification and (focus.subject_groups or focus.required_phrases):
+            result["_news_search_focus"] = {
+                "verification": True,
+                "subject_alias_groups": [list(group) for group in focus.subject_groups],
+                "unverified_amount_literals": list(focus.amount_literals),
+                "amount_is_user_hint_not_verified_fact": True,
+                "source_claims_found": bool(news_claims),
+            }
+            result["_news_research"]["search_focus"] = result["_news_search_focus"]
+        return result

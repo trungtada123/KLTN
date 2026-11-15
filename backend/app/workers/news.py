@@ -1,0 +1,324 @@
+"""Bounded, RSS-only background ingestion with durable per-cycle receipts."""
+
+import asyncio
+import json
+import os
+import sys
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from time import monotonic
+from uuid import uuid4
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.contexts.news.infrastructure.providers import LiveNewsCollector
+from app.contexts.news.infrastructure.repository import SqlAlchemyNewsRepository
+from app.core.config import get_settings
+
+
+def state_directory(settings) -> Path:
+    path = Path(settings.news_worker_state_dir).expanduser()
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[3] / path
+    path = path.absolute()
+    if path.is_symlink():
+        raise ValueError("Worker state must be a local directory")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def _warning_codes(warnings):
+    codes = set()
+    for warning in warnings:
+        folded = str(warning).lower()
+        if "publication date" in folded:
+            codes.add("publication_date_unknown")
+        elif "failed" in folded or "stopped" in folded:
+            codes.add("provider_failed")
+        elif "time" in folded and ("budget" in folded or "exceeded" in folded):
+            codes.add("provider_timeout")
+        elif "no relevant" in folded:
+            codes.add("no_relevant_discoveries")
+        elif "no permitted" in folded:
+            codes.add("no_retained_article_text")
+        else:
+            codes.add("collection_limit")
+    return sorted(codes)
+
+
+async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
+    settings = settings or get_settings()
+    if not settings.news_enabled:
+        return {"status": "disabled", "ingested_count": 0, "warnings": []}
+    engine = None
+    if factory is None:
+        connect_args = (
+            {"connect_timeout": 5, "options": "-c statement_timeout=10000 -c lock_timeout=5000"}
+            if settings.database_url.startswith("postgresql")
+            else {}
+        )
+        engine = create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
+        factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    path = Path(settings.news_artifact_dir)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[3] / path
+    # No search or LLM is called by a scheduled cycle.
+    collector = collector or LiveNewsCollector(
+        searxng_url="",
+        max_articles=settings.news_worker_max_articles,
+        timeout_seconds=min(
+            settings.news_timeout_seconds, settings.news_worker_cycle_timeout_seconds
+        ),
+        cache_root=path,
+    )
+    try:
+        with factory() as db:
+            repo = SqlAlchemyNewsRepository(db, artifact_root=path)
+            existing = repo.load_documents()
+            collected = await asyncio.wait_for(
+                collector.collect(
+                    "Tin tức chứng khoán doanh nghiệp ngân hàng và kinh tế Việt Nam", existing
+                ),
+                timeout=settings.news_worker_cycle_timeout_seconds,
+            )
+            documents, warnings = collected
+            stats = dict(getattr(collected, "stats", {}))
+            repo.save_documents(documents)
+            snapshot = repo.freeze_snapshot(datetime.now(UTC))
+            db.commit()
+            return {
+                "status": "partial" if warnings else "ok",
+                "ingested_count": repo.last_save_stats["saved_versions"],
+                "dataset_snapshot_id": snapshot,
+                "warnings": warnings,
+                **repo.last_save_stats,
+                "reused_cached": stats.get("reused_cached", 0),
+                "rejected_articles": stats.get("rejected_articles", 0),
+                "article_requests": stats.get("article_requests", 0),
+                "article_failures": stats.get("article_failures", 0),
+                "discovery_failures": stats.get("discovery_failures", 0),
+                "discovered_candidates": stats.get("discovered_candidates", 0),
+                "eligible_candidates": stats.get("eligible_candidates", 0),
+                "gemini_calls": 0,
+                "search_calls": 0,
+            }
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+async def refresh_process(settings, *, command=None) -> dict:
+    """Bound the entire cycle, including synchronous SQL and parser work."""
+    payload = {
+        name: getattr(settings, name)
+        for name in (
+            "news_enabled",
+            "database_url",
+            "news_artifact_dir",
+            "news_timeout_seconds",
+            "news_worker_max_articles",
+            "news_worker_cycle_timeout_seconds",
+        )
+    }
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    process = await asyncio.create_subprocess_exec(
+        *(command or [sys.executable, "-B", "-m", "app.workers.news", "_cycle"]),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=environment,
+    )
+    try:
+        output, _ = await asyncio.wait_for(
+            process.communicate(json.dumps(payload).encode()),
+            timeout=settings.news_worker_cycle_timeout_seconds,
+        )
+        if process.returncode != 0 or len(output) > 1024 * 1024:
+            raise RuntimeError("RSS cycle subprocess failed")
+        result = json.loads(output)
+        if not isinstance(result, dict):
+            raise ValueError("RSS cycle returned an invalid result")
+        return result
+    finally:
+        if process.returncode is None:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 3)
+            except TimeoutError:
+                process.kill()
+                await asyncio.wait_for(process.wait(), 2)
+
+
+def append_cycle(directory: Path, record: dict) -> None:
+    """Only explicit public operational fields reach durable logs."""
+    allowed = {
+        "event",
+        "cycle_id",
+        "started_at",
+        "completed_at",
+        "elapsed_seconds",
+        "status",
+        "error_type",
+        "next_due_at",
+        "interval_seconds",
+        "dataset_snapshot_id",
+        "ingested_count",
+        "new_urls",
+        "new_versions",
+        "reused_incoming",
+        "saved_versions",
+        "reused_cached",
+        "rejected_articles",
+        "article_requests",
+        "article_failures",
+        "discovery_failures",
+        "discovered_candidates",
+        "eligible_candidates",
+        "gemini_calls",
+        "search_calls",
+        "warning_codes",
+        "warning_count",
+        "scheduled",
+        "pid",
+    }
+    payload = {name: value for name, value in record.items() if name in allowed}
+    line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    fd = os.open(directory / "cycles.jsonl", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "ab") as stream:
+        stream.write(line)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary = directory / "latest.tmp"
+    with os.fdopen(
+        os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb"
+    ) as stream:
+        stream.write(line)
+    temporary.replace(directory / "latest.json")
+    print(line.decode().strip(), flush=True)
+
+
+@contextmanager
+def worker_lock(directory: Path):
+    import fcntl
+
+    path = directory / "worker.lock"
+    if path.is_symlink():
+        raise ValueError("Worker lock must not be a symlink")
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("An RSS worker is already running") from None
+        yield
+
+
+async def run_news_worker(
+    interval_seconds: int = 1800,
+    *,
+    once: bool = False,
+    settings=None,
+    refresh=None,
+    sleeper=asyncio.sleep,
+) -> None:
+    settings = settings or get_settings()
+    directory = state_directory(settings)
+    with worker_lock(directory):
+        started = directory / "started.json"
+        started.write_text(
+            json.dumps({"pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()})
+        )
+        started.chmod(0o600)
+        await _run_news_worker(
+            interval_seconds, once=once, settings=settings, refresh=refresh, sleeper=sleeper
+        )
+
+
+async def _run_news_worker(
+    interval_seconds: int = 1800,
+    *,
+    once: bool = False,
+    settings=None,
+    refresh=None,
+    sleeper=asyncio.sleep,
+) -> None:
+    settings = settings or get_settings()
+    if not 60 <= interval_seconds <= 86400:
+        raise ValueError("News interval must be between 60 seconds and one day")
+    directory = state_directory(settings)
+    refresh = refresh or refresh_process
+    while True:
+        started = datetime.now(UTC)
+        started_clock = monotonic()
+        record = {
+            "event": "cycle_completed",
+            "cycle_id": uuid4().hex,
+            "started_at": started.isoformat(),
+            "interval_seconds": interval_seconds,
+            "scheduled": not once,
+            "pid": os.getpid(),
+            "gemini_calls": 0,
+            "search_calls": 0,
+        }
+        try:
+            result = await refresh(settings=settings)
+            record.update(result)
+            warnings = result.get("warnings", [])
+            record.update(warning_count=len(warnings), warning_codes=_warning_codes(warnings))
+        except Exception as error:  # noqa: BLE001 -- one failure must not kill periodic refresh
+            record.update(
+                status="failed",
+                error_type=type(error).__name__,
+                warning_count=1,
+                warning_codes=["cycle_failed"],
+            )
+        completed = datetime.now(UTC)
+        record.update(
+            completed_at=completed.isoformat(),
+            elapsed_seconds=round(monotonic() - started_clock, 3),
+        )
+        if not once:
+            record["next_due_at"] = datetime.fromtimestamp(
+                started.timestamp() + interval_seconds, UTC
+            ).isoformat()
+        append_cycle(directory, record)
+        if once:
+            return
+        await sleeper(max(0, interval_seconds - (monotonic() - started_clock)))
+
+
+def cycle_main():
+    """Private cycle subprocess protocol; credentials arrive only over stdin."""
+    from contextlib import redirect_stdout
+
+    from app.core.config import Settings
+
+    try:
+        raw = sys.stdin.buffer.read(64 * 1024 + 1)
+        if len(raw) > 64 * 1024:
+            raise ValueError("Cycle configuration exceeds its bound")
+        values = json.loads(raw)
+        current = Settings(_env_file=None, **values)
+        with redirect_stdout(sys.stderr):
+            result = asyncio.run(refresh_news(settings=current))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+    except Exception as error:  # noqa: BLE001 -- no database/provider details on stdout
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "error_type": type(error).__name__,
+                    "warnings": ["RSS cycle subprocess failed."],
+                }
+            ),
+            flush=True,
+        )
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["_cycle"]:
+        raise SystemExit("Use python -m app.workers --news or the news-worker launcher")
+    cycle_main()

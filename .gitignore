@@ -29,10 +29,13 @@ pnpm-debug.log
 
 # Runtime data and generated output
 *.log
-artifacts/*
+.runtime/
+backend/artifacts/ssi-captures/
+backend/*.sqlite3
+artifacts/**
+!artifacts/**/
 !artifacts/README.md
-!artifacts/*/
-!artifacts/*/.gitkeep
+!artifacts/**/.gitkeep
 experiments/runs/*
 !experiments/runs/*/
 !experiments/runs/*/.gitkeep
@@ -60,3 +63,13 @@ _qa_bao_cao/
 
 # Local compose volumes
 .docker-data/
+
+# Local package cache and test scratch directories
+.pnpm-store/
+.pytest-tmp*/
+
+# Frontend inspection outputs and stylesheet backups
+frontend/.tmp_*
+frontend/src/styles/global.css.bak
+frontend/src/styles/global.css.clean-backup
+frontend/src/styles/used_classes.txt

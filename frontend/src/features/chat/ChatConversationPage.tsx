@@ -1,0 +1,1369 @@
+import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  ArrowRight,
+  BarChart2,
+  CalendarDays,
+  CheckCircle2,
+  ChevronDown,
+  CircleDot,
+  CircleStop,
+  Clock3,
+  Cpu,
+  FileText,
+  History,
+  Layers,
+  LoaderCircle,
+  PieChart,
+  Plus,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Trash2,
+  TrendingUp,
+  TriangleAlert,
+  UserRound,
+  XCircle,
+} from "lucide-react";
+import { Link, useLocation, useNavigate } from "react-router";
+
+import { AccessibleDialog } from "../../components/AccessibleDialog";
+import { AstroFiLogo } from "../../components/AstroFiLogo";
+import { conversationApi, isConversationNotFound, readChatDraft, saveChatDraft, saveSelectedConversationId, selectedConversationId as readSelectedConversationId } from "../../api/conversationApi";
+import { financialReportsApi, type FinancialFollowup, type FinancialReportDocument, type FinancialReportTurn } from "../../api/financialReportsApi";
+import { queryApi } from "../../api/queryApi";
+import { FINANCIAL_STOP_LABELS, FinancialReportGroup, FinancialReportResult, relatedFinancialSources } from "./FinancialReportChat";
+import { PlanClarificationForm } from "./PlanClarificationForm";
+import { latestStages, queryProgressLabel } from "./queryProgress";
+import { readChatNavigationIntent, restoreConversationQuerySettings } from "./conversationSettings";
+import type { ConversationTurn, PlanFollowup, QueryClaim, QueryProgressEvent, QueryResponse, QuerySection } from "../../types/api";
+import { ClaimEvidence } from "../news/ClaimEvidence";
+import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
+import { finalSynthesisMode, hasSimulatedMarketClaims, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
+import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
+
+export { MarkdownAnswer } from "./AnswerMarkdown";
+
+type TurnStatus = "accepted" | "connecting" | "processing" | "success" | "partial" | "error" | "cancelled";
+type FinancialRetry = { label: string; submit: () => void };
+
+type ChatTurn = {
+  id: string;
+  question: string;
+  startedAt: number;
+  finishedAt?: number;
+  status: TurnStatus;
+  progress: QueryProgressEvent[];
+  progressAvailable: boolean;
+  restored?: boolean;
+  financialReply?: boolean;
+  response?: QueryResponse;
+  error?: string;
+};
+
+const QUICK_PROMPTS = [
+  { label: "Tin FPT tuần này", question: "Tóm tắt tin tức FPT tuần này và sự kiện cũ nào còn ảnh hưởng?", Icon: Clock3 },
+  { label: "So sánh FPT và VCB", question: "So sánh diễn biến giá FPT và VCB trong một tháng qua", Icon: TrendingUp },
+  { label: "Kiểm tra nguồn tin", question: "Tin tức gần đây về HPG có những nguồn nào và giới hạn xác minh ra sao?", Icon: FileText },
+  { label: "Điều gì còn thiếu?", question: "Điều gì chưa có đủ bằng chứng để kết luận về HPG?", Icon: BarChart2 },
+];
+
+const AGENT_LABELS: Record<string, string> = {
+  general: "Điều phối",
+  market: "Thị trường",
+  news: "Tin tức",
+  financial: "Báo cáo tài chính",
+  synthesis: "Tổng hợp",
+};
+
+type AgentRunStatus = "selected" | "running" | "completed" | "warning" | "stopped" | "interrupted" | "ended";
+
+const AGENT_STAGES: Record<string, readonly QueryProgressEvent["stage"][]> = {
+  general: ["routing"],
+  market: ["market"],
+  news: ["news_storage", "news_discovery", "news_verification"],
+  financial: ["financial"],
+  synthesis: ["synthesis"],
+};
+
+export function deriveAgentStatuses(
+  progress: QueryProgressEvent[],
+  turnStatus: TurnStatus,
+  active: boolean,
+) {
+  const routing = progress
+    .filter((event) => event.stage === "routing" && event.state === "completed" && event.agents?.length)
+    .reduce<QueryProgressEvent | undefined>((latest, event) =>
+      !latest || event.sequence > latest.sequence ? event : latest, undefined);
+  const agents = routing?.agents ?? [...new Set(progress.flatMap((event) => event.agents ?? []))];
+
+  return agents.map((agent) => {
+    const stages = AGENT_STAGES[agent] ?? [];
+    const latest = progress
+      .filter((event) =>
+        (event.stage === "routing" && agent === "general")
+        || (event.stage !== "routing" && (event.agents?.includes(agent) || stages.includes(event.stage))),
+      )
+      .reduce<QueryProgressEvent | undefined>((current, event) =>
+        !current || event.sequence > current.sequence ? event : current, undefined);
+
+    let state: AgentRunStatus = "selected";
+    if (latest?.state === "running") {
+      state = active
+        ? "running"
+        : turnStatus === "cancelled"
+          ? "stopped"
+          : turnStatus === "error"
+            ? "interrupted"
+            : turnStatus === "success" || turnStatus === "partial"
+              ? "ended"
+              : "selected";
+    } else if (latest?.state === "warning") {
+      state = "warning";
+    } else if (latest?.state === "completed") {
+      state = "completed";
+    }
+    return { agent, state };
+  });
+}
+
+function agentStatusLabel(status: AgentRunStatus) {
+  switch (status) {
+    case "selected": return "Được chọn";
+    case "running": return "Đang chạy";
+    case "completed": return "Hoàn tất";
+    case "warning": return "Có giới hạn";
+    case "stopped": return "Đã dừng";
+    case "interrupted": return "Chưa hoàn tất";
+    case "ended": return "Kết thúc cùng yêu cầu";
+  }
+}
+
+function makeTurnId() {
+  return globalThis.crypto?.randomUUID?.() ?? `turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function parseTimestamp(value: string | null | undefined, fallback: number) {
+  if (!value) return fallback;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function restoredStatus(turn: ConversationTurn): TurnStatus {
+  switch (turn.status) {
+    case "accepted": return "accepted";
+    case "running": return "processing";
+    case "success": return "success";
+    case "partial": return "partial";
+    case "cancelled": return "cancelled";
+    case "error": return "error";
+    default:
+      return turn.response?.status === "success" ? "success" : turn.response ? "partial" : "error";
+  }
+}
+
+function restoreTurn(turn: ConversationTurn, conversationId: string): ChatTurn {
+  const now = Date.now();
+  const startedAt = parseTimestamp(turn.started_at, now);
+  const finishedAt = parseTimestamp(turn.finished_at, now);
+  const response = turn.response
+    ? {
+        ...turn.response,
+        conversation_id: turn.response.conversation_id ?? conversationId,
+        turn_id: turn.response.turn_id ?? turn.id,
+        dataset_snapshot_id: turn.response.dataset_snapshot_id ?? turn.dataset_snapshot_id ?? "",
+      }
+    : undefined;
+  return {
+    id: turn.id,
+    question: turn.question,
+    startedAt,
+    finishedAt: turn.finished_at ? finishedAt : undefined,
+    status: restoredStatus(turn),
+    progress: [],
+    progressAvailable: false,
+    restored: true,
+    financialReply: Boolean(turn.request_options?.financial_followup),
+    response,
+    error: turn.error ?? undefined,
+  };
+}
+
+function turnIsInFlight(turn: ConversationTurn) {
+  return turn.status === "accepted" || turn.status === "running";
+}
+
+function conversationDate(value: string) {
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp)
+    ? new Intl.DateTimeFormat("vi-VN", { dateStyle: "medium", timeStyle: "short" }).format(timestamp)
+    : "Ngày không xác định";
+}
+
+function elapsedLabel(startedAt: number, finishedAt: number | undefined, now: number) {
+  const seconds = Math.max(0, Math.floor(((finishedAt ?? now) - startedAt) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function claimStatement(claim: QueryClaim) {
+  if (claim.statement?.trim()) return claim.statement;
+  if (claim.value === undefined) return "Chưa có nội dung nhận định";
+  return typeof claim.value === "object" ? JSON.stringify(claim.value) : `Giá trị: ${String(claim.value)}`;
+}
+
+function sourceCount(claims: QueryClaim[]) {
+  return new Set(claims.flatMap((claim) => (claim.evidence ?? []).map((item) => item.source_document_id).filter(Boolean))).size;
+}
+
+const incompleteStatuses: Record<string, string> = {
+  clarify: "Cần làm rõ",
+  review_required: "Cần rà soát nguồn",
+};
+
+function AssistantAnswer({ result }: { result: QueryResponse }) {
+  const newsCounts = uniqueNewsCounts(result.claims);
+  const synthesisMode = finalSynthesisMode(result.warnings);
+  const visibleWarnings = warningsWithoutSynthesisMarkers(result.warnings).filter(
+    (warning) => warning !== "fixture_mode" && warning !== "rule_router" && warning !== "no_provider_called",
+  );
+  const issue = primaryQueryIssue(visibleWarnings);
+  const warningLabels = [...new Set(visibleWarnings.map(newsWarningLabel))];
+  const warningHeading = issue || visibleWarnings.includes("ai_query_planner_fallback") ? "Lưu ý" : "Giới hạn dữ liệu";
+  const incompleteStatus = issue?.title ?? incompleteStatuses[result.status] ?? "Có giới hạn dữ liệu";
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [selectedClaimIndex, setSelectedClaimIndex] = useState<number | undefined>();
+  const claimRefs = useRef<Array<HTMLElement | null>>([]);
+  const claims = result.claims ?? [];
+  const answer = result.status !== "success" && claims.length === 0
+    ? queryProgressLabel(result.answer)
+    : result.answer;
+  const sourceTotal = sourceCount(claims);
+
+  useEffect(() => {
+    if (!evidenceOpen || selectedClaimIndex === undefined) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = claimRefs.current[selectedClaimIndex];
+      target?.scrollIntoView({ block: "nearest" });
+      target?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [evidenceOpen, selectedClaimIndex]);
+
+  function openEvidence(target?: VerifiedCitationTarget) {
+    setSelectedClaimIndex(target?.claimIndexes[0]);
+    setEvidenceOpen(true);
+  }
+
+  function openClaim(index: number) {
+    setSelectedClaimIndex(index);
+    setEvidenceOpen(true);
+  }
+
+  const value = result.claims?.[0]?.value;
+  const data = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  const metricLabels: Record<string, string> = {
+    from: "Từ ngày",
+    to: "Đến ngày",
+    start_close: "Giá đầu kỳ",
+    latest_close: "Giá hiện tại",
+    change_pct: "Biến động",
+    high: "Cao nhất",
+    low: "Thấp nhất",
+    bars: "Số phiên",
+  };
+
+  return (
+    <section className="chat-answer" aria-label="Câu trả lời">
+      <div className="chat-answer-heading">
+        <span className="chat-answer-mark"><Sparkles size={16} /></span>
+        <div>
+          <p className="chat-answer-kicker">Astro Fi · Kết quả nghiên cứu</p>
+          <span className={`chat-result-pill ${result.status === "success" ? "is-success" : "is-partial"}`}>
+            {result.status === "success" ? <><CheckCircle2 size={13} /> Hoàn thành</> : <><TriangleAlert size={13} /> {result.status === "error" ? "Lỗi xử lý" : incompleteStatus}</>}
+          </span>
+        </div>
+      </div>
+
+      {hasSimulatedMarketClaims(claims) && (
+        <p className="chat-answer-warnings" role="note">Dữ liệu thị trường mô phỏng</p>
+      )}
+      {warningLabels.length > 0 && (
+        <div className="chat-answer-warnings" role="note" aria-label={warningHeading}>
+          <AlertCircle size={16} aria-hidden="true" />
+          <div><strong>{warningHeading}</strong><ul>{warningLabels.map((warning) => <li key={warning}>{warning}</li>)}</ul></div>
+        </div>
+      )}
+
+      <MarkdownAnswer text={answer} citationClaims={claims} onCitation={openEvidence} />
+
+      {(newsCounts.articles > 0 || synthesisMode) && (
+        <div className="news-answer-meta" aria-label="Nguồn tin và cách tổng hợp">
+          {newsCounts.articles > 0 && (
+            <div className="news-answer-count">
+              <FileText size={16} aria-hidden="true" />
+              <span><strong>{newsCounts.articles} bài</strong> từ <strong>{newsCounts.sources} nguồn</strong></span>
+            </div>
+          )}
+          {synthesisMode && (
+            <div className={`news-synthesis-mode ${synthesisMode.tone === "warning" ? "warning" : ""}`}>
+              <span>Chế độ tổng hợp cuối</span>
+              <strong>{synthesisMode.label}</strong>
+              <small>{synthesisMode.description}</small>
+            </div>
+          )}
+        </div>
+      )}
+
+      {data && (
+        <div className="insight-grid">
+          {Object.entries(metricLabels)
+            .filter(([key]) => data[key] !== undefined)
+            .map(([key, label]) => (
+              <div className="insight-item" key={key}>
+                <span>{label}</span>
+                <strong>
+                  {key === "change_pct"
+                    ? `${Number(data[key]).toFixed(2)}%`
+                    : key === "bars"
+                      ? String(data[key])
+                      : typeof data[key] === "number"
+                        ? Number(data[key]).toLocaleString("vi-VN")
+                        : String(data[key])}
+                </strong>
+              </div>
+            ))}
+        </div>
+      )}
+
+      <div className="chat-answer-actions">
+        <span className="muted">Bằng chứng giữ ngày công bố, đoạn trích và mức xác minh của từng nhận định.</span>
+        {claims.length > 0 && (
+          <button type="button" className="chat-evidence-button" onClick={() => openEvidence()}>
+            <Layers size={15} /> Bằng chứng <span>{claims.length}</span>
+            {sourceTotal > 0 && <small>{sourceTotal} tài liệu</small>}
+          </button>
+        )}
+      </div>
+
+      {claims.length === 0 && <p className="muted chat-no-claims">Chưa có nhận định đủ điều kiện để hiển thị.</p>}
+
+      <details className="chat-trace-details">
+        <summary><span><Layers size={15} /> Chi tiết truy vết</span><ChevronDown size={15} /></summary>
+        <dl>
+          <div><dt>Mã truy vết</dt><dd><code>{result.trace_id}</code></dd></div>
+          {result.dataset_snapshot_id && <div><dt>Bộ dữ liệu đã chốt</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>}
+        </dl>
+        <Link to={`/evidence/${encodeURIComponent(result.trace_id)}`}>Mở trang truy vết đầy đủ <ArrowRight size={14} /></Link>
+      </details>
+
+      <AccessibleDialog
+        open={evidenceOpen}
+        onClose={() => setEvidenceOpen(false)}
+        title="Nguồn và bằng chứng"
+        description={`${claims.length} nhận định được lưu cùng nguồn gốc, thời điểm và mức xác minh. ${sourceTotal} tài liệu nguồn có mã đối chiếu.`}
+        variant="drawer"
+        className="chat-evidence-drawer"
+      >
+        {claims.length ? (
+          <>
+            <ol className="chat-evidence-index" aria-label="Danh sách nhận định">
+              {claims.map((claim, index) => (
+                <li key={claim.id ?? `claim-${index}`}>
+                  <button type="button" onClick={() => openClaim(index)}>
+                    <span>{index + 1}</span><span>{claimStatement(claim)}</span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+            <div className="chat-evidence-claims">
+              {claims.map((claim, index) => (
+                <section
+                  className={`chat-evidence-claim${selectedClaimIndex === index ? " is-selected" : ""}`}
+                  data-source-document-id={claim.evidence?.[0]?.source_document_id ?? undefined}
+                  key={claim.id ?? `claim-${index}`}
+                  ref={(element) => { claimRefs.current[index] = element; }}
+                  tabIndex={-1}
+                  aria-label={`Nhận định ${index + 1}`}
+                >
+                  <div className="chat-evidence-claim-number">Nhận định {index + 1}{claim.id && <code>{claim.id}</code>}</div>
+                  <ClaimEvidence claim={claim} />
+                </section>
+              ))}
+            </div>
+          </>
+        ) : <p className="muted">Chưa có nhận định đủ điều kiện để hiển thị.</p>}
+      </AccessibleDialog>
+    </section>
+  );
+}
+
+function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
+  if (section.status !== "complete" || !section.calculation) return false;
+  const { operand_proofs: proofs, comparison } = section.calculation;
+  if (comparison !== undefined && (
+    !comparison || typeof comparison !== "object" || !("kind" in comparison) || comparison.kind !== "equals"
+    || !("matches" in comparison) || typeof comparison.matches !== "boolean"
+  )) return false;
+
+  const arity = comparison === undefined ? 2 : 3;
+  return Array.isArray(proofs) && proofs.length === arity && proofs.every((proof: unknown) => (
+    proof !== null && typeof proof === "object" && "kind" in proof
+    && (proof.kind === "registered_source_cell" || proof.kind === "pinned_exact_cell" || proof.kind === "registered_split_cell")
+  ));
+}
+
+function financialSectionSources(section: QuerySection): FinancialReportTurn[] {
+  return section.source_turns?.length ? section.source_turns : section.financial ? [section.financial] : [];
+}
+
+function responseFinancialSources(response?: QueryResponse): FinancialReportTurn[] {
+  return response?.financial ? [response.financial] : (response?.sections ?? []).flatMap(financialSectionSources);
+}
+
+type PlannedResultBlock = {
+  sections: [QuerySection, ...QuerySection[]];
+  sources?: FinancialReportTurn[];
+  documentId?: string | null;
+};
+
+function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
+  const blocks: PlannedResultBlock[] = [];
+  const reportBlocks = new Map<string, PlannedResultBlock>();
+  const taskBlocks = new Map<string, PlannedResultBlock>();
+  const plan = result.query_plan?.tasks;
+  for (const section of result.sections ?? []) {
+    if (section.service !== "financial" || !result.conversation_id) {
+      blocks.push({ sections: [section] });
+      reportBlocks.clear();
+      taskBlocks.clear();
+      continue;
+    }
+    const sources = financialSectionSources(section);
+    const first = sources[0];
+    if (!first) {
+      if (section.reason === "dependency_not_complete" && Array.isArray(plan)) {
+        const task = plan.find((candidate) => candidate?.task_id === section.task_id);
+        if (task?.operation === "calculate" && Array.isArray(task.depends_on)) {
+          const inputs = task.depends_on.map((id: string) => taskBlocks.get(id));
+          const block = inputs[0];
+          if (block && inputs.every((input: PlannedResultBlock | undefined) => input === block)) {
+            block.sections.push(section);
+            continue;
+          }
+        }
+      }
+      blocks.push({ sections: [section] });
+      continue;
+    }
+    const documentId = first.document_id;
+    const sameReport = documentId && sources.every((source) => source.document_id === documentId);
+    let block = sameReport ? reportBlocks.get(documentId) : undefined;
+    if (!block) {
+      block = { sections: [section], sources: [], documentId: sameReport ? documentId : null };
+      blocks.push(block);
+      if (sameReport) reportBlocks.set(documentId, block);
+    } else {
+      block.sections.push(section);
+    }
+    const blockSources = block.sources ?? (block.sources = []);
+    for (const source of sources) {
+      if (!blockSources.some((item) => item.turn_id === source.turn_id && item.revision === source.revision)) {
+        blockSources.push(source);
+      }
+    }
+    taskBlocks.set(section.task_id, block);
+  }
+  return blocks;
+}
+
+function financialGroupStatus(sections: QuerySection[], sources: FinancialReportTurn[]): FinancialReportTurn["status"] {
+  const [first] = sources;
+  if (sections.every((section) => section.status === "complete")) return "draft";
+  if (first && sources.every((source) => source.status === first.status)) return first.status;
+  return "partial";
+}
+
+function financialConclusions(sections: QuerySection[], sources: FinancialReportTurn[]): string[] {
+  const normalize = (answer: string) => answer.trim().replace(/\r\n/g, "\n");
+  const sourceParagraphs = new Set(sources.flatMap((source) => normalize(source.answer).split(/\n\s*\n/)));
+  const added = new Set<string>();
+  const conclusions: string[] = [];
+  for (const section of sections) {
+    if (section.reason === "dependency_not_complete") continue;
+    const text = normalize(section.answer ?? "");
+    const sectionSources = financialSectionSources(section);
+    if (text === sectionSources.map((source) => normalize(source.answer)).join("\n")) continue;
+    const answer = text.split(/\n\s*\n/).filter((paragraph) => paragraph && !sourceParagraphs.has(paragraph)).join("\n\n");
+    if (answer && !added.has(answer)) {
+      added.add(answer);
+      conclusions.push(answer);
+    }
+  }
+  return conclusions;
+}
+
+export function PlanQueryResult({ result, current, disabled = false, documents = [], onFinancialReply, onPlanReply, onFinancialAlternative, financialRetry }: {
+  result: QueryResponse;
+  current: boolean;
+  disabled?: boolean;
+  documents?: FinancialReportDocument[];
+  onFinancialReply: (text: string, followup: FinancialFollowup) => void;
+  onPlanReply: (text: string, followup?: PlanFollowup) => void;
+  onFinancialAlternative?: (question: string) => void;
+  financialRetry?: (source: FinancialReportTurn) => FinancialRetry | undefined;
+}) {
+  const synthesisAnswer = result.synthesis?.answer.trim();
+  const synthesisUsesFixture = hasSimulatedMarketClaims(result.claims)
+    || (result.sections ?? []).some((section) => section.service === "market" && hasSimulatedMarketClaims(section.claims));
+  const plannerPartialFallback = "ai_query_planner_partial_fallback";
+  const shownFinancialOutages = new Set<string>();
+  const blocks = plannedResultBlocks(result);
+  let remainingRelated = relatedFinancialSources(blocks.flatMap((block) => block.sources ?? [])).slice(0, 3);
+  const reportFor = (id: string | null) => id ? documents.find((item) => item.document_id === id) : undefined;
+  return <>
+    {synthesisAnswer && <section className="chat-answer" aria-label="Tổng hợp">
+      <h3 className="chat-answer-kicker">Tổng hợp</h3>
+      {synthesisUsesFixture && <p className="chat-answer-warnings" role="note">Tổng hợp có dữ liệu thị trường mô phỏng</p>}
+      <div className="markdown-answer">
+        {synthesisAnswer.split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
+      </div>
+    </section>}
+    {result.warnings.includes(plannerPartialFallback) && <div className="chat-answer-warnings" role="note">
+      <AlertCircle size={16} aria-hidden="true" />
+      {newsWarningLabel(plannerPartialFallback)}
+    </div>}
+    {blocks.map(({ sections, sources, documentId }) => {
+      const section = sections[0];
+      const warnings = sectionWarnings(section);
+      if (section.service === "financial" && section.status === "unavailable" && !sources?.length && !section.claims?.length) {
+        const outage = JSON.stringify([section.reason, section.answer, [...new Set(warnings)].sort()]);
+        if (shownFinancialOutages.has(outage)) return null;
+        shownFinancialOutages.add(outage);
+      }
+      if (result.conversation_id && sources?.length) {
+        const stopTitle = section.financial_stop && sections.every((item) => item.financial_stop === section.financial_stop)
+          ? FINANCIAL_STOP_LABELS[section.financial_stop] : undefined;
+        const notices = new Set<string>();
+        for (const item of sections) {
+          if (item.reason === "dependency_not_complete") {
+            notices.add("Chưa thể hoàn tất phép tính vì chưa xác minh đủ số liệu nguồn.");
+          } else if (item.financial_stop) {
+            if (!stopTitle) notices.add(FINANCIAL_STOP_LABELS[item.financial_stop]);
+          } else {
+            const issue = primaryQueryIssue(sectionWarnings(item));
+            if (issue) notices.add(issue.detail);
+            else if (item.calculation && !hasVerifiedFinancialCalculation(item)) {
+              notices.add("Chưa xác nhận kết quả tính. Cần đối chiếu các ô nguồn.");
+            }
+          }
+        }
+        const conclusions = financialConclusions(sections, sources);
+        const relatedSources = remainingRelated.filter((item) => sources.includes(item.result));
+        remainingRelated = remainingRelated.filter((item) => !relatedSources.includes(item));
+        return <FinancialReportGroup key={section.task_id}
+          results={sources} conversationId={result.conversation_id}
+          reportTitle={documentId ? sources[0]?.report_title || reportFor(documentId)?.title : undefined}
+          reportTitleFor={(source) => reportFor(source.document_id)?.title}
+          reportPeriodFor={(source) => reportFor(source.document_id)?.period ?? undefined}
+          status={financialGroupStatus(sections, sources)}
+          statusTitle={stopTitle}
+          pending={current} disabled={disabled} onReply={onFinancialReply}
+          retryFor={current ? financialRetry : undefined}
+          notices={[...notices].map((notice) => <p key={notice} className="financial-report-status" role="note">{notice}</p>)}
+          conclusion={conclusions.map((answer) => <MarkdownAnswer key={answer} text={answer} />)}
+          relatedSources={relatedSources}
+        />;
+      }
+      if (section.service === "financial" && section.financial_stop) {
+        const alternative = section.financial_stop === "report_missing" ? section.financial_alternative : undefined;
+        const alternativeQuestion = alternative?.question ?? "";
+        return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label="Kết quả báo cáo tài chính">
+          <p className="financial-report-status">{FINANCIAL_STOP_LABELS[section.financial_stop]}</p>
+          <div className="financial-report-answer">{queryProgressLabel(section.answer)}</div>
+          {alternative && alternativeQuestion && onFinancialAlternative && (
+            <button type="button" className="chat-history-button financial-alternative" disabled={disabled}
+              onClick={() => onFinancialAlternative(alternativeQuestion)}>
+              Xem {alternative.title} ({alternative.period_end.split("-").reverse().join("/")})
+            </button>
+          )}
+        </section>;
+      }
+      return <AssistantAnswer key={section.task_id} result={{
+        ...result, status: section.status === "complete" ? "success" : section.status,
+        answer: section.answer ?? "", claims: section.claims ?? [], warnings,
+        dataset_snapshot_id: section.dataset_snapshot_id ?? result.dataset_snapshot_id,
+        financial: undefined, sections: undefined, clarification: undefined,
+      }} />;
+    })}
+    {result.clarification && <PlanClarificationForm
+      clarification={result.clarification} turnId={result.turn_id ?? ""}
+      disabled={disabled || !current || !result.turn_id}
+      onReply={onPlanReply} />}
+  </>;
+}
+
+function turnStatusLabel(status: TurnStatus) {
+  switch (status) {
+    case "accepted": return "Đã tiếp nhận";
+    case "connecting": return "Đang kết nối";
+    case "processing": return "Đang xử lý";
+    case "success": return "Hoàn thành";
+    case "partial": return "Hoàn tất một phần";
+    case "error": return "Có lỗi";
+    case "cancelled": return "Đã hủy";
+  }
+}
+
+function statusIcon(status: TurnStatus) {
+  switch (status) {
+    case "accepted": return <CircleDot size={15} />;
+    case "connecting":
+    case "processing": return <LoaderCircle size={15} className="chat-spin" />;
+    case "success": return <CheckCircle2 size={15} />;
+    case "partial": return <TriangleAlert size={15} />;
+    case "error": return <XCircle size={15} />;
+    case "cancelled": return <CircleStop size={15} />;
+  }
+}
+
+function ProgressPanel({ turn, now, active, onCancel }: {
+  turn: ChatTurn;
+  now: number;
+  active: boolean;
+  onCancel: () => void;
+}) {
+  const stages = latestStages(turn.progress);
+  const runningOperations = (active ? [...stages.values()] : [])
+    .filter((event) => event.state === "running")
+    .sort((left, right) => left.sequence - right.sequence);
+  const latestEvent = turn.progress.at(-1);
+  const logRef = useRef<HTMLOListElement | null>(null);
+  useEffect(() => {
+    if (active && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [active, turn.progress.length]);
+  const agents = deriveAgentStatuses(turn.progress, turn.status, active);
+  const duration = elapsedLabel(turn.startedAt, turn.finishedAt, now);
+
+  return (
+    <section className={`chat-progress-card ${active ? "is-active" : "is-finished"} status-${turn.status}`} aria-label="Tiến trình xử lý">
+      <div className="chat-progress-topline">
+        <span className="chat-assistant-avatar"><AstroFiLogo size={24} /></span>
+        <div className="chat-progress-title">
+          <span>Astro Fi</span>
+          <strong className={`chat-progress-status status-${turn.status}`} role={active ? "status" : undefined} aria-live={active ? "polite" : undefined}>
+            {statusIcon(turn.status)} {turnStatusLabel(turn.status)}
+          </strong>
+        </div>
+        <span className="chat-elapsed"><Clock3 size={13} /> {duration}</span>
+        {active && (
+          <button className="chat-cancel-button" type="button" onClick={onCancel} aria-label="Hủy yêu cầu" title="Hủy yêu cầu">
+            <CircleStop size={15} /> <span>Dừng</span>
+          </button>
+        )}
+      </div>
+
+      {turn.response ? (
+        <div className="chat-progress-summary" aria-label="Tóm tắt tiến trình">
+          {turn.progressAvailable ? (
+            <><span>{turn.progress.length} mốc xử lý</span><span aria-hidden="true" className="chat-summary-divider" /><span>{agents.length} tác nhân</span></>
+          ) : <span>Đã lưu câu trả lời · chi tiết tiến trình chưa được lưu</span>}
+        </div>
+      ) : (
+        <div className="chat-active-step" role={active ? "status" : undefined} aria-live={active ? "polite" : undefined}>
+          <span className={`chat-step-orb ${active ? "is-pulsing" : ""}`} aria-hidden="true"><span /></span>
+          <div>
+            {runningOperations.length > 1 ? (
+              <strong>{runningOperations.length} thao tác đang chạy đồng thời</strong>
+            ) : runningOperations.length === 1 ? (
+              <strong>{queryProgressLabel(runningOperations[0]?.label ?? "Đang xử lý")}</strong>
+            ) : turn.restored && turn.status === "processing" ? (
+              <strong>Máy chủ ghi nhận yêu cầu đang xử lý</strong>
+            ) : turn.restored && turn.status === "accepted" ? (
+              <strong>Máy chủ đã tiếp nhận yêu cầu</strong>
+            ) : turn.status === "connecting" ? (
+              <strong>Đang kết nối với dịch vụ truy vấn…</strong>
+            ) : latestEvent?.state === "warning" ? (
+              <strong>Cảnh báo từ máy chủ: {queryProgressLabel(latestEvent.label)}</strong>
+            ) : active ? (
+              <strong>Đang chờ sự kiện tiếp theo từ máy chủ</strong>
+            ) : (
+              <strong>{turnStatusLabel(turn.status)}</strong>
+            )}
+            {runningOperations.length > 1 ? (
+              <ul className="chat-running-operations">
+                {runningOperations.map((event) => <li key={`${event.sequence}-${event.stage}`}><strong>{queryProgressLabel(event.label)}</strong>{event.detail && <span>{queryProgressLabel(event.detail)}</span>}</li>)}
+              </ul>
+            ) : runningOperations[0]?.detail ? (
+              <p>{queryProgressLabel(runningOperations[0].detail)}</p>
+            ) : latestEvent?.state === "warning" ? (
+              <p>{queryProgressLabel(latestEvent.detail || "Máy chủ đã ghi nhận một giới hạn trong quá trình xử lý.")}</p>
+            ) : turn.restored && !turn.progressAvailable ? (
+              <p>Chi tiết tiến trình của lượt này không được lưu.</p>
+            ) : !turn.progress.length && turn.status === "connecting" ? (
+              <p>Chưa nhận mốc xử lý từ máy chủ.</p>
+            ) : null}
+            {turn.error && <p className="chat-progress-error-text">{queryProgressLabel(turn.error)}</p>}
+            {turn.status === "cancelled" && <p>Yêu cầu đã được dừng ở giao diện.</p>}
+          </div>
+        </div>
+      )}
+
+      {agents.length > 0 && (
+        <div className="chat-agent-row" aria-label="Trạng thái tác nhân được máy chủ chọn">
+          <span>Tác nhân</span>
+          <div>{agents.map(({ agent, state }) => (
+            <span className={`chat-agent-chip status-${state}`} key={agent} aria-label={`${AGENT_LABELS[agent] ?? agent}: ${agentStatusLabel(state)}`}>
+              <span aria-hidden="true" />
+              <span className="chat-agent-name">{AGENT_LABELS[agent] ?? agent}</span>
+              <span className="chat-agent-state">{agentStatusLabel(state)}</span>
+            </span>
+          ))}</div>
+        </div>
+      )}
+
+      {turn.progressAvailable ? <details className="chat-execution-log">
+        <summary><span>Nhật ký xử lý</span><span>{turn.progress.length} mốc <ChevronDown size={14} /></span></summary>
+        <ol ref={logRef}>
+          {turn.progress.map((event) => {
+            const pending = event.state === "running" && stages.get(event.stage)?.sequence === event.sequence;
+            return (
+            <li className={`chat-log-entry event-${event.state}`} key={`${event.sequence}-${event.stage}`}>
+              <span className="chat-log-icon" aria-hidden="true">
+                {pending && active
+                  ? <LoaderCircle className="chat-spin" size={14} />
+                  : event.state === "running"
+                    ? <CircleDot size={14} />
+                    : event.state === "warning"
+                      ? <TriangleAlert size={14} />
+                      : <CheckCircle2 size={14} />}
+              </span>
+              <div className="chat-log-copy">
+                <div className="chat-log-heading">
+                  <strong>{queryProgressLabel(event.label)}</strong>
+                  <span>
+                    {pending && !active
+                      ? turn.status === "cancelled" ? "Đã dừng" : turn.status === "error" ? "Dừng do lỗi" : "Đã nhận kết quả"
+                      : `${(event.elapsed_ms / 1000).toFixed(1)} giây`}
+                  </span>
+                </div>
+                {event.detail && <p>{queryProgressLabel(event.detail)}</p>}
+                {event.counts && (
+                  <div className="chat-counts">
+                    {event.counts.articles !== undefined && <span>{event.counts.articles.toLocaleString("vi-VN")} {event.stage === "news_discovery" ? "bài mới" : "bài được chọn"}</span>}
+                    {event.counts.claims !== undefined && <span>{event.counts.claims.toLocaleString("vi-VN")} nhận định</span>}
+                    {event.counts.documents !== undefined && <span>{event.counts.documents.toLocaleString("vi-VN")} tài liệu</span>}
+                  </div>
+                )}
+                {event.agents && event.agents.length > 0 && (
+                  <div className="chat-log-agents">{event.agents.map((agent) => <span key={agent}>{AGENT_LABELS[agent] ?? agent}</span>)}</div>
+                )}
+              </div>
+            </li>
+            );
+          })}
+          {!turn.progress.length && <li className="chat-log-empty">{turn.status === "connecting" || turn.status === "processing" || turn.status === "accepted" ? "Đang chờ máy chủ gửi mốc xử lý đầu tiên." : "Máy chủ không gửi mốc tiến trình cho lượt này."}</li>}
+        </ol>
+      </details> : <p className="chat-log-empty chat-log-unavailable">Chi tiết tiến trình của lượt này không được lưu.</p>}
+    </section>
+  );
+}
+
+export function ChatConversationPage() {
+  const queryClient = useQueryClient();
+  const gemini = useQuery({ queryKey: ["gemini-status"], queryFn: queryApi.geminiStatus, staleTime: 60_000 });
+  const financialCatalog = useQuery({
+    queryKey: ["financial-report-catalog"],
+    queryFn: ({ signal }) => financialReportsApi.catalog(signal),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const financialEnabled = financialCatalog.data?.unified_chat_enabled === true;
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [question, setQuestion] = useState(readChatDraft);
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [selectedConversation, setSelectedConversation] = useState<string | null>(readSelectedConversationId);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyActionError, setHistoryActionError] = useState<string | null>(null);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [preparingConversation, setPreparingConversation] = useState(false);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [asOf, setAsOf] = useState("");
+  const [snapshotId, setSnapshotId] = useState("");
+  const [newsMode, setNewsMode] = useState<"auto" | "live" | "snapshot">("auto");
+  const history = useInfiniteQuery({
+    queryKey: ["conversation-history"],
+    queryFn: ({ pageParam }) => conversationApi.list(pageParam),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage) => lastPage.has_more ? lastPage.offset + lastPage.limit : undefined,
+    staleTime: 15_000,
+    retry: false,
+  });
+  const detail = useQuery({
+    queryKey: ["conversation-history", "detail", selectedConversation],
+    queryFn: ({ signal }) => conversationApi.detail(selectedConversation!, signal),
+    enabled: !!selectedConversation,
+    retry: false,
+    refetchInterval: (query) => query.state.data?.turns.some(turnIsInFlight) ? 2_500 : false,
+    refetchIntervalInBackground: false,
+  });
+  const activeTurnRef = useRef<string | null>(null);
+  const preparingRef = useRef(false);
+  const settingsConversationRef = useRef<string | null | undefined>(undefined);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const consumedPrefillKeyRef = useRef<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const followsConversationEndRef = useRef(true);
+  const previousTurnCountRef = useRef(0);
+  const busy = activeTurnId !== null || preparingConversation;
+  const hasConversation = turns.length > 0;
+  const latestTurn = turns.at(-1);
+  const latestCompletedTurn = turns.filter((turn) => (turn.status === "success" || turn.status === "partial")
+    && turn.response?.financial?.status !== "temporarily_unavailable").at(-1);
+  const latestFinancialSources = responseFinancialSources(latestCompletedTurn?.response);
+  const previousFinancial = latestCompletedTurn?.response?.financial
+    ?? latestFinancialSources.find((source) => source.status === "clarify");
+  const clarificationNeedsRestart = latestCompletedTurn && turns.slice(turns.indexOf(latestCompletedTurn) + 1)
+    .some((turn) => turn.response?.financial?.restart_from_turn_id === previousFinancial?.turn_id);
+  const pendingClarification = previousFinancial?.status === "clarify"
+    && !clarificationNeedsRestart ? latestCompletedTurn?.id : undefined;
+  const remoteTurnPending = turns.some((turn) => turn.restored && (turn.status === "accepted" || turn.status === "processing"));
+  const restoringConversation = !!selectedConversation && detail.isPending;
+  const showingConversation = hasConversation || restoringConversation || (detail.isError && !detail.data);
+
+  useEffect(() => {
+    if (!detail.data || !selectedConversation || detail.data.id !== selectedConversation) return;
+    setTurns((current) => {
+      const currentById = new Map(current.map((turn) => [turn.id, turn]));
+      const restored = detail.data.turns.map((saved) => {
+        const serverTurn = restoreTurn(saved, detail.data.id);
+        const local = currentById.get(saved.id);
+        if (!local) return serverTurn;
+        currentById.delete(saved.id);
+        const liveRequest = activeTurnRef.current === saved.id;
+        const keepLocalCancellation = local.status === "cancelled" && turnIsInFlight(saved);
+        return {
+          ...serverTurn,
+          progress: local.progress,
+          progressAvailable: local.progressAvailable || local.progress.length > 0,
+          restored: local.restored,
+          financialReply: serverTurn.financialReply || local.financialReply,
+          status: liveRequest || keepLocalCancellation ? local.status : serverTurn.status,
+          response: serverTurn.response ?? local.response,
+          error: serverTurn.error ?? local.error,
+          finishedAt: serverTurn.finishedAt ?? local.finishedAt,
+        };
+      });
+      return [...restored, ...currentById.values()];
+    });
+  }, [detail.data, selectedConversation]);
+
+  useEffect(() => {
+    if (!selectedConversation) {
+      if (settingsConversationRef.current !== null) {
+        setAsOf("");
+        setSnapshotId("");
+        setNewsMode("auto");
+        settingsConversationRef.current = null;
+      }
+      return;
+    }
+    if (!detail.data || detail.data.id !== selectedConversation || settingsConversationRef.current === selectedConversation) return;
+    settingsConversationRef.current = selectedConversation;
+    const settings = restoreConversationQuerySettings(detail.data.turns.at(-1));
+    setAsOf(settings.asOf);
+    setSnapshotId(settings.snapshotId);
+    setNewsMode(settings.newsMode);
+  }, [detail.data, selectedConversation]);
+
+  useEffect(() => () => abortControllerRef.current?.abort(), []);
+
+  useEffect(() => {
+    const trackConversationEnd = () => {
+      const distanceFromEnd = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+      followsConversationEndRef.current = distanceFromEnd <= 260;
+    };
+    trackConversationEnd();
+    window.addEventListener("scroll", trackConversationEnd, { passive: true });
+    return () => window.removeEventListener("scroll", trackConversationEnd);
+  }, []);
+
+  useEffect(() => {
+    const intent = readChatNavigationIntent(location.state);
+    if (!intent || consumedPrefillKeyRef.current === location.key) return;
+    if (intent.newConversation && (busy || remoteTurnPending)) return;
+    consumedPrefillKeyRef.current = location.key;
+    if (intent.newConversation) {
+      startNewConversation();
+      setQuestion("");
+      saveChatDraft("");
+    }
+    if (intent.newsMode) setNewsMode(intent.newsMode);
+    if (intent.question) {
+      setQuestion(intent.question);
+      saveChatDraft(intent.question);
+    }
+    navigate(".", { replace: true, state: null });
+  }, [location.key, location.state, navigate, busy, remoteTurnPending]);
+
+  useEffect(() => {
+    if (!activeTurnId && !remoteTurnPending) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTurnId, remoteTurnPending]);
+
+  useEffect(() => {
+    const newTurnAdded = turns.length > previousTurnCountRef.current;
+    previousTurnCountRef.current = turns.length;
+    if (!turns.length || !followsConversationEndRef.current) return;
+    bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    if (newTurnAdded) followsConversationEndRef.current = true;
+  }, [turns]);
+
+  function updateTurn(id: string, update: (turn: ChatTurn) => ChatTurn) {
+    setTurns((current) => current.map((turn) => turn.id === id ? update(turn) : turn));
+  }
+
+  function updateDraft(value: string) {
+    setQuestion(value);
+    saveChatDraft(value);
+  }
+
+  function selectConversation(id: string | null) {
+    if (busy) return;
+    if (id === selectedConversation) {
+      setHistoryOpen(false);
+      return;
+    }
+    saveSelectedConversationId(id);
+    setSelectedConversation(id);
+    setTurns([]);
+    setSubmissionError(null);
+    setHistoryActionError(null);
+    setAsOf("");
+    setSnapshotId("");
+    setNewsMode("auto");
+    settingsConversationRef.current = null;
+    setHistoryOpen(false);
+  }
+
+  function startNewConversation() {
+    if (busy) return;
+    if (selectedConversation) {
+      selectConversation(null);
+      return;
+    }
+    setTurns([]);
+    setSubmissionError(null);
+    setAsOf("");
+    setSnapshotId("");
+    setNewsMode("auto");
+    settingsConversationRef.current = null;
+    setHistoryOpen(false);
+  }
+
+  async function handleAsk(queryText: string, financialFollowup?: FinancialFollowup, retry = false, planFollowup?: PlanFollowup) {
+    const prompt = queryText.trim();
+    if (!prompt || activeTurnRef.current || preparingRef.current || restoringConversation || remoteTurnPending) return;
+    preparingRef.current = true;
+    let conversationId = selectedConversation;
+    setSubmissionError(null);
+    try {
+      if (!conversationId) {
+        setPreparingConversation(true);
+        const conversation = await conversationApi.create(prompt);
+        conversationId = conversation.id;
+        saveSelectedConversationId(conversation.id);
+        setSelectedConversation(conversation.id);
+        setTurns([]);
+        void queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
+      }
+    } catch (cause) {
+      if (!financialFollowup && !question.trim()) updateDraft(prompt);
+      setSubmissionError(cause instanceof Error ? cause.message : "Không thể lưu cuộc trò chuyện.");
+      return;
+    } finally {
+      preparingRef.current = false;
+      setPreparingConversation(false);
+    }
+    if (!conversationId) return;
+
+    const id = makeTurnId();
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const turn: ChatTurn = {
+      id, question: prompt, startedAt, status: "connecting", progress: [], progressAvailable: true,
+      financialReply: Boolean(financialFollowup),
+    };
+    if (!turns.length) followsConversationEndRef.current = true;
+    else {
+      const distanceFromEnd = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+      followsConversationEndRef.current = distanceFromEnd <= 260;
+    }
+    activeTurnRef.current = id;
+    abortControllerRef.current = controller;
+    setNow(startedAt);
+    setActiveTurnId(id);
+    setTurns((current) => [...current, turn]);
+    let sawProgress = false;
+
+    try {
+      const response = await queryApi.askStream(
+        prompt,
+        {
+          asOf: asOf ? new Date(asOf).toISOString() : undefined,
+          snapshotId: snapshotId.trim() || undefined,
+          newsMode: newsMode === "auto" ? undefined : newsMode,
+        },
+        {
+          signal: controller.signal,
+          conversationId,
+          clientTurnId: id,
+          financialFollowup,
+          planFollowup,
+          financialNewQuestion: financialFollowup || planFollowup ? undefined : true,
+          onProgress: (event) => {
+            if (controller.signal.aborted) return;
+            sawProgress = true;
+            if (!retry && !financialFollowup && question.trim() === prompt) updateDraft("");
+            updateTurn(id, (current) => ({ ...current, status: "processing", progress: [...current.progress, event] }));
+          },
+        },
+      );
+      if (controller.signal.aborted) return;
+      if (!retry && !financialFollowup && question.trim() === prompt) updateDraft("");
+      const savedResponse: QueryResponse = {
+        ...response,
+        conversation_id: response.conversation_id ?? conversationId,
+        turn_id: response.turn_id ?? id,
+      };
+      updateTurn(id, (current) => ({
+        ...current,
+        status: savedResponse.status === "success" ? "success" : savedResponse.status === "error" ? "error" : "partial",
+        finishedAt: Date.now(),
+        response: savedResponse,
+      }));
+    } catch (cause) {
+      const cancelled = controller.signal.aborted || (cause instanceof Error && cause.name === "AbortError");
+      if (!financialFollowup && !cancelled && !sawProgress && !question.trim()) updateDraft(prompt);
+      updateTurn(id, (current) => ({
+        ...current,
+        status: cancelled ? "cancelled" : "error",
+        finishedAt: Date.now(),
+        error: cancelled ? undefined : cause instanceof Error ? cause.message : "Không thể kết nối dịch vụ truy vấn.",
+      }));
+    } finally {
+      if (activeTurnRef.current === id) {
+        activeTurnRef.current = null;
+        abortControllerRef.current = null;
+        setActiveTurnId(null);
+        setNow(Date.now());
+      }
+      void queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
+      void queryClient.invalidateQueries({ queryKey: ["conversation-history", "detail", conversationId] });
+    }
+  }
+
+  function cancelActive() {
+    const id = activeTurnRef.current;
+    if (!id) return;
+    abortControllerRef.current?.abort();
+    activeTurnRef.current = null;
+    abortControllerRef.current = null;
+    setActiveTurnId(null);
+    const finishedAt = Date.now();
+    updateTurn(id, (turn) => ({ ...turn, status: "cancelled", finishedAt }));
+    setNow(finishedAt);
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void handleAsk(question);
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      void handleAsk(question);
+    }
+  }
+
+  async function deleteConversation(id: string, title: string) {
+    if (busy || !window.confirm(`Xóa cuộc trò chuyện “${title}” và câu trả lời đã lưu?`)) return;
+    setHistoryActionError(null);
+    try {
+      await conversationApi.delete(id);
+      if (selectedConversation === id) selectConversation(null);
+      await queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
+    } catch (cause) {
+      setHistoryActionError(cause instanceof Error ? cause.message : "Không thể xóa cuộc trò chuyện.");
+    }
+  }
+
+  const savedConversations = history.data?.pages.flatMap((page) => page.conversations) ?? [];
+  const composerBlocked = busy || remoteTurnPending || restoringConversation || (detail.isError && !detail.data);
+  const quickPrompts = financialEnabled
+    ? [...QUICK_PROMPTS.slice(0, -1), { label: "Xem số liệu báo cáo", question: "Tổng tài sản HPG cuối kỳ là bao nhiêu?", Icon: FileText }]
+    : QUICK_PROMPTS;
+
+  return (
+    <main className={showingConversation ? "page-shell chat-page chat-workspace" : "page-shell chat-page chat-workspace is-empty"}>
+      <header className={showingConversation ? "chat-workspace-heading" : "chat-workspace-heading is-empty"}>
+        {showingConversation && (
+          <div className="chat-heading-copy">
+            <p className="section-kicker">Nghiên cứu có thể truy vết</p>
+            <h1>Hỏi Astro Fi</h1>
+            <p className="muted">Phân tích thị trường với tiến trình, nguồn và thời điểm được ghi nhận rõ ràng.</p>
+          </div>
+        )}
+        <div className="chat-heading-tools">
+          <div className="chat-service-badge">
+            <span className="chat-service-icon"><Cpu size={17} /></span>
+            <div>
+              <strong>{gemini.isPending ? "Đang kiểm tra tổng hợp" : gemini.isError ? "Chưa kiểm tra được AI" : gemini.data?.enabled ? "Tổng hợp bằng AI" : "Chế độ dựa trên dữ liệu"}</strong>
+              <span>{gemini.isError ? "Khả năng tổng hợp sẽ được xác định khi xử lý câu hỏi" : gemini.data?.enabled ? "Tùy chọn tổng hợp cuối khả dụng" : "Mức xác minh hiển thị cùng từng nhận định"}</span>
+            </div>
+          </div>
+          <div className="chat-workspace-actions">
+            <button className="chat-history-button" type="button" onClick={() => { setHistoryActionError(null); setHistoryOpen(true); }} aria-haspopup="dialog">
+              <History size={16} /><span>Lịch sử</span>
+            </button>
+            <button className="chat-new-button" type="button" onClick={startNewConversation} disabled={busy}>
+              <Plus size={16} /><span>Cuộc trò chuyện mới</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {submissionError && <div className="chat-submission-error" role="alert"><AlertCircle size={17} /><span>{submissionError}</span></div>}
+
+      {restoringConversation ? (
+        <section className="chat-restore-state" role="status" aria-live="polite">
+          <LoaderCircle className="chat-spin" size={20} /><span>Đang khôi phục câu hỏi, câu trả lời và bằng chứng đã lưu…</span>
+        </section>
+      ) : detail.isError && !detail.data ? (
+        <section className="chat-restore-state is-error" role="alert">
+          <AlertCircle size={19} />
+          <div>
+            <strong>{isConversationNotFound(detail.error) ? "Không tìm thấy cuộc trò chuyện đã chọn" : "Chưa tải được cuộc trò chuyện"}</strong>
+            <p>{detail.error instanceof Error ? detail.error.message : "Hãy thử tải lại lịch sử."}</p>
+            <div className="chat-restore-actions">
+              <button type="button" onClick={() => void detail.refetch()}><RefreshCw size={14} /> Thử lại</button>
+            <button type="button" onClick={startNewConversation}>Cuộc trò chuyện mới</button>
+            </div>
+          </div>
+        </section>
+      ) : !hasConversation ? (
+        <section className="chat-welcome-card" aria-labelledby="chat-welcome-title">
+          <div className="chat-welcome-copy">
+            <div className="chat-welcome-symbol chat-brand-avatar" aria-hidden="true">
+              <img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" />
+            </div>
+            <p className="section-kicker">Trợ lý nghiên cứu thị trường</p>
+            <h1 id="chat-welcome-title">Bạn muốn tìm hiểu điều gì?</h1>
+            <p className="muted">{financialEnabled ? "Hỏi về giá, kỹ thuật, tin tức hoặc báo cáo tài chính." : "Hỏi về giá, kỹ thuật hoặc tin tức."} Mỗi câu trả lời ghi rõ tiến trình và dẫn tới bằng chứng liên quan.</p>
+          </div>
+          <div className="chat-welcome-prompts">
+            <div className="quick-prompts-label">Gợi ý câu hỏi</div>
+            <div className="quick-prompts chat-quick-prompts">
+              {quickPrompts.map(({ label, question: prompt, Icon }) => (
+                <button key={label} type="button" className="prompt-chip" disabled={composerBlocked} onClick={() => void handleAsk(prompt)}>
+                  <Icon size={16} aria-hidden="true" /><span>{label}</span><ArrowRight size={14} aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+      ) : (
+        <section className="chat-thread" aria-label="Cuộc trò chuyện">
+          {detail.data?.turns_has_more && (
+            <p className="chat-history-truncated" role="status">
+              Đang hiển thị {detail.data.turns.length} lượt gần nhất trong tổng số {detail.data.turns_total} lượt đã lưu.
+            </p>
+          )}
+          {turns.map((turn) => {
+            const active = activeTurnId === turn.id;
+            const financial = turn.response?.financial;
+            const conversationId = turn.response?.conversation_id;
+            const reportTitle = financial?.document_id ? financialCatalog.data?.documents.find((item) => item.document_id === financial.document_id)?.title : undefined;
+            const sections = turn.response?.sections ?? [];
+            const plannedUnavailable = !turn.response?.clarification && sections.every((section) => section.service === "financial")
+              ? sections.flatMap(financialSectionSources).filter((source) => source.status === "temporarily_unavailable") : [];
+            const retrySource = financial ?? (plannedUnavailable.length === 1 ? plannedUnavailable[0] : undefined);
+            let retry: FinancialRetry | undefined;
+            if (turn.id === latestTurn?.id && retrySource?.status === "temporarily_unavailable") {
+              const followup = retrySource.retry_followup;
+              const restartId = retrySource.restart_from_turn_id;
+              if (restartId) {
+                const original = turns.find((prior) => (financial || prior.response?.sections?.every((section) => section.service === "financial"))
+                  && responseFinancialSources(prior.response).some((source) => source.turn_id === restartId));
+                if (original) retry = { label: "Hỏi lại câu gốc", submit: () => void handleAsk(original.question, undefined, true) };
+              } else if ((!followup && (financial || !turn.financialReply))
+                || (financial && followup && pendingClarification && previousFinancial?.turn_id === followup.turn_id && previousFinancial.revision === followup.revision)) {
+                retry = { label: "Thử lại", submit: () => void handleAsk(turn.question, followup, true) };
+              }
+            }
+            return (
+              <article className="chat-turn" key={turn.id}>
+                <div className="chat-user-row">
+                  <div className="chat-user-message">
+                    <span>Bạn</span>
+                    <p>{turn.question}</p>
+                  </div>
+                  <div className="chat-user-avatar" aria-hidden="true"><UserRound size={17} /></div>
+                </div>
+                <div className="chat-assistant-row">
+                  <div className="chat-assistant-avatar chat-assistant-avatar-large" aria-hidden="true"><img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" /></div>
+                  <div className="chat-assistant-content">
+                    <ProgressPanel turn={turn} now={now} active={active} onCancel={cancelActive} />
+                    {turn.response?.sections?.length || turn.response?.clarification || turn.response?.synthesis?.answer ? <PlanQueryResult
+                      result={{ ...turn.response!, turn_id: turn.response!.turn_id ?? turn.id }}
+                      current={latestCompletedTurn?.id === turn.id && latestTurn?.id === turn.id}
+                      disabled={composerBlocked}
+                      documents={financialCatalog.data?.documents}
+                      onFinancialReply={(text, followup) => void handleAsk(text, followup)}
+                      onPlanReply={(text, followup) => void handleAsk(text, undefined, false, followup)}
+                      onFinancialAlternative={(text) => void handleAsk(text)}
+                      financialRetry={(source) => source === retrySource ? retry : undefined}
+                    /> : financial && conversationId ? (
+                      <FinancialReportResult
+                        result={financial}
+                        conversationId={conversationId}
+                        reportTitle={reportTitle}
+                        pending={pendingClarification === turn.id}
+                        disabled={composerBlocked}
+                        onReply={(text, followup) => void handleAsk(text, followup)}
+                        retry={retry}
+                      />
+                    ) : turn.response && <AssistantAnswer result={turn.response} />}
+                    {(turn.status === "error" || turn.status === "cancelled") && !turn.response && (
+                      <div className="chat-failure-card" role="alert">
+                        <XCircle size={17} />
+                        <div>
+                          <strong>{turn.status === "cancelled" ? "Yêu cầu đã dừng" : "Không thể hoàn thành yêu cầu"}</strong>
+                          <p>{queryProgressLabel(turn.error || (turn.status === "cancelled" ? "Yêu cầu đã được dừng ở giao diện. Bạn có thể gửi lại câu hỏi." : "Dịch vụ truy vấn gặp sự cố. Câu hỏi vẫn được giữ lại để bạn có thể thử lại."))}</p>
+                          {!turn.financialReply && question.trim() !== turn.question.trim() && <button type="button" onClick={() => updateDraft(turn.question)}>Đưa câu hỏi về ô nhập</button>}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+          <div ref={bottomRef} className="chat-thread-anchor" />
+        </section>
+      )}
+
+      <form className="chat-composer" onSubmit={submit}>
+        <label className="chat-composer-label" htmlFor="chat-question">Câu hỏi của bạn</label>
+        <textarea
+          id="chat-question"
+          value={question}
+          onChange={(event) => updateDraft(event.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder={pendingClarification ? "Đặt câu hỏi mới…" : financialEnabled ? "Hỏi về giá, tin tức hoặc báo cáo tài chính…" : "Hỏi về một mã cổ phiếu, diễn biến giá hoặc tin tức thị trường…"}
+          rows={2}
+          disabled={composerBlocked}
+        />
+        <div className="chat-composer-toolbar">
+          <details className="chat-query-options">
+            <summary><CalendarDays size={15} /> Thời điểm và nguồn tin <ChevronDown size={13} /></summary>
+            <div className="chat-options-popover">
+              <label htmlFor="chat-news-mode">Tin tức</label>
+            <select id="chat-news-mode" value={newsMode} onChange={(event) => setNewsMode(event.target.value as "auto" | "live" | "snapshot")} disabled={composerBlocked}>
+                <option value="auto">Tự chọn theo câu hỏi</option>
+                <option value="live">Cập nhật từ nguồn được duyệt</option>
+                <option value="snapshot">Chỉ dùng dữ liệu đã lưu</option>
+              </select>
+              <label htmlFor="chat-as-of">Phân tích tại thời điểm (giờ máy của bạn)</label>
+              <input id="chat-as-of" type="datetime-local" value={asOf} onChange={(event) => setAsOf(event.target.value)} disabled={composerBlocked} />
+              <label htmlFor="chat-snapshot-id">Mã bộ dữ liệu đã chốt (nếu có)</label>
+              <input id="chat-snapshot-id" value={snapshotId} onChange={(event) => setSnapshotId(event.target.value)} placeholder="news-…" disabled={composerBlocked} />
+              <p>Khi chọn thời điểm hoặc bộ dữ liệu cũ, hệ thống chỉ dùng bằng chứng đã lưu, không gọi web.</p>
+            </div>
+          </details>
+          <span className="chat-composer-hint"><kbd>Enter</kbd> gửi · <kbd>Shift + Enter</kbd> xuống dòng</span>
+          {activeTurnId ? (
+            <button className="chat-send-button chat-stop-button" type="button" onClick={cancelActive}>
+              <CircleStop size={16} /><span>Dừng</span>
+            </button>
+          ) : preparingConversation ? (
+            <button className="chat-send-button chat-stop-button" type="button" disabled>
+              <LoaderCircle className="chat-spin" size={16} /><span>Đang lưu…</span>
+            </button>
+          ) : remoteTurnPending ? (
+            <button className="chat-send-button chat-stop-button" type="button" disabled>
+              <LoaderCircle className="chat-spin" size={16} /><span>Máy chủ đang xử lý</span>
+            </button>
+          ) : (
+            <button className="chat-send-button" type="submit" disabled={!question.trim() || composerBlocked} aria-label="Gửi câu hỏi">
+              <span>Gửi câu hỏi</span><Send size={15} />
+            </button>
+          )}
+        </div>
+      </form>
+      <p className="chat-disclaimer">Kết quả nghiên cứu có thể chưa đầy đủ; hãy mở bằng chứng để kiểm tra nguồn và thời điểm.</p>
+
+      <AccessibleDialog
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        title="Lịch sử trò chuyện"
+        description="Các câu hỏi và câu trả lời đã lưu trên máy chủ, gắn với trình duyệt này."
+        variant="drawer"
+        className="chat-history-drawer"
+      >
+        <div className="chat-history-content">
+          <button type="button" className="chat-history-new" onClick={startNewConversation} disabled={busy}>
+            <Plus size={16} /> Cuộc trò chuyện mới
+          </button>
+          {historyActionError && <p className="chat-history-error" role="alert">{historyActionError}</p>}
+          {history.isPending && <p className="chat-history-state" role="status"><LoaderCircle className="chat-spin" size={16} /> Đang tải lịch sử…</p>}
+          {history.isError && (
+            <div className="chat-history-error" role="alert">
+              <span>{history.error instanceof Error ? history.error.message : "Không thể tải lịch sử trò chuyện."}</span>
+              <button type="button" onClick={() => void history.refetch()}><RefreshCw size={14} /> Thử lại</button>
+            </div>
+          )}
+          {!history.isPending && !history.isError && savedConversations.length === 0 && (
+            <div className="chat-history-empty"><History size={20} /><strong>Chưa có cuộc trò chuyện nào</strong><span>Câu hỏi đầu tiên sẽ được lưu tại đây.</span></div>
+          )}
+          {savedConversations.length > 0 && (
+            <ul className="chat-history-list">
+              {savedConversations.map((conversation) => (
+                <li key={conversation.id} className={selectedConversation === conversation.id ? "is-selected" : undefined}>
+                  <button
+                    type="button"
+                    className="chat-history-item"
+                    onClick={() => selectConversation(conversation.id)}
+                    disabled={busy}
+                    aria-current={selectedConversation === conversation.id ? "page" : undefined}
+                  >
+                    <span className="chat-history-item-title" title={conversation.title}>{conversation.title}</span>
+                    <span className="chat-history-item-date">Cập nhật {conversationDate(conversation.updated_at)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-history-delete"
+                    onClick={() => void deleteConversation(conversation.id, conversation.title)}
+                    disabled={busy}
+                    aria-label={`Xóa cuộc trò chuyện ${conversation.title}`}
+                    title="Xóa cuộc trò chuyện"
+                  ><Trash2 size={15} /></button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {history.hasNextPage && (
+            <button type="button" className="chat-history-more" onClick={() => void history.fetchNextPage()} disabled={history.isFetchingNextPage}>
+              {history.isFetchingNextPage ? <><LoaderCircle className="chat-spin" size={15} /> Đang tải thêm…</> : "Tải cuộc trò chuyện cũ hơn"}
+            </button>
+          )}
+          {busy && <p className="chat-history-locked" role="status">Dừng lượt đang chạy trước khi chuyển hoặc xóa cuộc trò chuyện.</p>}
+        </div>
+      </AccessibleDialog>
+    </main>
+  );
+}

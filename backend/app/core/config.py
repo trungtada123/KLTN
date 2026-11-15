@@ -1,6 +1,11 @@
 from functools import lru_cache
+from pathlib import Path
+from typing import Literal
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 class Settings(BaseSettings):
@@ -9,17 +14,123 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
+    market_data_mode: str = "fixture"
+    query_trace_mode: str = "fixture"
+    query_router_mode: Literal["legacy", "shadow", "ai"] = "legacy"
+    market_query_engine: Literal["legacy", "text_to_sql"] = "legacy"
+    query_mixed_financial_enabled: bool = False
+    query_synthesis_enabled: bool = False
+    credential_storage_mode: str = "memory"
     valkey_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
     minio_endpoint: str = "localhost:9000"
     minio_bucket: str = "finagent"
     frontend_origin: str = "http://localhost:5173"
+    financial_reports_enabled: bool = False
+    financial_reports_unified_chat_enabled: bool = False
+    financial_reports_ai_dialogue_enabled: bool = True
+    financial_reports_prewarm: bool = False
+    financial_reports_explicit_fast_path: bool = False
+    financial_reports_targeted_retry: bool = False
+    financial_reports_answer_wait_seconds: float = Field(default=45, gt=0, le=180)
+    financial_reports_bundle: Path | None = None
+    financial_reports_exact_index: Path | None = None
+    financial_reports_exact_index_sha256: str = ""
+    financial_reports_python: Path | None = None
+    financial_reports_gemini_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    financial_reports_gemini_model: str = "gemini-3.1-flash-lite"
+    # Comma-separated browser origins/hosts. Keep production values explicit;
+    # do not use wildcard CORS or wildcard trusted hosts.
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://app.trungai.io.vn"
+    allowed_hosts: str = "localhost,127.0.0.1,app.trungai.io.vn,testserver"
+    news_enabled: bool = True
+    news_mode: str = "live"
+    news_searxng_url: str = "http://127.0.0.1:8888"
+    news_max_articles: int = 16
+    news_timeout_seconds: int = 35
+    news_artifact_dir: str = "data/raw/news"
+    news_retrieval: str = "bm25"
+    news_use_qdrant: bool = False
+    news_llm_ranking: bool = False
+    news_embedding_model: str = "BAAI/bge-m3"
+    news_reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    news_model_device: str = "cpu"
+    news_worker_interval_seconds: int = Field(default=1800, ge=60, le=86400)
+    news_worker_max_articles: int = Field(default=16, ge=1, le=32)
+    news_worker_cycle_timeout_seconds: float = Field(default=60, ge=1, le=120)
+    news_worker_state_dir: Path = Path(".runtime/news-worker")
     llm_enabled: bool = False
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_requests_per_minute: int = 15
+    gemini_requests_per_day: int = 500
+    # Empty numbered slots leave the existing single-key transports unchanged.
+    gemini_pool_enabled: bool = False
+    gemini_pool_state_path: Path = Path(".runtime/gemini-pool.sqlite3")
+    gemini_pool_request_timeout_seconds: float = Field(default=24, ge=1, le=60)
+    gemini_pool_turn_timeout_seconds: float = Field(default=40, ge=1, le=120)
+    gemini_pool_requests_per_minute: int = Field(default=10, ge=1, le=10000)
+    gemini_pool_requests_per_day: int = Field(default=250, ge=1, le=1000000)
+    gemini_pool_input_tokens_per_minute: int = Field(default=180000, ge=1)
+    gemini_pool_include_legacy: bool = True
+    gemini_pool_legacy_main_project: str = ""
+    gemini_pool_legacy_financial_project: str = ""
+    gemini_pool_key_1: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_1: str = ""
+    gemini_pool_key_2: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_2: str = ""
+    gemini_pool_key_3: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_3: str = ""
+    gemini_pool_key_4: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_4: str = ""
+    gemini_pool_key_5: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    gemini_pool_project_5: str = ""
     telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_requests_per_minute: int = Field(default=30, ge=1, le=10000)
+    telegram_requests_per_day: int = Field(default=500, ge=1, le=1000000)
+    telegram_per_chat_per_minute: int = Field(default=5, ge=1, le=60)
+    telegram_runtime_mode: str = Field(default="embedded", pattern="^(embedded|worker)$")
+    telegram_web_url: str = "https://app.trungai.io.vn"
+    telegram_allowed_chat_ids: str = ""
+    telegram_state_path: str = ".runtime/telegram/state.sqlite3"
+    telegram_concurrency: int = Field(default=4, ge=1, le=16)
+    telegram_queue_size: int = Field(default=64, ge=4, le=512)
+    telegram_poll_timeout_seconds: int = Field(default=25, ge=1, le=50)
+    telegram_query_timeout_seconds: int = Field(default=90, ge=10, le=180)
+    telegram_context_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    ssi_live_enabled: bool = False
+    ssi_fcdata_protocol: str = "v3"
+    ssi_fcdata_base_url: str = "https://fc-data.ssi.com.vn"
+    ssi_fcdata_stream_url: str = "https://fc-datahub.ssi.com.vn/v2.0/signalr"
+    ssi_fcdata_consumer_id: str = ""
+    ssi_fcdata_consumer_secret: str = ""
+    # SSI v3 auth uses the API key pair. Keep legacy Consumer* fields for
+    # compatibility, but allow the issued API secret to be configured
+    # separately when SSI provides both profiles.
+    ssi_fcdata_api_key: str = ""
+    ssi_fcdata_api_secret: str = ""
+    ssi_fcdata_public_key: str = ""
+    ssi_fcdata_private_key: str = ""
+    ssi_api_base_url: str = "https://api.ssi.com.vn"
+    ssi_stream_url: str = "wss://stream.ssi.com.vn"
+    ssi_api_key_field: str = ""
+    ssi_api_secret_field: str = ""
+    credential_encryption_key: str = ""
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # Resolve the repository-local .env instead of depending on the process cwd.
+    model_config = SettingsConfigDict(
+        env_file=(_PROJECT_ROOT / ".env", _PROJECT_ROOT / "backend" / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def split_csv(value: str) -> list[str]:
+    """Return normalized comma-separated settings without accepting wildcards."""
+    return [item.strip() for item in value.split(",") if item.strip() and item.strip() != "*"]

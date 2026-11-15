@@ -13,11 +13,20 @@ dependencies = [
   "pydantic>=2.13,<2.14",
   "pydantic-settings>=2.10,<3",
   "sqlalchemy>=2.0,<2.1",
+  "sqlglot==30.30.0",
   "psycopg[binary]>=3.3,<3.4",
   "alembic>=1.19,<1.20",
+  "cryptography>=46,<47",
+  "httpx>=0.28,<0.29",
+  "websockets>=17,<18",
 ]
 
 [project.optional-dependencies]
+news = [
+  "feedparser>=6.0,<7",
+  "trafilatura>=2.2,<3",
+  "pymupdf>=1.28,<1.29",
+]
 worker = [
   "redis[hiredis]>=5.3,<6",
   "arq>=0.28,<0.29",

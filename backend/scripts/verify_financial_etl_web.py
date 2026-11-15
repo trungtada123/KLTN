@@ -1,0 +1,304 @@
+"""Verify a staged ETL release through the real financial chat and PDF endpoints."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+import httpx
+
+MANIFEST = "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
+MARKER_ENV = "ASTROFI_ETL_PREVIEW_MARKER"
+PLANNER_RETRY_WARNINGS = {
+    "ai_query_planner_rate_limited", "ai_query_planner_unavailable", "ai_query_plan_invalid",
+}
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def validate_pair(release):
+    bundle = Path(release["bundle"]).resolve(strict=True)
+    index = Path(release["exact_index"]).resolve(strict=True)
+    raw_manifest = (bundle / MANIFEST).read_bytes()
+    raw_index = index.read_bytes()
+    expected_documents = {
+        document_id: item["pdf_sha256"]
+        for document_id, item in json.loads(raw_manifest)["documents"].items()
+    }
+    lookup = json.loads(raw_index)
+    indexed_documents = {
+        document_id: item["sha256"] for document_id, item in lookup["documents"].items()
+    }
+    manifest_hash = digest(raw_manifest)
+    if (
+        manifest_hash != release["source_manifest_sha256"]
+        or manifest_hash != lookup["source_manifest_sha256"]
+        or digest(raw_index) != release["exact_index_sha256"]
+        or indexed_documents != expected_documents
+        or expected_documents.get(release["document_id"]) != release["pdf_sha256"]
+    ):
+        raise ValueError("RELEASE_INDEX_MISMATCH: staged catalog and exact index must match")
+    return bundle, index, expected_documents
+
+
+def owned_preview(record):
+    try:
+        environment = Path(f"/proc/{record['pid']}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return f"{MARKER_ENV}={record['marker']}".encode() in environment
+
+
+def stop_preview(record):
+    if not owned_preview(record):
+        return
+    try:
+        os.killpg(record["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 15
+    while owned_preview(record) and time.monotonic() < deadline:
+        time.sleep(0.25)
+    if owned_preview(record):
+        raise RuntimeError("The isolated preview did not shut down")
+
+
+def start_preview(case, release, bundle, index):
+    port = case["port"]
+    if type(port) is not int or not 1024 <= port <= 65535 or port in {18766, 18767}:
+        raise ValueError("Choose a valid isolated preview port outside the serving instance")
+    root = Path(case["state_root"]).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    registry = root / f"preview-{port}.json"
+    expected = {"bundle": str(bundle), "exact_index_sha256": release["exact_index_sha256"]}
+    if registry.is_file() and owned_preview(previous := read_json(registry)):
+        if all(previous.get(key) == value for key, value in expected.items()):
+            return previous, True
+        stop_preview(previous)
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            raise RuntimeError(f"Preview port {port} is already in use")
+
+    marker = secrets.token_hex(16)
+    state = root / f"state-{marker}"
+    log_path = root / f"preview-{marker}.log"
+    command = [
+        sys.executable, "-B", str(Path(__file__).with_name("run_financial_demo.py")),
+        "--bundle", str(bundle), "--worker-python", case["worker_python"],
+        "--embedding-cache", case["embedding_cache"], "--tokenizer-cache", case["tokenizer_cache"],
+        "--state", str(state), "--port", str(port), "--credential-env", case["credential_env"],
+    ]
+    env = {
+        **os.environ, MARKER_ENV: marker, "FINANCIAL_REPORTS_EXACT_INDEX": str(index),
+        "FINANCIAL_REPORTS_EXACT_INDEX_SHA256": release["exact_index_sha256"],
+        "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "TOKENIZERS_PARALLELISM": "false",
+        "CUDA_VISIBLE_DEVICES": "-1",
+    }
+    with log_path.open("xb") as log:
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+    record = {**expected, "pid": process.pid, "marker": marker, "log": str(log_path)}
+    write_json(registry, record)
+    return record, False
+
+
+def wait_for_catalog(client, record, documents, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not owned_preview(record):
+            raise RuntimeError(f"Isolated preview exited. See {record['log']}")
+        try:
+            response = client.get("/financial-reports", timeout=2)
+            response.raise_for_status()
+        except (httpx.ConnectError, httpx.TimeoutException):
+            time.sleep(1)
+            continue
+        catalog = response.json()
+        served = {item["document_id"]: item["sha256"] for item in catalog["documents"]}
+        if served != documents:
+            raise RuntimeError("Preview is not serving the expected release catalog")
+        startup = catalog.get("worker_startup")
+        if startup == "ready":
+            return
+        if startup == "unavailable":
+            raise RuntimeError(f"Isolated financial worker could not start. See {record['log']}")
+        time.sleep(1)
+    raise TimeoutError(f"Isolated financial worker did not become ready. See {record['log']}")
+
+
+def read_chat_result(client, question):
+    response = client.post("/conversations", json={})
+    response.raise_for_status()
+    conversation_id = response.json()["id"]
+    request = {
+        "question": question, "channel": "web", "conversation_id": conversation_id,
+        "options": {"financial_new_question": True},
+    }
+    with client.stream("POST", "/query/stream", json=request) as stream:
+        stream.raise_for_status()
+        event_type = None
+        for line in stream.iter_lines():
+            if line.startswith("event: "):
+                event_type = line[7:]
+            elif line.startswith("data: ") and event_type in {"result", "error"}:
+                payload = json.loads(line[6:])
+                if event_type == "error":
+                    raise RuntimeError("Financial chat returned a stream error")
+                return conversation_id, payload
+    raise RuntimeError("Financial chat stream ended before delivering a result")
+
+
+def contains(text, expected):
+    return unicodedata.normalize("NFC", expected).casefold() in (
+        unicodedata.normalize("NFC", text).casefold()
+    )
+
+
+def verify_question(client, release, documents, case, output_dir, evidence):
+    document_id = case["document_id"]
+    if document_id == "release":
+        document_id = release["document_id"]
+    expected_sha = documents[document_id]
+    for attempt in range(3):
+        conversation_id, result = read_chat_result(client, case["question"])
+        warnings = result.get("warnings", [])
+        if result.get("sections") or not PLANNER_RETRY_WARNINGS.intersection(warnings):
+            break
+        evidence.setdefault("planner_failures", []).append({
+            "trace_id": result.get("trace_id"), "warnings": warnings,
+        })
+        if attempt < 2:
+            time.sleep(2 ** (attempt + 1))
+    evidence["response"] = result
+    sections = [
+        section for section in result.get("sections", [])
+        if section.get("service") == "financial" and section.get("status") == "complete"
+        and (section.get("financial") or {}).get("document_id") == document_id
+    ]
+    if len(sections) != 1 or not contains(result.get("answer", ""), case["answer_contains"]):
+        raise ValueError("Expected answer was not found in a completed section for the pinned PDF")
+    section = sections[0]
+    turn = section["financial"]
+    exact = case.get("exact")
+    if exact:
+        expected = {
+            **exact, "kind": "pinned_exact_cell", "document_id": document_id,
+            "document_sha256": expected_sha, "page": case["page"],
+        }
+        actual = section.get("verified_numeric") or {}
+        if any(actual.get(key) != value for key, value in expected.items()):
+            raise ValueError("Numeric value, period, unit or cell did not match the expected proof")
+    excerpt = case.get("source_contains", case["answer_contains"])
+    source_base = f"/financial-reports/questions/{turn['turn_id']}"
+    parameters = {"conversation_id": conversation_id, "revision": turn["revision"]}
+    citation = next((
+        item for item in turn["citations"]
+        if item.get("page") == case["page"] and contains(item.get("quote", ""), excerpt)
+        and (not exact or item.get("source_id") == exact["source_id"])
+    ), None)
+    if citation is None:
+        raise ValueError("No matching citation was found on the expected PDF page")
+    response = client.get(f"{source_base}/sources/{citation['source_id']}", params=parameters)
+    response.raise_for_status()
+    source = response.json()
+    data = base64.b64decode(source.get("png_base64", ""), validate=True)
+    if (
+        source.get("page") != case["page"] or not data.startswith(b"\x89PNG\r\n\x1a\n")
+        or (exact and not source.get("boxes"))
+    ):
+        raise ValueError("The expected source page or numeric cell highlight did not open")
+    response = client.get(f"{source_base}/pdf", params=parameters)
+    response.raise_for_status()
+    downloaded_sha = digest(response.content)
+    if downloaded_sha != expected_sha:
+        raise ValueError("Downloaded PDF SHA-256 differs from the pinned catalog")
+    preview = output_dir / f"web-{case['id']}-source.png"
+    preview.write_bytes(data)
+    evidence.update({
+        "status": "passed", "answer": result["answer"], "document_id": document_id,
+        "pdf_sha256": downloaded_sha, "page": source["page"], "boxes": source.get("boxes", []),
+        "source_id": citation["source_id"], "preview": str(preview),
+    })
+
+
+def run(release, case, output, evidence):
+    bundle, index, documents = validate_pair(release)
+    checks = case["checks"]
+    identifiers = [check["id"] for check in checks]
+    if (not checks or len(set(identifiers)) != len(checks)
+            or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", identifier) for identifier in identifiers)
+            or not any(check["document_id"] == "release" for check in checks)):
+        raise ValueError("Use distinct check identifiers and include the newly staged report")
+    record, reused = start_preview(case, release, bundle, index)
+    verified = False
+    try:
+        evidence.update({
+            "preview_url": f"http://127.0.0.1:{case['port']}",
+            "preview_log": record["log"], "preview_reused": reused,
+        })
+        headers = {"X-Conversation-Key": secrets.token_hex(32)}
+        with httpx.Client(
+            base_url=evidence["preview_url"] + "/api/v1", headers=headers,
+            timeout=90, trust_env=False,
+        ) as client:
+            wait_for_catalog(client, record, documents, case.get("startup_timeout", 150))
+            for check in checks:
+                row = {"id": check["id"], "question": check["question"], "status": "failed"}
+                evidence["checks"].append(row)
+                verify_question(client, release, documents, check, output.parent, row)
+                print(f"Web check {check['id']} passed on PDF page {row['page']}", flush=True)
+        verified = True
+    finally:
+        if not reused and not (verified and case.get("keep_running", False)):
+            stop_preview(record)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", required=True, type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("release", type=Path)
+    args = parser.parse_args()
+    release = read_json(args.release)
+    output = args.out or args.release.resolve().with_name("web-evidence.json")
+    evidence = {
+        key: release[key] for key in (
+            "run_id", "document_id", "pdf_sha256", "source_manifest_sha256", "exact_index_sha256",
+        )
+    }
+    evidence.update(status="failed", checks=[])
+    try:
+        run(release, read_json(args.case), output, evidence)
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError, httpx.HTTPError) as error:
+        evidence["error"] = str(error)
+        print(f"Web verification failed. See {output}", file=sys.stderr, flush=True)
+    else:
+        evidence["status"] = "passed"
+    finally:
+        write_json(output, evidence)
+    return int(evidence["status"] != "passed")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

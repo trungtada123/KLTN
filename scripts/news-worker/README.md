@@ -1,0 +1,87 @@
+# Worker thu RSS định kỳ
+
+Worker này chạy độc lập với web/API, chỉ lấy RSS từ nguồn đã đăng ký và tải
+bài hợp lệ. Không gọi Gemini, SearxNG, Telegram hoặc giao dịch. Tắt worker
+không xóa kho tin và không dừng chat. Khởi động web không tự bật worker.
+
+Trên máy Windows/WSL đã chuẩn bị cho KLTN:
+
+```powershell
+& D:\KLTN\scripts\news-worker\Start.ps1
+& D:\KLTN\scripts\news-worker\Status.ps1
+& D:\KLTN\scripts\news-worker\Stop.ps1
+```
+
+Script dùng cùng interpreter host, distribution WSL, PostgreSQL và đường dẫn
+artifact của cấu hình KLTN. Đường dẫn UNC/Windows của artifact được chuyển
+sang Linux như launcher web. Không reset database, migrate hoặc sửa `.env`.
+
+## Giới hạn
+
+Các giá trị mặc định có thể ghi đè trong `.env` nếu cần:
+
+```dotenv
+NEWS_WORKER_INTERVAL_SECONDS=1800
+NEWS_WORKER_MAX_ARTICLES=16
+NEWS_WORKER_CYCLE_TIMEOUT_SECONDS=60
+NEWS_WORKER_STATE_DIR=.runtime/news-worker
+```
+
+Lượt đầu chạy ngay sau khởi động; lượt sau cách thời điểm bắt đầu lượt trước
+30 phút, không cần có người hỏi chat. Interval tối thiểu 60 giây chỉ dành cho
+kiểm thử hoặc nhu cầu đã xác định; nghiệm thu hai lượt ở cấu hình 30 phút
+không được thay bằng hai lần gọi `--once` hay giảm interval rồi gọi là 30 phút.
+
+Collector giữ giới hạn tải bài, thời gian toàn lượt, số tải đồng thời và
+robots/nguồn cho phép. Kết nối PostgreSQL có connect timeout 5 giây, statement
+timeout 10 giây và lock timeout 5 giây. Bài chỉ được lưu nếu qua quy tắc nguồn,
+retention và hash. Timeout/failure không làm mất snapshot đã lưu trước đó.
+
+Mỗi lượt chạy trong một tiến trình con được sở hữu riêng. Deadline 60 giây
+bao cả đọc/lưu SQL, tải nguồn và parse; quá hạn thì chỉ dừng tiến trình con
+của lượt đó, giữ scheduler để thử tiếp ở mốc kế tiếp. Cấu hình kết nối truyền
+qua pipe stdin, không đưa mật khẩu vào command line hoặc log. Khởi động/import
+cũng nằm trong ngân sách thời gian này.
+
+Khóa `flock` tồn tại suốt đời tiến trình, kể cả khi chạy qua entrypoint worker
+cũ. Chạy Start thêm lần nữa dùng lại worker đang sở hữu; không tạo tiến trình
+thu thập thứ hai. Lệnh Stop đối chiếu PID, thời điểm bắt đầu, process group và
+đường gọi trước khi gửi tín hiệu. PID đã tái sử dụng thì từ chối dừng.
+
+## Nhật ký
+
+Mặc định thư mục private `D:\KLTN\.runtime\news-worker` gồm:
+
+- `process.json`: căn cứ sở hữu tiến trình; không phải bằng chứng nó còn sống.
+- `started.json`: mốc bắt đầu worker.
+- `cycles.jsonl`: toàn bộ kết quả từng lượt, không chỉ lượt đạt.
+- `latest.json`: kết quả lượt hoàn tất gần nhất, có mốc lượt kế tiếp.
+- `worker.log`: stdout đã lọc và thông báo vận hành.
+
+Status kiểm tiến trình thật, không suy từ file lock/receipt. Nhật ký tách
+`new_urls`, `new_versions`, `reused_incoming`, `reused_cached`,
+`rejected_articles`, `article_requests`, `article_failures`,
+`discovery_failures`. Một URL có bản sửa là phiên bản mới, không tự thành bài
+hoặc sự kiện mới. Cache/304/nội dung không đổi được tính riêng, không đếm cả
+kho cũ thành số bài đã dùng lại. Warning chỉ ghi mã loại, không ghi payload,
+key, environment hay traceback từ provider.
+
+Worker và live chat có thể thu trùng cùng nguồn. Trên PostgreSQL, thao tác
+lưu được xếp hàng bằng transaction advisory lock; nếu hai lượt cùng thu một
+revision, bản đã commit trước giữ nguyên capture time. Nguồn thay đổi vẫn là
+revision riêng; các snapshot cũ không bị viết lại. Đây là bảo vệ runtime
+PostgreSQL của bản demo, không phải cam kết mọi backend SQL khác có cùng
+cơ chế điều phối nhiều writer.
+
+Kho tin được nuôi đều không đồng nghĩa có đầy đủ lịch sử. RSS thiên về bài
+mới; nguồn cũ cần bổ sung riêng. Các ngày xuất bản và thu nhận vẫn được giữ
+tách biệt, không backdate dữ liệu vừa thu để dùng cho mốc quá khứ.
+
+## Kiểm thử không gọi mạng
+
+```powershell
+wsl -d FinAgentFinalV1 -u root -- /root/.local/finagent-kltn-runtime/host-venv/bin/python /mnt/d/KLTN/backend/scripts/check_gemini_pool.py backend/tests/unit/test_news_worker.py backend/tests/unit/test_news_worker_cycle.py backend/tests/unit/test_news_ingestion.py
+```
+
+Lệnh kiểm sử dụng fixture và collector giả, không phải hai lượt thu RSS thật.
+Kết quả vận hành thật phải đối chiếu tiến trình sống và `cycles.jsonl`.

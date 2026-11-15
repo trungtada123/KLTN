@@ -1,0 +1,286 @@
+"""Bounded, private projection of executor results for answer synthesis."""
+
+import re
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from itertools import islice
+
+_USABLE = ("complete", "partial", "source_limited")
+_MAX_REFS = 32
+_MAX_PER_TASK = 8
+_MAX_SESSIONS = 64
+_MAX_EXCERPT = 1000
+_PRIVATE_TEXT = re.compile(
+    r"https?://\S+|(?:AIza[A-Za-z0-9_-]{25,}|AQ\.[A-Za-z0-9_-]{30,})", re.I
+)
+
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _items(value, limit):
+    return islice(value, limit) if isinstance(value, (list, tuple)) else ()
+
+
+def _text(value, limit=160):
+    if not isinstance(value, str):
+        return None
+    return _PRIVATE_TEXT.sub("[đã ẩn]", value[: limit * 4]).strip()[:limit] or None
+
+
+def _symbol(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Z0-9.-]{1,16}", value) else None
+
+
+def _iso(value, *, day=False):
+    try:
+        if day:
+            if isinstance(value, datetime):
+                return None
+            return (value if isinstance(value, date) else date.fromisoformat(value)).isoformat()
+        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        return stamp.isoformat() if stamp.utcoffset() is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _number(value):
+    if not isinstance(value, (str, int, float, Decimal)) or isinstance(value, bool):
+        return None
+    try:
+        raw = str(value)
+        number = Decimal(raw) if len(raw) <= 64 else None
+    except (InvalidOperation, ValueError):
+        return None
+    if number is None or not number.is_finite() or not -40 <= number.adjusted() <= 30:
+        return None
+    if number == 0:
+        return "0"
+    result = format(number, "f")
+    return result.rstrip("0").rstrip(".") if "." in result else result
+
+
+def _index(value, *, minimum=0):
+    return value if type(value) is int and minimum <= value <= 10000 else None
+
+
+def _present(**values):
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _context(task):
+    entities = list(_items(task.get("entities"), 2))
+    window = _dict(task.get("time_scope"))
+    constraints = _dict(task.get("constraints"))
+    scope = constraints.get("scope")
+    return _present(
+        ticker=_symbol(_dict(entities[0]).get("ticker")) if len(entities) == 1 else None,
+        operation=_text(task.get("operation"), 32),
+        aggregation=_text(task.get("aggregation"), 32),
+        scope=scope if scope in ("separate", "consolidated") else None,
+        period_start=_iso(window.get("start"), day=True),
+        period_end=_iso(window.get("date") or window.get("end"), day=True),
+    )
+
+
+def _market(section, task):
+    for claim in _items(section.get("claims"), _MAX_PER_TASK):
+        if not isinstance(claim, dict) or claim.get("claim_type") != "market_metric":
+            continue
+        if claim.get("support_status") != "supported":
+            continue
+        ticker, metric = _symbol(claim.get("ticker")), _text(claim.get("metric"), 64)
+        observation = _dict(claim.get("value"))
+        value, unit = _number(observation.get("value")), _text(observation.get("unit"), 64)
+        inputs = observation.get("inputs")
+        if not (ticker and metric and unit and isinstance(inputs, (list, tuple)) and inputs):
+            continue
+        dates = [_iso(_dict(row).get("date"), day=True) for row in _items(inputs, 10001)]
+        if len(dates) != len(inputs) or None in dates:
+            continue
+        sessions = sorted(set(dates))
+        source = _dict(_dict(inputs[0]).get("source_row")) or _dict(inputs[0])
+        operation = _text(task.get("operation"), 32)
+        if operation == "history":
+            for row, day in zip(inputs, dates, strict=True):
+                number = _number(_dict(row).get("value"))
+                if number is not None:
+                    yield (ticker, metric, day, number), {
+                        "kind": "number", "ticker": ticker, "metric": metric,
+                        "value": number, "unit": unit, "operation": operation,
+                        "period_end": day, "source": {"name": "SSI FCData"},
+                    }
+            continue
+        if value is None:
+            continue
+        channel = _text(source.get("channel"), 64) if len(inputs) == 1 else None
+        aggregation = _text(task.get("aggregation"), 32)
+        extreme_dates = (
+            sorted({day for row, day in zip(inputs, dates, strict=True)
+                    if _number(_dict(row).get("value")) == value})
+            if aggregation in {"min", "max"} else []
+        )
+        yield (ticker, metric, tuple(sessions), value), _present(
+            kind="number", ticker=ticker, metric=metric, value=value, unit=unit,
+            operation=operation, aggregation=aggregation,
+            quote_kind=_text(task.get("quote_kind"), 32),
+            period_start=sessions[0] if len(sessions) > 1 else None,
+            period_end=sessions[-1],
+            sample_count=_index(observation.get("sample_count"), minimum=1),
+            session_dates=sessions if len(sessions) <= _MAX_SESSIONS else None,
+            extreme_dates=extreme_dates if 0 < len(extreme_dates) <= _MAX_SESSIONS else None,
+            event_time=_iso(source.get("event_time")) if len(inputs) == 1 else None,
+            source=_present(name="SSI FCData", channel=channel),
+        )
+
+
+def _financial_source(identity, report_title=None):
+    return _present(
+        name=_text(report_title) or "Báo cáo tài chính",
+        page=_index(identity.get("page"), minimum=1),
+        table=_text(identity.get("table_id"), 64),
+        row=_index(identity.get("row")), col=_index(identity.get("col")),
+        row_code=_text(identity.get("row_code"), 32),
+        unit_page=_index(identity.get("unit_page"), minimum=1),
+        heading=_text(identity.get("heading")), column=_text(identity.get("column_label")),
+    )
+
+
+def _cell(proof, context):
+    if not isinstance(proof, dict):
+        return None
+    document, source_id = proof.get("document_id"), proof.get("source_id")
+    value, unit = _number(proof.get("value")), _text(proof.get("unit"), 64)
+    metric, day = _text(proof.get("label")), _iso(proof.get("day"), day=True)
+    proof_ticker = _symbol(proof.get("ticker"))
+    task_ticker = context.get("ticker")
+    if proof_ticker and task_ticker and proof_ticker != task_ticker:
+        return None
+    ticker = proof_ticker or task_ticker
+    source = _financial_source(proof, proof.get("report_title"))
+    if (not all(isinstance(part, str) and part for part in (document, source_id))
+            or not (unit and metric and day and ticker and "page" in source)
+            or value is None):
+        return None
+    return (document, source_id), _present(
+        kind="number", ticker=ticker, metric=metric, value=value, unit=unit, source=source,
+        scope=context.get("scope"), operation=context.get("operation"),
+        period_start=_iso(proof.get("period_start"), day=True), period_end=day,
+        period_role=_text(proof.get("period_role"), 32),
+    )
+
+
+def _financial(section, task):
+    context = _context(task)
+    proved = set()
+    for proof in (section.get("verified_numeric"), *_items(section.get("verified_numerics"), 8)):
+        if cell := _cell(proof, context):
+            proved.add(cell[0])
+            yield cell
+
+    calculation = _dict(section.get("calculation"))
+    formula = calculation.get("formula")
+    value, unit = _number(calculation.get("value")), _text(calculation.get("unit"), 64)
+    operands = [_cell(proof, context) for proof in _items(calculation.get("operand_proofs"), 3)]
+    if (section.get("status") == "complete" and value is not None and unit
+            and formula in ("subtract", "add", "ratio", "percent_change", "percent_of_total")
+            and len(operands) == 2 and all(operands)):
+        order = list(_items(calculation.get("operand_order"), 3))
+        if len(order) != 2:
+            order = [None, None]
+        for cell, operand_task in zip(operands, order, strict=True):
+            proved.add(cell[0])
+            yield cell[0], {**cell[1], "_operand_task": operand_task}
+        keys = tuple(cell[0] for cell in operands)
+        left, right = (cell[1] for cell in operands)
+        yield ("calculation", formula, keys), _present(
+            kind="number", ticker=context.get("ticker"), operation="calculate",
+            metric=left.get("metric") if left.get("metric") == right.get("metric") else None,
+            value=value, unit=unit, formula=formula, _operand_keys=keys,
+            source={"name": "Báo cáo tài chính"},
+        )
+
+    sources = (section.get("financial"), *_items(section.get("source_turns"), 8))
+    for report in sources:
+        if not isinstance(report, dict) or report.get("status") not in ("draft", "partial"):
+            continue
+        if _dict(report.get("publication_validation")).get("valid") is False:
+            continue
+        document = report.get("document_id")
+        if not isinstance(document, str) or not document:
+            continue
+        for citation in _items(report.get("citations"), _MAX_PER_TASK):
+            if not isinstance(citation, dict) or any(
+                citation.get(key) is not None for key in ("table_id", "row", "col")
+            ):
+                continue
+            source_id, quote = citation.get("source_id"), _text(citation.get("quote"), _MAX_EXCERPT)
+            source = _financial_source(citation, report.get("report_title"))
+            if (isinstance(source_id, str) and source_id and (document, source_id) not in proved
+                    and quote and "page" in source):
+                yield (document, source_id), {**context, "kind": "passage", "text": quote,
+                                               "source": source}
+
+
+def _news(section, task):
+    context = _context(task)
+    for claim in _items(section.get("claims"), 16):
+        if not isinstance(claim, dict) or claim.get("claim_type") != "fact":
+            continue
+        status = claim.get("support_status")
+        if status not in ("confirmed", "reported", "disputed"):
+            continue
+        ticker = _symbol(claim.get("ticker")) or context.get("ticker")
+        for evidence in _items(claim.get("evidence"), _MAX_PER_TASK):
+            evidence = _dict(evidence)
+            quote = _text(evidence.get("quote"), _MAX_EXCERPT)
+            published = _iso(evidence.get("published_at"))
+            name = _text(evidence.get("source"))
+            if not (quote and published and name):
+                continue
+            identity = (name, published, quote, ticker, status)
+            yield identity, _present(
+                kind="passage", ticker=ticker, operation=context.get("operation"),
+                text=quote, support_status=status, published_at=published,
+                event_time=_iso(claim.get("event_time")), source={"name": name},
+            )
+
+
+def synthesis_evidence(sections) -> list[dict]:
+    """Return local references to eligible facts without exposing source access tokens."""
+    refs = []
+    emitted = {}
+    projectors = {"market": _market, "news": _news, "financial": _financial}
+    for section in _items(sections, 16):
+        if not isinstance(section, dict) or section.get("status") not in _USABLE:
+            continue
+        service, task_id = section.get("service"), section.get("task_id")
+        project = projectors.get(service) if isinstance(service, str) else None
+        if project is None or not isinstance(task_id, str):
+            continue
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", task_id):
+            continue
+        local_refs = {}
+        entries = project(section, _dict(section.get("task")))
+        for key, fields in entries:
+            if key in local_refs:
+                continue
+            operand_task = fields.pop("_operand_task", None)
+            if isinstance(operand_task, str) and (service, operand_task, key) in emitted:
+                local_refs[key] = emitted[(service, operand_task, key)]
+                continue
+            operand_keys = fields.pop("_operand_keys", ())
+            if operand_keys:
+                if not all(operand in local_refs for operand in operand_keys):
+                    continue
+                fields["operand_refs"] = [local_refs[operand] for operand in operand_keys]
+            ref = f"E{len(refs) + 1}"
+            local_refs[key] = ref
+            emitted[(service, task_id, key)] = ref
+            refs.append({"ref": ref, "task_id": task_id, "service": service, **fields})
+            if len(refs) >= _MAX_REFS:
+                return refs
+            if len(local_refs) >= _MAX_PER_TASK:
+                break
+    return refs

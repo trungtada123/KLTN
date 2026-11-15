@@ -1,0 +1,33 @@
+use_default_settings:
+  engines:
+    keep_only:
+      - duckduckgo
+      - google
+      - google news
+
+general:
+  instance_name: FinAgent News Discovery
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  default_lang: vi-VN
+  formats:
+    - html
+    - json
+
+server:
+  bind_address: "0.0.0.0"
+  secret_key: "finagent-local-news-search-change-this-key"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: google
+    disabled: false
+  - name: google news
+    disabled: false
+

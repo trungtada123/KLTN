@@ -1,0 +1,12 @@
+{
+  "distro": "Ubuntu",
+  "host_python": "/mnt/c/path/to/KLTN/backend/.venv/bin/python",
+  "worker_python": "~/.local/share/finagent-r2/worker-venv/bin/python",
+  "home": "~/.local/share/finagent-r2/phien-ban-moi",
+  "assets_release": "/mnt/c/path/to/KLTN_BCTC_R2_20261107",
+  "embedding_cache": "~/.cache/finagent-r2/sentence_transformers",
+  "tokenizer_cache": "~/.cache/finagent-r2/tiktoken",
+  "gemini_env": null,
+  "explicit_fast_path": true,
+  "prewarm": false
+}

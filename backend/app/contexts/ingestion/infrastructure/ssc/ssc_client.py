@@ -291,9 +291,7 @@ class SSCSourceAdapter:
                 except ValueError:
                     try:
                         retry_date = parsedate_to_datetime(retry_after)
-                        backoff = max(
-                            (retry_date - datetime.now(UTC)).total_seconds(), 2**attempt
-                        )
+                        backoff = max((retry_date - datetime.now(UTC)).total_seconds(), 2**attempt)
                     except (TypeError, ValueError, OverflowError):
                         backoff = 2**attempt
                 if backoff > 60:

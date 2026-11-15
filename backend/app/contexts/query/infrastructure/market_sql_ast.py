@@ -1,0 +1,348 @@
+"""Bound model SQL to server-owned Market projections without choosing its query.
+
+The model retains its joins, formulas, filters, CTEs, windows and aggregation.
+This boundary validates the model tree before inserting trusted projections;
+physical source schemas and point-in-time predicates belong to those projections.
+Database read-only transactions and execution timeouts remain the caller's duty.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import sqlglot
+from app.contexts.market.application.data_catalog import PUBLIC_MODELS
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.lineage import lineage
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import build_scope
+
+MAX_SQL_BYTES = 32768
+MAX_AST_NODES = 2000
+MAX_AST_DEPTH = 64
+MAX_JOINS = 12
+MAX_CTES = 12
+MAX_SUBQUERIES = 24
+PUBLIC_TABLES = frozenset(PUBLIC_MODELS)
+SAFE_FUNCTIONS = frozenset(
+    {
+        "ABS",
+        "AVG",
+        "CAST",
+        "CEIL",
+        "COALESCE",
+        "COUNT",
+        "DATE",
+        "DATE_ADD",
+        "DATE_DIFF",
+        "DATE_SUB",
+        "DENSE_RANK",
+        "EXP",
+        "EXTRACT",
+        "FIRST_VALUE",
+        "FLOOR",
+        "GREATEST",
+        "LAG",
+        "LAST_VALUE",
+        "LEAD",
+        "LEAST",
+        "LN",
+        "LOG",
+        "LOWER",
+        "MAX",
+        "MIN",
+        "NTH_VALUE",
+        "NTILE",
+        "NULLIF",
+        "POWER",
+        "RANK",
+        "ROUND",
+        "ROW_NUMBER",
+        "SQRT",
+        "STDDEV",
+        "STDDEV_POP",
+        "STDDEV_SAMP",
+        "SUM",
+        "TIMESTAMP_TRUNC",
+        "TRIM",
+        "TS_OR_DS_TO_DATE",
+        "UPPER",
+        "VARIANCE",
+        "VAR_POP",
+        "VAR_SAMP",
+        "CASE",
+        "IF",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedMarketSql:
+    raw_sql: str
+    executed_sql: str
+    referenced_tables: tuple[str, ...]
+    output_columns: tuple[str, ...]
+    column_lineage: dict[str, tuple[str, ...]]
+    source_columns: tuple[str, ...]
+    qualified_sql: str
+
+
+def _default_schema() -> dict[str, dict[str, str]]:
+    return {
+        name: {column.name: str(column.type) for column in model.__table__.columns}
+        for name, model in PUBLIC_MODELS.items()
+    }
+
+
+def _parse_one(sql: str) -> exp.Expr:
+    try:
+        statements = sqlglot.parse(sql, read="postgres")
+    except (SqlglotError, RecursionError) as exc:
+        raise ValueError("Market SQL could not be parsed") from exc
+    if len(statements) != 1 or not isinstance(statements[0], (exp.Select, exp.SetOperation)):
+        raise ValueError("Market SQL must contain one read-only query")
+    return statements[0]
+
+
+def _validate_tree(query: exp.Expr) -> None:
+    counts = {"nodes": 0, "joins": 0, "ctes": 0, "subqueries": 0}
+    stack = [(query, 0)]
+    forbidden = tuple(
+        getattr(exp, name)
+        for name in (
+            "Insert",
+            "Update",
+            "Delete",
+            "Create",
+            "Drop",
+            "Alter",
+            "Merge",
+            "TruncateTable",
+            "Command",
+            "Copy",
+            "Into",
+            "Lock",
+            "Transaction",
+            "Commit",
+            "Rollback",
+            "Grant",
+            "Revoke",
+            "Execute",
+            "Set",
+            "Use",
+            "Pragma",
+            "Attach",
+            "Detach",
+            "Analyze",
+            "Vacuum",
+            "Parameter",
+            "Placeholder",
+            "SessionParameter",
+            "TableSample",
+            "Lateral",
+            "Values",
+        )
+        if hasattr(exp, name)
+    )
+    unsupported_select_args = (
+        "kind",
+        "hint",
+        "into",
+        "operation_modifiers",
+        "exclude",
+        "match",
+        "laterals",
+        "connect",
+        "pivots",
+        "prewhere",
+        "distribute",
+        "sort",
+        "cluster",
+        "locks",
+        "sample",
+        "settings",
+        "format",
+        "options",
+        "for_",
+    )
+    while stack:
+        node, depth = stack.pop()
+        counts["nodes"] += 1
+        if counts["nodes"] > MAX_AST_NODES or depth > MAX_AST_DEPTH:
+            raise ValueError("Market SQL exceeds its AST budget")
+        if node.comments:
+            raise ValueError("Model SQL comments are not allowed")
+        if isinstance(node, forbidden):
+            raise ValueError("Market SQL contains a forbidden operation")
+        if isinstance(node, exp.Identifier) and node.name.casefold().startswith("_scope_"):
+            raise ValueError("Model SQL cannot reference the reserved scope namespace")
+        if isinstance(node, exp.With) and node.args.get("recursive"):
+            raise ValueError("Recursive model CTEs are not allowed")
+        if isinstance(node, exp.CTE):
+            counts["ctes"] += 1
+            if node.alias in PUBLIC_TABLES:
+                raise ValueError("Model CTEs cannot shadow public Market relations")
+        if isinstance(node, exp.Subquery):
+            counts["subqueries"] += 1
+        if isinstance(node, exp.Join):
+            counts["joins"] += 1
+            if node.args.get("method") == "NATURAL" or node.args.get("kind") == "CROSS":
+                raise ValueError("Natural and Cartesian joins are not supported")
+            if not node.args.get("on") and not node.args.get("using"):
+                raise ValueError("Model joins need an explicit join condition")
+        if isinstance(node, exp.Select) and any(
+            node.args.get(key) for key in unsupported_select_args
+        ):
+            raise ValueError("Market SQL contains an unsupported SELECT modifier")
+        if isinstance(node, exp.Table):
+            if node.db or node.catalog or not isinstance(node.this, exp.Identifier):
+                raise ValueError("Model SQL cannot name physical schemas or table functions")
+            if any(node.args.get(key) for key in ("pivots", "version", "when")):
+                raise ValueError("Model SQL contains an unsupported relation modifier")
+        if isinstance(node, exp.Column) and (node.db or node.catalog):
+            raise ValueError("Model columns cannot name physical schemas")
+        # SQLGlot models boolean AND/OR as Func nodes. They remain ordinary
+        # validated boolean syntax; treating them as database function calls
+        # wrongly rejects every useful multi-condition source filter.
+        if isinstance(node, exp.Func) and not isinstance(node, (exp.And, exp.Or)):
+            if isinstance(node, exp.Anonymous) or node.sql_name() not in SAFE_FUNCTIONS:
+                raise ValueError("Market SQL contains an unsupported function")
+        if isinstance(node, exp.DataType) and node.args.get("kind"):
+            raise ValueError("User-defined SQL types are not supported")
+        stack.extend((child, depth + 1) for child in node.iter_expressions())
+    if any(
+        counts[key] > maximum
+        for key, maximum in (
+            ("joins", MAX_JOINS),
+            ("ctes", MAX_CTES),
+            ("subqueries", MAX_SUBQUERIES),
+        )
+    ):
+        raise ValueError("Market SQL exceeds its query-shape budget")
+
+
+def _relations(query: exp.Expr, allowed: set[str]) -> set[str]:
+    scope = build_scope(query)
+    if scope is None:
+        raise ValueError("Market SQL needs a readable query scope")
+    referenced = set()
+    for current in scope.traverse():
+        for source in current.sources.values():
+            if isinstance(source, exp.Table):
+                if source.name not in allowed:
+                    raise ValueError("Model SQL may read only supplied public Market projections")
+                referenced.add(source.name)
+    if not referenced:
+        raise ValueError("Market SQL needs a public Market source")
+    return referenced
+
+
+def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[str]):
+    scope = build_scope(query)
+    outputs = [selected.alias_or_name for selected in query.selects]
+    if not outputs or any(not name for name in outputs) or len(outputs) != len(set(outputs)):
+        raise ValueError("Market SQL needs unique named output columns")
+    graph = lineage(None, query, schema=dict(schema), dialect="postgres", scope=scope)
+    columns: dict[str, tuple[str, ...]] = {}
+    for output, root in graph.items():
+        sources = set()
+        row_count = False
+        for node in root.walk():
+            if isinstance(node.expression, exp.Table):
+                column = node.name.rsplit(".", 1)[-1].strip('"')
+                sources.add(f"{node.expression.name}.{column}")
+            row_count |= any(
+                isinstance(count.this, exp.Star)
+                or (isinstance(count.this, exp.Literal) and count.this.this == "1")
+                for count in node.expression.find_all(exp.Count)
+            )
+        if not sources and row_count:
+            sources.update(f"{table}.*" for table in referenced)
+        if not sources:
+            expression = root.expression.unalias()
+            if not isinstance(expression, exp.Literal) or not expression.is_string:
+                raise ValueError("Selected numeric outputs need source-column lineage")
+        columns[output] = tuple(sorted(sources))
+    if not any(columns.values()):
+        raise ValueError("Selected outputs need source-column lineage")
+    return tuple(outputs), columns
+
+
+def prepare_market_sql(
+    sql: str,
+    projections: Mapping[str, str],
+    *,
+    max_rows: int = 100,
+    schema: Mapping[str, Any] | None = None,
+) -> PreparedMarketSql:
+    """Validate actual model SQL and substitute trusted scoped relation queries.
+
+    ``projections`` contains server-owned SELECT strings, not model input.
+    ``schema`` follows sqlglot's table -> column -> SQL type mapping. Returned
+    lineage describes model expressions before projection substitution; it is
+    column provenance, not a claim of exact per-row aggregate evidence.
+    """
+    if not isinstance(sql, str) or not sql.strip() or len(sql.encode("utf-8")) > MAX_SQL_BYTES:
+        raise ValueError("Market SQL exceeds its text budget or is empty")
+    if type(max_rows) is not int or not 1 <= max_rows <= 1000:
+        raise ValueError("max_rows must be between 1 and 1000")
+    allowed = set(projections)
+    if not allowed or not allowed <= PUBLIC_TABLES:
+        raise ValueError("Only public Market projection names are allowed")
+    query = normalize_identifiers(_parse_one(sql), dialect="postgres")
+    _validate_tree(query)
+    referenced = _relations(query, allowed)
+    physical_schema = dict(schema) if schema is not None else _default_schema()
+    try:
+        qualified = qualify(
+            query.copy(),
+            dialect="postgres",
+            schema=physical_schema,
+            identify=False,
+            quote_identifiers=False,
+            allow_partial_qualification=False,
+            validate_qualify_columns=True,
+        )
+        output_columns, column_lineage = _output_lineage(qualified, physical_schema, referenced)
+    except (SqlglotError, RecursionError) as exc:
+        raise ValueError("Market SQL has invalid or ambiguous columns") from exc
+    qualified_sql = qualified.sql(dialect="postgres")
+    trusted = {}
+    for name in referenced:
+        projection = projections[name]
+        if not isinstance(projection, str):
+            raise ValueError("Server projections must be SQL query strings")
+        trusted[name] = _parse_one(projection)
+    rewritten = qualified.copy()
+    # Snapshot the original relation nodes: injected trusted physical relations
+    # must never be walked again as if they were model-provided references.
+    for table in list(rewritten.find_all(exp.Table)):
+        if table.name in trusted:
+            alias = table.args.get("alias")
+            table.replace(
+                exp.Subquery(
+                    this=trusted[table.name].copy(),
+                    alias=alias.copy()
+                    if alias
+                    else exp.TableAlias(this=exp.to_identifier(table.name)),
+                )
+            )
+    bounded = exp.select("*").from_(rewritten.subquery("_scope_result")).limit(max_rows + 1)
+    executed_sql = bounded.sql(dialect="postgres")
+    if len(executed_sql.encode("utf-8")) > 524288:
+        raise ValueError("Expanded Market SQL exceeds its text budget")
+    return PreparedMarketSql(
+        raw_sql=sql,
+        executed_sql=executed_sql,
+        referenced_tables=tuple(sorted(referenced)),
+        output_columns=output_columns,
+        column_lineage=column_lineage,
+        source_columns=tuple(
+            sorted({column for columns in column_lineage.values() for column in columns})
+        ),
+        qualified_sql=qualified_sql,
+    )

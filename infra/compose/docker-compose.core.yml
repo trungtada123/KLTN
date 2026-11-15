@@ -8,7 +8,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - postgres_core_data:/var/lib/postgresql/data
+      - postgres_core_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U finagent -d finagent"]
       interval: 5s
@@ -22,11 +22,40 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://finagent:finagent@postgres:5432/finagent
       APP_ENV: development
+      MARKET_DATA_MODE: database
+      MARKET_DATA_SNAPSHOT_ID: market-fixture-2026-09-09-v1
+      # Portfolio database mode is enabled only after a user imports an SSI
+      # snapshot; the core profile keeps the deterministic demo available.
+      PORTFOLIO_DATA_MODE: fixture
+      CREDENTIAL_STORAGE_MODE: database
+      QUERY_TRACE_MODE: database
     ports:
       - "8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
+      market-init:
+        condition: service_completed_successfully
+
+  market-init:
+    build:
+      context: ../..
+      dockerfile: infra/docker/api/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+psycopg://finagent:finagent@postgres:5432/finagent
+    command:
+      - sh
+      - -c
+      - >-
+        alembic upgrade head &&
+        python scripts/bootstrap_market_core.py
+        --database-url "$DATABASE_URL"
+        --snapshot-id market-fixture-2026-09-09-v1
+        --as-of 2026-09-09T08:00:00+00:00
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   frontend:
     build:

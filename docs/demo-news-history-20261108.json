@@ -1,0 +1,309 @@
+{
+  "curation_note": "Curated example accepted and imported on 2026-11-08; see the acceptance receipt for actual source hashes and acquisition times. Revalidate fetched source text, dates and linkage before any later import. Source release precision is recorded separately. Historical articles become known to this system only at actual ingestion time.",
+  "chains": [
+    {
+      "id": "fpt-ai-factory-vietnam-2024",
+      "issuer": "FPT",
+      "title": "Nhà máy AI FPT tại Việt Nam: công bố đầu tư tới chuẩn bị cung cấp dịch vụ",
+      "link_basis": "Same FPT/NVIDIA AI Factory initiative and Vietnam facility; latter explicitly calls the facility result of the NVIDIA partnership. Do not infer revenue or profit from planned capacity.",
+      "stages": [
+        {
+          "url": "https://fpt.com/en/news/fpt-to-shape-the-future-of-ai-and-cloud-on-a-global-scale-in-collaboration-with-nvidia",
+          "title": "FPT to Shape the Future of AI and Cloud on a Global Scale in Collaboration with NVIDIA",
+          "published_at": "2024-04-23T00:00:00+07:00",
+          "publication_precision": "date",
+          "stage": "FPT công bố kế hoạch đầu tư 200 triệu USD xây dựng nhà máy AI với NVIDIA.",
+          "evidence_quote": "FPT plans to invest USD 200 million in building an AI factory that will serve as a sovereign cloud.",
+          "publication_evidence": {
+            "url": "https://fpt.com/en/news/fpt-to-shape-the-future-of-ai-and-cloud-on-a-global-scale-in-collaboration-with-nvidia",
+            "basis": "Publisher printed date or datePublished metadata; precision: date",
+            "date": "2024-04-23T00:00:00+07:00"
+          }
+        },
+        {
+          "url": "https://fpt.com/en/news/inside-fpts-first-ai-factory-in-vietnam-thousands-of-nvidia-superchips-in-action",
+          "title": "Inside FPT's first AI Factory in Vietnam: Thousands of NVIDIA Superchips in action",
+          "published_at": "2024-12-06T00:00:00+07:00",
+          "publication_precision": "date",
+          "stage": "FPT giới thiệu cơ sở tại Việt Nam, công bố sẵn sàng cung cấp dịch vụ từ tháng 1/2025. Đây là lịch sẵn sàng công bố, chưa tự xác minh doanh thu hoặc vận hành sau tháng 1.",
+          "evidence_quote": "will be ready to provide services starting January 2025.",
+          "publication_evidence": {
+            "url": "https://fpt.com/en/news/inside-fpts-first-ai-factory-in-vietnam-thousands-of-nvidia-superchips-in-action",
+            "basis": "Publisher printed date or datePublished metadata; precision: date",
+            "date": "2024-12-06T00:00:00+07:00"
+          }
+        }
+      ],
+      "shared_event_identity": [
+        {
+          "value": "AI factory initiative",
+          "variants": [
+            "AI factory"
+          ]
+        },
+        {
+          "value": "NVIDIA partnership",
+          "variants": [
+            "NVIDIA"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fpt-cash-dividend-2024-proposal-approval-2025",
+      "issuer": "FPT",
+      "title": "Cổ tức tiền mặt FPT năm 2024: đề xuất tháng 3 tới phê duyệt tháng 4/2025",
+      "link_basis": "Same issuer and fiscal-year-2024 cash dividend of 20%, half paid in 2024 with remainder planned in Q2/2025. March proposal is followed by April AGM approval. These sources do not prove actual payment.",
+      "stages": [
+        {
+          "url": "https://vnexpress.net/fpt-du-kien-chia-thuong-cho-co-dong-tong-ty-le-35-4864607.html",
+          "title": "FPT dự kiến chia thưởng cho cổ đông tổng tỷ lệ 35%",
+          "published_at": "2025-03-22T17:45:00+07:00",
+          "publication_precision": "minute",
+          "stage": "Tài liệu trình ĐHĐCĐ đề xuất cổ tức tiền mặt 2024 tỷ lệ 20%; phần còn lại dự kiến quý II/2025.",
+          "evidence_quote": "tập đoàn này sẽ trả cổ tức năm 2024 bằng tiền theo tỷ lệ 20%",
+          "publication_evidence": {
+            "url": "https://vnexpress.net/fpt-du-kien-chia-thuong-cho-co-dong-tong-ty-le-35-4864607.html",
+            "basis": "Publisher printed date: Thứ bảy, 22/3/2025, 17:45 (GMT+7)",
+            "date": "2025-03-22T17:45:00+07:00"
+          }
+        },
+        {
+          "url": "https://fpt.com/vi/tin-tuc/fpt-dat-muc-tieu-tang-truong-20-phan-tram-doanh-thu-va-21-phan-tram-lntt-nam-2025",
+          "title": "FPT đặt mục tiêu tăng trưởng 20% doanh thu và 21% lợi nhuận trước thuế năm 2025",
+          "published_at": "2025-04-15T00:00:00+07:00",
+          "publication_precision": "date",
+          "stage": "ĐHĐCĐ thông qua chính sách cổ tức 2024, dự kiến trả 10% tiền mặt còn lại trong quý II/2025.",
+          "evidence_quote": "10% đã trả trong năm 2024 và dự kiến trả 10% còn lại vào quý 2/2025",
+          "publication_evidence": {
+            "url": "https://fpt.com/vi/tin-tuc/fpt-dat-muc-tieu-tang-truong-20-phan-tram-doanh-thu-va-21-phan-tram-lntt-nam-2025",
+            "basis": "Publisher printed date or datePublished metadata; precision: date",
+            "date": "2025-04-15T00:00:00+07:00"
+          }
+        }
+      ],
+      "shared_event_identity": [
+        {
+          "value": "Dividend programme",
+          "variants": [
+            "cổ tức"
+          ]
+        },
+        {
+          "value": "Dividend financial year 2024",
+          "variants": [
+            "2024"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hpg-dividend-2024-revision-2025",
+      "issuer": "HPG",
+      "title": "Cổ tức HPG năm 2024: đổi từ tiền mặt cộng cổ phiếu sang toàn bộ cổ phiếu",
+      "link_basis": "Same issuer and dividend financial year 2024. March proposal is 5% cash+15% shares; April revised resolution replaces it with 20% shares. These are sequential proposal changes, not contemporaneous contradictory facts.",
+      "stages": [
+        {
+          "url": "https://www.hoaphat.com.vn/tin-tuc/hoa-phat-dat-ke-hoach-doanh-thu-du-kien-170-000-ty-dong-trong-nam-2025.html",
+          "title": "Hòa Phát đặt kế hoạch doanh thu dự kiến 170.000 tỷ đồng trong năm 2025",
+          "published_at": "2025-03-26T00:00:00+07:00",
+          "publication_precision": "publisher_timestamp",
+          "stage": "HĐQT đề xuất cổ tức 2024 là 20%, gồm 5% tiền mặt và 15% cổ phiếu.",
+          "evidence_quote": "trong đó 5% bằng tiền mặt và 15% bằng cổ phiếu.",
+          "publication_evidence": {
+            "url": "https://www.hoaphat.com.vn/tin-tuc/hoa-phat-dat-ke-hoach-doanh-thu-du-kien-170-000-ty-dong-trong-nam-2025.html",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_timestamp",
+            "date": "2025-03-26T00:00:00+07:00"
+          }
+        },
+        {
+          "url": "https://vnexpress.net/hoa-phat-se-khong-tra-co-tuc-tien-mat-nam-2024-4871505.html",
+          "title": "Hòa Phát sẽ không trả cổ tức tiền mặt năm 2024",
+          "published_at": "2025-04-08T20:30:00+07:00",
+          "publication_precision": "publisher_timestamp",
+          "stage": "Bài báo dẫn nghị quyết thay đổi phương án: 20% toàn bộ bằng cổ phiếu, thay 5% tiền mặt và 15% cổ phiếu.",
+          "evidence_quote": "công ty sẽ trả cổ tức bằng cổ phiếu tỷ lệ 20%.",
+          "publication_evidence": {
+            "url": "https://vnexpress.net/hoa-phat-se-khong-tra-co-tuc-tien-mat-nam-2024-4871505.html",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_timestamp",
+            "date": "2025-04-08T20:30:00+07:00"
+          }
+        },
+        {
+          "url": "https://www.hoaphat.com.vn/tin-tuc/thong-bao-ve-ngay-giao-dich-co-phieu-phat-hanh-tra-co-tuc-nam-2024.html",
+          "title": "Thông báo về ngày giao dịch cổ phiếu phát hành trả cổ tức năm 2024",
+          "published_at": "2025-07-22T10:00:00+07:00",
+          "publication_precision": "publisher_timestamp",
+          "stage": "Thông báo HOSE thay đổi niêm yết thêm 1.279.215.655 cổ phiếu trả cổ tức năm 2024; ngày giao dịch 31/07/2025.",
+          "evidence_quote": "Lý do thay đổi niêm yết: Phát hành cổ phiếu để trả cổ tức năm 2024.",
+          "publication_evidence": {
+            "url": "https://www.hoaphat.com.vn/tin-tuc/thong-bao-ve-ngay-giao-dich-co-phieu-phat-hanh-tra-co-tuc-nam-2024.html",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_timestamp",
+            "date": "2025-07-22T10:00:00+07:00"
+          }
+        }
+      ],
+      "shared_event_identity": [
+        {
+          "value": "Dividend programme",
+          "variants": [
+            "cổ tức"
+          ]
+        },
+        {
+          "value": "Dividend financial year 2024",
+          "variants": [
+            "2024"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hpg-dung-quat-2-completion-2025",
+      "issuer": "HPG",
+      "title": "Dung Quất 2: chuẩn bị hoàn thành tháng 9 tới xác nhận hoàn thành đồng bộ",
+      "link_basis": "Exact named project Hòa Phát Dung Quất 2, BOF/blast furnace number 2 and September2025 completion schedule. Keep Dung Quat1 cumulative output separate from Dung Quat2 contribution.",
+      "stages": [
+        {
+          "url": "https://www.hoaphat.com.vn/cong-nghe/hoa-phat-khai-lo-thoi-so-2-dung-quat-2-da-san-sang.html",
+          "title": "Hòa Phát khai lò thổi số 2, Dung Quất 2 đã sẵn sàng",
+          "published_at": "2025-08-12T08:24:00+07:00",
+          "publication_precision": "publisher_timestamp",
+          "stage": "Lò BOF và RH vận hành ngày 05/08; dự kiến hoàn thành toàn bộ Dung Quất 2 trong tháng 9/2025.",
+          "evidence_quote": "tiến tới hoàn thành toàn bộ dự án ngay trong tháng 9/2025.",
+          "publication_evidence": {
+            "url": "https://www.hoaphat.com.vn/cong-nghe/hoa-phat-khai-lo-thoi-so-2-dung-quat-2-da-san-sang.html",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_timestamp",
+            "date": "2025-08-12T08:24:00+07:00"
+          }
+        },
+        {
+          "url": "https://www.hoaphat.com.vn/tin-tuc/hoa-phat-can-moc-15-trieu-tan-hrc.html",
+          "title": "Hòa Phát cán mốc 15 triệu tấn HRC",
+          "published_at": "2025-09-24T08:37:00+07:00",
+          "publication_precision": "publisher_timestamp",
+          "stage": "Công ty xác nhận các lò cao 1 và 2 của Dung Quất 2 đi vào vận hành từ quý II tới tháng 9, đánh dấu hoàn thành đồng bộ dự án.",
+          "evidence_quote": "đi vào vận hành, đánh dấu việc hoàn thành đồng bộ dự án.",
+          "publication_evidence": {
+            "url": "https://www.hoaphat.com.vn/tin-tuc/hoa-phat-can-moc-15-trieu-tan-hrc.html",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_timestamp",
+            "date": "2025-09-24T08:37:00+07:00"
+          }
+        }
+      ],
+      "shared_event_identity": [
+        {
+          "value": "Named Dung Quat 2 project",
+          "variants": [
+            "Dung Quất 2"
+          ]
+        },
+        {
+          "value": "2025 implementation year",
+          "variants": [
+            "2025"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tcb-cash-dividend-2024-paid-2025",
+      "issuer": "TCB",
+      "title": "Cổ tức tiền mặt năm2024 của TCB thực hiện năm2025: phê duyệt tới lịch chi trả",
+      "link_basis": "Same Techcombank financial-year-2024 cash dividend,1000VND/share,AGM26April2025,thenboardimplementationSeptember15 announcingrecordOctober1/payOctober22. Do not claim paymentcompleted from a plannedpaymentnotice.",
+      "stages": [
+        {
+          "url": "https://techcombank.com/content/dam/techcombank/public-site/documents/agm-vie.pdf",
+          "title": "Thông cáo báo chí ĐHĐCĐ thường niên Techcombank2025",
+          "published_at": "2025-04-26T00:00:00+07:00",
+          "publication_precision": "document_printed_date",
+          "stage": "ĐHĐCĐ2025 phê duyệt trả cổ tức tiền mặt1000đ/cổphiếu thực hiện trong2025.",
+          "evidence_quote": "các cổ đông đã phê duyệt tờ trình trả cổ tức tiền mặt 1.000 đồng/cổ phiếu",
+          "publication_evidence": {
+            "url": "https://techcombank.com/content/dam/techcombank/public-site/documents/agm-vie.pdf",
+            "basis": "Publisher printed date or datePublished metadata; precision: document_printed_date",
+            "date": "2025-04-26T00:00:00+07:00"
+          }
+        },
+        {
+          "url": "https://cafef.vn/techcombank-chuan-bi-tra-co-tuc-bang-tien-mat-188250915165648313.chn",
+          "title": "Techcombank chuẩn bị trả cổ tức bằng tiền mặt",
+          "published_at": "2025-09-15T16:56:00+07:00",
+          "publication_precision": "publisher_timestamp",
+          "stage": "HĐQT triển khai cổ tức2024 tỷlệ10%,1000đ/cổphiếu; ngàyđăngkýcuối1/10/2025,thanh toán dựkiến22/10/2025.",
+          "evidence_quote": "Ngày đăng ký cuối cùng để thực hiện quyền là 1/10/2025. Ngày thanh toán cổ tức là 22/10/2025.",
+          "publication_evidence": {
+            "url": "https://cafef.vn/techcombank-chuan-bi-tra-co-tuc-bang-tien-mat-188250915165648313.chn",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_timestamp",
+            "date": "2025-09-15T16:56:00+07:00"
+          }
+        }
+      ],
+      "shared_event_identity": [
+        {
+          "value": "Dividend programme",
+          "variants": [
+            "cổ tức"
+          ]
+        },
+        {
+          "value": "Dividend financial year 2024",
+          "variants": [
+            "2024"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tcb-sinh-loi-tu-dong-2-0-2024-2025",
+      "issuer": "TCB",
+      "title": "Sinh lời tự động2.0: chương trình kích hoạt cuối2024 tới giải thưởng2025",
+      "link_basis": "Exact named product version Sinh lời tự động2.0, same issuer. Stage1 marketingpromotion confirms availability; stage2 recognizes productdesign. Award is not proof of profit or investmentreturns.",
+      "stages": [
+        {
+          "url": "https://techcombank.com/thong-tin/thong-bao/co-hoi-nhan-voucher-mua-sam-100k-khi-nang-cap-tai-khoan-voi-sinh-loi-tu-dong",
+          "title": "Cơ hội nhận voucher mua sắm100K khi nâng cấp tài khoản với Sinh lời tự động2.0",
+          "published_at": "2024-12-27T03:00:00+07:00",
+          "publication_precision": "publisher_meta_timestamp",
+          "stage": "Chương trình kích hoạt Sinh lời tự động2.0 từ28/12/2024 đến10/01/2025.",
+          "evidence_quote": "khách hàng có cơ hội nhận voucher 100K khi bật Sinh lời tự động 2.0 trên Techcombank Mobile",
+          "publication_evidence": {
+            "url": "https://techcombank.com/thong-tin/thong-bao/co-hoi-nhan-voucher-mua-sam-100k-khi-nang-cap-tai-khoan-voi-sinh-loi-tu-dong",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_meta_timestamp",
+            "date": "2024-12-27T03:00:00+07:00"
+          }
+        },
+        {
+          "url": "https://techcombank.com/thong-tin/thong-bao/san-pham-techcombank-sinh-loi-tu-dong-gianh-giai-vang-stevie-awards",
+          "title": "Sản phẩm Techcombank Sinh lời tự động giành giải vàng Stevie Awards",
+          "published_at": "2025-09-10T13:23:00+07:00",
+          "publication_precision": "publisher_meta_timestamp",
+          "stage": "Thông báo ngày10/9 dẫn sựkiện9/9/2025: Sinh Lời Tự Động2.0 giành giải Vàng Stevie về thiết kế lấy khách hàng làm trọng tâm.",
+          "evidence_quote": "Sản phẩm Techcombank Sinh Lời Tự Động 2.0 của Ngân hàng TMCP Kỹ Thương Việt Nam",
+          "publication_evidence": {
+            "url": "https://techcombank.com/thong-tin/thong-bao/san-pham-techcombank-sinh-loi-tu-dong-gianh-giai-vang-stevie-awards",
+            "basis": "Publisher printed date or datePublished metadata; precision: publisher_meta_timestamp",
+            "date": "2025-09-10T13:23:00+07:00"
+          }
+        }
+      ],
+      "shared_event_identity": [
+        {
+          "value": "Named Auto-Earning product",
+          "variants": [
+            "Sinh Lời Tự Động"
+          ]
+        },
+        {
+          "value": "Version 2.0",
+          "variants": [
+            "2.0"
+          ]
+        }
+      ]
+    }
+  ],
+  "pending": [
+    "Importer must validate eachquote against actualretainedsource; dates keep actualknowledge time today. Scan-onlyPDFalternatives recorded in downloaded-candidates.json, not evidence."
+  ]
+}

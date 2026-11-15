@@ -1,0 +1,1008 @@
+"""Durable private-message channel for Astro Fi's shared query pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import re
+import secrets
+import time
+import unicodedata
+from collections import deque
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+import httpx
+
+from app.core.config import Settings
+from app.integrations.telegram.backend_client import (
+    BackendQueryError,
+    cached_price_backend,
+    create_backend_conversation,
+    delete_backend_conversation,
+    list_backend_conversations,
+    query_backend,
+)
+from app.integrations.telegram.commands import parse_callback_data, parse_command
+from app.integrations.telegram.presentation import (
+    format_query_response as format_query_response,
+)
+from app.integrations.telegram.presentation import (
+    render_answer,
+    safe_web_base_url,
+    split_telegram_text,
+)
+from app.integrations.telegram.security import (
+    contains_credentials,
+    protect_telegram_logs,
+    valid_bot_token,
+)
+from app.integrations.telegram.state import (
+    PollingLock,
+    QueueFull,
+    SQLiteTelegramState,
+    TelegramStateError,
+    WatchlistResult,
+)
+from app.integrations.telegram.transport import (
+    TelegramConflict,
+    TelegramDeliveryUnknown,
+    TelegramError,
+    TelegramTransport,
+    TelegramUnauthorized,
+)
+
+logger = logging.getLogger(__name__)
+_ROOT = Path(__file__).resolve().parents[3]
+_HELP_TEXT = (
+    "✦ Astro Fi · Trợ lý nghiên cứu tài chính\n\n"
+    "Hỏi bằng tiếng Việt, hoặc chọn một lệnh:\n"
+    "/ask Tin FPT tuần này ảnh hưởng thế nào?\n"
+    "/news FPT — tin và bằng chứng\n"
+    "/price FPT — giá gần nhất kèm thời điểm\n"
+    "/history FPT 1y — lịch sử giá\n"
+    "/technical FPT — chỉ báo có sẵn\n"
+    "/compare FPT VCB — so sánh dữ liệu\n"
+    "/watch FPT — lưu mã theo dõi; chưa gửi cảnh báo\n"
+    "/watch remove FPT · /watch clear\n"
+    "/cancel — hủy câu hỏi đang chạy\n"
+    "/new — xóa ngữ cảnh và bắt đầu phiên mới\n"
+    "/status · /source · /portfolio\n\n"
+    "Câu trả lời dùng cùng agent với web, giữ nguồn và giới hạn bằng chứng. "
+    "Không gửi khóa API, OTP hoặc thông tin tài khoản vào bot."
+)
+
+
+def format_ssc_filings(reports: list[dict[str, Any]], ticker: str) -> str:
+    """Compatibility formatter; discovery belongs to the shared backend."""
+    lines = [f"Công bố chính thức SSC của {ticker}:"]
+    for item in reports[:5]:
+        lines.append(
+            f"- {item.get('title', 'Chưa có tiêu đề')} | "
+            f"{item.get('published_at') or 'chưa rõ ngày'}"
+        )
+        url = item.get("source_page_url") or item.get("attachment_url")
+        if isinstance(url, str) and url.startswith("https://"):
+            lines.append(url)
+    lines.append("Nguồn: SSC; chỉ hiển thị metadata, chưa tải PDF.")
+    return "\n".join(lines)
+
+
+class RequestLimiter:
+    """Bounded in-memory request budgets; rejected requests consume no query."""
+
+    def __init__(self, per_minute: int, per_day: int, per_chat: int = 5) -> None:
+        self.per_minute, self.per_day, self.per_chat = per_minute, per_day, per_chat
+        self._minute: deque[float] = deque()
+        self._day: deque[float] = deque()
+        self._chats: dict[str, deque[float]] = {}
+
+    @staticmethod
+    def _expire(values: deque[float], now: float, window: float) -> None:
+        while values and now - values[0] >= window:
+            values.popleft()
+
+    def allow(self, chat_id: str) -> bool:
+        now = time.monotonic()
+        self._expire(self._minute, now, 60)
+        self._expire(self._day, now, 86400)
+        if chat_id not in self._chats:
+            self._chats = {
+                key: values
+                for key, values in self._chats.items()
+                if values and now - values[-1] < 60
+            }
+            if len(self._chats) >= 4096:
+                return False
+        values = self._chats.setdefault(chat_id, deque())
+        self._expire(values, now, 60)
+        if (
+            len(self._minute) >= self.per_minute
+            or len(self._day) >= self.per_day
+            or len(values) >= self.per_chat
+        ):
+            return False
+        for budget in (self._minute, self._day, values):
+            budget.append(now)
+        return True
+
+
+def _private_question(text: str) -> bool:
+    folded = "".join(
+        c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn"
+    )
+    return bool(
+        re.search(
+            r"\b(?:portfolio|danh muc (?:cua )?(?:toi|minh)|so du|"
+            r"tai khoan (?:cua )?(?:toi|minh)|otp|mat khau|my (?:balance|holdings))\b",
+            folded,
+        )
+    )
+
+
+class TelegramBot:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        state: SQLiteTelegramState | None = None,
+        pace_outbound: bool = True,
+    ) -> None:
+        self.settings = settings
+        self.token = settings.telegram_bot_token.strip()
+        self._bot_id = self.token.partition(":")[0]
+        self.api_url = f"http://127.0.0.1:{settings.api_port}/api/v1/query"
+        self._api_root = self.api_url.rsplit("/api/v1/query", 1)[0]
+        self.web_url = safe_web_base_url(settings.telegram_web_url)
+        if not self.web_url:
+            raise ValueError("Invalid Telegram web URL")
+        allowed = [v.strip() for v in settings.telegram_allowed_chat_ids.split(",") if v.strip()]
+        if any(not v.isascii() or not v.isdigit() or int(v) <= 0 for v in allowed):
+            raise ValueError("Telegram allowlist requires numeric user IDs")
+        self._allowed = {int(v) for v in allowed}
+        self.limiter = RequestLimiter(
+            settings.telegram_requests_per_minute,
+            settings.telegram_requests_per_day,
+            settings.telegram_per_chat_per_minute,
+        )
+        self._state = state
+        if not settings.telegram_state_path.strip():
+            raise ValueError("Telegram state path is empty")
+        state_path = Path(settings.telegram_state_path)
+        if not state_path.is_absolute():
+            state_path = _ROOT / state_path
+        bot_id = self.token.partition(":")[0]
+        suffix = f"-{bot_id}" if bot_id.isdigit() else ""
+        self.state_path = state_path.with_name(state_path.stem + suffix + state_path.suffix)
+        self._transport: TelegramTransport | None = None
+        self._slots = asyncio.Semaphore(settings.telegram_concurrency)
+        self._busy: set[int] = set()
+        self._active: dict[int, tuple[asyncio.Task, str]] = {}
+        self._cancelled: set[str] = set()
+        self._progress_messages: dict[str, int] = {}
+        self._rate_notices: dict[int, float] = {}
+        self._outbound_at: dict[int, float] = {}
+        self._global_outbound: deque[float] = deque()
+        self._send_lock = asyncio.Lock()
+        self._pace_outbound = pace_outbound
+        protect_telegram_logs(self.token)
+
+    @property
+    def state(self) -> SQLiteTelegramState:
+        if self._state is None:
+            self._state = SQLiteTelegramState(
+                self.state_path,
+                max_queue_size=self.settings.telegram_queue_size,
+                context_ttl_seconds=self.settings.telegram_context_ttl_seconds,
+            )
+        return self._state
+
+    @staticmethod
+    def _explicit_ticker(text: str) -> str | None:
+        spaced = re.search(r"(?<![A-Za-z])([A-Z])\s+([A-Z])\s+([A-Z]{1,3})(?![A-Za-z])", text)
+        if spaced:
+            return "".join(spaced.groups())
+        for candidate in re.findall(r"(?<![A-Za-z])([A-Z]{2,5})(?![A-Za-z])", text):
+            if candidate not in {"API", "RSI", "MACD", "SMA", "EPS", "ROE", "NEWS"}:
+                return candidate
+        return None
+
+    def _identity(self, update: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        callback = update.get("callback_query")
+        message = callback.get("message") if isinstance(callback, dict) else update.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("chat"), dict):
+            return None
+        chat = message["chat"]
+        sender = callback.get("from") if isinstance(callback, dict) else message.get("from")
+        if not isinstance(sender, dict) or sender.get("is_bot"):
+            return None
+        chat_id = chat.get("id")
+        if (
+            chat.get("type") != "private"
+            or type(chat_id) is not int
+            or chat_id <= 0
+            or sender.get("id") != chat_id
+            or (self._allowed and chat_id not in self._allowed)
+        ):
+            return None
+        return chat_id, message
+
+    async def _telegram_call(
+        self, client: httpx.AsyncClient, method: str, payload: dict[str, Any]
+    ) -> Any:
+        if self._pace_outbound and method in {"sendMessage", "editMessageText"}:
+            chat_id = payload["chat_id"]
+            async with self._send_lock:
+                now = time.monotonic()
+                RequestLimiter._expire(self._global_outbound, now, 1)
+                delay = max(0, self._outbound_at.get(chat_id, 0) + 1.05 - now)
+                if len(self._global_outbound) >= 25:
+                    delay = max(delay, self._global_outbound[0] + 1.05 - now)
+                if delay:
+                    await asyncio.sleep(delay)
+                now = time.monotonic()
+                self._outbound_at = {
+                    key: value for key, value in self._outbound_at.items() if now - value < 10
+                }
+                self._outbound_at[chat_id] = now
+                self._global_outbound.append(now)
+        transport = self._transport or TelegramTransport(self.token, client=client)
+        return await transport.call(method, payload)
+
+    async def _send(
+        self, client: httpx.AsyncClient, chat_id: int, text: str, *, markup: dict | None = None
+    ) -> None:
+        parts = split_telegram_text(text)
+        for index, part in enumerate(parts):
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": part,
+                "link_preview_options": {"is_disabled": True},
+            }
+            if markup and index == len(parts) - 1:
+                payload["reply_markup"] = markup
+            await self._telegram_call(client, "sendMessage", payload)
+
+    async def _menu(self, client: httpx.AsyncClient, chat_id: int) -> None:
+        await self._send(
+            client,
+            chat_id,
+            _HELP_TEXT,
+            markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "Mở Astro Fi ↗", "url": self.web_url + "/chat"},
+                        {"text": "Kho tin ↗", "url": self.web_url + "/news"},
+                    ]
+                ]
+            },
+        )
+
+    async def _backend_status(self, client: httpx.AsyncClient) -> str:
+        try:
+            health, ready = await asyncio.gather(
+                *(
+                    client.get(self._api_root + path, timeout=3)
+                    for path in ("/api/v1/health", "/api/v1/ready")
+                )
+            )
+            health.raise_for_status()
+            if ready.status_code != 200:
+                return (
+                    "Backend đang chạy; nguồn thị trường chưa sẵn sàng. Xem Connections trên web."
+                )
+            mode = ready.json().get("mode")
+            label = (
+                "SSI live"
+                if mode == "live"
+                else "snapshot"
+                if mode == "database"
+                else "dữ liệu mẫu"
+            )
+            return (
+                f"Backend đang chạy · Chế độ: {label}.\n"
+                "Thời điểm dữ liệu được ghi ở từng câu trả lời."
+            )
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return "Chưa kết nối được backend. Bạn thử lại sau."
+
+    async def _cancel(
+        self,
+        client: httpx.AsyncClient,
+        chat_id: int,
+        nonce: str | None = None,
+        *,
+        before_update_id: int | None = None,
+        silent_if_idle: bool = False,
+        wait_for_stop: bool = False,
+    ) -> None:
+        active = self._active.get(chat_id)
+        if before_update_id is not None and (
+            type(before_update_id) is not int or before_update_id < 0
+        ):
+            before_update_id = None
+        if nonce and (not active or nonce != active[1]):
+            await self._send(client, chat_id, "Không có câu hỏi tương ứng đang chạy.")
+            return
+        queued = 0
+        if nonce is None:
+            # Direct handler use is supported in tests and local adapters. Only
+            # use the update cutoff when this control update was durably claimed.
+            if before_update_id is not None:
+                control = self.state.get_update(before_update_id)
+                if control is None or control.status != "running":
+                    before_update_id = None
+            queued = self.state.cancel_pending_queries(
+                chat_id, before_update_id=before_update_id
+            )
+        if not active:
+            if queued:
+                await self._send(client, chat_id, "Đã hủy câu hỏi đang chờ xử lý.")
+            elif not silent_if_idle:
+                await self._send(client, chat_id, "Không có câu hỏi tương ứng đang chạy.")
+            return
+        self._cancelled.add(active[1])
+        active[0].cancel()
+        if wait_for_stop:
+            await asyncio.gather(active[0], return_exceptions=True)
+
+    async def _new_conversation(self, client: httpx.AsyncClient, chat_id: int) -> bool:
+        """Delete the old API history, then forget the private capability."""
+        binding = self.state.get_backend_conversation(str(chat_id))
+        try:
+            if binding is not None:
+                conversations = (
+                    [{"id": binding.conversation_id}]
+                    if binding.conversation_id
+                    else await list_backend_conversations(
+                        client, self._api_root, capability=binding.capability
+                    )
+                )
+                for conversation in conversations:
+                    identifier = conversation.get("id")
+                    if not isinstance(identifier, str):
+                        continue
+                    for attempt in range(3):
+                        try:
+                            await delete_backend_conversation(
+                                client,
+                                self._api_root,
+                                conversation_id=identifier,
+                                capability=binding.capability,
+                            )
+                            break
+                        except httpx.HTTPStatusError as exc:
+                            if exc.response.status_code != 409 or attempt == 2:
+                                raise
+                            await asyncio.sleep(0.1 * (attempt + 1))
+                self.state.clear_backend_conversation(str(chat_id))
+            self.state.clear_context(str(chat_id))
+            await self._send(
+                client,
+                chat_id,
+                "Đã xóa ngữ cảnh cũ. Câu hỏi tiếp theo sẽ bắt đầu một phiên riêng mới.",
+            )
+            return True
+        except (httpx.HTTPError, BackendQueryError, TelegramStateError, ValueError):
+            logger.warning("Telegram conversation reset failed")
+            await self._send(
+                client,
+                chat_id,
+                "Chưa xóa được phiên cũ. Thử lại /new sau khi backend hoạt động.",
+            )
+            return False
+
+    async def _conversation_for_chat(
+        self, client: httpx.AsyncClient, chat_id: int
+    ) -> tuple[str, str]:
+        """Return (conversation id, capability), recovering interrupted creation."""
+        binding = self.state.ensure_backend_conversation(
+            str(chat_id), secrets.token_urlsafe(32)
+        )
+        if binding.conversation_id:
+            return binding.conversation_id, binding.capability
+
+        conversations = await list_backend_conversations(
+            client, self._api_root, capability=binding.capability
+        )
+        if conversations:
+            # The API returns these in most-recently-updated order. A null local
+            # id only occurs while recovering a create whose response was lost.
+            conversation_id = conversations[0]["id"]
+        else:
+            conversation_id = await create_backend_conversation(
+                client, self._api_root, capability=binding.capability
+            )
+        self.state.set_backend_conversation_id(
+            str(chat_id), conversation_id, binding.capability
+        )
+        return conversation_id, binding.capability
+
+    async def handle_update(self, client: httpx.AsyncClient, update: dict[str, Any]) -> None:
+        identity = self._identity(update)
+        if identity is None:
+            return
+        chat_id, message = identity
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            callback_id = callback.get("id")
+            if not isinstance(callback_id, str):
+                return
+            with contextlib.suppress(TelegramError):
+                await self._telegram_call(
+                    client, "answerCallbackQuery", {"callback_query_id": callback_id}
+                )
+            data = str(callback.get("data") or "")
+            if re.fullmatch(r"astro:cancel:[a-f0-9]{12}", data):
+                await self._cancel(client, chat_id, data.rsplit(":", 1)[1])
+                return
+            action = parse_callback_data(data)
+            if action == "new_question":
+                if not self.limiter.allow(str(chat_id)):
+                    await self._send(
+                        client,
+                        chat_id,
+                        "Đã đạt giới hạn lượt hỏi. Chờ khoảng một phút rồi thử lại.",
+                    )
+                    return
+                await self._cancel(
+                    client,
+                    chat_id,
+                    before_update_id=update.get("update_id"),
+                    silent_if_idle=True,
+                    wait_for_stop=True,
+                )
+                await self._new_conversation(client, chat_id)
+                return
+            if action != "menu":
+                return
+            text = "/help"
+        else:
+            text = message.get("text")
+            if not isinstance(text, str) or not text.strip():
+                await self._send(
+                    client,
+                    chat_id,
+                    "Hiện bot nhận câu hỏi dạng văn bản. Dùng /help để xem hướng dẫn.",
+                )
+                return
+        if contains_credentials(text):
+            await self._send(
+                client,
+                chat_id,
+                "Bot không nhận khóa API hoặc OTP. Hãy cấu hình tại Connections hoặc .env "
+                "trên máy của bạn; nếu đã gửi khóa, hãy thu hồi khóa đó.",
+            )
+            return
+        command = parse_command(text)
+        if command.kind == "cancel":
+            await self._cancel(client, chat_id, before_update_id=update.get("update_id"))
+            return
+        if command.kind == "reset":
+            if not self.limiter.allow(str(chat_id)):
+                await self._send(
+                    client, chat_id, "Đã đạt giới hạn lượt hỏi. Chờ khoảng một phút rồi thử lại."
+                )
+                return
+            await self._cancel(
+                client,
+                chat_id,
+                before_update_id=update.get("update_id"),
+                silent_if_idle=True,
+                wait_for_stop=True,
+            )
+            await self._new_conversation(client, chat_id)
+            return
+        if command.kind == "new":
+            if not self.limiter.allow(str(chat_id)):
+                await self._send(
+                    client, chat_id, "Đã đạt giới hạn lượt hỏi. Chờ khoảng một phút rồi thử lại."
+                )
+                return
+            await self._cancel(
+                client,
+                chat_id,
+                before_update_id=update.get("update_id"),
+                silent_if_idle=True,
+                wait_for_stop=True,
+            )
+            await self._new_conversation(client, chat_id)
+            return
+        if not self.limiter.allow(str(chat_id)):
+            now = time.monotonic()
+            if now - self._rate_notices.get(chat_id, 0) > 60:
+                self._rate_notices = {
+                    key: value for key, value in self._rate_notices.items() if now - value < 60
+                }
+                self._rate_notices[chat_id] = now
+                await self._send(
+                    client, chat_id, "Đã đạt giới hạn lượt hỏi. Chờ khoảng một phút rồi thử lại."
+                )
+            return
+        if command.kind == "menu":
+            await self._menu(client, chat_id)
+        elif command.kind in {"status", "source"}:
+            status = await self._backend_status(client)
+            if command.kind == "source":
+                status += (
+                    "\n\nTin tức giữ nguồn và mức xác minh riêng, không mặc định là SSI. "
+                    "Phiên SSI cá nhân không chia sẻ với bot."
+                )
+            await self._send(client, chat_id, status)
+        elif command.kind == "error":
+            await self._send(client, chat_id, command.reply or "Dùng /help để xem hướng dẫn.")
+        elif command.kind == "portfolio":
+            await self._send(
+                client,
+                chat_id,
+                command.reply or "Mở danh mục riêng tư trên web.",
+                markup={
+                    "inline_keyboard": [
+                        [{"text": "Mở danh mục ↗", "url": self.web_url + "/portfolio"}]
+                    ]
+                },
+            )
+        elif command.kind == "watch":
+            key = str(chat_id)
+            if command.watch_action == "clear":
+                self.state.clear_watchlist(key)
+            elif command.watch_action == "remove" and command.ticker:
+                self.state.remove_watchlist_ticker(key, command.ticker)
+            elif command.watch_action == "add" and command.ticker:
+                if (
+                    self.state.add_watchlist_ticker(key, command.ticker)
+                    == WatchlistResult.LIMIT_REACHED
+                ):
+                    await self._send(client, chat_id, "Danh sách theo dõi tối đa 20 mã.")
+                    return
+            symbols = self.state.list_watchlist(key)
+            await self._send(
+                client,
+                chat_id,
+                "Danh sách theo dõi: "
+                + (", ".join(symbols) if symbols else "chưa có mã nào")
+                + ".\nĐược lưu cho riêng bạn; chưa có cảnh báo tự động.",
+            )
+        elif command.kind == "query" and command.query:
+            if _private_question(command.query):
+                await self._send(
+                    client,
+                    chat_id,
+                    "Danh mục, số dư và phiên SSI cá nhân chỉ xem trên web. "
+                    "Bot hỗ trợ nghiên cứu tin tức và dữ liệu thị trường công khai.",
+                )
+                return
+            if chat_id in self._busy:
+                await self._send(
+                    client,
+                    chat_id,
+                    "Câu hỏi trước đang chạy. Dùng /cancel để dừng trước khi hỏi tiếp.",
+                )
+                return
+            update_id = update.get("update_id")
+            if type(update_id) is not int or update_id < 0:
+                await self._send(client, chat_id, "Không xác định được mã update để lưu lượt hỏi.")
+                return
+            self._busy.add(chat_id)
+            try:
+                nonce = secrets.token_hex(6)
+                task = asyncio.create_task(
+                    self._run_query(
+                        client,
+                        chat_id,
+                        command.query,
+                        command.force_refresh,
+                        nonce,
+                        update_id=update_id,
+                        cached_price=command.command in {"/price", "/quote"},
+                    )
+                )
+                self._active[chat_id] = (task, nonce)
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if nonce not in self._cancelled:
+                        raise
+                    await self._finish_error(
+                        client,
+                        chat_id,
+                        self._progress_messages.get(nonce),
+                        "Đã hủy câu hỏi. Bạn có thể gửi câu hỏi mới.",
+                    )
+                finally:
+                    self._cancelled.discard(nonce)
+                    self._progress_messages.pop(nonce, None)
+                    self._active.pop(chat_id, None)
+            finally:
+                self._busy.discard(chat_id)
+
+    async def _run_query(
+        self,
+        client: httpx.AsyncClient,
+        chat_id: int,
+        question: str,
+        force_refresh: bool,
+        nonce: str,
+        *,
+        update_id: int,
+        cached_price: bool,
+    ) -> None:
+        if self._slots.locked():
+            await self._send(
+                client, chat_id, "Đang chờ lượt phân tích. Bạn vẫn có thể dùng /cancel."
+            )
+        async with self._slots:
+            await self._answer(
+                client,
+                chat_id,
+                question,
+                force_refresh,
+                nonce,
+                update_id=update_id,
+                cached_price=cached_price,
+            )
+
+    async def _answer(
+        self,
+        client: httpx.AsyncClient,
+        chat_id: int,
+        question: str,
+        force_refresh: bool,
+        nonce: str,
+        *,
+        update_id: int,
+        cached_price: bool = False,
+    ) -> None:
+        result_message = await self._telegram_call(
+            client,
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": (
+                    "✦ Đang đọc báo giá SSI đã lưu…"
+                    if cached_price
+                    else "✦ Đã nhận câu hỏi · Đang chuyển tới bộ phân tích…"
+                ),
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [{"text": "Hủy câu hỏi", "callback_data": f"astro:cancel:{nonce}"}]
+                    ]
+                },
+            },
+        )
+        message_id = result_message.get("message_id") if isinstance(result_message, dict) else None
+        if isinstance(message_id, int):
+            self._progress_messages[nonce] = message_id
+        last_progress = 0.0
+        agents: list[str] = []
+
+        async def progress(event: dict[str, Any]) -> None:
+            nonlocal last_progress, agents
+            if isinstance(event.get("agents"), list):
+                agents = [
+                    str(item)
+                    for item in event["agents"]
+                    if isinstance(item, str)
+                    and item in {"news", "market", "synthesis", "financial"}
+                ]
+            routed = event.get("stage") == "routing" and event.get("state") == "completed"
+            if not isinstance(message_id, int) or (
+                not routed and time.monotonic() - last_progress < 1.2
+            ):
+                return
+            label = str(event.get("label") or "Đang xử lý dữ liệu")[:250]
+            names = {
+                "news": "News",
+                "market": "Market",
+                "synthesis": "Tổng hợp",
+                "financial": "Financial",
+            }
+            detail = "\nAgent: " + " → ".join(names[item] for item in agents) if agents else ""
+            with contextlib.suppress(TelegramError):
+                await self._telegram_call(
+                    client,
+                    "editMessageText",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "text": f"✦ {label}{detail}",
+                        "reply_markup": {
+                            "inline_keyboard": [
+                                [{"text": "Hủy câu hỏi", "callback_data": f"astro:cancel:{nonce}"}]
+                            ]
+                        },
+                    },
+                )
+            last_progress = time.monotonic()
+
+        try:
+            if cached_price:
+                ticker = self._explicit_ticker(question)
+                if not ticker:
+                    raise BackendQueryError("ticker_required")
+                result = await cached_price_backend(
+                    client, self._api_root, ticker=ticker, user_id=f"telegram:{chat_id}"
+                )
+            else:
+                conversation_id, conversation_capability = await self._conversation_for_chat(
+                    client, chat_id
+                )
+                turn_id = uuid5(
+                    NAMESPACE_URL,
+                    f"telegram:{self._bot_id}:{chat_id}:{conversation_id}:{update_id}",
+                )
+                result = await asyncio.wait_for(
+                    query_backend(
+                        client,
+                        self._api_root,
+                        question=question,
+                        user_id=f"telegram:{chat_id}",
+                        force_refresh=force_refresh,
+                        progress=progress,
+                        timeout_seconds=self.settings.telegram_query_timeout_seconds,
+                        conversation_id=conversation_id,
+                        client_turn_id=str(turn_id),
+                        conversation_capability=conversation_capability,
+                    ),
+                    timeout=self.settings.telegram_query_timeout_seconds,
+                )
+            rendered = render_answer(result, web_base_url=self.web_url, max_messages=4)
+            for index, part in enumerate(rendered.parts):
+                markup = rendered.reply_markup if index == len(rendered.parts) - 1 else None
+                if index == 0 and isinstance(message_id, int):
+                    await self._telegram_call(
+                        client,
+                        "editMessageText",
+                        {
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "text": part,
+                            "link_preview_options": {"is_disabled": True},
+                            "reply_markup": markup or {"inline_keyboard": []},
+                        },
+                    )
+                else:
+                    await self._send(client, chat_id, part, markup=markup)
+        except (TimeoutError, httpx.HTTPError, BackendQueryError) as exc:
+            logger.warning("Telegram backend query failed: %s", type(exc).__name__)
+            await self._finish_error(
+                client,
+                chat_id,
+                message_id,
+                self._query_failure_notice(exc),
+            )
+
+    @staticmethod
+    def _query_failure_notice(exc: Exception) -> str:
+        """Describe the failure without echoing provider or request diagnostics."""
+        if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+            return (
+                "Hết thời gian chờ trước khi backend trả câu trả lời cuối. "
+                "Lượt này chưa có kết quả hoàn chỉnh; bạn có thể thử lại."
+            )
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            if status == 409:
+                return (
+                    "Backend vẫn đang xử lý lượt trước nên chưa nhận câu hỏi này. "
+                    "Chờ lượt đó xong hoặc dùng /cancel."
+                )
+            if status == 429:
+                return "Backend đang giới hạn tốc độ. Chờ một chút rồi thử lại."
+            if status >= 500:
+                return (
+                    "Chưa hoàn tất phân tích: backend đang gặp sự cố; lượt này chưa có "
+                    "câu trả lời cuối. Thử lại sau."
+                )
+        if isinstance(exc, BackendQueryError):
+            if exc.category == "query_failed":
+                return "Backend chưa hoàn tất phân tích; lượt này không có câu trả lời cuối."
+            if exc.category in {"incomplete_stream", "invalid_stream", "invalid_frame"}:
+                return "Luồng phân tích bị gián đoạn trước kết quả cuối. Bạn có thể thử lại."
+        return (
+            "Chưa hoàn tất phân tích. Không có câu trả lời thay thế khi thiếu dữ liệu. "
+            "Bạn có thể hỏi lại hoặc mở Astro Fi trên web."
+        )
+
+    async def _finish_error(
+        self, client: httpx.AsyncClient, chat_id: int, message_id: object, text: str
+    ) -> None:
+        if isinstance(message_id, int):
+            await self._telegram_call(
+                client,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
+        else:
+            await self._send(client, chat_id, text)
+
+    def _status(self, state: str, **extra: object) -> None:
+        path = self.state_path.with_suffix(".status.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"state": state, "updated_at": datetime.now(UTC).isoformat(), **extra}),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+
+    def _safe_update(self, update: dict[str, Any]) -> dict[str, Any]:
+        identity = self._identity(update)
+        if not identity:
+            return {"update_id": update["update_id"]}
+        chat_id, message = identity
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            data = str(callback.get("data") or "")
+            if parse_callback_data(data) is None and not re.fullmatch(
+                r"astro:cancel:[a-f0-9]{12}", data
+            ):
+                data = ""
+            return {
+                "update_id": update["update_id"],
+                "callback_query": {
+                    "id": callback.get("id"),
+                    "from": {"id": chat_id},
+                    "data": data,
+                    "message": {"chat": {"id": chat_id, "type": "private"}},
+                },
+            }
+        text = message.get("text")
+        if isinstance(text, str) and contains_credentials(text):
+            text = "OTP: 000000"  # Marker only; original secret is never persisted.
+        elif isinstance(text, str) and _private_question(text):
+            text = "/portfolio"  # Personal-account prose is not stored in the intake queue.
+        return {
+            "update_id": update["update_id"],
+            "message": {
+                "from": {"id": chat_id},
+                "chat": {"id": chat_id, "type": "private"},
+                "text": text if isinstance(text, str) else None,
+            },
+        }
+
+    async def _dispatch(self, client: httpx.AsyncClient, record: Any) -> None:
+        try:
+            await self.handle_update(client, record.payload)
+        except asyncio.CancelledError:
+            self.state.fail_update(record.update_id, "interrupted")
+            raise
+        except TelegramDeliveryUnknown:
+            self.state.fail_update(record.update_id, "delivery_unknown")
+            logger.warning("Telegram delivery uncertain; update will not be replayed")
+        except Exception as exc:
+            self.state.fail_update(record.update_id, type(exc).__name__)
+            logger.warning("Telegram handler failed: %s", type(exc).__name__)
+        else:
+            self.state.complete_update(record.update_id)
+
+    async def poll(self) -> None:
+        lock = PollingLock(self.state_path.with_suffix(".lock"))
+        if not lock.acquire():
+            logger.warning("Telegram poller already running on this host; duplicate skipped")
+            return
+        tasks: set[asyncio.Task] = set()
+
+        def finished(task: asyncio.Task) -> None:
+            tasks.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                logger.warning("Telegram dispatch ended with a state failure")
+
+        try:
+            self.state.recover_interrupted()
+            self.state.prune()
+            async with (
+                TelegramTransport(self.token) as transport,
+                httpx.AsyncClient(follow_redirects=False) as client,
+            ):
+                self._transport = transport
+                await transport.call("getMe", {})
+                webhook = await transport.call("getWebhookInfo", {})
+                if isinstance(webhook, dict) and webhook.get("url"):
+                    self._status("webhook_conflict")
+                    logger.warning(
+                        "Existing Telegram webhook must be managed explicitly; polling not started"
+                    )
+                    return
+                with contextlib.suppress(TelegramError):
+                    await transport.call(
+                        "setMyCommands",
+                        {
+                            "commands": [
+                                {"command": command, "description": description}
+                                for command, description in (
+                                    ("start", "Mở hướng dẫn Astro Fi"),
+                                    ("ask", "Đặt câu hỏi nghiên cứu"),
+                                    ("news", "Tin tức có nguồn và thời điểm"),
+                                    ("price", "Giá gần nhất"),
+                                    ("watch", "Danh sách mã theo dõi"),
+                                    ("cancel", "Hủy câu hỏi"),
+                                    ("reset", "Xóa ngữ cảnh mã"),
+                                    ("status", "Trạng thái nguồn dữ liệu"),
+                                )
+                            ]
+                        },
+                    )
+                backoff = 1
+                last_prune = time.monotonic()
+                while True:
+                    if time.monotonic() - last_prune > 3600:
+                        self.state.prune()
+                        last_prune = time.monotonic()
+                    while (control := self.state.claim_control_next()) is not None:
+                        await self._dispatch(client, control)
+                    while len(tasks) < self.settings.telegram_concurrency:
+                        record = self.state.claim_next()
+                        if record is None:
+                            break
+                        task = asyncio.create_task(self._dispatch(client, record))
+                        tasks.add(task)
+                        task.add_done_callback(finished)
+                    try:
+                        updates = await transport.get_updates(
+                            offset=self.state.next_offset,
+                            timeout_seconds=(
+                                1
+                                if self.state.pending_count() > len(tasks)
+                                else self.settings.telegram_poll_timeout_seconds
+                            ),
+                            limit=min(100, self.settings.telegram_queue_size),
+                            allowed_updates=["message", "callback_query"],
+                        )
+                        for update in updates:
+                            update_id = update.get("update_id")
+                            if type(update_id) is not int or update_id < 0:
+                                continue
+                            try:
+                                self.state.enqueue_update(update_id, self._safe_update(update))
+                            except QueueFull:
+                                if tasks:
+                                    await asyncio.wait(
+                                        tasks, timeout=1, return_when=asyncio.FIRST_COMPLETED
+                                    )
+                                else:
+                                    await asyncio.sleep(1)
+                                break
+                        self._status("polling", active_updates=len(tasks))
+                        backoff = 1
+                    except (TelegramUnauthorized, TelegramConflict) as exc:
+                        self._status(exc.category)
+                        logger.warning("Telegram polling stopped: %s", exc.category)
+                        return
+                    except TelegramError as exc:
+                        self._status("reconnecting", error=exc.category)
+                        await asyncio.sleep(min(60, max(backoff, exc.retry_after or 0)))
+                        backoff = min(30, backoff * 2)
+        except TelegramUnauthorized:
+            self._status("unauthorized")
+            logger.warning("Telegram token rejected; update local configuration")
+        except asyncio.CancelledError:
+            self._status("stopped")
+            raise
+        except Exception as exc:
+            self._status("failed", error=type(exc).__name__)
+            logger.warning("Telegram worker stopped: %s", type(exc).__name__)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._transport = None
+            lock.release()
+
+
+async def run_telegram_bot(settings: Settings) -> None:
+    if not settings.telegram_enabled or not settings.telegram_bot_token.strip():
+        return
+    if not valid_bot_token(settings.telegram_bot_token):
+        logger.warning("Telegram token format invalid; configure a local BotFather token")
+        return
+    await TelegramBot(settings).poll()
