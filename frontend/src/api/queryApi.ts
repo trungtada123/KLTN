@@ -30,7 +30,7 @@ function conversationFields(conversation?: ConversationQueryOptions) {
 export const queryApi = {
   async geminiStatus(): Promise<{ enabled: boolean; model: string; requests_per_minute: number; requests_per_day: number }> {
     const response = await fetch(`${apiBase}/query/gemini/status`);
-    if (!response.ok) throw new Error(`Gemini status failed with status ${response.status}`);
+    if (!response.ok) throw new Error(`Chưa kiểm tra được trạng thái AI (${response.status}).`);
     return (await response.json()) as { enabled: boolean; model: string; requests_per_minute: number; requests_per_day: number };
   },
   async ask(

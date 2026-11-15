@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 from app.contexts.query.application.query_plan import QueryTask
-from app.integrations.financial_query_tasks import FinancialTaskExecutor
+from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+from app.integrations.financial_query_tasks import FinancialTaskExecutor, _bind_document
 from app.integrations.financial_reports import ReportError, report_wait
 
 
@@ -108,7 +109,7 @@ class Reports:
             with self.guard:
                 self.active -= 1
 
-    def ask_planned(self, owner, document_id, requested, operands=()):
+    def ask_planned(self, owner, document_id, requested, operands=(), *, original_question=None):
         from app.contexts.query.application.domain_requests import financial_question_from_task
 
         question = financial_question_from_task(requested)
@@ -156,6 +157,304 @@ def executor(reports, seconds=3):
     return FinancialTaskExecutor(
         reports, "conversation:owned:hashed-capability", monotonic() + seconds
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selection", "correct_in_results", "expected"),
+    [
+        ("nhnn-2025", True, "82000000"), ("nhnn-2024", True, "82000000"),
+        ("customer-deposits", True, "82000000"), ("model-outage", True, "82000000"),
+        ("nhnn-2024", False, None), ("customer-deposits", False, None),
+    ],
+)
+async def test_search_fallback_checks_the_cell_chosen_by_ai(
+    monkeypatch, selection, correct_in_results, expected,
+):
+    from app.integrations import financial_ai_dialogue
+
+    reports = Reports("TCB", rows=[])
+    document = reports.document["document_id"]
+    label = 'Tiền gửi tại Ngân hàng Nhà nước Việt Nam<br>("NHNN")'
+    rows = [
+        cell("nhnn-2025", "2025-12-31", label=label, quote="82.000.000", col=2),
+        cell("nhnn-2024", "2024-12-31", label=label, quote="54.000.000", col=3),
+        cell(
+            "customer-deposits", "2025-12-31", label="Tiền gửi của khách hàng",
+            quote="618.000.000", row=9, col=2,
+        ),
+    ]
+    if not correct_in_results:
+        rows.pop(0)
+    for row in rows:
+        row.update(
+            duration_months=None, unit="million_vnd", scope="consolidated",
+            table_id="table-financial-position", page=11,
+        )
+    reports._exact.documents[document]["rows"] = rows
+    search_calls, selected_options = [], []
+
+    def search(document_id, query):
+        search_calls.append((document_id, query))
+        return [{"table_id": "table-financial-position", "quote": "Full table.", "page": 11}]
+
+    def select(_settings, question, context, candidates, _passages, *, timeout):
+        assert question == "tiền gửi NHNN 31/12/2025 TCB"
+        assert context["time_scope"]["date"] == "2025-12-31"
+        assert timeout > 0
+        selected_options.append({item["source_id"] for item in candidates})
+        if selection == "model-outage":
+            raise TimeoutError
+        return selection
+
+    def publish(_owner, document_id, source_id, **_options):
+        assert document_id == document
+        selected = next(row for row in rows if row["source_id"] == source_id)
+        return reports.public(source=source_id, quote=selected["quote"])
+
+    reports.lookup_evidence = search
+    reports.answer_registered_cell = publish
+    monkeypatch.setattr(financial_ai_dialogue, "select_lookup_cell", select)
+    request = task(
+        "TCB", interpreted_question="tiền gửi NHNN 31/12/2025 TCB",
+        financial_search_query="tiền gửi tại ngân hàng nhà nước Việt Nam",
+        metrics=["Tiền gửi NHNN"], time_scope={"kind": "date", "date": "2025-12-31"},
+        constraints={"scope": "consolidated"},
+    )
+
+    result = await FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3, original_question=request.interpreted_question,
+    )(request, {})
+
+    assert search_calls[0] == (document, request.financial_search_query)
+    assert selected_options[0] == {item["source_id"] for item in rows}
+    assert not reports.calls
+    if expected is None:
+        assert result["status"] == "review_required"
+        assert not result.get("verified_numeric") and not result.get("financial")
+    else:
+        assert result["status"] == "complete"
+        assert result["verified_numeric"]["value"] == expected
+        assert result["financial"]["citations"][0]["source_id"] == "nhnn-2025"
+        if selection == "model-outage":
+            assert result["financial"]["request_context"]["source_recovery"].endswith(
+                "during_ai_outage"
+            )
+        if selection in {"nhnn-2024", "customer-deposits"}:
+            assert result["financial"]["request_context"]["rejected_cell"] == {
+                "source_id": selection, "reason": "cell_does_not_match_request",
+            }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_unconfirmed_lookup_retains_related_text_and_excludes_wrong_cell(
+    monkeypatch, interrupted,
+):
+    from app.integrations import financial_ai_dialogue
+
+    reports = Reports("TCB", rows=[])
+    document_id = reports.document["document_id"]
+    reports._exact.documents[document_id]["report_period"]["value"]["end"] = "2025-12-31"
+    reports._exact.documents[document_id]["rows"] = [
+        cell(
+            "prior-nhnn", "2024-12-31", label="Tiền gửi tại Ngân hàng Nhà nước Việt Nam",
+            duration_months=None, scope="consolidated", unit="million_vnd", page=11,
+        ),
+    ]
+    related = {
+        "source_id": "nhnn-note", "page": 47, "document_id": document_id,
+        "quote": "Tiền gửi tại Ngân hàng Nhà nước Việt Nam bao gồm quỹ dự trữ bắt buộc.",
+    }
+    reports.lookup_evidence = lambda *_args: [
+        {"source_id": "prior-table", "table_id": "table-cash", "page": 11, "quote": "Prior."},
+        related,
+    ]
+
+    def select(*_args, **_kwargs):
+        if interrupted:
+            raise GeminiUnavailable("test interruption")
+        return financial_ai_dialogue.EvidenceSelection(
+            "prior-nhnn", related_source_ids=("nhnn-note", "prior-table"),
+        )
+
+    def save(owner, document, _request, passages, answer, **options):
+        assert owner == "owned" and document == document_id
+        assert passages == [related]
+        assert options["financial_stop"] == expected_stop
+        assert options["selected_ids"] == (None if interrupted else ["nhnn-note", "prior-table"])
+        return {"candidate_sources": passages, "citations": [], "answer": answer}
+
+    expected_stop = "analysis_unavailable" if interrupted else "insufficient_evidence"
+    reports.save_related_evidence = save
+    monkeypatch.setattr(financial_ai_dialogue, "select_lookup_cell", select)
+    request = task(
+        "TCB", metrics=["Tiền gửi tại Ngân hàng Nhà nước Việt Nam"],
+        time_scope={"kind": "date", "date": "2025-12-31"},
+        constraints={"scope": "consolidated"},
+    )
+    result = await FinancialTaskExecutor(reports, "owned", monotonic() + 3)(request, {})
+
+    assert result["financial_stop"] == expected_stop
+    assert result["financial"]["candidate_sources"] == [related]
+    assert not result["financial"]["citations"] and "verified_numeric" not in result
+    if not interrupted:
+        assert "cột 31/12/2024" in result["answer"]
+
+
+@pytest.mark.asyncio
+async def test_missing_compact_report_metadata_allows_search_only(monkeypatch):
+    from app.integrations import financial_ai_dialogue, financial_query_tasks
+
+    reports = Reports("TCB", rows=[])
+    document = reports.document["document_id"]
+    reports._exact.documents[document].pop("report_period")
+    source = cell(
+        "nhnn", "2025-12-31", label='Tiền gửi tại Ngân hàng Nhà nước Việt Nam<br>("NHNN")',
+        quote="82.000.000", scope="consolidated", unit="million_vnd", duration_months=None,
+        period_status="VERIFIED",
+    )
+    searches = []
+    reports.lookup_evidence = lambda doc, query: (
+        searches.append(doc) or [{"table_id": "table-cash", "quote": "Registered table."}]
+    )
+    reports.answer_registered_cell = lambda *_args, **_kwargs: reports.public("nhnn", "82.000.000")
+    monkeypatch.setattr(financial_query_tasks, "registered_source_rows", lambda *_args: [source])
+    monkeypatch.setattr(financial_ai_dialogue, "select_lookup_cell", lambda *_a, **_kw: "nhnn")
+    request = task(
+        "TCB", metrics=["Tiền gửi NHNN"], time_scope={"kind": "date", "date": "2025-12-31"},
+        constraints={"scope": "consolidated"},
+    )
+
+    result = await executor(reports)(request, {})
+
+    assert searches == [document]
+    assert result["verified_numeric"]["source_id"] == "nhnn"
+    assert result["financial"]["citations"][0]["source_id"] == "nhnn"
+
+
+@pytest.mark.asyncio
+async def test_latest_lookup_search_preserves_scope_and_as_of(monkeypatch):
+    from app.integrations import financial_ai_dialogue
+
+    reports = Reports("TCB", rows=[])
+    document = reports.document["document_id"]
+    label = 'Tiền gửi tại Ngân hàng Nhà nước Việt Nam<br>("NHNN")'
+    reports._exact.documents[document]["rows"] = [
+        cell(
+            source, day, label=label, quote=quote, duration_months=None,
+            scope="consolidated", unit="million_vnd",
+        )
+        for source, day, quote in (
+            ("latest", "2025-12-31", "82.000.000"),
+            ("prior", "2024-12-31", "54.000.000"),
+            ("future", "2026-12-31", "99.000.000"),
+        )
+    ]
+    reports.lookup_evidence = lambda *_args: [{"table_id": "table-cash", "quote": "Table."}]
+    reports.answer_registered_cell = lambda *_args, **_kwargs: reports.public(
+        "latest", "82.000.000",
+    )
+    chosen_days = []
+
+    def select(_settings, _question, context, _candidates, _passages, *, timeout):
+        chosen_days.append(context["time_scope"]["date"])
+        return "latest"
+
+    monkeypatch.setattr(financial_ai_dialogue, "select_lookup_cell", select)
+    request = task(
+        "TCB", metrics=["Tiền gửi NHNN"], time_scope={"kind": "latest_available"},
+        constraints={"scope": "consolidated"},
+    )
+    result = await FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3, as_of=date(2026, 6, 30),
+    )(request, {})
+
+    assert chosen_days == ["2025-12-31"]
+    assert result["status"] == "complete"
+    assert result["verified_numeric"]["source_id"] == "latest"
+    assert result["financial"]["request_context"]["resolved_date"] == "2025-12-31"
+    assert "báo cáo hợp nhất" in result["answer"]
+
+
+@pytest.mark.asyncio
+async def test_related_search_hit_cannot_hide_a_registered_candidate(monkeypatch):
+    from app.integrations import financial_ai_dialogue
+
+    reports = Reports("TCB", rows=[])
+    document = reports.document["document_id"]
+    source = cell(
+        "nhnn", "2025-12-31", label='Tiền gửi tại Ngân hàng Nhà nước Việt Nam<br>("NHNN")',
+        quote="82.000.000", scope="consolidated", unit="million_vnd", duration_months=None,
+    )
+    reports._exact.documents[document]["rows"] = [source]
+    reports.lookup_evidence = lambda *_args: [
+        {"table_id": "table-risk", "quote": "Related disclosure", "page": 94}
+    ]
+    reports._registered_passages = lambda *_args: [
+        {"table_id": "table-cash", "quote": "Source table with headers", "page": source["page"]}
+    ]
+    reports.answer_registered_cell = lambda *_args, **_kw: reports.public("nhnn", "82.000.000")
+
+    def select(_settings, _question, _context, candidates, passages, *, timeout):
+        assert candidates[0]["source_id"] == "nhnn"
+        assert [item["table_id"] for item in passages] == ["table-cash", "table-risk"]
+        return "nhnn"
+
+    monkeypatch.setattr(financial_ai_dialogue, "select_lookup_cell", select)
+    result = await executor(reports)(task(
+        "TCB", metrics=["Tiền gửi NHNN"], time_scope={"kind": "date", "date": "2025-12-31"},
+        constraints={"scope": "consolidated"},
+    ), {})
+    assert result["status"] == "complete"
+    assert result["verified_numeric"]["source_id"] == "nhnn"
+
+
+@pytest.mark.asyncio
+async def test_calculation_rechecks_recovered_operands_without_literal_names(monkeypatch):
+    from app.integrations import financial_ai_dialogue
+
+    reports = Reports("TCB", rows=[])
+    document = reports.document["document_id"]
+    label = 'Tiền gửi tại Ngân hàng Nhà nước Việt Nam<br>("NHNN")'
+    rows = {
+        "current": cell(
+            "current", "2025-12-31", label=label, quote="82.162.772",
+            scope="consolidated", unit="million_vnd", duration_months=None,
+        ),
+        "prior": cell(
+            "prior", "2024-12-31", label=label, quote="54.353.153",
+            scope="consolidated", unit="million_vnd", duration_months=None,
+        ),
+    }
+    reports._exact.documents[document]["rows"] = list(rows.values())
+    reports.lookup_evidence = lambda *_a: [{"table_id": "table-cash", "quote": "Table."}]
+    reports.answer_registered_cell = lambda _owner, _doc, source_id, **_kw: reports.public(
+        source_id, rows[source_id]["quote"],
+    )
+    monkeypatch.setattr(
+        financial_ai_dialogue, "select_lookup_cell",
+        lambda _settings, _question, _task, cells, _passages, **_kw: cells[0]["source_id"],
+    )
+    inputs = {}
+    constraints = {"scope": "consolidated", "unit": "triệu đồng"}
+    run = executor(reports)
+    for name, day in (("current", "2025-12-31"), ("prior", "2024-12-31")):
+        inputs[name] = await run(task(
+            "TCB", task_id=name, metrics=["Tiền gửi NHNN"], constraints=constraints,
+            time_scope={"kind": "date", "date": day},
+        ), {})
+    expression = task(
+        "TCB", operation="calculate", metrics=["Tiền gửi NHNN"], constraints=constraints,
+        time_scope={"kind": "unspecified"}, depends_on=["current", "prior"],
+        parameters={"formula": "subtract", "operands": ["current", "prior"]},
+    )
+    result = await run(expression, inputs)
+    assert result["status"] == "complete"
+    assert result["calculation"]["value"] == "27809619"
+    assert [item["source_id"] for item in result["calculation"]["operand_proofs"]] == [
+        "current", "prior",
+    ]
 
 
 @pytest.mark.asyncio
@@ -260,6 +559,98 @@ async def test_two_equally_eligible_registered_reports_require_choice():
     )
     result = await executor(reports)(task(), {})
     assert result["status"] == "clarify" and reports.calls == []
+
+
+def test_explicit_quarter_disambiguates_the_report_independently_of_cell_date():
+    reports = Reports()
+    annual = reports.document
+    annual["period"] = "Báo cáo riêng năm 2025"
+    quarter = {**annual, "document_id": "report-q2", "period": "Báo cáo riêng quý 2 2025"}
+    reports.documents.append(quarter)
+    reports._exact.documents["report-q2"] = deepcopy(
+        reports._exact.documents[annual["document_id"]]
+    )
+    requested = task(
+        interpreted_question="BCTC riêng quý II/2025 AAA tại 30/06/2025",
+        time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "separate"},
+    )
+    assert _bind_document(reports, requested) == (quarter, "")
+    requested.constraints.document_id = annual["document_id"]
+    assert _bind_document(reports, requested) == (None, "financial_source_constraints_unavailable")
+
+
+@pytest.mark.asyncio
+async def test_missing_explicit_quarter_is_not_replaced_by_a_report_with_same_end_date():
+    reports = Reports("TCB", rows=[])
+    reports.document["period"] = "Báo cáo hợp nhất 6 tháng 2025"
+    reports.lookup_evidence = lambda *_args: pytest.fail("Search must respect requested edition")
+    entry = reports._exact.documents[reports.document["document_id"]]
+    entry["rows"] = [
+        cell(
+            day="2025-06-30", label="Tổng tài sản", duration_months=None,
+            scope="consolidated", statement="statement_of_financial_position",
+        )
+    ]
+    result = await executor(reports)(task(
+        "TCB", interpreted_question="Tổng tài sản trong BCTC hợp nhất quý II/2025 TCB",
+        metrics=["Tổng tài sản"], time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "consolidated"},
+    ), {})
+    assert result["status"] == "source_limited"
+    assert not result.get("verified_numeric") and not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_scope_followup_reports_missing_standalone_without_reading_consolidated():
+    reports = Reports("TCB", rows=[])
+    reports.document["period"] = "Báo cáo hợp nhất quý II/2025"
+    reports.lookup_evidence = lambda *_args: pytest.fail("Wrong report must not be searched")
+    run = FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3,
+        original_question="Vậy quay lại cuối tháng 6, nếu chỉ lấy bản riêng thì sao?",
+    )
+    result = await run(task(
+        "TCB", interpreted_question="TCB phát hành giấy tờ có giá bao nhiêu tại 30/06/2025?",
+        metrics=["Phát hành giấy tờ có giá"], time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "separate", "document_id": reports.document["document_id"]},
+    ), {})
+
+    assert result["financial_stop"] == "report_missing"
+    assert result["answer"] == "Kho hiện chưa có BCTC riêng của TCB cho ngày 30/06/2025."
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_original_reviewed_semiannual_requirement_survives_planner_binding():
+    reports = Reports("TCB", rows=[])
+    document = reports.document
+    document["period"] = "Báo cáo hợp nhất Quý II/2025"
+    entry = reports._exact.documents[document["document_id"]]
+    entry["rows"] = [
+        cell(
+            day="2025-06-30", label="Tổng tài sản", duration_months=None,
+            scope="consolidated", statement="statement_of_financial_position",
+        )
+    ]
+    reports.lookup_evidence = lambda *_args: pytest.fail("Wrong report must not be searched")
+    reports.answer_registered_cell = lambda *_args, **_kw: pytest.fail("Wrong report")
+    run = FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3,
+        original_question=(
+            "Chỉ dùng báo cáo tài chính hợp nhất bán niên đã soát xét năm 2025 của TCB. "
+            "Tổng tài sản tại 30/06/2025 là bao nhiêu?"
+        ),
+    )
+    result = await run(task(
+        "TCB", interpreted_question="Tổng tài sản tại 30/06/2025 là bao nhiêu?",
+        metrics=["Tổng tài sản"], time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "consolidated", "document_id": document["document_id"]},
+    ), {})
+
+    assert result["status"] == "source_limited"
+    assert result["warnings"] == ["financial_report_edition_unavailable"]
+    assert not reports.calls
 
 
 @pytest.mark.asyncio
@@ -561,6 +952,98 @@ async def test_bound_two_period_subtraction_uses_explicit_order_without_dependen
         parameters={"formula": "subtract", "operands": ["2024-12-31", "2025-06-30"]},
     ), {})
     assert result["status"] == "review_required" and "calculation" not in result
+    assert reports.calls == []
+
+
+@pytest.mark.asyncio
+async def test_note_calculation_recovers_literal_line_when_plan_broadens_metric():
+    original = "Theo mục V.24, phí lãi vay ngân hàng lũy kế sáu tháng 2025 tăng bao nhiêu so với 2024?"
+    source = {
+        "label": "Phí lãi vay NH", "section_ref": "V.24", "section_source_id": "note-heading",
+        "code": None, "statement": "notes", "source_kind": "registered_source_cell",
+    }
+    current = cell("current", quote="1.500", period_start="2025-01-01", **source)
+    prior = cell("prior", "2024-06-30", quote="1.200", period_start="2024-01-01", col=4, **source)
+    wrong_table = {**current, "source_id": "cash-flow", "section_ref": None, "label": "Chi phí lãi vay"}
+    reports = pinned_report([current, prior, wrong_table])
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=original)
+    constraints = {"scope": "separate", "table": "notes", "section_ref": "V.24"}
+    inputs = {}
+    for identity, year in (("current", 2025), ("prior", 2024)):
+        inputs[identity] = await run(task(
+            task_id=identity, metrics=["Chi phí lãi vay"], constraints=constraints,
+            interpreted_question=f"Phí lãi vay ngân hàng sáu tháng {year}",
+            financial_search_query="phí lãi vay ngân hàng",
+            time_scope={"kind": "calendar_period", "unit": "months", "expression": f"6 tháng {year}",
+                        "start": f"{year}-01-01", "end": f"{year}-06-30"},
+        ), {})
+    result = await run(task(
+        operation="calculate", depends_on=["current", "prior"], metrics=["Chi phí lãi vay"],
+        constraints=constraints, time_scope={"kind": "unspecified"},
+        parameters={"formula": "subtract", "comparison": "difference", "operands": ["current", "prior"]},
+    ), inputs)
+
+    assert result["status"] == "complete"
+    assert result["calculation"]["value"] == "300"
+    assert [proof["source_id"] for proof in result["calculation"]["operand_proofs"]] == ["current", "prior"]
+    assert reports.calls == []
+
+
+def test_note_metric_recovery_declines_multiple_matching_lines_and_excluded_lines():
+    from app.integrations.financial_query_tasks import _reconcile_note_metric
+
+    requested = task(
+        metrics=["Chi phí lãi vay"], interpreted_question="Phí lãi vay ngân hàng sáu tháng 2025",
+        constraints={"scope": "separate", "table": "notes", "section_ref": "V.24"},
+    )
+    line = cell(label="Phí lãi vay NH", section_ref="V.24", section_source_id="heading", statement="notes")
+    question = "Phí lãi vay ngân hàng trong mục V.24 là bao nhiêu?"
+    assert _reconcile_note_metric(requested, question, [line]).metrics == ["Phí lãi vay NH"]
+    duplicate = {**line, "source_id": "another-line", "row": line["row"] + 1}
+    assert _reconcile_note_metric(requested, question, [line, duplicate]) is requested
+    assert _reconcile_note_metric(requested, "Không lấy " + question, [line]) is requested
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("same_scale", "unit"), [(True, None), (False, None), (True, "vnd")])
+async def test_note_period_subtraction_keeps_printed_values_without_inventing_a_unit(same_scale, unit):
+    source = {
+        "unit": None, "statement": "notes", "label": "Phí lãi vay ngân hàng",
+        "section_ref": "V.24", "section_source_id": "note-heading", "code": None,
+        "source_kind": "registered_source_cell", "comparison_scale": "same-note-row",
+        "unit_reason": "MISSING_SOURCE_UNIT_OWNERSHIP", "period_status": "VERIFIED",
+    }
+    current = cell("current", quote="3,683,561,615", period_start="2025-01-01",
+                   note_period_header_id="header-current", **source)
+    prior = cell("prior", "2024-06-30", quote="2,453,557,705", period_start="2024-01-01",
+                 col=4, note_period_header_id="header-prior", **source)
+    if not same_scale:
+        prior["comparison_scale"] = "another-scale"
+    distractor = {**current, "source_id": "wrong-note", "section_ref": "V.9", "quote": "9.999"}
+    reports = pinned_report([current, prior, distractor])
+
+    result = await executor(reports)(task(
+        operation="calculate", metrics=[source["label"]],
+        constraints={"scope": "separate", "table": "notes", "section_ref": "V.24", "unit": unit},
+        time_scope={"kind": "comparison", "intervals": [
+            {"start": "2025-01-01", "end": "2025-06-30"},
+            {"start": "2024-01-01", "end": "2024-06-30"},
+        ]},
+        parameters={"formula": "subtract", "comparison": "difference",
+                    "operands": ["2025-06-30", "2024-06-30"]},
+    ), {})
+
+    assert [turn["citations"][0]["source_id"] for turn in result["source_turns"]] == ["current", "prior"]
+    assert "3.683.561.615" in result["answer"] and "2.453.557.705" in result["answer"]
+    if same_scale and unit is None:
+        assert result["status"] == "complete"
+        assert result["calculation"]["value"] == "1230003910"
+        assert result["calculation"]["unit"] is None
+        assert "Chưa xác minh đơn vị của bảng" in result["answer"]
+    else:
+        assert result["status"] == "partial"
+        assert "calculation" not in result
+        assert "1.230.003.910" not in result["answer"]
     assert reports.calls == []
 
 

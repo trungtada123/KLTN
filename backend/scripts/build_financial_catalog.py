@@ -110,7 +110,15 @@ def build(request: dict) -> dict:
     manifest_path.unlink()
     write_json(manifest_path, manifest)
 
-    owner = FrozenModelOwner(root)
+    # Use the bundle's existing single-passage adapter for ingestion so long
+    # tables do not have to share an eight-passage attention allocation.
+    from corpus_microbatch1_adapter import CorpusMicrobatch1Adapter
+
+    class PublicationModelOwner(FrozenModelOwner):
+        def model(self):
+            return CorpusMicrobatch1Adapter(super().model())
+
+    owner = PublicationModelOwner(root)
     engine = Flash31ScopeEngine(
         root,
         document_id,
@@ -141,6 +149,7 @@ def build(request: dict) -> dict:
         "model_name": MODEL_NAME,
         "model_revision": MODEL_REVISION,
         "candidate_config_sha256": SELECTED_CONFIG_SHA256,
+        "corpus_batch_size": 1,
     }
     manifest_path.unlink()
     write_json(manifest_path, manifest)
@@ -184,6 +193,7 @@ def build(request: dict) -> dict:
         "source_units": len(engine.document.registry),
         "pages": imported.get("page_count"),
         "model_revision": MODEL_REVISION,
+        "corpus_batch_size": entry["corpus_cache"]["corpus_batch_size"],
         "vector_sha256": entry["corpus_cache"]["sha256"],
         "parser_basis": parsed["association_basis"],
         "parser_calls": 0 if prepared_receipt else parsed["parser_calls"],

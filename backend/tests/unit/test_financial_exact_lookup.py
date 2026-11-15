@@ -67,6 +67,30 @@ def test_standalone_citation_instruction_preserves_the_exact_cell(exact, questio
     assert lookup.find(f"{question} {suffix}", doc) == original
 
 
+@pytest.mark.parametrize("question", [
+    "Tổng tài sản hợp nhất TCB",
+    "Tổng tài sản của Techcombank hợp nhất",
+    "Tổng tài sản hợp nhất của TCB",
+])
+def test_short_question_preserves_scope_with_a_confirmed_date(exact, question):
+    lookup, doc, _, _ = exact
+    doc["ticker"] = "TCB"
+    row = lookup.documents["report"]["rows"][0]
+    row["scope"] = "consolidated"
+    assert lookup.find(question, doc, "30/06/2025")["citation"]["page"] == 9
+    row["scope"] = "separate"
+    assert lookup.find(question, doc, "30/06/2025") is None
+
+
+def test_single_lookup_date_keeps_the_effective_date_separate_from_the_report_edition(exact):
+    lookup, doc, _, _ = exact
+    question = "Tổng tài sản SHS tại ngày 30/06/2025 là bao nhiêu?"
+    assert financial_exact_lookup.single_lookup_date(question, [doc]) == "30/06/2025"
+    assert lookup.find(question, doc)["citation"]["page"] == 9
+    comparison = "Tổng tài sản SHS tại ngày 30/06/2025 so với 31/12/2024?"
+    assert financial_exact_lookup.single_lookup_date(comparison, [doc]) is None
+
+
 @pytest.mark.parametrize("possessive", ["", "của "])
 @pytest.mark.parametrize("unit", ["", " đồng"])
 def test_formal_questions_accept_optional_possessive_and_unit(receivables, possessive, unit):

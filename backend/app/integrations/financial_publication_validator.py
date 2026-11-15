@@ -36,6 +36,7 @@ _TABLE_ALIASES = {
         "financial position", "can doi ke toan", "tinh hinh tai chinh",
     ),
     "currency_risk": ("currency risk", "rui ro tien te"),
+    "notes": ("notes", "thuyet minh"),
 }
 _BALANCE_COLUMN_ROLES = {
     "so dau ky": "opening",
@@ -66,6 +67,17 @@ _DURATION_HEADER = re.compile(r"ky ([a-z ]+|[0-9]{1,2}) thang ket thuc ngay")
 _DURATION_END_HEADER = re.compile(
     r"(\d{1,2}) (\d{1,2}) (\d{4})(?: (vnd|trieu vnd|trieu dong|dong))?"
 )
+_NOTE_SECTION = re.compile(
+    r"^\s*(?:[#*]+\s*)?(?:"
+    r"(?:mục\s+)?((?:[IVXLCDM]+|\d{1,2})(?:\.\d{1,3})+)[.):]?"
+    r"|mục\s+(\d{1,3})[.):]?|(\d{1,3})[.):]"
+    r")\s+(?=[^\W\d_])",
+    re.IGNORECASE,
+)
+_EXPLICIT_COLUMN_INTERVAL = re.compile(
+    r"tu(?: ngay)? (\d{1,2}) (\d{1,2}) (\d{4}) (?:den|toi)(?: ngay)? (\d{1,2}) (\d{1,2}) (\d{4})"
+)
+_UNSTATED_UNIT = "MISSING_SOURCE_UNIT_OWNERSHIP"
 _STATED_QUANTITY = re.compile(
     r"\b(?:balance|amount|profit|loss|revenue|value|earnings|income|cash|assets?|equity|"
     r"liabilities|ratio|số dư|giá trị|lợi nhuận|doanh thu|tài sản|nợ phải trả|tỷ lệ)\b"
@@ -150,7 +162,11 @@ def metric_names(value: object) -> set[str]:
     label = re.sub(r"\s*\([^)]*=.*\)$", "", str(value))
     # Printed section ordinals are presentation, never a smaller row concept.
     label = re.sub(r"^\s*(?:[IVXLCDM]+|[A-Z]|\d+)\s*\.\s*", "", label)
-    names = {fold(label)} - {""}
+    name = fold(label)
+    # Normalize equivalent wording while preserving all account qualifiers.
+    name = re.sub(r"^dau tu (?:nam )?giu den (?:ngay )?dao han\b", "dau tu nam giu den ngay dao han", name)
+    name = re.sub(r"^chenh lech do (?=danh gia\b)", "chenh lech ", name)
+    names = {name} - {""}
     if names & {"tong tai san", "tong cong tai san", "total_assets"}:
         names.update({"tong tai san", "tong cong tai san", "total_assets"})
     for concept, aliases in FINANCIAL_METRIC_ALIASES.items():
@@ -189,7 +205,98 @@ def _column_matches(requested: str, row: Mapping) -> bool:
     }
 
 
-def row_matches(task, row: Mapping) -> bool:
+def printed_metric_names(value: object) -> set[str]:
+    label = re.sub(r"<br\s*/?>", " ", str(value), flags=re.IGNORECASE)
+    names = metric_names(label)
+    # A parenthesized abbreviation can establish a local alias only when the
+    # initials actually agree with the words that the PDF prints before it.
+    if match := re.fullmatch(r'(.+?)\s*\(["“]?([A-ZĐ]{2,8})["”]?\)\s*', label):
+        expanded, acronym = match.groups()
+        folded = fold(expanded)
+        words = folded.split()
+        key = fold(acronym)
+        for index in range(len(words) - len(key) + 1):
+            initials = "".join(word[0] for word in words[index:index + len(key)])
+            if initials == key:
+                names.update(metric_names(expanded))
+                names.add(" ".join([*words[:index], key, *words[index + len(key):]]))
+                if words[index + len(key):] == ["viet", "nam"]:
+                    names.add(" ".join([*words[:index], key]))
+                    names.add(" ".join(words[:-2]))
+    # The optional locative preposition retains the institution name and
+    # leaves different relationships such as "của khách hàng" intact.
+    names = {re.sub(r"\btien gui tai\b", "tien gui", name) for name in names}
+    # NH identifies the lender in this label, while prefixes and other
+    # qualifiers still distinguish different expense lines.
+    aliases = {re.sub(r"\blai vay nh$", "lai vay ngan hang", name) for name in names}
+    # Classification headings often put the group number before a dash. A
+    # question may put that same group number after the description.
+    if match := re.fullmatch(r"nh[oó]m\s+(\d+)\s*[-–—:]\s*(.+)", label.strip(), re.IGNORECASE):
+        number, description = match.groups()
+        aliases.add(f"{fold(description)} nhom {number}")
+    return names | aliases
+
+
+_ASSET_GROUP = re.compile(r"\b(?:tai san co dinh (?:huu hinh|vo hinh|thue tai chinh)|bat dong san dau tu)\b")
+_ASSET_ACCUMULATED = re.compile(r"(?:gia tri )?(?:hao mon|khau hao) luy ke")
+
+
+def qualified_asset_metric(value: str) -> bool:
+    label = fold(value)
+    return bool(_ASSET_GROUP.search(label) and (_ASSET_ACCUMULATED.search(label) or "nguyen gia" in label))
+
+
+def _asset_breakdown_parents(index, table, positions, metrics):
+    """Bind an asset label to adjacent cost and accumulated-depreciation rows."""
+    registry = index["registry"]
+
+    def label_at(position):
+        labels = [cell for cell in positions.get(position, []) if cell["id"] in metrics]
+        if len(labels) != 1:
+            return None
+        cell = labels[0]
+        registered = registry.get(cell["id"], {})
+        address = registered.get("table") or {}
+        if (
+            registered.get("page") == table["page"] and registered.get("text") == cell["markdown"]
+            and (address.get("table_id"), address.get("row"), address.get("col"))
+            == (table["table_id"], position, cell["col"])
+        ):
+            return cell
+        return None
+
+    parents = {}
+    for position in positions:
+        parent = label_at(position)
+        if not parent or not _ASSET_GROUP.fullmatch(fold(parent["markdown"])):
+            continue
+        cost, accumulated = label_at(position + 1), label_at(position + 2)
+        if (
+            cost and accumulated and parent["col"] == cost["col"] == accumulated["col"]
+            and fold(cost["markdown"]) == "nguyen gia"
+            and _ASSET_ACCUMULATED.fullmatch(fold(accumulated["markdown"]))
+        ):
+            parents[cost["id"]] = parents[accumulated["id"]] = parent
+    return parents
+
+
+def note_section_reference(heading: str) -> str | None:
+    """Read a note reference at the start of its printed heading."""
+    match = _NOTE_SECTION.match(heading)
+    return next(value.upper() for value in match.groups() if value is not None) if match else None
+
+
+def is_unstated_note_cell(row: Mapping) -> bool:
+    """Accept a printed note value with a proved column, even without a unit."""
+    return bool(
+        row.get("source_kind") == "registered_source_cell"
+        and row.get("section_ref") and row.get("section_source_id")
+        and row.get("note_period_header_id") and row.get("period_status") == "VERIFIED"
+        and row.get("unit") is None and row.get("unit_reason") == _UNSTATED_UNIT
+    )
+
+
+def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
     constraints, scope = task.constraints, task.time_scope
     # A comparison is a set of separately proved targets, never one arbitrary
     # matching row. Relative/rolling periods need resolution before cell proof.
@@ -197,7 +304,16 @@ def row_matches(task, row: Mapping) -> bool:
         return False
     if constraints.row_code and str(row.get("code")) != constraints.row_code:
         return False
-    labels = metric_names(row.get("label", "")) | metric_names(row.get("metric", ""))
+    if section := getattr(constraints, "section_ref", None):
+        if row.get("section_ref") != section or not row.get("section_source_id"):
+            return False
+    names_for = printed_metric_names if printed_names else metric_names
+    labels = names_for(row.get("label", "")) | names_for(row.get("metric", ""))
+    parent = fold(row.get("parent_label", "")) if row.get("parent_source_id") else ""
+    if parent:
+        labels |= {name for label in labels for name in (
+            f"{label} {parent}", f"{label} cua {parent}", f"{parent} {label}",
+        )}
     # A code-only request is valid, but neither a code nor an equal amount can
     # replace an explicitly named full metric (including compound row labels).
     if task.metrics:
@@ -209,14 +325,14 @@ def row_matches(task, row: Mapping) -> bool:
                 code, f"ma {code}", f"ma so {code}", f"code {code}", f"row code {code}",
             }
         )
-        names = metric_names(requested)
+        names = names_for(requested)
         if constraints.row_code and (
             constraints.table or row.get("source_kind") == "registered_split_cell"
         ):
             # "Dòng" can introduce a full label when table and line code are explicit.
-            names |= metric_names(re.sub(r"^\s*dòng\s+", "", requested, flags=re.IGNORECASE))
+            names |= names_for(re.sub(r"^\s*dòng\s+", "", requested, flags=re.IGNORECASE))
         if fold(requested).startswith("so tien "):
-            names |= metric_names(fold(requested).removeprefix("so "))
+            names |= names_for(fold(requested).removeprefix("so "))
         if "tien gui khach hang" in names:
             names.add("tien gui cua khach hang")
         if (
@@ -260,11 +376,11 @@ def row_matches(task, row: Mapping) -> bool:
                 return False
     if constraints.column and not _column_matches(constraints.column, row):
         return False
-    return all(fold(value) not in fold(row.get("label", "")) for value in constraints.exclude)
+    return all(fold(value) not in fold(row.get("label", "")) + " " + parent for value in constraints.exclude)
 
 
-def preferred_candidates(task, rows) -> list[Mapping]:
-    candidates = [row for row in rows if row_matches(task, row)]
+def preferred_candidates(task, rows, *, printed_names: bool = False) -> list[Mapping]:
+    candidates = [row for row in rows if row_matches(task, row, printed_names=printed_names)]
     # A primary income-statement profit and its cash-flow reconciliation input
     # are distinct addresses. Prefer the primary role for an unconstrained
     # profit lookup; an explicit requested table/code always takes precedence.
@@ -370,6 +486,96 @@ def registered_source_rows(reports, document: Mapping) -> list[Mapping]:
             for row in rows
         ]
     return rows
+
+
+def _note_heading(index: Mapping, table: Mapping, item: Mapping) -> dict:
+    """Bind a note heading to its table through a registered heading or header cell."""
+    registry = index["registry"]
+    header_boundary = (item.get("period_revision_proof") or {}).get("header_band_end_row_exclusive")
+    sources = []
+    if type(header_boundary) is int:
+        sources.extend(
+            (cell["id"], cell["markdown"]) for cell in table["cells"]
+            if cell["col"] == 0 and cell["row"] < header_boundary
+        )
+    sources.extend(
+        (heading["proof"]["source_unit_id"], heading["proof"]["exact_quote"])
+        for heading in item.get("headings", [])
+    )
+    anchors = []
+    for source_id, text in sources:
+        source = registry.get(source_id, {})
+        if source.get("page") != table["page"] or not source.get("text", "").startswith(text):
+            continue
+        if (section := note_section_reference(text)) and not any(
+            anchor["section_source_id"] == source_id for anchor in anchors
+        ):
+            anchors.append({
+                "statement": "notes", "section_ref": section,
+                "section_source_id": source_id, "heading": text.strip(),
+            })
+    return anchors[0] if len({anchor["section_ref"] for anchor in anchors}) == 1 else {}
+
+
+def _note_period_header(index: Mapping, table: Mapping, cell: Mapping, period: Mapping) -> str | None:
+    """Prove an explicit interval from a single column's own header."""
+    if period.get("status") != "VERIFIED" or period.get("reason") != "EXPLICIT_SOURCE_INTERVAL":
+        return None
+    interval = period.get("value") or {}
+    headers = []
+    for witness in period.get("witnesses", []):
+        if witness.get("kind") != "CANONICAL_COLUMN_HEADER":
+            continue
+        source_id = witness["source_unit_id"]
+        record = index["registry"].get(source_id, {})
+        address = record.get("table") or {}
+        text = record.get("text", "")
+        if (
+            record.get("page") != table["page"] or text != witness["exact_quote"]
+            or address.get("table_id") != table["table_id"] or address.get("col") != cell["col"]
+            or address.get("colspan") != 1 or type(address.get("row")) is not int
+            or address["row"] >= cell["row"]
+        ):
+            continue
+        if match := _EXPLICIT_COLUMN_INTERVAL.fullmatch(fold(re.sub(r"<br\s*/?>", " ", text))):
+            sd, sm, sy, ed, em, ey = map(int, match.groups())
+            try:
+                start, end = date(sy, sm, sd), date(ey, em, ed)
+            except ValueError:
+                continue
+            if (start.isoformat(), end.isoformat()) == (
+                interval.get("period_start"), interval.get("period_end"),
+            ):
+                headers.append(source_id)
+    return headers[0] if len(headers) == 1 else None
+
+
+def _note_comparison_scales(rows: list[dict], document_id: str) -> None:
+    """Attest a paired, unstated scale only for two like periods on one note row."""
+    grouped = defaultdict(list)
+    for row in rows:
+        if (
+            row.get("section_source_id") and row.get("row_source_id")
+            and row.get("period_status") == "VERIFIED" and row.get("note_period_header_id")
+        ):
+            identity = (row["table_id"], row["row"], row["row_source_id"], row["section_source_id"])
+            grouped[identity].append(row)
+    for identity, pair in grouped.items():
+        if len(pair) != 2 or any(row.get("unit_reason") != _UNSTATED_UNIT for row in pair):
+            continue
+        left, right = pair
+        if (
+            left["col"] == right["col"] or left["day"] == right["day"]
+            or left["note_period_header_id"] == right["note_period_header_id"]
+            or not left.get("scope") or left["scope"] != right.get("scope")
+            or left["note_comparison_header"] != right["note_comparison_header"]
+            or (left["period_start"][5:], left["day"][5:])
+            != (right["period_start"][5:], right["day"][5:])
+        ):
+            continue
+        proof = ":".join(map(str, (document_id, *identity)))
+        for row in pair:
+            row["comparison_scale"] = proof
 
 
 def source_rows_with_report_context(snapshot: Mapping, entry: Mapping) -> list[Mapping]:
@@ -830,6 +1036,11 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
         heading = " ".join(dict.fromkeys(
             h["proof"]["exact_quote"] for h in item.get("headings", [])
         ))
+        note_heading = _note_heading(index, table, item)
+        asset_parents = (
+            _asset_breakdown_parents(index, table, rows_by_position, metrics)
+            if table_matches("statement_of_financial_position", {"heading": heading}) else {}
+        )
         statement_period = _statement_period_witness(index, item, table)
         for sid in item.get("numeric_source_ids", []):
             table_id, cell = index["cells"][sid]
@@ -880,6 +1091,26 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
                 table_box=(index["registry"][table_id].get("grounding") or {}).get("box"),
                 table_presentation_unit=_table_presentation_unit(unit, index, table_id, heading),
             )
+            if note_heading and index["registry"][labels[0]["id"]]["text"] == row["label"]:
+                row.update(note_heading, row_source_id=labels[0]["id"], unit_reason=unit.get("reason"))
+                if header_id := _note_period_header(index, table, cell, period):
+                    row.update(
+                        note_period_header_id=header_id, period_source_ids=[header_id],
+                        note_comparison_header=[
+                            witness["exact_quote"] for witness in witnesses
+                            if witness["source_unit_id"] != header_id
+                        ],
+                    )
+                unit_sources = [
+                    witness["source_unit_id"] for witness in unit.get("witnesses", [])
+                    if witness.get("kind") in {"TABLE_UNIT_DECLARATION", "COLUMN_UNIT"}
+                    and index["registry"].get(witness["source_unit_id"], {}).get("text")
+                    == witness.get("exact_quote")
+                ]
+                if row["unit"] and unit_sources:
+                    row.update(unit_source_id=unit_sources[0], unit_source_ids=unit_sources)
+            if parent := asset_parents.get(labels[0]["id"]):
+                row.update(parent_label=parent["markdown"], parent_source_id=parent["id"])
             if (
                 row["period_status"] == "UNRESOLVED"
                 and row["period_reason"] == "DURATION_START_NOT_SOURCE_WITNESSED"
@@ -893,6 +1124,7 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
                     and index["registry"][code_cell["id"]]["text"] == row["code"]
                 ):
                     merged_candidates.append((row, labels[0], code_cell))
+    _note_comparison_scales(rows, document_id)
     if merged_candidates:
         import pymupdf
 

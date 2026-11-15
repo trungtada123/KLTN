@@ -1,4 +1,4 @@
-"""Import only artifacts that the SSC adapter has already verified."""
+"""Import verified financial disclosure artifacts from provenance manifests."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from app.contexts.ingestion.domain.artifacts import ArtifactValidationError, Raw
 
 
 class ManifestImportError(ValueError):
-    """Raised when an SSC manifest record is unsafe or incomplete."""
+    """Raised when a source manifest record is unsafe or incomplete."""
 
 
 def import_ssc_manifest(
@@ -51,6 +51,52 @@ def import_hnx_disclosure(
             ):
                 raise ManifestImportError("HNX disclosure requires official HTTPS URLs")
         artifact = _to_artifact(record, source="hnx")
+        source_path = _resolve_source_path(record, workspace_root)
+        _verify_source(source_path, artifact)
+        artifacts.append(artifact_store.put_verified_pdf(source_path, artifact))
+    return artifacts
+
+
+def cafef_publication_record(record: dict) -> dict:
+    """Translate a verified collector row to the shared import contract."""
+    from app.contexts.ingestion.infrastructure.cafef_discovery import (
+        DiscoveryError,
+        checked_pdf_url,
+    )
+
+    if (
+        record.get("status") != "verified"
+        or record.get("verification") != "verified"
+        or record.get("current") is not True
+    ):
+        raise ManifestImportError("CafeF publication requires a current verified PDF")
+    if record.get("report_scope") not in {"consolidated", "parent", "separate"}:
+        raise ManifestImportError("CafeF publication requires a supported verified scope")
+    page = urlsplit(_required_text(record, "source_page_url"))
+    if page.scheme != "https" or page.netloc not in {"cafef.vn", "www.cafef.vn"} or not page.path:
+        raise ManifestImportError("CafeF disclosure requires a public HTTPS source URL")
+    try:
+        download_url = checked_pdf_url(_required_text(record, "download_url"))
+    except DiscoveryError as exc:
+        raise ManifestImportError("CafeF disclosure requires an approved PDF URL") from exc
+    return {
+        **record,
+        "source": "cafef",
+        "attachment_url": download_url,
+        "retrieved_at": _required_text(record, "downloaded_at"),
+        "download_status": "success",
+        "published_at": None,
+    }
+
+
+def import_cafef_disclosure(
+    manifest_path: Path, workspace_root: Path, artifact_store: RawArtifactStore
+) -> list[RawArtifact]:
+    """Import current verified CafeF PDFs while retaining their own provenance."""
+    artifacts = []
+    for row in _read_jsonl(manifest_path):
+        record = cafef_publication_record(row)
+        artifact = _to_artifact(record, source="cafef")
         source_path = _resolve_source_path(record, workspace_root)
         _verify_source(source_path, artifact)
         artifacts.append(artifact_store.put_verified_pdf(source_path, artifact))

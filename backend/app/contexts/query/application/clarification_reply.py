@@ -15,14 +15,18 @@ from pydantic import ValidationError
 
 def pending_clarification(context: Mapping) -> QueryPlan | None:
     history = context.get("history") or []
-    if not history or not isinstance(history[-1], Mapping):
-        return None
-    stored = history[-1].get("plan")
-    try:
-        plan = stored if isinstance(stored, QueryPlan) else QueryPlan.model_validate(stored)
-    except (ValidationError, TypeError):
-        return None
-    return plan if plan.action == "clarify" and plan.clarification else None
+    for turn in reversed(history):
+        if not isinstance(turn, Mapping):
+            break
+        stored = turn.get("plan")
+        if stored is None and turn.get("planner_failed") is True:
+            continue
+        try:
+            plan = stored if isinstance(stored, QueryPlan) else QueryPlan.model_validate(stored)
+        except (ValidationError, TypeError):
+            break
+        return plan if plan.action == "clarify" and plan.clarification else None
+    return None
 
 
 def _replacement(field: str, old: dict, proposed: dict) -> tuple[str, object] | None:
@@ -163,6 +167,8 @@ def merge_clarification_reply(
             changed.append(name)
         task["missing_fields"] = unresolved
         if changed:
+            if task["service"] == "financial" and update.get("financial_search_query"):
+                task["financial_search_query"] = update.get("financial_search_query")
             task["interpreted_question"] = (
                 task["interpreted_question"] + "\nNgười dùng bổ sung: " + question
             )[:2000]

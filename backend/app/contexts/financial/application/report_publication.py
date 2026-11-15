@@ -14,6 +14,8 @@ from typing import Any
 
 from app.contexts.financial.domain.reports import report_from_artifact
 from app.contexts.ingestion.application.import_ssc_manifest import (
+    cafef_publication_record,
+    import_cafef_disclosure,
     import_hnx_disclosure,
     import_ssc_manifest,
 )
@@ -81,7 +83,35 @@ def _metadata(record: dict, *, source: str) -> dict:
         "fiscal_quarter": quarter,
         "period_end": record.get("period_end"),
         "available_at": None,
+        **(
+            {
+                "observed_at": record.get("observed_at"),
+                "downloaded_at": record.get("downloaded_at"),
+                "verification_method": record.get("verification_method"),
+                "verification_page": record.get("verification_page"),
+                "evidence_urls": record.get("evidence_urls"),
+            }
+            if source == "cafef" else {}
+        ),
     }
+
+
+def _select_cafef_record(records: list[dict]) -> dict:
+    current = [row for row in records if row.get("current") is True]
+    verified = [
+        cafef_publication_record(row)
+        for row in current
+        if row.get("status") == row.get("verification") == "verified"
+    ]
+    if not verified:
+        raise ValueError("CafeF publication requires a current verified PDF")
+    fields = (
+        "ticker", "fiscal_year", "report_frequency", "fiscal_quarter", "report_scope", "period_end",
+    )
+    identity = tuple(verified[0].get(key) for key in fields)
+    if any(tuple(row.get(key) for key in fields) != identity for row in verified[1:]):
+        raise ValueError("CafeF disclosures disagree on verified report metadata")
+    return verified[0]
 
 
 def _copy_bundle(base: Path, staging: Path, manifest: dict) -> None:
@@ -128,13 +158,20 @@ def publish_report_version(
         if line.strip()
     ]
     records = [record for record in records if record.get("sha256") == pdf_sha256]
-    if not records or any(record.get("download_status") != "success" for record in records):
-        raise ValueError("PDF requires a successful verified download manifest entry")
-    record = records[0]
-    if any(row.get("source_identity") != record.get("source_identity") for row in records):
-        raise ValueError("PDF has multiple disclosure identities in this import")
+    if source == "cafef":
+        record = _select_cafef_record(records)
+    else:
+        if not records or any(record.get("download_status") != "success" for record in records):
+            raise ValueError("PDF requires a successful verified download manifest entry")
+        record = records[0]
+        if any(row.get("source_identity") != record.get("source_identity") for row in records):
+            raise ValueError("PDF has multiple disclosure identities in this import")
     metadata = _metadata(record, source=source)
-    importer = {"ssc": import_ssc_manifest, "hnx": import_hnx_disclosure}[source]
+    importer = {
+        "ssc": import_ssc_manifest,
+        "hnx": import_hnx_disclosure,
+        "cafef": import_cafef_disclosure,
+    }[source]
     store = FilesystemRawArtifactStore(artifact_root)
 
     base = base_bundle.resolve(strict=True)

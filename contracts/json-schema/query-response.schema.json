@@ -10,7 +10,33 @@
     "answer": {"type": "string"},
     "claims": {"type": "array", "items": {"type": "object"}},
     "warnings": {"type": "array", "items": {"type": "string"}},
-    "dataset_snapshot_id": {"type": "string", "minLength": 1}
+    "dataset_snapshot_id": {"type": "string", "minLength": 1},
+    "conversation_id": {"type": ["string", "null"], "format": "uuid"},
+    "turn_id": {"type": ["string", "null"], "format": "uuid"},
+    "financial": {"type": ["object", "null"]},
+    "owner_scoped": {"type": ["boolean", "null"]},
+    "query_plan": {"type": ["object", "null"]},
+    "sections": {"type": ["array", "null"], "items": {"$ref": "#/$defs/Section"}},
+    "clarification": {"type": ["object", "null"]},
+    "synthesis": {"type": ["object", "null"]}
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "Section": {
+      "type": "object",
+      "properties": {
+        "financial_stop": {
+          "enum": ["report_missing", "report_unresolved", "pdf_unavailable", "insufficient_evidence",
+                   "analysis_unavailable", "draft_unverified"]
+        },
+        "financial_alternative": {
+          "type": "object", "required": ["title", "period_end", "document_id", "question"],
+          "properties": {
+            "title": {"type": "string"}, "period_end": {"type": "string", "format": "date"},
+            "document_id": {"type": "string"}, "question": {"type": "string"}
+          }
+        }
+      }
+    }
+  }
 }

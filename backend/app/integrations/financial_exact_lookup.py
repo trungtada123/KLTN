@@ -11,10 +11,17 @@ from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
 
-from app.integrations.financial_report_selection import COMPANY_ALIASES, fold
+from app.integrations.financial_report_selection import (
+    COMPANY_ALIASES,
+    PERIOD,
+    edition_period,
+    fold,
+)
 
 _DAY = r"\d{1,2}/\d{1,2}/\d{4}"
-_DATE_OPTION = re.compile(rf"(?:(?:tai(?: ngay)?|ngay) )?({_DAY})")
+_DATE_OPTION = re.compile(
+    rf"(?:(?:tai(?: ngay)?|ngay) )?({_DAY}|\d{{4}}-\d{{2}}-\d{{2}})[.!?]*"
+)
 _QUESTION = re.compile(
     r"(?:theo|tren|trong) (?:bang can doi(?: ke toan)?|bao cao tinh hinh tai chinh)"
     r"(?P<interim> giua nien do)?(?: (?P<scope>rieng|hop nhat|cong ty me))?"
@@ -34,6 +41,8 @@ _CITATION_SUFFIX = re.compile(
 )
 _INTEGER = r"(?:\d+|\d{1,3}(?:\.\d{3})+)"
 _NUMBER = re.compile(rf"(?:[+\-−]?{_INTEGER}|\({_INTEGER}\))")
+_COMMA_INTEGER = r"\d{1,3}(?:,\d{3}){2,}"
+_COMMA_GROUPED_NUMBER = re.compile(rf"(?:[+\-−]?{_COMMA_INTEGER}|\({_COMMA_INTEGER}\))")
 _SUBTRACTION = re.compile(
     rf"(?:tai(?: ngay)?|ngay) (?P<date>{_DAY}), (?:lay )?(?P<left>[^.,?!;]+?) tru "
     r"(?P<right>[^.,?!;]+?)[?.!]?"
@@ -89,7 +98,17 @@ def _statement_metric(row: dict) -> str:
 
 def exact_date_option(label: str) -> str | None:
     match = _DATE_OPTION.fullmatch(_normalize(label))
-    return match[1] if match else None
+    if not match:
+        return None
+    try:
+        if "-" in match[1]:
+            day = date.fromisoformat(match[1])
+        else:
+            d, m, y = map(int, match[1].split("/"))
+            day = date(y, m, d)
+    except ValueError:
+        return None
+    return day.strftime("%d/%m/%Y")
 
 
 def _issuer_names(document: dict) -> set[str]:
@@ -116,16 +135,49 @@ def _question_match(question: str, document: dict) -> dict | None:
     text = _question_text(question)
     names = _issuer_names(document)
     if formal := _QUESTION.fullmatch(text):
-        return formal.groupdict() if formal["issuer"].strip() in names else None
+        issuer = formal["issuer"].strip()
+        if issuer in names:
+            return formal.groupdict()
+        for edition in PERIOD.finditer(issuer):
+            if edition.end() == len(issuer) and issuer[:edition.start()].strip() in names:
+                matching = {edition_period(m) for m in PERIOD.finditer(_normalize(
+                    document.get("period") or ""
+                ))}
+                if edition_period(edition) in matching:
+                    return formal.groupdict()
+        return None
     if not (short := _SHORT_QUESTION.fullmatch(text)):
         return None
     fields = short.groupdict()
     label = fields["label"].strip()
+    scope = None
     for name in sorted(names, key=len, reverse=True):
+        for qualifier in _SCOPES:
+            if label.endswith(f" {name} {qualifier}"):
+                label = label.removesuffix(f" {name} {qualifier}").removesuffix(" cua")
+                scope = qualifier
+                break
+        if scope:
+            break
         if label.endswith(" " + name):
             label = label.removesuffix(" " + name).removesuffix(" cua")
+            for qualifier in _SCOPES:
+                if label.endswith(" " + qualifier):
+                    label = label.removesuffix(" " + qualifier)
+                    scope = qualifier
+                    break
             break
-    return {**fields, "label": label, "scope": None, "interim": None, "short": True}
+    return {**fields, "label": label, "scope": scope, "interim": None, "short": True}
+
+
+def single_lookup_date(question: str, documents: list[dict]) -> str | None:
+    """Recognize one date in a supported single-cell question."""
+    dates = {
+        match["date"] for doc in documents
+        if (match := _question_match(question, doc))
+        and match["date"] and match["label"].strip() in _TOTAL_ASSETS
+    }
+    return exact_date_option(dates.pop()) if len(dates) == 1 else None
 
 
 def _box(geometry: dict | None) -> dict | None:
@@ -217,7 +269,12 @@ class ExactLookup:
 
     @staticmethod
     def _valid_cell(row: dict) -> bool:
-        return bool(_NUMBER.fullmatch(row["quote"]) and _box(row["box"]) and _box(row["table_box"]))
+        literal = row["quote"]
+        # Multiple comma groups prove grouping. A single comma can denote a decimal.
+        numeric = _NUMBER.fullmatch(literal) or (
+            row.get("section_source_id") and _COMMA_GROUPED_NUMBER.fullmatch(literal)
+        )
+        return bool(numeric and _box(row["box"]) and _box(row["table_box"]))
 
     def pair(self, question: str, document: dict) -> tuple[str, list[dict]] | None:
         text = _question_text(question)
@@ -335,6 +392,22 @@ class ExactLookup:
         if not entry or entry["sha256"] != document["sha256"]:
             raise ValueError("PDF is not registered for this report")
         return {"path": self.bundle / entry["pdf"], "sha256": entry["sha256"]}
+
+    def lookup_rows(self, document: dict) -> list[dict]:
+        """Expose checked index rows for typed lookups, independent of user phrasing."""
+        entry = self.documents.get(document["document_id"])
+        if not self._registered() or not entry or entry["sha256"] != document["sha256"]:
+            return []
+        return [
+            row for kind in ("rows", "duration_rows") for row in entry.get(kind, [])
+            if self._valid_cell(row) and row.get("unit") in _UNITS
+        ]
+
+    def lookup_source(self, document: dict, row: dict, answer: str) -> dict:
+        entry = self.documents[document["document_id"]]
+        source = self._source_row(row, entry, answer, row["heading"])
+        self.pdf(source)
+        return source
 
     def supports_report_end(self, document: dict, day: str, scope: str) -> bool:
         entry = self.documents.get(document["document_id"])

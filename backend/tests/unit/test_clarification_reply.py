@@ -116,6 +116,9 @@ def test_only_latest_turn_can_supply_a_pending_plan():
     assert pending_clarification({"history": [{"plan": old}]})
     assert pending_clarification({"history": [{"plan": old}, {"question": "new topic"}]}) is None
     assert pending_clarification({"history": [{"plan": {"action": "clarify"}}]}) is None
+    assert pending_clarification({"history": [
+        {"plan": old}, {"plan": None, "planner_failed": True},
+    ]}) == missing_company()
 
 
 def test_financial_metric_reply_preserves_confirmed_scope_and_interval():
@@ -187,6 +190,70 @@ class Gateway:
         if self.relation is not None:
             raw["request_relation"] = self.relation
         return json.dumps(raw)
+
+
+@pytest.mark.asyncio
+async def test_exact_financial_company_reply_completes_the_pending_narrative_slot():
+    question = "Phương pháp và kỳ của báo cáo lưu chuyển tiền tệ"
+    pending = QueryPlan.model_validate({
+        "original_question": question, "action": "clarify",
+        "tasks": [{
+            "task_id": "financial", "service": "financial", "operation": "narrative",
+            "interpreted_question": question, "financial_search_query": question,
+            "constraints": {"table": "cash_flow"}, "missing_fields": ["entity"],
+        }],
+        "clarification": {"fields": ["entity"], "question": "Mã công ty nào?", "task_ids": ["financial"]},
+    })
+    gateway = Gateway(None, None)
+    context = {
+        "entities": [{"id": "AAA", "ticker": "AAA", "name": "Alpha", "services": ["financial"]}],
+        "history": [{"question": question, "plan": pending}, {"question": "AAA", "planner_failed": True}],
+    }
+
+    result = await interpret_question("AAA", context, "owner", gateway)
+
+    [task] = result.tasks
+    assert result.action == "execute" and result.request_relation == "clarification_reply"
+    assert task.entities[0].ticker == "AAA" and task.constraints.table == "cash_flow"
+    assert task.financial_search_query == question
+    assert task.interpreted_question.startswith(question)
+    assert not gateway.calls
+
+
+@pytest.mark.asyncio
+async def test_ai_period_delegation_selects_latest_without_losing_report_scope():
+    pending = QueryPlan.model_validate({
+        "original_question": "Tổng tài sản hợp nhất Alpha",
+        "action": "clarify",
+        "tasks": [{
+            "task_id": "report", "service": "financial", "operation": "lookup",
+            "interpreted_question": "Tổng tài sản hợp nhất Alpha",
+            "entities": [{"mention": "Alpha", "ticker": "AAA", "entity_id": "AAA"}],
+            "metrics": ["Tổng tài sản"],
+            "constraints": {"scope": "consolidated", "table": "statement_of_financial_position"},
+            "missing_fields": ["period"],
+        }],
+        "clarification": {
+            "fields": ["period"], "task_ids": ["report"], "question": "Bạn muốn xem kỳ nào?",
+        },
+    })
+    context = {**CATALOG, "history": [{"question": pending.original_question, "plan": pending}]}
+    data = pending.model_dump(mode="json")
+    data.update(action="execute", clarification=None)
+    data["tasks"][0].update(
+        missing_fields=[], time_scope={"kind": "latest_available"},
+        constraints={"scope": "separate"},
+    )
+    gateway = Gateway(QueryPlan.model_validate(data), "clarification_reply")
+
+    result = await interpret_question("cái nào cũng được", context, "owner", gateway)
+
+    [task] = result.tasks
+    assert result.action == "execute" and result.clarification is None
+    assert result.request_relation == "clarification_reply" and len(gateway.calls) == 1
+    assert task.time_scope.kind == "latest_available"
+    assert task.constraints.scope == "consolidated"
+    assert task.constraints.table == "statement_of_financial_position"
 
 
 @pytest.mark.asyncio

@@ -29,10 +29,25 @@ function renderResult(result: QueryResponse, current = true, retry = false) {
     documents={[{ document_id: "report-a", title: "Báo cáo tài chính riêng", sha256: "hash-a", ticker: "AAA",
       period: "2025", provenance: "research_bundle", status: "ready" }]}
     financialRetry={retry ? () => ({ label: "Thử lại", submit: () => undefined }) : undefined}
-    onFinancialReply={() => undefined} onPlanReply={() => undefined} /></MemoryRouter>);
+    onFinancialReply={() => undefined} onPlanReply={() => undefined}
+    onFinancialAlternative={() => undefined} /></MemoryRouter>);
 }
 
 describe("plan results", () => {
+  it("labels simulated market data without marking cached SSI as simulated", () => {
+    const market: QuerySection = {
+      task_id: "market-a", service: "market", status: "complete",
+      answer: "Giá thị trường: 40 đồng.", claims: [{ source: "fixture", value: 40 }],
+      warnings: ["fixture_mode"], dataset_snapshot_id: "fixture-core-v0",
+    };
+    const result = { ...base, sections: [market], synthesis: { answer: market.answer, source_refs: [] } };
+    const html = renderResult(result);
+    expect(html).toContain("Dữ liệu thị trường mô phỏng");
+    expect(html).toContain("Tổng hợp có dữ liệu thị trường mô phỏng");
+    const cached = renderResult({ ...result, sections: [{ ...market, claims: [{ source: "ssi-fcdata-cache", value: 40 }] }] });
+    expect(cached).not.toContain("mô phỏng");
+  });
+
   it("keeps market, news and original PDF sources visible in one answer", () => {
     const html = renderResult({ ...base, sections: [
       { task_id: "market-a", service: "market", status: "complete", answer: "Giá thị trường: 40 đồng.", claims: [], warnings: [] },
@@ -159,11 +174,14 @@ describe("plan results", () => {
 
   it.each([
     { proofKinds: ["registered_source_cell", "registered_source_cell"], comparison: undefined, verified: true },
+    { proofKinds: ["pinned_exact_cell", "pinned_exact_cell"], comparison: undefined, verified: true },
+    { proofKinds: ["registered_source_cell", "pinned_exact_cell"], comparison: undefined, verified: true },
+    { proofKinds: ["registered_split_cell", "pinned_exact_cell"], comparison: undefined, verified: true },
+    { proofKinds: ["draft_cell", "pinned_exact_cell"], comparison: undefined, verified: false },
     { proofKinds: ["registered_source_cell", "registered_source_cell", "registered_source_cell"], comparison: { kind: "equals", matches: false }, verified: true },
     { proofKinds: ["registered_source_cell", "registered_source_cell"], comparison: { kind: "equals", matches: true }, verified: false },
-    { proofKinds: ["registered_source_cell", "pinned_exact_cell"], comparison: undefined, verified: false },
     { proofKinds: ["registered_source_cell", "registered_source_cell", "registered_source_cell"], comparison: { kind: "equals" }, verified: false },
-  ])("uses verification for registered operands ($proofKinds, $comparison)", ({ proofKinds, comparison, verified }) => {
+  ])("uses verification for certified operands ($proofKinds, $comparison)", ({ proofKinds, comparison, verified }) => {
     const sources = proofKinds.map((_, index) => ({ ...worker, turn_id: `worker-${index}`, revision: index + 1 }));
     const html = renderResult({ ...base, sections: [{
       task_id: "financial-a", service: "financial", status: "complete", answer: "Chênh lệch là 20 đồng.",
@@ -228,8 +246,85 @@ describe("plan results", () => {
     expect(html).toContain("Chưa thể hoàn tất phép tính vì chưa xác minh đủ số liệu nguồn.");
     expect(html).not.toContain("Thiếu kết quả từ bước trước");
     expect(html.match(/Trang 33/g)).toHaveLength(1);
-    expect(html).toContain("Đoạn PDF cần đối chiếu (2)");
+    expect(html).toContain("Đoạn tham khảo trong PDF (2)");
     expect(html.match(/Xem đoạn và PDF/g)).toHaveLength(2);
+    expect(html).toContain("Đoạn giống nhau.");
+    expect(html).toContain("Đoạn khác.");
+  });
+
+  it.each([
+    ["report_missing", "Thiếu báo cáo được yêu cầu"],
+    ["report_unresolved", "Chưa xác định được báo cáo phù hợp"],
+    ["pdf_unavailable", "Chưa đọc được báo cáo"],
+    ["insufficient_evidence", "Chưa đủ căn cứ trong báo cáo"],
+    ["analysis_unavailable", "Phân tích báo cáo bị gián đoạn"],
+    ["draft_unverified", "Chưa hoàn tất phần diễn đạt"],
+  ] as const)("gives a financial-specific status for %s even without citations", (stop, title) => {
+    const html = renderResult({ ...base, dataset_snapshot_id: "not_queried", sections: [{
+      task_id: "financial-stop", service: "financial", status: "source_limited",
+      answer: "Lý do theo bước thực hiện.", warnings: [], claims: [], financial_stop: stop,
+    }] }, false);
+    expect(html).toContain(title);
+    expect(html).toContain("Lý do theo bước thực hiện.");
+    expect(html).not.toContain("Chưa đủ nguồn");
+    expect(html).not.toContain("Đoạn tham khảo");
+  });
+
+  it("shows an available edition only as an explicitly dated follow-up choice", () => {
+    const missing: QuerySection = {
+      task_id: "financial-missing", service: "financial", status: "source_limited",
+      answer: "Kho chưa có BCTC hợp nhất TCB năm 2035.", warnings: [], claims: [],
+      financial_stop: "report_missing",
+      financial_alternative: {
+        title: "BCTC hợp nhất TCB năm 2025", period_end: "2025-12-31", document_id: "tcb-2025",
+        question: "Cho mình xem tổng tài sản theo BCTC hợp nhất TCB năm 2025.",
+      },
+    };
+    const html = renderResult({ ...base, sections: [missing] });
+    expect(html).toContain("Kho chưa có BCTC hợp nhất TCB năm 2035.");
+    expect(html).toContain("Xem BCTC hợp nhất TCB năm 2025 (31/12/2025)");
+    expect(html).not.toContain("Mở nguồn PDF");
+    expect(html).not.toContain("Đoạn tham khảo");
+  });
+
+  it("renders at most three distinct excerpts across reports, outside verified citations", () => {
+    const first: FinancialReportTurn = {
+      ...worker, turn_id: "a", report_title: "BCTC Công ty A", report_period: "Năm 2025",
+      status: "insufficient_evidence",
+      answer: "Chưa xác nhận nguyên nhân tăng.",
+      candidate_pdf_available: true,
+      candidate_sources: [
+        { ...worker.citations[0]!, source_id: "candidate-duplicates-verified" },
+        { source_id: "policy", quote: "Bối cảnh hữu ích.", page: 47 },
+        { source_id: "same-content", quote: "Bối cảnh  hữu ích.", page: 47 },
+        { source_id: "second", quote: "Đoạn thứ hai.", page: 48 },
+      ],
+    };
+    const second: FinancialReportTurn = {
+      ...worker, turn_id: "b", document_id: "report-b", report_title: "BCTC Công ty B",
+      status: "temporarily_unavailable", answer: "Đã tìm đoạn PDF. AI chưa đọc xong.", citations: [],
+      candidate_pdf_available: true,
+      candidate_sources: [
+        { source_id: "other", quote: "Đoạn thứ ba.", page: 1 },
+        { source_id: "last", quote: "Đoạn ngoài giới hạn.", page: 2 },
+      ],
+    };
+    const sections: QuerySection[] = [{
+      task_id: "financial-a", service: "financial", status: "source_limited", claims: [], warnings: [],
+      answer: first.answer, financial: first, financial_stop: "insufficient_evidence",
+    }, {
+      task_id: "financial-b", service: "financial", status: "unavailable", claims: [], warnings: [],
+      answer: second.answer, financial: second, financial_stop: "analysis_unavailable",
+    }];
+    const html = renderResult({ ...base, sections }, false);
+    expect(html).toContain("Chưa đủ căn cứ trong báo cáo");
+    expect(html).toContain("Phân tích báo cáo bị gián đoạn");
+    expect(html).toContain("BCTC Công ty A · Năm 2025 · Trang 47");
+    expect(html.match(/Xem đoạn và PDF/g)).toHaveLength(3);
+    expect(html.match(/Bối cảnh hữu ích\./g)).toHaveLength(1);
+    expect(html).not.toContain("Bối cảnh  hữu ích.");
+    expect(html).not.toContain("Đoạn ngoài giới hạn.");
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(1);
   });
 
   it("keeps report identities and mixed-domain ordering for repeated values", () => {

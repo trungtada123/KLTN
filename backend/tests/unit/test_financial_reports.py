@@ -7,7 +7,7 @@ from threading import Event, Thread
 import pytest
 from app.api.v1.financial_reports import router
 from app.core.config import Settings
-from app.integrations.financial_reports import FinancialReports
+from app.integrations.financial_reports import FinancialReports, ReportError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -140,7 +140,11 @@ def demo(tmp_path):
         startups.append(True)
         return worker
 
-    settings = Settings(financial_reports_enabled=True, financial_reports_bundle=tmp_path)
+    settings = Settings(
+        financial_reports_enabled=True,
+        financial_reports_ai_dialogue_enabled=False,
+        financial_reports_bundle=tmp_path,
+    )
     app = FastAPI()
     service = FinancialReports(settings, start)
     app.state.financial_reports = service
@@ -160,6 +164,78 @@ def ask(client, question="clear", headers=OWNER, **other):
             **other,
         },
     )
+
+
+def register_test_table(settings, content, matrix):
+    workspace = settings.financial_reports_bundle / "workspace/finagent_v1_1"
+    manifest_path = workspace / "configs/pilot_source_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["documents"][DOC]
+    chunk = {
+        "chunk_id": "c1_table-3", "page": 11, "source_type": "table",
+        "block_id": "table-3", "content": content,
+    }
+    entry.update(source_document_id="registered-source", input_pins={})
+    for field, path, raw in (
+        ("chunks_path", "chunks.jsonl", json.dumps(chunk, ensure_ascii=False)),
+        ("tables_path", "tables.json", json.dumps({"tables": [
+            {"table_id": "table-3", "page": 11, "matrix_expanded": matrix},
+        ]}, ensure_ascii=False)),
+    ):
+        payload = raw.encode("utf-8")
+        (workspace / path).write_bytes(payload)
+        entry[field] = path
+        entry["input_pins"][path] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return workspace, chunk
+
+
+def test_model_passages_keep_last_row_and_headers_in_registered_table(demo):
+    client, _, settings, _ = demo
+    header = "<tr><td>Chỉ tiêu</td><td>Kỳ này</td><td>Đơn vị VND</td></tr>"
+    last_row = "<tr><td>Tiền lãi vay đã trả</td><td>(44.072.180.824)</td><td></td></tr>"
+    other_rows = "<tr><td>Tiền mặt</td><td>1.000</td><td>0</td></tr>" * 40
+    table = f"<table>{header}{other_rows}{last_row}</table>"
+    register_test_table(settings, table, [])
+    assert table.index(last_row) > 1800
+    service = client.app.state.financial_reports
+    [passage] = service._registered_passages(
+        {"document_id": DOC}, {"page": 11, "table_id": "table-3", "row": 41,
+                              "label": "Tiền lãi vay đã trả"}, "tiền lãi vay đã trả",
+    )
+    assert passage["quote"] == table
+    assert passage["table_id"] == "table-3"
+
+
+def test_search_evidence_uses_pinned_table_hydration_and_preserves_header_rows(demo, monkeypatch):
+    client, worker, settings, _ = demo
+    matrix = [
+        ["Chỉ tiêu", "Quý này", "Lũy kế · Đơn vị VNĐ"],
+        ["Chỉ tiêu", "Năm nay", "Năm nay"],
+        *[[f"Chỉ tiêu khác {i}", "127.000", "10.000"] for i in range(120)],
+        ["Lợi nhuận sau thuế", "349.658.628.491", "883.528.215.713"],
+    ]
+    content = "<table>" + "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in matrix
+    ) + "</table>"
+    workspace, chunk = register_test_table(settings, content, matrix)
+    monkeypatch.setattr(worker, "search", lambda *_: ok(document_id=DOC, result={
+        "source_document_id": "registered-source", "top5": [dict(
+            chunk, source_document_id="registered-source", content="untrusted worker excerpt",
+        )],
+    }), raising=False)
+    service = client.app.state.financial_reports
+    [passage] = service.lookup_evidence(DOC, "lợi nhuận sau thuế quý này và lũy kế")
+    assert passage["table_id"] == "table-3" and passage["source_id"] == "c1_table-3"
+    assert passage["row_indices"][:2] == [0, 1]
+    assert passage["row_indices"][-1] == len(matrix) - 1
+    assert "Quý này" in passage["quote"] and "Đơn vị VNĐ" in passage["quote"]
+    assert "349.658.628.491" in passage["quote"] and "883.528.215.713" in passage["quote"]
+    assert "untrusted worker excerpt" not in passage["quote"]
+    assert len(passage["quote"]) <= 5_000
+    (workspace / "chunks.jsonl").write_text("tampered", encoding="utf-8")
+    with pytest.raises(ReportError, match="FINANCIAL_REPORT_WORKER_UNAVAILABLE"):
+        service.lookup_evidence(DOC, "lợi nhuận sau thuế")
 
 
 def test_owner_only_can_get_draft_image_pdf_or_use_it_as_context(demo):

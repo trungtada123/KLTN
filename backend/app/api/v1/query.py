@@ -84,8 +84,9 @@ from app.contexts.query.infrastructure.trace_repository import (
 from app.core.config import get_settings
 from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.db.session import get_db
+from app.integrations.financial_exact_lookup import exact_date_option
 from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
-from app.integrations.financial_report_selection import FOLLOWUP, fold
+from app.integrations.financial_report_selection import ANY_EDITION, FOLLOWUP, fold
 from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
 
 router = APIRouter(prefix="/query", tags=["query"])
@@ -697,6 +698,19 @@ async def _execute_query(
         requires_news(request.question)
         or (request.options.news_mode is not None and not market_intent)
     )
+    if not use_news and not market_intent and not _is_greeting(request.question):
+        ticker = request.question.strip().strip("?.!").upper()
+        if not (re.fullmatch(r"[A-Z][A-Z0-9]{1,5}", ticker)
+                and service.live_ticker_for(ticker) == ticker):
+            report_progress("routing", "warning", "Chưa xác định được thông tin cần tra")
+            return QueryResponse(
+                trace_id=f"tr_{uuid4().hex}",
+                status="partial",
+                answer=(
+                    "Bạn muốn tra chỉ tiêu trong báo cáo, tin tức hay dữ liệu giao dịch?"
+                ),
+                claims=[], warnings=["query_intent_unresolved"], dataset_snapshot_id="not_queried",
+            )
     # news_mode controls where News reads its sources. A persisted source
     # preference must not turn a new price-only question into a News request.
     # Keep the setting intact for later news questions and historical guards.
@@ -855,6 +869,8 @@ def _financial_route(
     db: Session,
     request: QueryRequest,
     conversation_id: str,
+    *,
+    ai_dialogue: bool = False,
 ) -> _FinancialRoute | None:
     intent = classify_financial_intent(request.question)
     choice = request.options.financial_followup
@@ -891,9 +907,18 @@ def _financial_route(
     text = " ".join(fold(request.question).split())
     if isinstance(previous, dict):
         previous_id, revision = previous.get("turn_id"), previous.get("revision")
+        clarification = previous.get("clarification_kind")
+        selection_reply = intent == "ordinary" and (
+            clarification == "ai_report_dialogue"
+            or (ai_dialogue and clarification == "report_selection")
+        )
+        selection_reply = selection_reply or (
+            clarification == "report_selection"
+            and (exact_date_option(text) or ANY_EDITION.fullmatch(text.strip(" .?!")))
+        )
         if (
             previous.get("status") == "clarify"
-            and not request.options.financial_new_question
+            and (not request.options.financial_new_question or selection_reply)
             and (intent == "ordinary" or not _NEW_REPORT_QUESTION.search(text))
         ):
             return _FinancialRoute(
@@ -998,8 +1023,9 @@ async def _execute_financial(
                     None if route.option_id else question,
                 )
             else:
+                ask = reports.ask_with_ai if reports.ai_dialogue_enabled else reports.ask
                 financial = await asyncio.to_thread(
-                    reports.ask,
+                    ask,
                     owner,
                     None,
                     question,
@@ -1011,6 +1037,14 @@ async def _execute_financial(
         message = _REPORT_ERRORS.get(exc.status, _REPORT_ERRORS[503])
         if exc.code == "FINANCIAL_REPORT_WORKER_WARMING":
             message = "Bộ xử lý báo cáo tài chính đang khởi động. Bạn có thể thử lại khi sẵn sàng."
+        if exc.code == "FINANCIAL_REPORT_AI_RATE_LIMITED":
+            message = "Dịch vụ AI đang bị giới hạn lượt xử lý. Bạn có thể thử lại sau."
+        if exc.code == "FINANCIAL_REPORT_AI_INTERPRETATION_TIMEOUT":
+            message = "Bước phân tích câu hỏi báo cáo đã hết thời gian. Bạn có thể thử lại."
+        if exc.code == "FINANCIAL_REPORT_AI_UNAVAILABLE":
+            message = "Dịch vụ AI tạm gián đoạn ở bước hiểu câu hỏi. Lượt này chưa truy vấn PDF."
+        if exc.code == "FINANCIAL_REPORT_AI_PLAN_INVALID":
+            message = "Chưa xác định được yêu cầu báo cáo. Lượt này chưa truy vấn PDF."
         if exc.status not in {429, 503, 504}:
             raise _FinancialQueryError(exc.status, message) from None
         financial = _financial_unavailable(route, exc.status, message)
@@ -1022,10 +1056,16 @@ async def _execute_financial(
         report_progress("financial", "warning", "Chưa thể hoàn tất yêu cầu báo cáo tài chính")
         status = "partial"
     elif financial_status == "partial":
+        processing = financial.get("ai_processing")
+        label = (
+            "Đã giữ nguồn PDF. Bước diễn đạt chưa hoàn tất"
+            if processing and processing.get("answer") is None
+            else "Đã trả lời phần có nguồn; còn chỉ tiêu chưa xác minh"
+        )
         report_progress(
             "financial",
             "warning",
-            "Đã trả lời phần có nguồn; còn chỉ tiêu chưa xác minh",
+            label,
         )
         status = "partial"
     else:
@@ -1223,17 +1263,20 @@ async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_
         if state:
             state.ai_market_refresh_coordinator = coordinator
     factory = getattr(state, "ai_market_service_factory", None) if state else None
-    market = (
-        factory(client_provider)
-        if factory
-        else MarketTaskService(
+    if factory:
+        market = factory(client_provider)
+    elif settings.market_data_mode == "fixture" and db.get_bind().dialect.name == "sqlite":
+        from app.contexts.query.infrastructure.fixture_market_tasks import FixtureMarketTaskService
+
+        market = FixtureMarketTaskService()
+    else:
+        market = MarketTaskService(
             settings=settings,
             sync_engine=db.get_bind(),
             gateway=gemini_text_to_sql,
             client_provider=client_provider,
             refresh_coordinator=coordinator,
         )
-    )
     clock = getattr(state, "ai_calendar_clock", None) if state else None
     try:
         result = await execute_owned_ai_query(
@@ -1275,7 +1318,7 @@ async def query(
         http_response.headers.update(OWNED_TRACE_HEADERS)
     if ai_enabled and settings.market_query_engine != "text_to_sql":
         raise HTTPException(
-            status_code=503, detail="AI router cần engine Text-to-SQL được cấu hình."
+            status_code=503, detail="Chưa cấu hình bộ truy vấn thị trường Text-to-SQL."
         )
     if request.conversation_id is None:
         if request.client_turn_id is not None:
@@ -1311,7 +1354,9 @@ async def query(
         ensure_owned_conversation(db, capability_hash, conversation_id)
         financial_route = None
         if financial_enabled and not ai_enabled:
-            financial_route = _financial_route(db, request, conversation_id)
+            financial_route = _financial_route(
+                db, request, conversation_id, ai_dialogue=reports.ai_dialogue_enabled,
+            )
         if ai_enabled or financial_route:
             resolution = FollowupResolution(
                 request.question,

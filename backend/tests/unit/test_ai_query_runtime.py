@@ -169,7 +169,7 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     assert "synthesis" not in body
     repeated = ask(browser, conversation, "Giá Alpha", client_id=identity)
     assert repeated.json() == body
-    assert not calls and len(market.calls) == 1
+    assert len(calls) == len(market.calls) == 1
     history = browser.get(
         f"/api/v1/conversations/{conversation}", headers={"X-Conversation-Key": OWNER}
     ).json()
@@ -196,6 +196,16 @@ def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one
     ]
     prompts = []
 
+    async def interpret(question, context, user_id, gateway):
+        calls.append(question)
+        return QueryPlan.model_validate({
+            "original_question": question, "action": "execute", "tasks": [{
+                "task_id": "financial1", "service": "financial", "operation": "lookup",
+                "interpreted_question": question, "entities": [{"mention": "AAA", "ticker": "AAA"}],
+                "metrics": ["Tổng tài sản"], "time_scope": {"kind": "latest_available"},
+            }],
+        })
+
     def financial_executor(*args, **kwargs):
         async def run(task, _dependencies):
             return {
@@ -220,13 +230,14 @@ def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one
         return json.dumps({"paragraphs": [{"kind": "number", "refs": ["E1"]}]})
 
     monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
     monkeypatch.setattr(query.gemini_text_to_sql, "_allow", lambda *args, **kwargs: None)
     monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
     response = ask(browser, new_conversation(browser), "Tổng tài sản AAA là bao nhiêu?")
     body = response.json()
 
     assert response.status_code == 200 and body["status"] == "success"
-    assert not calls and len(prompts) == 1
+    assert len(calls) == len(prompts) == 1
     assert list(prompts[0]["financial_context"].values()) == [passages]
     assert prompts[0]["evidence"][0]["value"] == "0.001234"
     [section] = body["sections"]
@@ -234,6 +245,99 @@ def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one
     assert section["verified_numeric"]["value"] == "1234"
     assert section["answer"] == body["answer"] == section["financial"]["answer"]
     assert "0,001234 triệu đồng" in body["answer"] and "Kỳ mới nhất" in body["answer"]
+
+
+@pytest.mark.parametrize("failure", [None, "invalid_answer", "no_passages"])
+def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    browser, _market, _calls = client
+    passages = [{"page": 9, "quote": f"Đoạn nguồn {n}"} for n in range(1, 6)]
+    settings = object()
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=True,
+        settings=settings, _exact=None,
+        catalog=lambda: {"documents": [{
+            "document_id": "report-a", "ticker": "AAA", "title": "Báo cáo AAA",
+        }]},
+        _registered_passages=lambda *_args: [] if failure == "no_passages" else passages,
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    question = "Tổng tài sản AAA tại 30/06/2025 là bao nhiêu?"
+    calls = []
+
+    async def interpret(text, *_args):
+        calls.append(text)
+        assert text == question
+        return QueryPlan.model_validate({
+            "original_question": text,
+            "action": "execute",
+            "tasks": [{
+                "task_id": "financial1",
+                "service": "financial",
+                "operation": "lookup",
+                "interpreted_question": question,
+                "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+                "metrics": ["Tổng tài sản"],
+                "constraints": {"table": "statement_of_financial_position"},
+                "time_scope": {"kind": "date", "date": "2025-06-30"},
+            }],
+        })
+
+    def financial_executor(*_args, defer_scalar_composition, **_kwargs):
+        assert defer_scalar_composition
+
+        async def execute(task, _dependencies):
+            return {
+                "status": "complete", "answer": "Mẫu chưa được diễn đạt.",
+                "task": task.model_dump(mode="json"),
+                "financial": {
+                    "answer": "Mẫu chưa được diễn đạt.",
+                    "citations": [{"source_id": "cell-a", "claim_text": "Mẫu cũ", "page": 9}],
+                },
+                "verified_numeric": {
+                    "document_id": "report-a", "source_id": "cell-a", "ticker": "AAA",
+                    "label": "Tổng tài sản", "value": "1234", "unit": "vnd",
+                    "day": "2025-06-30", "page": 9,
+                },
+            }
+
+        return execute
+
+    def write(provider_settings, dialogue, facts, sources, *, timeout):
+        assert failure != "no_passages"
+        assert provider_settings is settings
+        assert dialogue == [{"role": "user", "text": question}]
+        assert facts["amount"] == "1.234" and facts["date"] == "30/06/2025"
+        assert sources == passages and timeout > 0
+        if failure == "invalid_answer":
+            raise ValueError("rejected model output")
+        return "Theo báo cáo AAA, tổng tài sản đến ngày 30/06/2025 là 1.234 đồng."
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
+    monkeypatch.setattr(runtime.financial_ai_dialogue, "write_answer", write)
+    response = ask(browser, new_conversation(browser), question)
+    assert response.status_code == 200
+    body = response.json()
+    assert calls == [question] and "synthesis" not in body, body
+    [section] = body["sections"]
+    financial = section["financial"]
+    assert financial["citations"][0]["source_id"] == "cell-a"
+    assert financial["answer"] == body["answer"]
+    if failure:
+        assert body["status"] == "partial" and "mở ô số đã xác minh" in body["answer"]
+        assert section["financial_stop"] == "draft_unverified"
+        assert financial["citations"][0]["claim_text"] == ""
+        assert financial["request_context"]["answer_path"] == "verified_evidence_only"
+        assert financial["verified_fact"]["source_id"] == "cell-a"
+        assert financial["verified_fact"]["amount"] == "1.234"
+    else:
+        assert body["status"] == "success" and "1.234 đồng" in body["answer"]
+        assert "financial_stop" not in section
+        assert financial["ai_processing"] == {
+            "interpretation": "gemini", "answer": "gemini", "pdf_passages": 5,
+        }
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)
@@ -304,7 +408,7 @@ def test_synthesis_failure_keeps_the_verified_sections_and_pending_choice(client
     (runtime.GeminiRateLimitError, "ai_query_planner_rate_limited"),
     (runtime.InterpretationError, "ai_query_plan_invalid"),
 ])
-def test_planner_failure_keeps_clear_sql_work_and_distinguishes_unprocessed_intent(
+def test_planner_failure_reports_unprocessed_intent_without_dispatch(
     client, monkeypatch, failure, warning,
 ):
     browser, market, _ = client
@@ -315,21 +419,21 @@ def test_planner_failure_keeps_clear_sql_work_and_distinguishes_unprocessed_inte
     monkeypatch.setattr(runtime, "interpret_question", fail)
     conversation = new_conversation(browser)
     result = ask(browser, conversation, "Giá đóng cửa AAA là bao nhiêu?").json()
-    assert result["status"] == "success"
-    assert result["sections"][0]["market"]["entities"]["AAA"]["value"] == "12345.67"
-    assert result["warnings"] == [warning, "ai_query_planner_fallback"]
-    assert len(market.calls) == 1
+    assert result["status"] == "partial"
+    assert result["dataset_snapshot_id"] == "not_queried"
+    assert result["warnings"] == [warning]
+    assert not market.calls
 
     conversation = new_conversation(browser)
     result = ask(browser, conversation, "Giải thích vì sao AAA biến động mạnh.").json()
     assert result["status"] == "partial"
     assert result["dataset_snapshot_id"] == "not_queried"
-    assert "Chưa truy vấn nguồn" in result["answer"]
+    assert "chưa truy vấn nguồn" in result["answer"].casefold()
     assert result["warnings"] == [warning]
-    assert len(market.calls) == 1
+    assert not market.calls
 
 
-def test_partial_planner_recovery_keeps_the_price_and_reports_unprocessed_clause(
+def test_mixed_question_timeout_does_not_guess_a_price_task(
     client, monkeypatch,
 ):
     browser, market, _ = client
@@ -343,26 +447,37 @@ def test_partial_planner_recovery_keeps_the_price_and_reports_unprocessed_clause
         "Giá đóng cửa AAA là bao nhiêu? Giải thích tác động của lãi suất.",
     ).json()
     assert result["status"] == "partial"
-    assert result["sections"][0]["status"] == "complete"
-    assert "ai_query_planner_partial_fallback" in result["warnings"]
-    assert len(market.calls) == 1
+    assert not result.get("sections") and not result["claims"]
+    assert result["warnings"] == ["ai_query_planner_timeout"]
+    assert not market.calls
 
 
-def test_plain_price_keeps_working_when_planning_is_unavailable(client, monkeypatch):
-    browser, market, _ = client
-
-    async def fail(*args, **kwargs):
-        raise AssertionError("An unqualified quote should use the catalog directly")
-
-    monkeypatch.setattr(runtime, "interpret_question", fail)
+def test_plain_price_still_goes_through_planning(client):
+    browser, market, calls = client
     conversation = new_conversation(browser)
     for question in ("giá Alpha bao nhiêu bạn", "Alpha đang có giá bao nhiêu?", "Giá AAA?"):
         result = ask(browser, conversation, question).json()
         assert result["status"] == "success"
         assert result["warnings"] == []
         assert result["sections"][0]["market"]["entities"]["AAA"]["value"] == "12345.67"
-    assert len(market.calls) == 3
+    assert len(calls) == len(market.calls) == 3
     assert all(task.quote_kind == "daily_close" for task in market.calls)
+
+
+@pytest.mark.asyncio
+async def test_fixture_price_executor_uses_daily_quotes_and_rejects_trade_substitution():
+    from app.contexts.query.infrastructure.fixture_market_tasks import FixtureMarketTaskService
+
+    adapter = FixtureMarketTaskService()
+    payload = {**market_task("TCB"), "parameters": {"adjustment": "unadjusted"}}
+    quote = QueryPlan.model_validate({
+        "action": "execute", "original_question": "Giá TCB", "tasks": [payload],
+    }).tasks[0]
+    result = await adapter.execute(quote, user_id="fixture-test")
+    assert result["status"] == "complete" and result["source_update"]["mode"] == "fixture"
+    trade = quote.model_copy(update={"quote_kind": "matched_trade"})
+    limited = await adapter.execute(trade, user_id="fixture-test")
+    assert limited["status"] == "source_limited" and not limited.get("market")
 
 
 @pytest.mark.parametrize("prefix", ["traces", "evidence", "query/traces", "query/evidence"])
@@ -425,7 +540,7 @@ def test_stream_result_and_history_are_private_and_raw_context_is_preserved(clie
     assert response.status_code == 200
     assert "event: result" in response.text and '"owner_scoped": true' in response.text
     assert "private" in response.headers["cache-control"]
-    assert not calls and len(market.calls) == 1
+    assert len(calls) == len(market.calls) == 1
 
 
 def test_new_turn_history_contains_actual_user_words_and_plan_but_no_answer(client):
@@ -567,7 +682,7 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
 
     async def interpret(question, context, user_id, gateway):
         calls.append(question)
-        assert question in {first_topic, recent_topic}
+        assert question in {first_topic, recent_topic, followup}
         return QueryPlan.model_validate({
             "original_question": question,
             "action": "execute",
@@ -624,7 +739,7 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
         response = ask(browser, conversation, question)
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "success", response.json()
-    assert calls == [first_topic, recent_topic]
+    assert calls == [first_topic, recent_topic, followup]
     task = response.json()["query_plan"]["tasks"][0]
     assert response.json()["query_plan"]["original_question"] == followup
     assert task["constraints"]["event"] == recent_topic

@@ -8,6 +8,9 @@ from app.integrations import financial_query_tasks
 from app.integrations.financial_publication_validator import (
     _column_duration_period,
     _merged_cell_lines,
+    _note_comparison_scales,
+    _note_heading,
+    _note_period_header,
     _statement_period_witness,
     _table_presentation_unit,
     has_numeric_claim,
@@ -54,6 +57,107 @@ def test_bank_income_heading_matches_primary_statement():
     assert not table_matches(
         "income_statement", {"heading": "BÁO CÁO LƯU CHUYỂN TIỀN TỆ RIÊNG GIỮA NIÊN ĐỘ"},
     )
+
+
+def test_note_section_is_bound_to_its_own_registered_header():
+    table = {
+        "table_id": "note-table", "page": 7,
+        "cells": [
+            {"id": "title", "markdown": "IV.11 Chi phí tài chính", "row": 0, "col": 0},
+            {"id": "line", "markdown": "IV.28 Khoản mục khác", "row": 2, "col": 0},
+        ],
+    }
+    registry = {
+        source["id"]: {"page": 7, "text": source["markdown"]} for source in table["cells"]
+    }
+    item = {"period_revision_proof": {"header_band_end_row_exclusive": 1}}
+    assert _note_heading({"registry": registry}, table, item) == {
+        "section_ref": "IV.11", "section_source_id": "title", "statement": "notes",
+        "heading": "IV.11 Chi phí tài chính",
+    }
+    registry["title"]["page"] = 6
+    assert not _note_heading({"registry": registry}, table, item)
+
+
+def test_note_period_uses_its_local_column_and_verifies_the_full_interval():
+    text = "Từ 01/01/2024<br>đến 30/06/2024"
+    table = {"table_id": "notes", "page": 9}
+    record = {"page": 9, "text": text,
+              "table": {"table_id": "notes", "row": 0, "col": 2, "colspan": 1}}
+    index = {"registry": {"period": record}}
+    cell = {"row": 2, "col": 2}
+    period = {
+        "status": "VERIFIED", "reason": "EXPLICIT_SOURCE_INTERVAL",
+        "value": {"period_start": "2024-01-01", "period_end": "2024-06-30"},
+        "witnesses": [
+            {"kind": "CANONICAL_COLUMN_HEADER", "source_unit_id": "period", "exact_quote": text},
+        ],
+    }
+    assert _note_period_header(index, table, cell, period) == "period"
+    assert _note_period_header(index, table, {**cell, "col": 3}, period) is None
+    assert _note_period_header(index, table, cell, {
+        **period, "value": {**period["value"], "period_start": "2024-04-01"},
+    }) is None
+
+
+def test_note_comparison_requires_like_periods_and_no_conflicting_unit():
+    current = dict(
+        section_source_id="title", row_source_id="label", section_ref="IV.11",
+        period_status="VERIFIED", note_period_header_id="head-a", unit=None,
+        note_comparison_header=[],
+        unit_reason="MISSING_SOURCE_UNIT_OWNERSHIP", table_id="note", row=3, col=1,
+        day="2025-06-30", period_start="2025-01-01", scope="separate",
+    )
+    prior = {**current, "col": 2, "day": "2024-06-30", "period_start": "2024-01-01",
+             "note_period_header_id": "head-b"}
+    for changes in (
+        {"unit_reason": "EXPLICIT_SOURCE_UNIT_DECLARATIONS_CONFLICT"},
+        {"period_start": "2024-04-01"}, {"row_source_id": "another-label"}, {"col": 1},
+        {"note_period_header_id": "head-a"},
+        {"note_comparison_header": ["Tỷ đồng"]},
+    ):
+        pair = [dict(current), {**prior, **changes}]
+        _note_comparison_scales(pair, "report")
+        assert all("comparison_scale" not in row for row in pair)
+    pair = [dict(current), dict(prior)]
+    _note_comparison_scales(pair, "report")
+    assert pair[0]["comparison_scale"] == pair[1]["comparison_scale"]
+
+
+def test_note_cell_matches_printed_section_and_label_without_aliasing_a_different_row():
+    requested = task(
+        metrics=["Phí lãi vay ngân hàng"],
+        constraints={"scope": "separate", "table": "notes", "section_ref": "IV.11"},
+        time_scope={"kind": "date_range", "start": "2025-01-01", "end": "2025-06-30"},
+    )
+    registered = cell(
+        label="- Phí lãi vay NH", statement="notes", code=None, section_ref="IV.11",
+        section_source_id="heading", period_start="2025-01-01",
+    )
+    assert row_matches(requested, registered, printed_names=True)
+    assert not row_matches(requested, {**registered, "section_ref": "IV.12"}, printed_names=True)
+    assert not row_matches(requested, {**registered, "day": "2024-06-30"}, printed_names=True)
+    assert not row_matches(requested, {**registered, "label": "Chi phí lãi vay"}, printed_names=True)
+
+
+def test_note_group_order_and_asset_parent_do_not_erase_distinctions():
+    debt = task(metrics=["Nợ dưới tiêu chuẩn nhóm 3"], constraints={
+        "scope": "separate", "table": "notes", "section_ref": "9.3",
+    }, time_scope={"kind": "date", "date": "2025-06-30"})
+    group = cell(label="Nhóm 3 - Nợ dưới tiêu chuẩn", section_ref="9.3", section_source_id="heading",
+                 statement="notes", duration_months=None)
+    assert row_matches(debt, group, printed_names=True)
+    assert not row_matches(debt, {**group, "label": "Nhóm 4 - Nợ nghi ngờ"}, printed_names=True)
+    assert not row_matches(debt, {**group, "label": "Nhóm 4 - Nợ dưới tiêu chuẩn"}, printed_names=True)
+
+    depreciation = task(metrics=["Giá trị hao mòn lũy kế của tài sản cố định hữu hình"], constraints={
+        "scope": "separate", "table": "statement_of_financial_position",
+    }, time_scope={"kind": "date", "date": "2025-06-30"})
+    row = cell(label="Giá trị hao mòn luỹ kế", statement="statement_of_financial_position",
+               parent_label="Tài sản cố định hữu hình", parent_source_id="parent", duration_months=None)
+    assert row_matches(depreciation, row, printed_names=True)
+    assert not row_matches(depreciation, {**row, "parent_label": "Tài sản cố định vô hình"}, printed_names=True)
+    assert not row_matches(depreciation, {**row, "parent_source_id": None}, printed_names=True)
 
 
 def test_merged_cell_lines_preserve_only_ordered_amounts_located_in_pdf():
@@ -635,6 +739,26 @@ def test_scalar_metric_prefix_does_not_relax_the_remaining_source_label(metric, 
     assert row_matches(task(metrics=[metric]), row) is expected
 
 
+@pytest.mark.parametrize("printed_names", [False, True])
+@pytest.mark.parametrize("metric,label,expected", [
+    ("Đầu tư giữ đến đáo hạn", "Đầu tư nắm giữ đến ngày đáo hạn", True),
+    ("Đầu tư nắm giữ đến đáo hạn", "Đầu tư tài chính ngắn hạn", False),
+    ("Đầu tư giữ đến đáo hạn ngắn hạn", "Đầu tư nắm giữ đến ngày đáo hạn dài hạn", False),
+    ("Chênh lệch do đánh giá tài sản theo giá trị hợp lý",
+     "Chênh lệch đánh giá tài sản theo giá trị hợp lý", True),
+    ("Chênh lệch do đánh giá tài sản theo giá trị hợp lý",
+     "Chênh lệch đánh giá công cụ phái sinh theo giá trị hợp lý", False),
+    ("Chênh lệch do đánh giá tài sản theo giá trị hợp lý",
+     "Chênh lệch đánh giá tài sản theo giá trị hợp lý chưa thực hiện", False),
+])
+def test_natural_metric_wording_preserves_the_account_label(metric, label, expected, printed_names):
+    row = cell(label=label, duration_months=None)
+    requested = task(metrics=[metric], time_scope={"kind": "date", "date": "2025-06-30"})
+    assert row_matches(requested, row, printed_names=printed_names) is expected
+    requested.constraints.row_code = "123"
+    assert not row_matches(requested, row, printed_names=printed_names)
+
+
 @pytest.mark.parametrize("metric,label,table,statement,code,expected", [
     ("cash_flow.net_cash_flow", "Lưu chuyển tiền thuần trong kỳ",
      "cash_flow", "cash_flow", "50", True),
@@ -706,12 +830,14 @@ async def test_comparison_proves_every_period_via_planned_targets_and_renders_so
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [
-    {"day": "2023-06-30"}, {"label": "Wrong metric"},
-    {"scope": "consolidated"}, {"unit": "usd"},
-    {"statement": "income_statement", "heading": "Income statement"},
+@pytest.mark.parametrize(("change", "expected_status"), [
+    ({"day": "2023-06-30"}, "partial"), ({"label": "Wrong metric"}, "partial"),
+    ({"scope": "consolidated"}, "source_limited"), ({"unit": "usd"}, "partial"),
+    ({"statement": "income_statement", "heading": "Income statement"}, "partial"),
 ])
-async def test_comparison_never_promotes_one_proved_period_as_the_whole_answer(change):
+async def test_comparison_never_promotes_one_proved_period_as_the_whole_answer(
+    change, expected_status,
+):
     reports = Reports(rows=[cell(), cell("prior", **{
         "day": "2024-06-30", "quote": "300", **change,
     })])
@@ -719,8 +845,14 @@ async def test_comparison_never_promotes_one_proved_period_as_the_whole_answer(c
         reports.public(), reports.public("prior", "300", answer="FALSE_NUMERIC 999999"),
     ]
     result = await executor(reports)(comparison(), {})
-    assert result["status"] in {"review_required", "source_limited"}
-    assert "verified_numerics" not in result and "FALSE_NUMERIC" not in str(result)
+    assert result["status"] == expected_status
+    assert "FALSE_NUMERIC" not in str(result)
+    if expected_status == "partial":
+        assert "Chưa xác minh được đầy đủ các ô nguồn" in result["answer"]
+        assert [item["source_id"] for item in result["verified_numerics"]] == ["cell-a"]
+        assert [item["source_id"] for item in result["financial"]["citations"]] == ["cell-a"]
+    else:
+        assert "verified_numerics" not in result
     assert len(reports.calls) <= 2
 
 
@@ -759,7 +891,7 @@ async def test_numeric_claims_in_every_worker_operation_require_full_source_proo
     reports.outputs = [reports.public(answer="FALSE_NUMERIC 999999 đồng")]
     result = await executor(reports)(task(operation=operation), {})
     assert result["status"] == "review_required"
-    assert "FALSE_NUMERIC" not in str(result) and result["financial"]["citations"] == []
+    assert "FALSE_NUMERIC" not in str(result) and not result.get("financial", {}).get("citations")
 
 
 @pytest.mark.asyncio

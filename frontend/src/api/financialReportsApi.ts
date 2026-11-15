@@ -8,7 +8,7 @@ export type FinancialReportDocument = {
   ticker: string | null;
   company_name?: string | null;
   period: string | null;
-  provenance: "research_bundle" | "ssc" | "hnx";
+  provenance: "research_bundle" | "ssc" | "hnx" | "cafef";
   status: "ready" | "pending_parse";
 };
 
@@ -23,21 +23,40 @@ export type FinancialReportCitation = {
   source_id: string;
   quote: string;
   page: number | null;
+  metric?: string | null;
   claim_text?: string | null;
   table_id?: string | null;
   row?: number | string | null;
   col?: number | string | null;
 };
+export type FinancialVerifiedFact = {
+  company: string;
+  metric: string;
+  date: string;
+  amount: string;
+  unit: string;
+  scope: string | null;
+  statement: string | null;
+  source_id: string;
+};
 export type FinancialReportTurn = {
   turn_id: string;
   document_id: string | null;
+  report_title?: string;
+  report_period?: string;
   status: "clarify" | "draft" | "partial" | "insufficient_evidence" | "review_required" | "temporarily_unavailable";
+  ai_processing?: {
+    interpretation?: "gemini";
+    answer?: "gemini" | "report_worker" | null;
+    pdf_passages?: number;
+  };
   coverage?: { verified_parts: number; unverified_requested_parts: string[] };
-  clarification_kind?: "report_selection";
+  clarification_kind?: "report_selection" | "ai_report_dialogue";
   revision: number;
   answer: string;
   options: FinancialReportOption[];
   citations: FinancialReportCitation[];
+  verified_fact?: FinancialVerifiedFact;
   candidate_sources?: FinancialReportCitation[];
   candidate_pdf_available?: boolean;
   retry_followup?: FinancialFollowup;

@@ -11,7 +11,7 @@ from copy import deepcopy
 from datetime import date as CalendarDate
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PLAN_VERSION = "finagent-query-plan-v1"
 Service = Literal["market", "news", "financial", "general"]
@@ -134,12 +134,22 @@ class SourceConstraints(PlanModel):
     scope: Literal["separate", "consolidated", "unspecified"] = "unspecified"
     column: str | None = Field(default=None, max_length=200)
     row_code: str | None = Field(default=None, max_length=40)
+    section_ref: str | None = Field(
+        default=None, pattern=r"^(?:[IVXLCDM]{1,6}\.)?\d{1,3}(?:\.\d{1,3}){0,3}$",
+    )
     unit: str | None = Field(default=None, max_length=80)
     document_id: str | None = Field(default=None, max_length=200)
     event: str | None = Field(default=None, max_length=400)
     topics: list[str] = Field(default_factory=list, max_length=12)
     compare_previous: bool = False
     exclude: list[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("section_ref", mode="before")
+    @classmethod
+    def canonical_section_reference(cls, value):
+        if isinstance(value, str):
+            return re.sub(r"\s*\.\s*", ".", value.strip()).upper()
+        return value
 
 
 class QueryTask(PlanModel):
@@ -165,6 +175,7 @@ class QueryTask(PlanModel):
         "general",
     ]
     interpreted_question: str = Field(min_length=1, max_length=2000)
+    financial_search_query: str | None = Field(default=None, min_length=1, max_length=300)
     entities: list[EntityReference] = Field(default_factory=list, max_length=8)
     metrics: list[str] = Field(default_factory=list, max_length=12)
     aggregation: Literal["none", "mean", "sum", "min", "max", "count"] = "none"
@@ -197,6 +208,12 @@ class QueryTask(PlanModel):
             return value
         data = deepcopy(value)
         service = data.get("service")
+        search_query = data.get("financial_search_query")
+        if service == "financial" and isinstance(search_query, str):
+            search_query = " ".join(search_query.split())
+        else:
+            search_query = ""
+        data["financial_search_query"] = search_query if 0 < len(search_query) <= 300 else None
         metrics = data.get("metrics") or []
         constraints = data.setdefault("constraints", {})
         if not isinstance(constraints, dict):

@@ -10,9 +10,10 @@ import {
 
 import { queryApi } from "../../api/queryApi";
 import { MarkdownAnswer } from "../chat/ChatConversationPage";
+import { queryProgressLabel } from "../chat/queryProgress";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, sectionWarnings } from "../news/newsWarnings";
-import { nonSynthesisWarnings } from "../news/newsPresentation";
+import { hasSimulatedMarketClaims, nonSynthesisWarnings } from "../news/newsPresentation";
 
 export function EvidencePage() {
   const { traceId = "" } = useParams();
@@ -56,6 +57,11 @@ export function EvidencePage() {
   }
 
   const result = trace.data;
+  const containsSimulation = hasSimulatedMarketClaims(result.claims)
+    || (result.sections ?? []).some((section) => section.service === "market" && hasSimulatedMarketClaims(section.claims));
+  const answer = result.status !== "success" && result.claims.length === 0
+    ? queryProgressLabel(result.answer)
+    : result.answer;
   const visibleWarnings = nonSynthesisWarnings([...result.warnings, ...(result.sections ?? []).flatMap(sectionWarnings)]);
 
   return (
@@ -79,7 +85,8 @@ export function EvidencePage() {
 
       <section className="panel concept-evidence-answer" aria-label="Câu trả lời đầy đủ">
         <div className="panel-heading"><h2>Câu trả lời</h2></div>
-        <MarkdownAnswer text={result.answer} />
+        {containsSimulation && <p className="chat-answer-warnings" role="note">Dữ liệu thị trường mô phỏng</p>}
+        <MarkdownAnswer text={answer} />
       </section>
 
       <section className="panel concept-evidence-claims" aria-label="Nhận định và bằng chứng">

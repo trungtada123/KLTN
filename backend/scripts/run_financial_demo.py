@@ -11,9 +11,10 @@ from dotenv import dotenv_values
 
 
 def seed_demo(database_url: str, artifact_dir: Path) -> str:
+    from app.contexts.market.infrastructure.fixture_provider import FixtureMarketDataProvider
     from app.contexts.news.domain.models import NewsDocument
     from app.contexts.news.infrastructure.repository import SqlAlchemyNewsRepository
-    from app.db.models import Base
+    from app.db.models import Base, InstrumentRecord
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 
@@ -22,6 +23,10 @@ def seed_demo(database_url: str, artifact_dir: Path) -> str:
     try:
         Base.metadata.create_all(engine)
         with Session(engine) as db:
+            db.add_all(InstrumentRecord(
+                ticker=item.ticker, exchange=item.exchange, company_name=item.company_name,
+                currency=item.currency, sector=item.sector,
+            ) for item in FixtureMarketDataProvider().list_instruments())
             repo = SqlAlchemyNewsRepository(db, artifact_root=artifact_dir)
             repo.save_documents([
                 NewsDocument(
@@ -88,8 +93,10 @@ def main() -> None:
         DATABASE_URL=database, NEWS_ARTIFACT_DIR=str(news), NEWS_ENABLED="true",
         NEWS_MODE="snapshot", NEWS_RETRIEVAL="bm25", NEWS_LLM_RANKING="false",
         NEWS_USE_QDRANT="false", MARKET_DATA_MODE="fixture", QUERY_TRACE_MODE="fixture",
-        CREDENTIAL_STORAGE_MODE="memory", LLM_ENABLED="false", SSI_LIVE_ENABLED="false",
-        TELEGRAM_ENABLED="false", GEMINI_API_KEY="", GOOGLE_API_KEY="",
+        QUERY_ROUTER_MODE="ai", QUERY_MIXED_FINANCIAL_ENABLED="true",
+        MARKET_QUERY_ENGINE="text_to_sql",
+        CREDENTIAL_STORAGE_MODE="memory", LLM_ENABLED="true", SSI_LIVE_ENABLED="false",
+        TELEGRAM_ENABLED="false", GEMINI_API_KEY=key.strip(), GOOGLE_API_KEY="",
     )
     os.chdir(backend)
     os.execv(sys.executable, [

@@ -3,14 +3,18 @@ import { FileText, Maximize2, Minimize2, Minus, Plus, Send } from "lucide-react"
 
 import {
   financialReportsApi,
+  FinancialReportsError,
   type FinancialFollowup,
   type FinancialReportCitation,
   type FinancialReportSource,
   type FinancialReportTurn,
+  type FinancialVerifiedFact,
   type FinancialSourceBox,
   type FinancialSourceContext,
 } from "../../api/financialReportsApi";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
+import type { FinancialStop } from "../../types/api";
+import { queryProgressLabel } from "./queryProgress";
 
 const STATUS_LABELS: Record<FinancialReportTurn["status"], string> = {
   clarify: "Cần làm rõ",
@@ -21,6 +25,15 @@ const STATUS_LABELS: Record<FinancialReportTurn["status"], string> = {
   temporarily_unavailable: "Tạm thời chưa xử lý được",
 };
 
+export const FINANCIAL_STOP_LABELS: Record<FinancialStop, string> = {
+  report_missing: "Thiếu báo cáo được yêu cầu",
+  report_unresolved: "Chưa xác định được báo cáo phù hợp",
+  pdf_unavailable: "Chưa đọc được báo cáo",
+  insufficient_evidence: "Chưa đủ căn cứ trong báo cáo",
+  analysis_unavailable: "Phân tích báo cáo bị gián đoạn",
+  draft_unverified: "Chưa hoàn tất phần diễn đạt",
+};
+
 type FinancialRetry = { label: string; submit: () => void };
 type FinancialReply = (text: string, followup: FinancialFollowup) => void;
 type FinancialSourceSelection = {
@@ -28,27 +41,116 @@ type FinancialSourceSelection = {
   citation: FinancialReportCitation;
 };
 
+function sourceDocumentKey(result: FinancialReportTurn) {
+  return result.document_id ?? result.turn_id;
+}
+
+function sourceIdentity(result: FinancialReportTurn, citation: FinancialReportCitation) {
+  return JSON.stringify([sourceDocumentKey(result), citation.source_id]);
+}
+
+function sourceQuoteKey(result: FinancialReportTurn, citation: FinancialReportCitation) {
+  return JSON.stringify([sourceDocumentKey(result), citation.page, citation.quote.trim().replace(/\s+/g, " ")]);
+}
+
+export function relatedFinancialSources(results: FinancialReportTurn[], excludedSources = results): FinancialSourceSelection[] {
+  const verifiedIds = new Set<string>();
+  const verifiedQuotes = new Set<string>();
+  for (const result of excludedSources) {
+    for (const citation of result.citations) {
+      verifiedIds.add(sourceIdentity(result, citation));
+      verifiedQuotes.add(sourceQuoteKey(result, citation));
+    }
+  }
+  const byIdentity = new Map<string, FinancialSourceSelection>();
+  for (const result of results) {
+    for (const citation of result.candidate_sources ?? []) {
+      const identity = sourceIdentity(result, citation);
+      if (!citation.quote.trim() || verifiedIds.has(identity) || verifiedQuotes.has(sourceQuoteKey(result, citation))) continue;
+      const existing = byIdentity.get(identity);
+      if (!existing || (!existing.result.candidate_pdf_available && result.candidate_pdf_available)) {
+        byIdentity.set(identity, { result, citation });
+      }
+    }
+  }
+  const byQuote = new Map<string, FinancialSourceSelection>();
+  for (const entry of byIdentity.values()) {
+    const key = sourceQuoteKey(entry.result, entry.citation);
+    const existing = byQuote.get(key);
+    if (!existing || (!existing.result.candidate_pdf_available && entry.result.candidate_pdf_available)) {
+      byQuote.set(key, entry);
+    }
+  }
+  return [...byQuote.values()];
+}
+
+export function financialSourceErrorMessage(error: unknown, action: "preview" | "pdf"): string {
+  if (error instanceof FinancialReportsError && (
+    error.status === 410 || error.code === "FINANCIAL_REPORT_TURN_NOT_FOUND"
+  )) {
+    return "Liên kết nguồn đã hết hạn hoặc không còn truy cập được. Gửi lại câu hỏi để mở nguồn mới.";
+  }
+  return action === "preview" ? "Chưa mở được ảnh trang và vị trí trích dẫn." : "Chưa mở được bản PDF đầy đủ.";
+}
+
+function reportContextLabel(title: string | undefined, period: string | undefined, citation: FinancialReportCitation) {
+  const sourceTitle = title?.trim();
+  const sourcePeriod = period?.trim();
+  return [
+    sourceTitle,
+    sourcePeriod && !sourceTitle?.toLocaleLowerCase("vi").includes(sourcePeriod.toLocaleLowerCase("vi")) ? sourcePeriod : undefined,
+    sourceLabel(citation, ""),
+  ].filter(Boolean).join(" · ");
+}
+
+function verifiedFactWithSource(result: FinancialReportTurn): FinancialVerifiedFact | undefined {
+  const fact = result.verified_fact;
+  if (result.status !== "partial" || !fact) return undefined;
+  return result.citations.some((citation) => citation.source_id === fact.source_id) ? fact : undefined;
+}
+
+function FinancialFactEvidence({ fact }: { fact: FinancialVerifiedFact }) {
+  const context = [fact.company, fact.scope, fact.date].filter(Boolean).join(" · ");
+  return (
+    <div className="financial-verified-fact" role="group" aria-label="Số liệu đã đối chiếu với PDF">
+      <p className="muted">Số liệu đã đối chiếu với PDF</p>
+      <p><strong>{fact.metric}</strong></p>
+      <p className="financial-verified-value">{fact.amount} {fact.unit}</p>
+      <p className="muted">{context}</p>
+    </div>
+  );
+}
+
 export function FinancialReportAnswer({ result, pending }: { result: FinancialReportTurn; pending?: boolean }) {
+  const verifiedFact = verifiedFactWithSource(result);
   return (
     <>
       <p className="financial-report-status">{STATUS_LABELS[result.status]}</p>
-      <div className="financial-report-answer" aria-live={pending || result.status === "temporarily_unavailable" ? "polite" : undefined}>{result.answer}</div>
+      <div className="financial-report-answer" aria-live={pending || result.status === "temporarily_unavailable" ? "polite" : undefined}>{publicReportAnswer(result)}</div>
+      {verifiedFact && <FinancialFactEvidence fact={verifiedFact} />}
     </>
   );
 }
 
-function sourceLabel(citation: FinancialReportCitation) {
+function sourceLabel(citation: FinancialReportCitation, metric = citation.metric) {
   return [
+    metric?.trim(),
     citation.page ? `Trang ${citation.page}` : "Chưa xác định trang",
-    citation.table_id ? `Bảng ${citation.table_id}` : null,
-    citation.row != null ? `Dòng ${citation.row}` : null,
     citation.col != null ? `Cột ${citation.col}` : null,
   ].filter(Boolean).join(" · ");
 }
 
-function citationButtonLabel(citation: FinancialReportCitation) {
+function publicReportAnswer(result: FinancialReportTurn): string {
+  if (result.status === "temporarily_unavailable" || (result.status === "partial" && result.ai_processing?.answer === null)) {
+    return queryProgressLabel(result.answer);
+  }
+  return result.answer;
+}
+
+function citationButtonLabel(citation: FinancialReportCitation, metric = citation.metric) {
   return [
     "Mở nguồn PDF",
+    metric?.trim(),
     citation.page ? `Trang ${citation.page}` : null,
     citation.col != null ? `Cột ${citation.col}` : null,
   ].filter(Boolean).join(" · ");
@@ -156,8 +258,8 @@ function FinancialSourceDetail({ turnId, citation, context, expanded, onExpand, 
     let visible = true;
     void sourceLoad.current.result.then((value) => {
       if (visible) setSource(value);
-    }).catch(() => {
-      if (visible) setSourceError("Chưa mở được ảnh trang và vị trí trích dẫn.");
+    }).catch((error: unknown) => {
+      if (visible) setSourceError(financialSourceErrorMessage(error, "preview"));
     });
     return () => { visible = false; };
   }, [conversationId, turnId, revision, citation.source_id]);
@@ -170,8 +272,8 @@ function FinancialSourceDetail({ turnId, citation, context, expanded, onExpand, 
       if (controller.signal.aborted) return;
       url = URL.createObjectURL(blob);
       setPdfUrl(url);
-    }).catch(() => {
-      if (!controller.signal.aborted) setPdfError("Chưa mở được bản PDF đầy đủ.");
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setPdfError(financialSourceErrorMessage(error, "pdf"));
     });
     return () => {
       controller.abort();
@@ -239,26 +341,35 @@ export function FinancialReportResult({
 }
 
 export function FinancialReportGroup({
-  results, conversationId, reportTitle, reportTitleFor, status, pending = false, disabled = false, onReply, retryFor,
-  notices, conclusion,
+  results, conversationId, reportTitle, reportTitleFor, reportPeriodFor, status,
+  statusTitle, pending = false, disabled = false, onReply, retryFor, notices, conclusion, relatedSources,
 }: {
   results: FinancialReportTurn[];
   conversationId: string;
   reportTitle?: string;
   reportTitleFor?: (result: FinancialReportTurn) => string | undefined;
+  reportPeriodFor?: (result: FinancialReportTurn) => string | undefined;
   status: FinancialReportTurn["status"];
+  statusTitle?: string;
   pending?: boolean;
   disabled?: boolean;
   onReply: FinancialReply;
   retryFor?: (result: FinancialReportTurn) => FinancialRetry | undefined;
   notices?: ReactNode;
   conclusion?: ReactNode;
+  relatedSources?: FinancialSourceSelection[];
 }) {
   const [selection, setSelection] = useState<FinancialSourceSelection | null>(null);
   const [expanded, setExpanded] = useState(false);
   function openSource(result: FinancialReportTurn, citation: FinancialReportCitation) {
     setExpanded(false);
-    setSelection({ result, citation });
+    const fact = verifiedFactWithSource(result);
+    setSelection({
+      result,
+      citation: fact?.source_id === citation.source_id && !citation.metric
+        ? { ...citation, metric: fact.metric }
+        : citation,
+    });
   }
   function closeSource() {
     if (expanded) setExpanded(false);
@@ -266,27 +377,13 @@ export function FinancialReportGroup({
   }
   const shownAnswers = new Set<string>();
   const shownReports = new Set<string>();
-  const candidatesByPage = new Map<string, Map<string, FinancialSourceSelection>>();
-  for (const result of results) {
-    for (const citation of result.candidate_sources ?? []) {
-      const pageKey = JSON.stringify([result.document_id ?? result.turn_id, citation.page]);
-      const candidates = candidatesByPage.get(pageKey) ?? new Map();
-      const key = JSON.stringify([citation.source_id, citation.quote]);
-      const previous = candidates.get(key);
-      if (!previous || (!previous.result.candidate_pdf_available && result.candidate_pdf_available)) {
-        candidates.set(key, { result, citation });
-      }
-      candidatesByPage.set(pageKey, candidates);
-    }
-  }
-  const candidateCount = Array.from(candidatesByPage.values()).reduce((total, page) => total + page.size, 0);
-
-  function candidateLink({ result, citation }: FinancialSourceSelection, label: string) {
-    return result.candidate_pdf_available ? (
-      <button type="button" className="chat-history-button" aria-haspopup="dialog" onClick={() => openSource(result, citation)}>
-        <FileText size={15} /> {label} · Xem đoạn và PDF
-      </button>
-    ) : <details><summary>{label}</summary><p>{citation.quote}</p></details>;
+  const candidates = (relatedSources ?? relatedFinancialSources(results)).slice(0, 3);
+  const candidatesByPage = new Map<string, FinancialSourceSelection[]>();
+  for (const entry of candidates) {
+    const key = JSON.stringify([sourceDocumentKey(entry.result), entry.citation.page]);
+    const entries = candidatesByPage.get(key) ?? [];
+    entries.push(entry);
+    candidatesByPage.set(key, entries);
   }
 
   function citationLink(result: FinancialReportTurn, citation: FinancialReportCitation, label: string) {
@@ -295,10 +392,13 @@ export function FinancialReportGroup({
     </button>;
   }
 
+  const sourceChecked = status === "draft" && results.length > 0 && results.every(
+    (result) => result.status === "draft" && result.ai_processing?.answer === "gemini",
+  );
   return (
     <section className={`chat-answer financial-report-exchange${results.length > 1 ? " financial-report-group" : ""}`} aria-label="Kết quả báo cáo tài chính">
       {reportTitle && <p className="muted"><strong>Báo cáo đã chọn:</strong> {reportTitle}</p>}
-      <p className="financial-report-status">{STATUS_LABELS[status]}</p>
+      <p className="financial-report-status">{statusTitle ?? (sourceChecked ? "Đã đối chiếu nguồn PDF" : STATUS_LABELS[status])}</p>
       {notices}
       {results.map((result) => {
         const answer = result.answer.trim();
@@ -306,20 +406,24 @@ export function FinancialReportGroup({
         const showAnswer = answer && !shownAnswers.has(answerKey);
         if (showAnswer) shownAnswers.add(answerKey);
         const clarify = pending && result.status === "clarify";
+        const verifiedFact = verifiedFactWithSource(result);
         const retry = result.status === "temporarily_unavailable" ? retryFor?.(result) : undefined;
         const documentId = result.document_id;
-        const sourceTitle = documentId && !shownReports.has(documentId) ? reportTitleFor?.(result) : undefined;
+        const sourceTitle = !reportTitle && documentId && !shownReports.has(documentId)
+          ? result.report_title || reportTitleFor?.(result) : undefined;
         if (sourceTitle && documentId) shownReports.add(documentId);
         if (!showAnswer && !clarify && !retry && !result.citations.length && !sourceTitle) return null;
         return <div className="financial-report-item" key={`${result.turn_id}:${result.revision}`}>
           {sourceTitle && <p className="muted"><strong>Báo cáo đã chọn:</strong> {sourceTitle}</p>}
-          {showAnswer && <div className="financial-report-answer" aria-live={clarify || result.status === "temporarily_unavailable" ? "polite" : undefined}>{result.answer}</div>}
+          {showAnswer && <div className="financial-report-answer" aria-live={clarify || result.status === "temporarily_unavailable" ? "polite" : undefined}>{publicReportAnswer(result)}</div>}
+          {verifiedFact && <FinancialFactEvidence fact={verifiedFact} />}
           {clarify && <FinancialClarificationForm result={result} disabled={disabled} onReply={onReply} />}
           {retry && <button className="chat-history-button" type="button" disabled={disabled} onClick={retry.submit}>{retry.label}</button>}
           {result.citations.length > 0 && <ul className="financial-report-citations" aria-label="Trích dẫn PDF">
             {groupVerifiedCitations(result.citations).map((group) => {
               const [first] = group;
-              return <li key={first.source_id}>{group.length === 1 ? citationLink(result, first, citationButtonLabel(first)) : (
+              const metric = verifiedFact?.source_id === first.source_id ? verifiedFact.metric : first.metric;
+              return <li key={first.source_id}>{group.length === 1 ? citationLink(result, first, citationButtonLabel(first, metric)) : (
                 <details className="financial-citation-page">
                   <summary>Trang {first.page} · {group.length} đoạn trích</summary>
                   <ul className="financial-report-citations" aria-label={`Trích dẫn trang ${first.page}`}>
@@ -334,23 +438,28 @@ export function FinancialReportGroup({
         </div>;
       })}
       {conclusion}
-      {candidateCount > 0 && (
-        <details>
-          <summary>Đoạn PDF cần đối chiếu ({candidateCount})</summary>
-          <p className="muted">Các đoạn này chưa được xác nhận là nguồn cho câu trả lời.</p>
-          <ul className="financial-report-citations" aria-label="Các đoạn liên quan">
-            {[...candidatesByPage].map(([key, candidates]) => {
-              const entries = [...candidates.values()];
-              const first = entries[0];
-              if (!first) return null;
-              return <li key={key}>{entries.length === 1 ? candidateLink(first, sourceLabel(first.citation)) : (
-                <details>
-                  <summary>{sourceLabel(first.citation)} · {entries.length} đoạn</summary>
-                  <ul className="financial-report-citations" aria-label="Đoạn trên trang">
-                    {[...candidates].map(([id, entry], index) => <li key={id}>{candidateLink(entry, `Đoạn ${index + 1}`)}</li>)}
-                  </ul>
-                </details>
-              )}</li>;
+      {candidates.length > 0 && (
+        <details className="financial-related-excerpts">
+          <summary>Đoạn tham khảo trong PDF ({candidates.length})</summary>
+          <p className="muted">Các đoạn sau giúp đọc thêm về câu hỏi. Phần còn thiếu vẫn chưa có căn cứ xác nhận.</p>
+          <ul className="financial-report-citations" aria-label="Các đoạn tham khảo">
+            {[...candidatesByPage].map(([key, entries]) => {
+              const { result, citation } = entries[0]!;
+              const title = result.report_title || reportTitleFor?.(result) || reportTitle;
+              const period = result.report_period || reportPeriodFor?.(result);
+              return <li key={key} className="financial-related-page">
+                <p className="muted">{reportContextLabel(title, period, citation)}</p>
+                <ul className="financial-report-citations">
+                  {entries.map(({ result: item, citation: excerpt }) => (
+                    <li key={sourceIdentity(item, excerpt)} className="financial-related-excerpt">
+                      <blockquote>{excerpt.quote}</blockquote>
+                      {item.candidate_pdf_available && <button type="button" className="chat-history-button" aria-haspopup="dialog" onClick={() => openSource(item, excerpt)}>
+                        <FileText size={15} aria-hidden="true" /> Xem đoạn và PDF
+                      </button>}
+                    </li>
+                  ))}
+                </ul>
+              </li>;
             })}
           </ul>
         </details>

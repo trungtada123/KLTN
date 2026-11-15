@@ -104,7 +104,8 @@ def catalog(service: Service, _capability: Owner) -> dict:
 
 @router.post("/questions")
 def ask(body: Ask, service: Service, owner: Owner) -> dict:
-    return _perform(service.ask, owner, body.document_id, body.question, body.previous_turn_id)
+    ask_report = service.ask_with_ai if service.ai_dialogue_enabled else service.ask
+    return _perform(ask_report, owner, body.document_id, body.question, body.previous_turn_id)
 
 
 @router.get("/questions/{turn_id}")

@@ -222,6 +222,248 @@ def test_planned_turn_preserves_source_owner_and_revision_acl(planned_reports):
     assert worker.calls[-1][:3] == ("highlight", document, "real-draft-from-worker")
 
 
+def test_planned_narrative_accepts_registered_cover_after_disclosure_pages(planned_reports):
+    reports, worker, document, entry = planned_reports()
+    entry["report_period"]["witnesses"][0]["page"] = 3
+
+    result = reports.ask_planned("owner", document, narrative(
+        time_scope={"kind": "date", "date": "2025-06-30"},
+    ))
+
+    assert result["citations"][0]["source_id"] == "policy-note"
+    assert [call[0] for call in worker.calls] == ["interpret_explicit", "answer"]
+
+
+@pytest.mark.parametrize(("day", "can_search"), [("2025-06-30", True), ("2024-06-30", False)])
+def test_planned_narrative_with_bound_edition_searches_only_matching_end(
+    planned_reports, monkeypatch, day, can_search,
+):
+    reports, worker, document, entry = planned_reports()
+    entry.pop("report_period")
+    selected = {**reports._document(document), "period_end": "2025-06-30"}
+    monkeypatch.setattr(reports, "_document", lambda _identity: selected)
+    searched = []
+
+    def search(_owner, report, task):
+        searched.append((report["document_id"], task.time_scope.date.isoformat()))
+        return {"status": "draft"}
+
+    monkeypatch.setattr(reports, "_search_registered_narrative", search)
+    request = narrative(
+        constraints={"scope": "separate", "document_id": document},
+        time_scope={"kind": "date", "date": day},
+    )
+    if can_search:
+        assert reports.ask_planned("owner", document, request)["status"] == "draft"
+        assert searched == [(document, day)]
+    else:
+        with pytest.raises(ReportError) as error:
+            reports.ask_planned("owner", document, request)
+        assert error.value.code == "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH"
+        assert not searched
+    assert not worker.calls
+
+
+@pytest.mark.parametrize(("kind", "quarter", "start", "end", "can_search", "rewritten"), [
+    ("calendar_period", "III", "2026-07-01", "2026-09-30", True, False),
+    ("calendar_period", "II", "2026-07-01", "2026-09-30", False, False),
+    ("calendar_period", "III", "2025-07-01", "2025-09-30", False, False),
+    ("calendar_period", "III", "2026-08-01", "2026-09-30", False, False),
+    ("date_range", "III", "2026-07-01", "2026-09-30", True, False),
+    ("date_range", "II", "2026-07-01", "2026-09-30", False, False),
+    ("date_range", "III", "2026-08-01", "2026-09-30", False, False),
+    ("calendar_period", "III", "2026-07-01", "2026-09-30", True, True),
+    ("date_range", "II", "2026-07-01", "2026-09-30", False, True),
+])
+def test_bound_narrative_matches_quarter_edition_without_numeric_cover(
+    planned_reports, monkeypatch, kind, quarter, start, end, can_search, rewritten,
+):
+    reports, worker, document, entry = planned_reports("PMS")
+    entry.pop("report_period")
+    entry["rows"] = []
+    selected = {
+        **reports._document(document),
+        "period": "Báo cáo hợp nhất quý 3 2026",
+        "period_end": "2026-09-30",
+    }
+    monkeypatch.setattr(reports, "_document", lambda _identity: selected)
+    searched = []
+    monkeypatch.setattr(
+        reports, "_search_registered_narrative",
+        lambda _owner, report, _task: searched.append(report["document_id"]) or {"status": "draft"},
+    )
+    original = f"Theo báo cáo hợp nhất quý {quarter}/2026 của PMS, ngày cấp là gì?"
+    request = narrative(
+        "PMS",
+        interpreted_question="Ngày cấp là gì?" if rewritten else original,
+        constraints={"scope": "consolidated", "document_id": document},
+        time_scope={
+            "kind": kind, "start": start, "end": end,
+            **({"unit": "quarters", "expression": f"quý {quarter}/2026"}
+               if kind == "calendar_period" else {}),
+        },
+    )
+    context = {"original_question": original} if rewritten else {}
+    if can_search:
+        assert reports.ask_planned("owner", document, request, **context)["status"] == "draft"
+        assert searched == [document]
+    else:
+        with pytest.raises(ReportError) as error:
+            reports.ask_planned("owner", document, request, **context)
+        assert error.value.code == "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH"
+        assert not searched
+    assert not worker.calls
+
+
+def test_bound_narrative_cites_the_original_line_wrapped_text(planned_reports, monkeypatch):
+    from app.integrations import financial_ai_dialogue
+
+    reports, worker, document, entry = planned_reports()
+    entry.pop("report_period")
+    selected = {**reports._document(document), "period_end": "2025-06-30"}
+    monkeypatch.setattr(reports, "_document", lambda _identity: selected)
+    quote = "Giấy chứng nhận đăng ký doanh nghiệp được cấp lần đầu\nngày 21/10/1999."
+    monkeypatch.setattr(reports, "lookup_evidence", lambda *_args: [{
+        "document_id": document, "source_id": "policy-note", "page": 3, "quote": quote,
+    }])
+    monkeypatch.setattr(
+        financial_ai_dialogue, "select_disclosure_passage",
+        lambda *_args, **_kwargs: financial_ai_dialogue.DisclosureSelection(
+            (financial_ai_dialogue.DisclosurePart("ngày đăng ký", "policy-note", 1, 2),),
+        ),
+    )
+    monkeypatch.setattr(
+        "app.integrations.financial_reports.registered_quote_box", lambda *_args: None,
+    )
+    request = narrative(constraints={"scope": "separate", "document_id": document})
+    result = reports.ask_planned("owner", document, request)
+
+    assert result["citations"] == [{"source_id": "policy-note", "page": 3, "quote": quote}]
+    assert not worker.calls
+
+
+@pytest.mark.parametrize("model_quote", [None, "fabricated explanation of the increase", "timeout"])
+def test_bound_narrative_search_does_not_publish_an_unsupported_cause(
+    planned_reports, monkeypatch, model_quote,
+):
+    from app.integrations import financial_ai_dialogue
+
+    reports, worker, document, entry = planned_reports()
+    entry.pop("report_period")
+    selected = {**reports._document(document), "period_end": "2025-06-30"}
+    monkeypatch.setattr(reports, "_document", lambda _identity: selected)
+    quote = "Tiền gửi tại NHNN bao gồm quỹ dự trữ bắt buộc và tài khoản tiền gửi thanh toán."
+    reference = {"source_id": "policy-note", "page": 5, "document_id": document, "quote": quote}
+    monkeypatch.setattr(reports, "lookup_evidence", lambda *_a: [
+        reference, {**reference, "source_id": "duplicate", "page": 7},
+        {**reference, "source_id": "another-report", "document_id": "another-report"},
+        {**reference, "source_id": "unrelated", "quote": "Tiền gửi của khách hàng."},
+    ])
+    checked = []
+
+    def select(_settings, question, excerpts, *, timeout, **_options):
+        assert timeout > 0 and excerpts[0]["source_id"] == "policy-note"
+        checked.append(question)
+        if model_quote == "timeout":
+            raise TimeoutError
+        return financial_ai_dialogue.DisclosureSelection(
+            (financial_ai_dialogue.DisclosurePart(
+                "nguyên nhân", "policy-note" if model_quote else None,
+                2 if model_quote else None, 2 if model_quote else None,
+            ),),
+            ("policy-note", "duplicate", "another-report", "unrelated"),
+        )
+
+    monkeypatch.setattr(financial_ai_dialogue, "select_disclosure_passage", select)
+    request = narrative(
+        interpreted_question="Báo cáo có nói rõ nguyên nhân là tăng dự trữ bắt buộc không?",
+        financial_search_query="quy định dự trữ bắt buộc và tiền gửi tại NHNN",
+        constraints={"scope": "separate", "document_id": document},
+    )
+    result = reports.ask_planned("owner", document, request)
+
+    assert checked == [request.interpreted_question] * (2 if model_quote and model_quote != "timeout" else 1)
+    assert not worker.calls
+    assert result["status"] == (
+        "temporarily_unavailable" if model_quote else "insufficient_evidence"
+    )
+    assert result["financial_stop"] == (
+        "analysis_unavailable" if model_quote else "insufficient_evidence"
+    )
+    assert not result["citations"]
+    assert result["candidate_pdf_available"]
+    assert result["candidate_sources"] == [{"source_id": "policy-note", "page": 5, "quote": quote}]
+    assert result["report_title"] == selected["title"]
+    assert result["report_period"] == selected["period"]
+    assert reports.get_turn("owner", result["turn_id"])["candidate_sources"]
+    with pytest.raises(ReportError) as other_owner:
+        reports.source("other", result["turn_id"], "policy-note", result["revision"])
+    assert other_owner.value.status == 404
+
+
+@pytest.mark.parametrize("second_source", ["rate-note", None])
+def test_registered_disclosure_publishes_each_supported_part_after_retry(
+    planned_reports, monkeypatch, second_source,
+):
+    from app.integrations import financial_ai_dialogue
+
+    reports, worker, document, entry = planned_reports()
+    entry.pop("report_period")
+    selected = {**reports._document(document), "period_end": "2025-06-30"}
+    monkeypatch.setattr(reports, "_document", lambda _identity: selected)
+    quote = "V.26 Thuế thu nhập doanh nghiệp\nThuế suất thuế TNDN là 20%.\nCó nghĩa vụ nộp thuế TNDN và thuế GTGT."
+    monkeypatch.setattr(reports, "lookup_evidence", lambda *_args: [{
+        "document_id": document, "source_id": "rate-note", "page": 17, "quote": quote,
+    }])
+    monkeypatch.setattr(reports, "_evidence_catalog", lambda *_args: (None, {}, [{
+        "chunk_id": "rate-note", "page": 17,
+        "content": quote + "\nV.27 Khoản thuế khác\nThuế suất 27%.",
+    }]))
+    monkeypatch.setattr(
+        "app.integrations.financial_reports.registered_quote_box", lambda *_args: None,
+    )
+    requested = narrative(
+        interpreted_question="Theo mục V.26, mức thuế suất là bao nhiêu, và các loại thuế nào?",
+        constraints={"scope": "separate", "document_id": document, "section_ref": "V.26"},
+    )
+    feedback_seen = []
+
+    def select(_settings, _question, excerpts, *, feedback, section_ref, **_options):
+        assert section_ref == "V.26"
+        assert excerpts[0]["quote"] == quote
+        feedback_seen.append(feedback)
+        return financial_ai_dialogue.DisclosureSelection((
+            financial_ai_dialogue.DisclosurePart("mức thuế suất", "rate-note", 1, 2),
+            financial_ai_dialogue.DisclosurePart(
+                "các loại thuế", second_source if feedback else "unregistered",
+                3 if not feedback or second_source else None,
+                3 if not feedback or second_source else None,
+            ),
+        ))
+
+    monkeypatch.setattr(financial_ai_dialogue, "select_disclosure_passage", select)
+    result = reports.ask_planned("owner", document, requested)
+
+    assert feedback_seen == [(), ({"part": 2, "code": "unknown_source_id"},)]
+    assert "Thuế suất thuế TNDN là 20%." in result["answer"]
+    assert result["citations"][0]["page"] == 17
+    assert result["status"] == ("draft" if second_source else "partial")
+    if second_source:
+        assert result["citations"][0]["quote"] == quote
+    else:
+        assert result["coverage"]["unverified_requested_parts"] == ["các loại thuế"]
+        assert "thuế GTGT" not in result["answer"]
+    assert reports.has_verified_narrative("owner", document, result)
+    assert not reports.has_verified_narrative("other", document, result)
+    assert not reports.has_verified_narrative("owner", document, {
+        **result, "answer": result["answer"].replace("20%", "25%"),
+    })
+    assert not reports.has_verified_narrative("owner", document, {
+        **result, "citations": [{**result["citations"][0], "page": 16}],
+    })
+    assert not worker.calls
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -358,21 +600,76 @@ def test_report_context_must_be_pinned_before_worker_ticket(planned_reports, fai
     assert not worker.calls
 
 
-@pytest.mark.parametrize("failure", ["unsupported", "non_search", "invalid_citation"])
-def test_worker_protocol_or_validation_failure_never_falls_back_to_classifier_or_fake_draft(
-    planned_reports, failure
+@pytest.mark.parametrize("failure", ["unsupported", "non_search"])
+def test_registered_narrative_survives_unsupported_or_invalid_worker_protocol(
+    planned_reports, monkeypatch, failure,
 ):
+    from app.integrations import financial_ai_dialogue
+
     reports, worker, document, _entry = planned_reports()
     if failure == "unsupported":
         worker.ready = {"methods": ["interpret", "answer"]}
-    elif failure == "non_search":
+    else:
         worker.proposal_action = "CLARIFY"
-    else:
-        worker.valid_draft = False
-    if failure == "invalid_citation":
-        assert reports.ask_planned("owner", document, narrative())["status"] == "review_required"
-    else:
-        with pytest.raises(ReportError) as error:
-            reports.ask_planned("owner", document, narrative())
-        assert error.value.status == 503
+
+    quote = "Chi phí hàng tồn kho được tính theo phương pháp bình quân gia quyền."
+    query = "phương pháp xác định giá gốc hàng tồn kho"
+    searches = []
+
+    def search(doc, text):
+        searches.append((doc, text))
+        return [{"document_id": doc, "source_id": "method-note", "page": 6, "quote": quote}]
+
+    monkeypatch.setattr(reports, "lookup_evidence", search)
+    monkeypatch.setattr(
+        financial_ai_dialogue, "select_disclosure_passage",
+        lambda *_a, **_kw: financial_ai_dialogue.DisclosureSelection((
+            financial_ai_dialogue.DisclosurePart("phương pháp", "method-note", 1, 1),
+        )),
+    )
+    monkeypatch.setattr("app.integrations.financial_reports.registered_quote_box", lambda *_a: None)
+    public = reports.ask_planned("owner", document, narrative(financial_search_query=query))
+
+    assert searches == [(document, query)]
+    assert public["status"] == "draft"
+    assert public["citations"] == [{"source_id": "method-note", "page": 6, "quote": quote}]
+    assert reports.has_verified_narrative("owner", document, public)
+    assert [call[0] for call in worker.calls] == ([] if failure == "unsupported" else ["interpret_explicit"])
+
+
+def test_registered_face_value_must_be_an_unchanged_source_sentence(planned_reports, monkeypatch):
+    from app.integrations import financial_ai_dialogue
+
+    reports, _, document, entry = planned_reports()
+    entry.pop("report_period")
+    selected = {**reports._document(document), "period_end": "2025-06-30"}
+    monkeypatch.setattr(reports, "_document", lambda _identity: selected)
+    quote = "V.19 Cổ phiếu\nMệnh giá cổ phiếu đang lưu hành: 10.000 đồng"
+    monkeypatch.setattr(reports, "lookup_evidence", lambda *_args: [{
+        "document_id": document, "source_id": "share-note", "page": 16, "quote": quote,
+    }])
+    monkeypatch.setattr(reports, "_evidence_catalog", lambda *_args: (None, {}, [{
+        "chunk_id": "share-note", "page": 16, "content": quote,
+    }]))
+    monkeypatch.setattr("app.integrations.financial_reports.registered_quote_box", lambda *_args: None)
+    monkeypatch.setattr(financial_ai_dialogue, "select_disclosure_passage", lambda *_a, **_kw:
+        financial_ai_dialogue.DisclosureSelection((
+            financial_ai_dialogue.DisclosurePart("mệnh giá", "share-note", 2, 2),
+        )))
+    request = narrative(interpreted_question="Theo mục V.19, mệnh giá cổ phiếu đang lưu hành là bao nhiêu?",
+                        constraints={"scope": "separate", "document_id": document, "section_ref": "V.19"})
+    result = reports.ask_planned("owner", document, request)
+    assert reports.has_verified_narrative("owner", document, result)
+    assert not reports.has_verified_narrative("owner", document, {
+        **result, "answer": result["answer"].replace("10.000", "100.000"),
+    })
+    assert not reports.has_verified_narrative("owner", document, {
+        **result, "citations": [{**result["citations"][0], "page": 17}],
+    })
+
+
+def test_invalid_worker_citation_does_not_publish_a_draft(planned_reports):
+    reports, worker, document, _entry = planned_reports()
+    worker.valid_draft = False
+    assert reports.ask_planned("owner", document, narrative())["status"] == "review_required"
     assert all(call[0] != "interpret" for call in worker.calls)

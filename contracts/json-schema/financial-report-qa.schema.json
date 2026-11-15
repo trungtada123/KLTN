@@ -7,6 +7,7 @@
       "type": "object", "required": ["enabled", "documents"],
       "properties": {
         "enabled": {"type": "boolean"},
+        "unified_chat_enabled": {"type": "boolean"},
         "worker_startup": {"enum": ["cold", "warming", "ready", "unavailable"]},
         "documents": {
           "type": "array",
@@ -18,8 +19,10 @@
               "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
               "title": {"type": "string"},
               "ticker": {"type": ["string", "null"]},
+              "company_name": {"type": ["string", "null"]},
               "period": {"type": ["string", "null"]},
-              "provenance": {"enum": ["research_bundle", "ssc", "hnx"]},
+              "period_end": {"type": "string", "format": "date"},
+              "provenance": {"enum": ["research_bundle", "ssc", "hnx", "cafef"]},
               "status": {"enum": ["ready", "pending_parse"]}
             }
           }
@@ -43,11 +46,21 @@
         "text": {"type": "string", "minLength": 1, "maxLength": 1500}
       }
     },
+    "Citation": {
+      "type": "object", "required": ["source_id", "quote", "page"],
+      "properties": {
+        "source_id": {"type": "string"}, "quote": {"type": "string"},
+        "page": {"type": ["integer", "null"], "minimum": 1},
+        "metric": {"type": ["string", "null"]}, "claim_text": {"type": ["string", "null"]},
+        "table_id": {"type": ["string", "null"]},
+        "row": {"type": ["integer", "string", "null"]}, "col": {"type": ["integer", "string", "null"]}
+      }
+    },
     "Turn": {
       "type": "object", "required": ["turn_id", "document_id", "status", "revision", "answer", "options", "citations"],
       "properties": {
         "turn_id": {"type": "string"}, "document_id": {"type": ["string", "null"]},
-        "clarification_kind": {"const": "report_selection"},
+        "clarification_kind": {"enum": ["report_selection", "ai_report_dialogue"]},
         "status": {"enum": ["clarify", "draft", "partial", "insufficient_evidence", "review_required", "temporarily_unavailable"]},
         "revision": {"type": "integer", "minimum": 1}, "answer": {"type": "string"},
         "coverage": {
@@ -58,7 +71,24 @@
           }
         },
         "options": {"type": "array", "items": {"type": "object", "required": ["id", "label"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}}}},
-        "citations": {"type": "array", "items": {"type": "object", "required": ["source_id", "quote", "page"], "properties": {"source_id": {"type": "string"}, "quote": {"type": "string"}, "page": {"type": "integer", "minimum": 1}, "claim_text": {"type": "string"}, "table_id": {"type": ["string", "null"]}, "row": {"type": ["integer", "string", "null"]}, "col": {"type": ["integer", "string", "null"]}}}}
+        "citations": {"type": "array", "items": {"$ref": "#/$defs/Citation"}},
+        "candidate_sources": {"type": "array", "items": {"$ref": "#/$defs/Citation"}},
+        "candidate_pdf_available": {"type": "boolean"},
+        "verified_fact": {
+          "type": "object", "required": ["source_id", "company", "metric", "date", "amount", "unit"],
+          "properties": {
+            "source_id": {"type": "string"}, "company": {"type": "string"}, "metric": {"type": "string"},
+            "date": {"type": "string"}, "amount": {"type": "string"}, "unit": {"type": "string"},
+            "scope": {"type": ["string", "null"]}, "statement": {"type": ["string", "null"]}
+          }
+        },
+        "ai_processing": {
+          "type": "object",
+          "properties": {
+            "interpretation": {"const": "gemini"}, "answer": {"enum": ["gemini", "report_worker", null]},
+            "pdf_passages": {"type": "integer", "minimum": 0}
+          }
+        }
       },
       "allOf": [
         {

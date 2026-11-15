@@ -15,6 +15,7 @@ from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.news.application.planner import _COMPANY_ALIASES
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
 from app.db.models import InstrumentRecord
+from app.integrations.financial_report_selection import COMPANY_ALIASES
 from sqlalchemy import select
 
 
@@ -40,6 +41,7 @@ def build_public_query_context(
     source_mode: str = "auto",
     as_of: datetime | None = None,
     snapshot_id: str | None = None,
+    question: str = "",
 ) -> dict:
     if now.tzinfo is None:
         raise ValueError("Interpreter calendar clock must include timezone")
@@ -60,6 +62,9 @@ def build_public_query_context(
             )
         )
     documents, groups = [], []
+    question_text = _fold(question)
+    question_words = set(question_text.split())
+    metric_candidates = {}
     if reports is not None and reports.enabled:
         catalog = reports.catalog()
         exact = getattr(reports, "_exact", None)
@@ -83,18 +88,33 @@ def build_public_query_context(
             )
             documents.append(document)
             entity = next((row for row in entities if row["id"] == ticker), None)
+            names = [public["company_name"]] if public.get("company_name") else []
+            aliases = [ticker, *names, *COMPANY_ALIASES.get(ticker, ())]
             if entity is not None:
-                entity["services"].append("financial")
+                if "financial" not in entity["services"]:
+                    entity["services"].append("financial")
+                entity["aliases"] = list(dict.fromkeys([*entity["aliases"], *aliases]))
             elif ticker:
                 entities.append(
                     dict(
                         id=ticker,
                         ticker=ticker,
-                        name=public.get("company_name", ticker),
-                        aliases=[ticker],
+                        name=next(iter(names), ticker),
+                        aliases=list(dict.fromkeys(aliases)),
                         services=["financial", "news"],
                     )
                 )
+            if ticker and any(_fold(alias) and f" {_fold(alias)} " in f" {question_text} "
+                              for alias in aliases):
+                for row in (*rows, *entry.get("duration_rows", [])):
+                    label = row.get("label") or ""
+                    normalized = _fold(label)
+                    words = set(normalized.split())
+                    shared = len(words & question_words)
+                    exact_phrase = f" {normalized} " in f" {question_text} "
+                    if len(words) >= 2 and (exact_phrase or shared >= max(3, len(words) - 1)):
+                        score = (exact_phrase, shared, -len(words - question_words))
+                        metric_candidates[ticker, label] = score
             labels = list(
                 dict.fromkeys(row.get("label", "") for row in entry.get("duration_rows", []))
             )
@@ -145,6 +165,12 @@ def build_public_query_context(
         entities=entities,
         documents=documents,
         metric_ambiguities=groups,
+        financial_metric_candidates=[
+            {"ticker": ticker, "label": label}
+            for (ticker, label), _ in sorted(
+                metric_candidates.items(), key=lambda item: item[1], reverse=True,
+            )[:12]
+        ],
         metrics={"market": build_data_catalog()["metrics"]},
         history=[dict(turn) for turn in history if isinstance(turn, Mapping)],
     )

@@ -248,6 +248,7 @@ def financial_question_from_task(task: QueryTask) -> str:
     constraints = task.constraints
     for label, value in [
         ("Bảng được yêu cầu", constraints.table),
+        ("Mục thuyết minh", constraints.section_ref),
         ("Cột được yêu cầu", constraints.column),
         ("Mã dòng", constraints.row_code),
         ("Đơn vị đầu ra", constraints.unit),

@@ -21,7 +21,7 @@ from app.contexts.financial.application.report_publication import (  # noqa: E40
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", choices=("ssc", "hnx"), default="ssc")
+    parser.add_argument("--source", choices=("ssc", "hnx", "cafef"), default="ssc")
     for name in (
         "verified-manifest",
         "workspace-root",
@@ -100,6 +100,9 @@ def main() -> None:
         releases_root=args.releases_root,
         pdf_sha256=args.pdf_sha256,
         build=build,
+    )
+    receipt["parser_calls_this_run"] = (
+        0 if receipt["status"] == "REUSED" else receipt["index"]["parser_calls"]
     )
     print(json.dumps(receipt, ensure_ascii=False, indent=2))
 

@@ -26,6 +26,10 @@ export function warningsWithoutSynthesisMarkers(warnings: string[]): string[] {
   return warnings.filter((warning) => !allSynthesisMarkers.has(warning));
 }
 
+export function hasSimulatedMarketClaims(claims: QueryClaim[]): boolean {
+  return claims.some((claim) => claim.source === "fixture");
+}
+
 export function finalSynthesisMode(warnings: string[]): FinalSynthesisMode | null {
   if (warnings.includes("news_final_synthesis_rejected")) {
     return {

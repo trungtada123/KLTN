@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from app.contexts.query.infrastructure.public_query_context import build_public_query_context
+from app.contexts.query.infrastructure.query_interpreter import interpret_question
 
 
 class Db:
@@ -92,3 +93,41 @@ def test_financial_worker_not_needed_for_market_public_context():
 
 def test_runtime_clock_not_replaced_by_frozen_development_dates():
     assert build()["calendar_anchor"] == "2026-01-02T00:00:00+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered_name", [None, "Ngân hàng TMCP Kỹ Thương Việt Nam"])
+async def test_financial_only_ticker_grounds_company_name_without_market_metadata(
+    registered_name,
+):
+    reports = Reports()
+    reports.catalog = lambda: {"documents": [{
+        "document_id": "report-a", "ticker": "TCB", "title": "TCB · Báo cáo năm 2025",
+        "company_name": registered_name, "sha256": "pdf-version-a",
+    }]}
+    context = build(reports)
+    company = next(entity for entity in context["entities"] if entity.get("ticker") == "TCB")
+    assert "Techcombank" in company["aliases"]
+    assert "market" not in company["services"]
+    question = "Tổng tài sản hợp nhất của Techcombank"
+
+    class Gateway:
+        def _allow(self, *_args, **_kwargs):
+            pass
+
+        async def _generate(self, *_args, **_kwargs):
+            return json.dumps({
+                "action": "execute", "tasks": [{
+                    "task_id": "lookup", "operation": "lookup", "service": "financial",
+                    "interpreted_question": question,
+                    "entities": [{"ticker": "TCB", "entity_id": "TCB", "mention": "Techcombank"}],
+                    "metrics": ["Tổng tài sản"],
+                    "time_scope": {"kind": "latest_available"},
+                    "constraints": {"scope": "consolidated"},
+                }],
+            })
+
+    result = await interpret_question(question, context, "owner", Gateway())
+    [task] = result.tasks
+    assert result.action == "execute" and task.time_scope.kind == "latest_available"
+    assert task.entities[0].ticker == "TCB" and task.entities[0].provenance == "explicit_user"

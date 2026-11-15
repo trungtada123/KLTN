@@ -20,7 +20,7 @@ import {
 import { queryApi } from "../../api/queryApi";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel } from "../news/newsWarnings";
-import { finalSynthesisMode, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
+import { finalSynthesisMode, hasSimulatedMarketClaims, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
 import { Link } from "react-router";
 
 function MarkdownAnswer({ text }: { text: string }) {
@@ -156,7 +156,7 @@ export function ChatPage() {
           <div>
             {gemini.data?.enabled ? (
               <span>
-                <strong>Đang dùng Gemini {gemini.data.model}</strong>. Giới hạn {gemini.data.requests_per_minute} câu/phút và {gemini.data.requests_per_day} câu/ngày.
+                <strong>Tổng hợp bằng AI</strong>. Giới hạn {gemini.data.requests_per_minute} câu/phút và {gemini.data.requests_per_day} câu/ngày.
               </span>
             ) : (
               <span>Trả lời dựa trên nguồn đã đọc; mức xác minh và thời gian được hiển thị theo từng nhận định.</span>
@@ -247,6 +247,9 @@ export function ChatPage() {
             </span>
           </div>
 
+          {result && hasSimulatedMarketClaims(result.claims) && (
+            <p className="chat-answer-warnings" role="note">Dữ liệu thị trường mô phỏng</p>
+          )}
           <MarkdownAnswer text={answer} />
           {(newsCounts.articles > 0 || synthesisMode) && (
             <div className="news-answer-meta" aria-label="Nguồn tin và cách tổng hợp">
@@ -333,7 +336,7 @@ export function ChatPage() {
           {result?.warnings.includes("gemini_rate_limit") && (
             <div className="notice warning" style={{ marginTop: 16 }}>
               <AlertCircle size={16} />
-              <span>Gemini đang tạm hết lượt. Câu trả lời vẫn dùng dữ liệu SSI đã đối soát.</span>
+              <span>AI đang tạm hết lượt. Bạn vẫn có thể xem bằng chứng đã truy xuất.</span>
             </div>
           )}
         </section>

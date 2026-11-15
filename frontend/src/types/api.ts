@@ -36,9 +36,14 @@ export type QuerySection = {
   dataset_snapshot_id?: string;
   financial?: FinancialReportTurn;
   source_turns?: FinancialReportTurn[];
+  financial_stop?: FinancialStop;
+  financial_alternative?: { title: string; period_end: string; document_id: string; question: string };
   calculation?: Record<string, unknown>;
   sql_trace?: Record<string, unknown>;
 };
+
+export type FinancialStop = "report_missing" | "report_unresolved" | "pdf_unavailable" | "insufficient_evidence"
+  | "analysis_unavailable" | "draft_unverified";
 
 export type ConversationSummary = {
   id: string;

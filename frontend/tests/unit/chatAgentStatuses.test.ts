@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { deriveAgentStatuses } from "../../src/features/chat/ChatConversationPage";
+import { queryProgressLabel } from "../../src/features/chat/queryProgress";
 import type { QueryProgressEvent } from "../../src/types/api";
 
 function event(
@@ -13,6 +14,11 @@ function event(
 }
 
 describe("chat agent statuses", () => {
+  it("does not expose the provider in historical progress labels", () => {
+    expect(queryProgressLabel("Gemini đang diễn đạt từ ô nguồn đã kiểm"))
+      .toBe("AI đang diễn đạt từ ô nguồn đã kiểm");
+  });
+
   it("keeps server-selected agents independent as their actual stages progress", () => {
     const statuses = deriveAgentStatuses([
       event(1, "routing", "running"),

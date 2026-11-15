@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { apiBase } from "../../src/api/apiBase";
-import { financialReportsApi, type FinancialReportTurn } from "../../src/api/financialReportsApi";
+import { FinancialReportsError, financialReportsApi, type FinancialReportTurn } from "../../src/api/financialReportsApi";
 import { queryApi } from "../../src/api/queryApi";
-import { FinancialReportAnswer, FinancialReportResult, FinancialSourcePage } from "../../src/features/chat/FinancialReportChat";
+import { FinancialReportAnswer, FinancialReportResult, FinancialSourcePage, financialSourceErrorMessage } from "../../src/features/chat/FinancialReportChat";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -71,6 +71,32 @@ describe("financial report chat", () => {
     expect(html).toContain("Mở nguồn PDF · Trang 13");
   });
 
+  it("shows the verified number when AI did not finish writing the answer", () => {
+    const partial: FinancialReportTurn = {
+      ...TURN, status: "partial",
+      answer: "Gemini chưa diễn giải được. Bạn có thể mở ô PDF.",
+      ai_processing: { interpretation: "gemini", answer: null },
+      citations: [{ source_id: "cell-afs", quote: "145.942.288", page: 11, row: 18, col: 2 }],
+      verified_fact: {
+        source_id: "cell-afs", company: "TCB", metric: "Chứng khoán đầu tư sẵn sàng để bán",
+        date: "31/12/2025", amount: "145.942.288", unit: "triệu đồng", scope: "hợp nhất",
+        statement: "Báo cáo tình hình tài chính hợp nhất",
+      },
+    };
+    const html = renderToStaticMarkup(<FinancialReportResult result={partial}
+      conversationId="conversation-1" onReply={() => undefined} />);
+    expect(html).toContain("AI chưa diễn giải được.");
+    expect(html).not.toContain("Gemini");
+    expect(html).toContain('aria-label="Số liệu đã đối chiếu với PDF"');
+    expect(html).toContain("145.942.288 triệu đồng");
+    expect(html).toContain("TCB · hợp nhất · 31/12/2025");
+    expect(html).toContain("Mở nguồn PDF · Chứng khoán đầu tư sẵn sàng để bán · Trang 11 · Cột 2");
+    expect(html).not.toContain("Dòng 18");
+    const missingCitation = renderToStaticMarkup(<FinancialReportResult result={{ ...partial, citations: [] }}
+      conversationId="conversation-1" onReply={() => undefined} />);
+    expect(missingCitation).not.toContain("145.942.288 triệu đồng");
+  });
+
   it("renders separate evidence and context boxes over the exact page and discards invalid coordinates", () => {
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
     const html = renderToStaticMarkup(<FinancialSourcePage source={{
@@ -127,6 +153,13 @@ describe("financial report chat", () => {
     expect(fetchMock.mock.calls.every(([, init]) => init.headers["X-Conversation-Key"] === capability)).toBe(true);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(`${apiBase}/financial-reports/questions/turn-1/sources/source%2F7?conversation_id=conversation-1&revision=2`);
     expect(fetchMock.mock.calls[1]?.[0]).toBe(`${apiBase}/financial-reports/questions/turn-1/pdf?conversation_id=conversation-1&revision=2`);
+  });
+
+  it("gives an explicit reopening instruction for stale or inaccessible saved source links", () => {
+    const missingTurn = new FinancialReportsError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND");
+    expect(financialSourceErrorMessage(missingTurn, "preview")).toContain("Gửi lại câu hỏi để mở nguồn mới");
+    expect(financialSourceErrorMessage(new FinancialReportsError(410), "pdf")).toContain("hết hạn");
+    expect(financialSourceErrorMessage(new FinancialReportsError(503), "pdf")).toBe("Chưa mở được bản PDF đầy đủ.");
   });
 
   it("distinguishes a selected option, typed reply, and new question over the normal query stream", async () => {

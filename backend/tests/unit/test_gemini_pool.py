@@ -201,6 +201,19 @@ def test_transient_error_is_not_project_quota_exhaustion(tmp_path, status):
     assert take(pool).alias == "a"
 
 
+def test_single_credential_can_recover_after_bounded_provider_cooldown(tmp_path):
+    clock = Clock()
+    pool = CredentialPool(credentials()[:1], tmp_path / "pool", clock=clock)
+    attempts = pool.attempts(provider_retries=1)
+    lease = attempts.acquire(pool, model="gemini-test", workload="main")
+    outcome = pool.finish(lease, status_code=503, headers={"Retry-After": "1"})
+    assert attempts.retry_delay(lease, outcome) == 1
+    clock.value += 1.01
+    retried = attempts.acquire(pool, model="gemini-test", workload="main")
+    assert retried.alias == lease.alias
+    assert attempts.retry_delay(retried, pool.finish(retried, status_code=503)) is None
+
+
 def test_inflight_lease_skipped_and_expired_lease_recovers_after_crash(tmp_path):
     clock = Clock()
     path = tmp_path / "pool"

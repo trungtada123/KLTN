@@ -1,5 +1,6 @@
 import pytest
-from scripts.build_financial_exact_lookup import _relative_period
+from app.integrations.financial_report_selection import fold
+from scripts.build_financial_exact_lookup import _balance_scope, _relative_period
 
 
 @pytest.mark.parametrize(
@@ -20,3 +21,16 @@ def test_relative_period_requires_own_current_end_statement_proof(reason, source
         {}, {"page": 7}, {}, {}, {"source_id": "heading"}, None, lambda *_: period
     )
     assert result is (period if allowed else None)
+
+
+@pytest.mark.parametrize(
+    ("quote", "scope"),
+    [
+        ("BÁO CÁO TÌNH HÌNH TÀI CHÍNH HỢP NHẤT", "consolidated"),
+        ("Bảng cân đối kế toán giữa niên độ riêng", "separate"),
+        ("Báo cáo tình hình tài chính (tiếp theo)", None),
+        ("Thuyết minh báo cáo tình hình tài chính hợp nhất", None),
+    ],
+)
+def test_balance_scope_requires_its_own_explicit_report_heading(quote, scope):
+    assert _balance_scope({"quote": quote, "scope": None}, fold) == scope

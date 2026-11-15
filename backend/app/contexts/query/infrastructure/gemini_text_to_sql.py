@@ -29,7 +29,10 @@ class GeminiRateLimitError(RuntimeError):
 
 
 class GeminiUnavailable(RuntimeError):
-    pass
+    def __init__(self, message: str = "", *, reason: str = "", status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
 
 
 # Public chat may query shared market data. Private portfolio tables are
@@ -492,11 +495,16 @@ class GeminiTextToSql:
         *,
         response_schema: dict[str, Any] | None = None,
         max_output_tokens: int | None = None,
+        financial_settings=None,
     ) -> str:
-        settings = get_settings()
+        settings = financial_settings or get_settings()
+        model = (
+            settings.financial_reports_gemini_model
+            if financial_settings is not None else settings.gemini_model
+        )
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{settings.gemini_model}:generateContent"
+            f"{model}:generateContent"
         )
         body: dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}]}
         if response_schema is not None or max_output_tokens is not None:
@@ -522,15 +530,26 @@ class GeminiTextToSql:
             try:
                 payload = await generate_with_pool(
                     pool,
-                    model=settings.gemini_model,
+                    model=model,
                     body=body,
                     timeout_seconds=settings.gemini_pool_request_timeout_seconds,
+                    **({"workload": "financial"} if financial_settings is not None else {}),
                 )
             except PoolRateLimited:
                 raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời") from None
-            except (PoolProviderUnavailable, OSError, ValueError, sqlite3.Error):
+            except PoolProviderUnavailable as exc:
+                raise GeminiUnavailable(
+                    "Gemini provider unavailable", reason=exc.reason, status_code=exc.status_code,
+                ) from None
+            except (OSError, ValueError, sqlite3.Error):
                 raise GeminiUnavailable("Gemini provider unavailable") from None
         else:
+            if financial_settings is not None:
+                key = settings.financial_reports_gemini_api_key.get_secret_value().strip()
+                key = key or settings.gemini_api_key.strip()
+                if not key:
+                    raise GeminiUnavailable("Financial Gemini credential unavailable")
+                settings = settings.model_copy(update={"gemini_api_key": key})
             payload = await self._generate_legacy(url, body, settings)
         return self._response_text(payload)
 
@@ -574,7 +593,7 @@ class GeminiTextToSql:
     def _response_text(payload: dict) -> str:
         try:
             if payload.get("promptFeedback", {}).get("blockReason"):
-                raise GeminiUnavailable("Gemini blocked the request")
+                raise GeminiUnavailable("Gemini blocked the request", reason="blocked_request")
             candidate = payload["candidates"][0]
             if candidate.get("finishReason") in {
                 "SAFETY",
@@ -583,20 +602,20 @@ class GeminiTextToSql:
                 "PROHIBITED_CONTENT",
                 "SPII",
             }:
-                raise GeminiUnavailable("Gemini declined the request")
+                raise GeminiUnavailable("Gemini declined the request", reason="declined_request")
             if candidate.get("finishReason") == "MAX_TOKENS":
-                raise GeminiUnavailable("Gemini response exceeded its output budget")
+                raise GeminiUnavailable("Gemini response exceeded its output budget", reason="output_budget")
             parts = candidate["content"]["parts"]
             text = "".join(
                 str(part["text"]) for part in parts if isinstance(part, dict) and "text" in part
             )
             if not text.strip():
-                raise GeminiUnavailable("Gemini response was empty")
+                raise GeminiUnavailable("Gemini response was empty", reason="empty_response")
             return text.strip()
         except GeminiUnavailable:
             raise
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
-            raise GeminiUnavailable("Gemini response không hợp lệ") from exc
+            raise GeminiUnavailable("Gemini response không hợp lệ", reason="invalid_response") from exc
 
     async def route(self, question: str, *, user_id: str) -> str:
         self._allow(user_id)

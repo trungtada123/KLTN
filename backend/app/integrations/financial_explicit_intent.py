@@ -70,6 +70,16 @@ _NUMBER_NAMES = {
     "muoi": 10, "muoi mot": 11, "muoi hai": 12,
     "i": 1, "ii": 2, "iii": 3, "iv": 4,
 }
+_FACE_VALUE_SUBJECT = r"(?:menh gia)\s+(?:cua\s+|moi\s+)?(?P<instrument>co phieu|trai phieu)\b"
+_FACE_VALUE_REQUEST = re.compile(_FACE_VALUE_SUBJECT)
+_FACE_VALUE_LINE = re.compile(
+    rf"[“\"*\s-]*{_FACE_VALUE_SUBJECT}(?:\s+dang luu hanh)?\s*(?:la\s+|:\s*)"
+    r"(?:\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)[ \t]+(?:dong|vnd)"
+    r"(?:\s*/\s*(?P<denominator>co phieu|trai phieu))?[.”\"*\s]*"
+)
+_FACE_VALUE_CALCULATION = re.compile(
+    r"\b(?:so sanh|so voi|chenh lech|tinh|tang|giam|tong menh gia|nhan|chia|tru)\b"
+)
 _CALENDAR_FORMS = (
     ("iso", re.compile(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b")),
     ("day", re.compile(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\b")),
@@ -95,6 +105,21 @@ def disclosure_subjects(question: str) -> frozenset[str]:
     """Return literal disclosure topics, without choosing a report or period."""
     text = " ".join(fold(question).split())
     return frozenset(match[0] for match in _DISCLOSURE_TOPIC.finditer(text))
+
+
+def reported_face_value_subject(question: str) -> str | None:
+    """Identify a request for a printed security denomination."""
+    text = " ".join(fold(question).split())
+    match = _FACE_VALUE_REQUEST.search(text)
+    if match is None or _FACE_VALUE_CALCULATION.search(text):
+        return None
+    return match["instrument"]
+
+
+def matches_reported_face_value_line(line: str, subject: str) -> bool:
+    """Allow a complete source line with its own unit and the requested security."""
+    match = _FACE_VALUE_LINE.fullmatch(fold(line))
+    return bool(match and match["instrument"] == subject and match["denominator"] in {None, subject})
 
 
 def _source_period(source_context: dict | None) -> tuple[date, date, str] | None:

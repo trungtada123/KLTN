@@ -33,14 +33,14 @@ import { AstroFiLogo } from "../../components/AstroFiLogo";
 import { conversationApi, isConversationNotFound, readChatDraft, saveChatDraft, saveSelectedConversationId, selectedConversationId as readSelectedConversationId } from "../../api/conversationApi";
 import { financialReportsApi, type FinancialFollowup, type FinancialReportDocument, type FinancialReportTurn } from "../../api/financialReportsApi";
 import { queryApi } from "../../api/queryApi";
-import { FinancialReportGroup, FinancialReportResult } from "./FinancialReportChat";
+import { FINANCIAL_STOP_LABELS, FinancialReportGroup, FinancialReportResult, relatedFinancialSources } from "./FinancialReportChat";
 import { PlanClarificationForm } from "./PlanClarificationForm";
-import { latestStages } from "./queryProgress";
+import { latestStages, queryProgressLabel } from "./queryProgress";
 import { readChatNavigationIntent, restoreConversationQuerySettings } from "./conversationSettings";
 import type { ConversationTurn, PlanFollowup, QueryClaim, QueryProgressEvent, QueryResponse, QuerySection } from "../../types/api";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
-import { finalSynthesisMode, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
+import { finalSynthesisMode, hasSimulatedMarketClaims, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
 import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
 
 export { MarkdownAnswer } from "./AnswerMarkdown";
@@ -224,7 +224,9 @@ const incompleteStatuses: Record<string, string> = {
 function AssistantAnswer({ result }: { result: QueryResponse }) {
   const newsCounts = uniqueNewsCounts(result.claims);
   const synthesisMode = finalSynthesisMode(result.warnings);
-  const visibleWarnings = warningsWithoutSynthesisMarkers(result.warnings);
+  const visibleWarnings = warningsWithoutSynthesisMarkers(result.warnings).filter(
+    (warning) => warning !== "fixture_mode" && warning !== "rule_router" && warning !== "no_provider_called",
+  );
   const issue = primaryQueryIssue(visibleWarnings);
   const warningLabels = [...new Set(visibleWarnings.map(newsWarningLabel))];
   const warningHeading = issue || visibleWarnings.includes("ai_query_planner_fallback") ? "Lưu ý" : "Giới hạn dữ liệu";
@@ -233,6 +235,9 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
   const [selectedClaimIndex, setSelectedClaimIndex] = useState<number | undefined>();
   const claimRefs = useRef<Array<HTMLElement | null>>([]);
   const claims = result.claims ?? [];
+  const answer = result.status !== "success" && claims.length === 0
+    ? queryProgressLabel(result.answer)
+    : result.answer;
   const sourceTotal = sourceCount(claims);
 
   useEffect(() => {
@@ -280,6 +285,9 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
         </div>
       </div>
 
+      {hasSimulatedMarketClaims(claims) && (
+        <p className="chat-answer-warnings" role="note">Dữ liệu thị trường mô phỏng</p>
+      )}
       {warningLabels.length > 0 && (
         <div className="chat-answer-warnings" role="note" aria-label={warningHeading}>
           <AlertCircle size={16} aria-hidden="true" />
@@ -287,7 +295,7 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
         </div>
       )}
 
-      <MarkdownAnswer text={result.answer} citationClaims={claims} onCitation={openEvidence} />
+      <MarkdownAnswer text={answer} citationClaims={claims} onCitation={openEvidence} />
 
       {(newsCounts.articles > 0 || synthesisMode) && (
         <div className="news-answer-meta" aria-label="Nguồn tin và cách tổng hợp">
@@ -400,7 +408,8 @@ function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
 
   const arity = comparison === undefined ? 2 : 3;
   return Array.isArray(proofs) && proofs.length === arity && proofs.every((proof: unknown) => (
-    proof !== null && typeof proof === "object" && "kind" in proof && proof.kind === "registered_source_cell"
+    proof !== null && typeof proof === "object" && "kind" in proof
+    && (proof.kind === "registered_source_cell" || proof.kind === "pinned_exact_cell" || proof.kind === "registered_split_cell")
   ));
 }
 
@@ -494,21 +503,28 @@ function financialConclusions(sections: QuerySection[], sources: FinancialReport
   return conclusions;
 }
 
-export function PlanQueryResult({ result, current, disabled = false, documents = [], onFinancialReply, onPlanReply, financialRetry }: {
+export function PlanQueryResult({ result, current, disabled = false, documents = [], onFinancialReply, onPlanReply, onFinancialAlternative, financialRetry }: {
   result: QueryResponse;
   current: boolean;
   disabled?: boolean;
   documents?: FinancialReportDocument[];
   onFinancialReply: (text: string, followup: FinancialFollowup) => void;
   onPlanReply: (text: string, followup?: PlanFollowup) => void;
+  onFinancialAlternative?: (question: string) => void;
   financialRetry?: (source: FinancialReportTurn) => FinancialRetry | undefined;
 }) {
   const synthesisAnswer = result.synthesis?.answer.trim();
+  const synthesisUsesFixture = hasSimulatedMarketClaims(result.claims)
+    || (result.sections ?? []).some((section) => section.service === "market" && hasSimulatedMarketClaims(section.claims));
   const plannerPartialFallback = "ai_query_planner_partial_fallback";
   const shownFinancialOutages = new Set<string>();
+  const blocks = plannedResultBlocks(result);
+  let remainingRelated = relatedFinancialSources(blocks.flatMap((block) => block.sources ?? [])).slice(0, 3);
+  const reportFor = (id: string | null) => id ? documents.find((item) => item.document_id === id) : undefined;
   return <>
     {synthesisAnswer && <section className="chat-answer" aria-label="Tổng hợp">
       <h3 className="chat-answer-kicker">Tổng hợp</h3>
+      {synthesisUsesFixture && <p className="chat-answer-warnings" role="note">Tổng hợp có dữ liệu thị trường mô phỏng</p>}
       <div className="markdown-answer">
         {synthesisAnswer.split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
       </div>
@@ -517,7 +533,7 @@ export function PlanQueryResult({ result, current, disabled = false, documents =
       <AlertCircle size={16} aria-hidden="true" />
       {newsWarningLabel(plannerPartialFallback)}
     </div>}
-    {plannedResultBlocks(result).map(({ sections, sources, documentId }) => {
+    {blocks.map(({ sections, sources, documentId }) => {
       const section = sections[0];
       const warnings = sectionWarnings(section);
       if (section.service === "financial" && section.status === "unavailable" && !sources?.length && !section.claims?.length) {
@@ -526,10 +542,14 @@ export function PlanQueryResult({ result, current, disabled = false, documents =
         shownFinancialOutages.add(outage);
       }
       if (result.conversation_id && sources?.length) {
+        const stopTitle = section.financial_stop && sections.every((item) => item.financial_stop === section.financial_stop)
+          ? FINANCIAL_STOP_LABELS[section.financial_stop] : undefined;
         const notices = new Set<string>();
         for (const item of sections) {
           if (item.reason === "dependency_not_complete") {
             notices.add("Chưa thể hoàn tất phép tính vì chưa xác minh đủ số liệu nguồn.");
+          } else if (item.financial_stop) {
+            if (!stopTitle) notices.add(FINANCIAL_STOP_LABELS[item.financial_stop]);
           } else {
             const issue = primaryQueryIssue(sectionWarnings(item));
             if (issue) notices.add(issue.detail);
@@ -539,18 +559,35 @@ export function PlanQueryResult({ result, current, disabled = false, documents =
           }
         }
         const conclusions = financialConclusions(sections, sources);
-        const titleFor = (id: string | null) =>
-          id ? documents.find((item) => item.document_id === id)?.title : undefined;
+        const relatedSources = remainingRelated.filter((item) => sources.includes(item.result));
+        remainingRelated = remainingRelated.filter((item) => !relatedSources.includes(item));
         return <FinancialReportGroup key={section.task_id}
           results={sources} conversationId={result.conversation_id}
-          reportTitle={titleFor(documentId ?? null)}
-          reportTitleFor={documentId ? undefined : (source) => titleFor(source.document_id)}
+          reportTitle={documentId ? sources[0]?.report_title || reportFor(documentId)?.title : undefined}
+          reportTitleFor={(source) => reportFor(source.document_id)?.title}
+          reportPeriodFor={(source) => reportFor(source.document_id)?.period ?? undefined}
           status={financialGroupStatus(sections, sources)}
+          statusTitle={stopTitle}
           pending={current} disabled={disabled} onReply={onFinancialReply}
           retryFor={current ? financialRetry : undefined}
           notices={[...notices].map((notice) => <p key={notice} className="financial-report-status" role="note">{notice}</p>)}
           conclusion={conclusions.map((answer) => <MarkdownAnswer key={answer} text={answer} />)}
+          relatedSources={relatedSources}
         />;
+      }
+      if (section.service === "financial" && section.financial_stop) {
+        const alternative = section.financial_stop === "report_missing" ? section.financial_alternative : undefined;
+        const alternativeQuestion = alternative?.question ?? "";
+        return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label="Kết quả báo cáo tài chính">
+          <p className="financial-report-status">{FINANCIAL_STOP_LABELS[section.financial_stop]}</p>
+          <div className="financial-report-answer">{queryProgressLabel(section.answer)}</div>
+          {alternative && alternativeQuestion && onFinancialAlternative && (
+            <button type="button" className="chat-history-button financial-alternative" disabled={disabled}
+              onClick={() => onFinancialAlternative(alternativeQuestion)}>
+              Xem {alternative.title} ({alternative.period_end.split("-").reverse().join("/")})
+            </button>
+          )}
+        </section>;
       }
       return <AssistantAnswer key={section.task_id} result={{
         ...result, status: section.status === "complete" ? "success" : section.status,
@@ -639,7 +676,7 @@ function ProgressPanel({ turn, now, active, onCancel }: {
             {runningOperations.length > 1 ? (
               <strong>{runningOperations.length} thao tác đang chạy đồng thời</strong>
             ) : runningOperations.length === 1 ? (
-              <strong>{runningOperations[0]?.label}</strong>
+              <strong>{queryProgressLabel(runningOperations[0]?.label ?? "Đang xử lý")}</strong>
             ) : turn.restored && turn.status === "processing" ? (
               <strong>Máy chủ ghi nhận yêu cầu đang xử lý</strong>
             ) : turn.restored && turn.status === "accepted" ? (
@@ -647,7 +684,7 @@ function ProgressPanel({ turn, now, active, onCancel }: {
             ) : turn.status === "connecting" ? (
               <strong>Đang kết nối với dịch vụ truy vấn…</strong>
             ) : latestEvent?.state === "warning" ? (
-              <strong>Cảnh báo từ máy chủ: {latestEvent.label}</strong>
+              <strong>Cảnh báo từ máy chủ: {queryProgressLabel(latestEvent.label)}</strong>
             ) : active ? (
               <strong>Đang chờ sự kiện tiếp theo từ máy chủ</strong>
             ) : (
@@ -655,18 +692,18 @@ function ProgressPanel({ turn, now, active, onCancel }: {
             )}
             {runningOperations.length > 1 ? (
               <ul className="chat-running-operations">
-                {runningOperations.map((event) => <li key={`${event.sequence}-${event.stage}`}><strong>{event.label}</strong>{event.detail && <span>{event.detail}</span>}</li>)}
+                {runningOperations.map((event) => <li key={`${event.sequence}-${event.stage}`}><strong>{queryProgressLabel(event.label)}</strong>{event.detail && <span>{queryProgressLabel(event.detail)}</span>}</li>)}
               </ul>
             ) : runningOperations[0]?.detail ? (
-              <p>{runningOperations[0].detail}</p>
+              <p>{queryProgressLabel(runningOperations[0].detail)}</p>
             ) : latestEvent?.state === "warning" ? (
-              <p>{latestEvent.detail || "Máy chủ đã ghi nhận một giới hạn trong quá trình xử lý."}</p>
+              <p>{queryProgressLabel(latestEvent.detail || "Máy chủ đã ghi nhận một giới hạn trong quá trình xử lý.")}</p>
             ) : turn.restored && !turn.progressAvailable ? (
               <p>Chi tiết tiến trình của lượt này không được lưu.</p>
             ) : !turn.progress.length && turn.status === "connecting" ? (
               <p>Chưa nhận mốc xử lý từ máy chủ.</p>
             ) : null}
-            {turn.error && <p className="chat-progress-error-text">{turn.error}</p>}
+            {turn.error && <p className="chat-progress-error-text">{queryProgressLabel(turn.error)}</p>}
             {turn.status === "cancelled" && <p>Yêu cầu đã được dừng ở giao diện.</p>}
           </div>
         </div>
@@ -703,14 +740,14 @@ function ProgressPanel({ turn, now, active, onCancel }: {
               </span>
               <div className="chat-log-copy">
                 <div className="chat-log-heading">
-                  <strong>{event.label}</strong>
+                  <strong>{queryProgressLabel(event.label)}</strong>
                   <span>
                     {pending && !active
                       ? turn.status === "cancelled" ? "Đã dừng" : turn.status === "error" ? "Dừng do lỗi" : "Đã nhận kết quả"
                       : `${(event.elapsed_ms / 1000).toFixed(1)} giây`}
                   </span>
                 </div>
-                {event.detail && <p>{event.detail}</p>}
+                {event.detail && <p>{queryProgressLabel(event.detail)}</p>}
                 {event.counts && (
                   <div className="chat-counts">
                     {event.counts.articles !== undefined && <span>{event.counts.articles.toLocaleString("vi-VN")} {event.stage === "news_discovery" ? "bài mới" : "bài được chọn"}</span>}
@@ -1085,7 +1122,7 @@ export function ChatConversationPage() {
           <div className="chat-service-badge">
             <span className="chat-service-icon"><Cpu size={17} /></span>
             <div>
-              <strong>{gemini.isPending ? "Đang kiểm tra tổng hợp" : gemini.isError ? "Chưa kiểm tra được mô hình" : gemini.data?.enabled ? gemini.data.model : "Chế độ dựa trên dữ liệu"}</strong>
+              <strong>{gemini.isPending ? "Đang kiểm tra tổng hợp" : gemini.isError ? "Chưa kiểm tra được AI" : gemini.data?.enabled ? "Tổng hợp bằng AI" : "Chế độ dựa trên dữ liệu"}</strong>
               <span>{gemini.isError ? "Khả năng tổng hợp sẽ được xác định khi xử lý câu hỏi" : gemini.data?.enabled ? "Tùy chọn tổng hợp cuối khả dụng" : "Mức xác minh hiển thị cùng từng nhận định"}</span>
             </div>
           </div>
@@ -1188,7 +1225,8 @@ export function ChatConversationPage() {
                       documents={financialCatalog.data?.documents}
                       onFinancialReply={(text, followup) => void handleAsk(text, followup)}
                       onPlanReply={(text, followup) => void handleAsk(text, undefined, false, followup)}
-                       financialRetry={(source) => source === retrySource ? retry : undefined}
+                      onFinancialAlternative={(text) => void handleAsk(text)}
+                      financialRetry={(source) => source === retrySource ? retry : undefined}
                     /> : financial && conversationId ? (
                       <FinancialReportResult
                         result={financial}
@@ -1205,7 +1243,7 @@ export function ChatConversationPage() {
                         <XCircle size={17} />
                         <div>
                           <strong>{turn.status === "cancelled" ? "Yêu cầu đã dừng" : "Không thể hoàn thành yêu cầu"}</strong>
-                          <p>{turn.error || (turn.status === "cancelled" ? "Yêu cầu đã được dừng ở giao diện. Bạn có thể gửi lại câu hỏi." : "Dịch vụ truy vấn gặp sự cố. Câu hỏi vẫn được giữ lại để bạn có thể thử lại.")}</p>
+                          <p>{queryProgressLabel(turn.error || (turn.status === "cancelled" ? "Yêu cầu đã được dừng ở giao diện. Bạn có thể gửi lại câu hỏi." : "Dịch vụ truy vấn gặp sự cố. Câu hỏi vẫn được giữ lại để bạn có thể thử lại."))}</p>
                           {!turn.financialReply && question.trim() !== turn.question.trim() && <button type="button" onClick={() => updateDraft(turn.question)}>Đưa câu hỏi về ô nhập</button>}
                         </div>
                       </div>

@@ -13,6 +13,21 @@ _FLOW_TITLE = {
     "cash_flow": re.compile(r"^bao cao luu chuyen tien te\b"),
 }
 _OTHER_PERIOD = re.compile(r"\b(?:ky|quy|thang|nam|year|period|quarter|month)\b|\d{4}")
+_BALANCE_SCOPE = re.compile(
+    r"^(?:bao cao tinh hinh tai chinh|bang can doi ke toan) "
+    r"(?:giua nien do )?(hop nhat|rieng|cong ty me)\b"
+)
+
+
+def _balance_scope(heading, fold):
+    """Read a missing scope from the table's own canonical report heading."""
+    if heading["scope"] is not None:
+        return heading["scope"]
+    text = " ".join(fold(heading["quote"]).strip(" #*_").split())
+    match = _BALANCE_SCOPE.match(text)
+    if not match:
+        return None
+    return "consolidated" if match[1] == "hop nhat" else "separate"
 
 
 def _relative_period(index, table, value, identity, heading, resolve, source_period):
@@ -120,7 +135,9 @@ def build(bundle: Path) -> dict:
             heading = _title(index, table, item)
             flow = None
             flow_column = None
-            if not heading:
+            if heading:
+                heading = {**heading, "scope": _balance_scope(heading, fold)}
+            else:
                 flow = _flow_heading(
                     index, table, item, fold, _caption_period_state, _duration_start,
                 )

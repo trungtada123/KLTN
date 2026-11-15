@@ -140,20 +140,20 @@ class Outcome:
 class PoolAttempts:
     """Select distinct credentials on rejection and bound service retries."""
 
-    def __init__(self) -> None:
+    def __init__(self, provider_retries: int = 1) -> None:
         self.last_reason: str | None = None
         self._excluded: set[str] = set()
-        self._transient_key: str | None = None
-        self._provider_retried = False
+        self._transient_keys: set[str] = set()
+        self._provider_retries = provider_retries
 
     @property
     def quota_rejected(self) -> bool:
         return self.last_reason in _QUOTA_REASONS
 
     def acquire(self, pool: CredentialPool, **arguments: Any) -> Lease:
-        if self._transient_key is not None:
+        if self._transient_keys:
             try:
-                return pool.acquire(exclude=self._excluded | {self._transient_key}, **arguments)
+                return pool.acquire(exclude=self._excluded | self._transient_keys, **arguments)
             except PoolUnavailable:
                 # A transient failure can be retried with the only usable key.
                 pass
@@ -161,14 +161,15 @@ class PoolAttempts:
 
     def retry_delay(self, lease: Lease, outcome: Outcome) -> float | None:
         self.last_reason = outcome.reason
+        if outcome.reason == "provider_unavailable":
+            if self._provider_retries <= 0:
+                return None
+            self._provider_retries -= 1
+            self._transient_keys.add(lease.credential_id)
+            return max(0.5, outcome.retry_after_seconds)
         if outcome.credential_failover:
             self._excluded.add(lease.credential_id)
-            self._transient_key = None
             return 0.0
-        if outcome.reason == "provider_unavailable" and not self._provider_retried:
-            self._provider_retried = True
-            self._transient_key = lease.credential_id
-            return max(0.5, outcome.retry_after_seconds)
         return None
 
 
@@ -306,8 +307,8 @@ class CredentialPool:
             min(item.tpm for item in members),
         )
 
-    def attempts(self) -> PoolAttempts:
-        return PoolAttempts()
+    def attempts(self, *, provider_retries: int = 1) -> PoolAttempts:
+        return PoolAttempts(provider_retries)
 
     def acquire(
         self,

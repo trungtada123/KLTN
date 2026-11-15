@@ -32,17 +32,7 @@ from app.contexts.query.application.plan_continuation import (
 from app.contexts.query.application.plan_execution import execute_query_plan
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
-from app.contexts.query.application.query_recovery import (
-    bind_literal_news_categories,
-    recover_company_reply,
-    recover_explicit_plan,
-    recover_financial_equality,
-    recover_literal_financial_plan,
-    recover_literal_market_quote,
-    recover_named_news_plan,
-    recover_saved_award_plan,
-    restore_missing_lookup_metrics,
-)
+from app.contexts.query.application.query_recovery import recover_financial_equality
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
     GeminiUnavailable,
@@ -55,7 +45,8 @@ from app.contexts.query.infrastructure.query_interpreter import (
 )
 from app.core.gemini_pool_budget import _deadline
 from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
-from app.integrations.financial_query_tasks import FinancialTaskExecutor
+from app.integrations import financial_ai_dialogue
+from app.integrations.financial_query_tasks import FinancialTaskExecutor, lookup_composition_facts
 from app.integrations.financial_reports import ReportError
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -75,6 +66,7 @@ _PLANNER_ERRORS = {
         "ai_query_plan_invalid", "Chưa xác định được cách xử lý câu hỏi một cách đáng tin cậy.",
     ),
 }
+_PLANNER_WARNING_CODES = {item[0] for item in _PLANNER_ERRORS.values()}
 _SECTION_FAILURES = {
     "request_deadline": ("query_section_deadline", "Phần này đã hết thời gian xử lý."),
     "dependency_not_complete": (
@@ -91,6 +83,88 @@ _SECTION_FAILURES = {
         "query_section_unavailable", "Dịch vụ trả kết quả ở định dạng chưa xử lý được.",
     ),
 }
+
+
+async def _write_financial_lookup(reports, task, section, dialogue, deadline):
+    """Write the existing verified cell as prose while retaining its owner-bound source."""
+    proof = section["verified_numeric"]
+    public = section["financial"]
+    request_context = public.setdefault("request_context", {})
+    report_progress("financial", "running", "Đang tìm các đoạn liên quan trong PDF")
+    facts = None
+    passages = []
+    try:
+        facts = lookup_composition_facts(task, proof)
+        remaining = min(23.0, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            passages = await asyncio.to_thread(
+                reports._registered_passages, {"document_id": proof["document_id"]},
+                proof, task.interpreted_question,
+            )
+            if passages:
+                report_progress("financial", "running", "AI đang diễn đạt từ ô nguồn đã kiểm")
+                answer = await asyncio.to_thread(
+                    financial_ai_dialogue.write_answer, reports.settings,
+                    dialogue, facts, passages,
+                    timeout=min(remaining, max(0.01, deadline - time.monotonic())),
+                )
+            else:
+                answer = None
+    except (
+        GeminiRateLimitError, GeminiUnavailable, TimeoutError, OSError,
+        ValueError, TypeError, KeyError, ArithmeticError,
+    ) as error:
+        message, warning = {
+            GeminiRateLimitError: (
+                "Dịch vụ AI đang bị giới hạn lượt xử lý.", "financial_ai_composition_rate_limited",
+            ),
+            TimeoutError: (
+                "Bước diễn đạt chưa hoàn tất trong thời gian cho phép.",
+                "financial_ai_composition_timeout",
+            ),
+        }.get(type(error), (
+            "Dịch vụ diễn đạt đang gián đoạn.", "financial_ai_composition_unavailable",
+        ))
+        if isinstance(error, ValueError):
+            message = "Phần diễn đạt chưa qua kiểm tra nguồn."
+            warning = "financial_ai_composition_unverified"
+        if isinstance(error, financial_ai_dialogue.AnswerValidationError):
+            request_context["validation_failure"] = error.code
+            logger.info("Financial answer validation failed: %s", error.code)
+        answer = None
+    else:
+        message = "Chưa đọc được các đoạn PDF dùng để diễn đạt."
+        warning = "financial_ai_passages_unavailable"
+    if not answer:
+        answer = f"{message} Bạn có thể mở ô số đã xác minh trong PDF để đối chiếu."
+        section["status"] = public["status"] = "partial"
+        section["financial_stop"] = "draft_unverified"
+        section["warnings"].append(warning)
+        request_context["answer_path"] = "verified_evidence_only"
+        if facts:
+            public["verified_fact"] = {**facts, "source_id": proof["source_id"]}
+            public["ai_processing"] = {"answer": None, "pdf_passages": len(passages)}
+        claim = ""
+    else:
+        claim = answer
+        notice = request_context.get("period_notice")
+        if notice:
+            answer += "\n" + notice
+        request_context["answer_path"] = "top5_and_verified_cell"
+        public["ai_processing"] = {"answer": "gemini", "pdf_passages": len(passages)}
+        report_progress("financial", "running", "Đã đối chiếu câu trả lời với ô PDF")
+    section["answer"] = public["answer"] = answer
+    section.setdefault("dataset_snapshot_id", "financial_report")
+    public["citations"] = [
+        {
+            **citation, "claim_text": claim,
+            **({"metric": facts["metric"]} if facts and citation["source_id"] == proof["source_id"]
+               else {}),
+        }
+        for citation in public.get("citations", [])
+    ]
 
 
 def json_values(value):
@@ -116,14 +190,24 @@ def owned_plan_history(db: Session, conversation_id: str, current_turn_id: str) 
         .limit(6)
     )
     # No saved answer prose or selected source text goes back into the router.
-    return list(
-        reversed(
-            [
-                {"question": turn.question, "plan": (turn.response or {}).get("query_plan")}
-                for turn in turns
-            ]
-        )
-    )
+    history = []
+    for turn in turns:
+        response = turn.response or {}
+        item = {"question": turn.question, "plan": response.get("query_plan")}
+        if item["plan"] is None and _PLANNER_WARNING_CODES.intersection(response.get("warnings") or ()):
+            item["planner_failed"] = True
+        sections = response.get("sections") or []
+        if sections and all(section.get("service") == "financial" for section in sections):
+            cited_reports = {
+                source["document_id"]
+                for section in sections
+                for source in (section.get("source_turns") or [section.get("financial")])
+                if source and source.get("citations") and source.get("document_id")
+            }
+            if len(cited_reports) == 1:
+                item["financial_report_id"] = next(iter(cited_reports))
+        history.append(item)
+    return history[::-1]
 
 
 def _choice_plan(db, request, context, conversation_id, current_turn_id):
@@ -320,6 +404,7 @@ def _opening_gap_summary(task, entities):
 
 def render_market_section(task, section: dict, currencies: dict | None = None) -> dict:
     result = section.get("market", {})
+    update = section.get("source_update", {})
     entities = result.get("entities", {})
     metrics = build_data_catalog()["metrics"]
     metric = task.metrics[0] if task.metrics else ""
@@ -505,7 +590,9 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
                     "sample_count": output.get("sample_count"),
                     "inputs": inputs,
                 },
-                "source": "SSI FCData → PostgreSQL → SQL đã kiểm",
+                "source": {
+                    "fixture": "fixture", "cache": "ssi-fcdata-cache",
+                }.get(update.get("mode"), "SSI FCData → PostgreSQL → SQL đã kiểm"),
                 "market_data": {
                     "scope": section.get("sql_trace", {}).get("scope"),
                     "source_update": section.get("source_update"),
@@ -542,8 +629,11 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
                     "Để biết mã nào mở cửa tăng hoặc giảm mạnh hơn, cần đối chiếu tỷ lệ "
                     "thay đổi của từng mã so với giá đóng cửa phiên trước."
                 )
-    update = section.get("source_update", {})
-    if update.get("mode") == "refresh_failed":
+    if update.get("mode") == "fixture":
+        lines.append("Nguồn: dữ liệu thị trường mô phỏng.")
+    elif update.get("mode") == "cache":
+        lines.append("Nguồn: dữ liệu SSI đã lưu.")
+    elif update.get("mode") == "refresh_failed":
         lines.append(
             "Chưa cập nhật được SSI trong lượt này; các số trên là dữ liệu đã lưu, "
             "giữ đúng ngày nguồn được ghi."
@@ -646,6 +736,7 @@ async def execute_owned_ai_query(
         history = owned_plan_history(db, conversation_id, current_turn_id)
         arguments = dict(
             now=clock,
+            question=request.question,
             history=history,
             source_mode=request.options.news_mode or "auto",
             as_of=request.context.as_of,
@@ -676,75 +767,46 @@ async def execute_owned_ai_query(
                 "metadata_status": "verified",
             }
         plan = _choice_plan(db, request, context, conversation_id, current_turn_id)
-        recovery = None
+        financial_ai = (
+            getattr(reports, "ai_dialogue_enabled", False) and reports.unified_chat_enabled
+        )
+        interpreted_by_ai = False
         continued_news = False
-        literal_news_plan = False
-        recovered_planner = False
-        fallback_partial = False
         pending = pending_clarification(context) if plan is None else None
-        if plan is None and pending is None:
-            if plan := recover_literal_market_quote(request.question, context):
-                report_progress("routing", "running", "Đang xác định mã và giá đóng cửa")
-            elif plan := recover_literal_financial_plan(request.question, context):
-                report_progress("routing", "running", "Đang đối chiếu yêu cầu với báo cáo")
-            elif plan := recover_saved_award_plan(request.question, context):
-                recovery = plan
-                report_progress("routing", "running", "Đang xác định yêu cầu trong kho tin")
-            elif plan := recover_named_news_plan(request.question, context):
-                literal_news_plan = True
-                report_progress("routing", "running", "Đang xác định chủ đề tin tức")
-            elif plan := previous_read_plan(request.question, context):
-                continued_news = True
-                report_progress("routing", "running", "Đang giữ chủ đề tin từ lượt trước")
         if plan is None:
-            report_progress("routing", "running", "AI đang xác định yêu cầu và chức năng")
-            recovery, recovery_partial = (None, False)
-            if pending:
-                recovery = recover_company_reply(request.question, pending, context)
-            else:
-                recovery, recovery_partial = recover_explicit_plan(request.question, context)
-            # Leave time for source queries when the literal requests can be recovered.
-            limit = 10 if recovery is not None else 18
+            report_progress("routing", "running", "AI đang phân tích câu hỏi và chọn chức năng")
             try:
-                async with asyncio.timeout(min(limit, max(0, deadline - time.monotonic()))):
+                async with asyncio.timeout(min(18, max(0, deadline - time.monotonic()))):
                     plan = await interpret_question(request.question, context, user_id, gateway)
+                interpreted_by_ai = True
             except tuple(_PLANNER_ERRORS) as exc:
                 code, message = next(value for kind, value in _PLANNER_ERRORS.items()
                                      if isinstance(exc, kind))
-                # InterpretationError messages are fixed validation reasons, without model text.
                 logger.warning(
-                    "Query planner failed: trace=%s code=%s reason=%s",
+                    "Query planner failed: trace=%s code=%s reason=%s http=%s",
                     base["trace_id"], code,
-                    str(exc) if isinstance(exc, InterpretationError) else type(exc).__name__,
+                    str(exc) if isinstance(exc, InterpretationError) else (
+                        getattr(exc, "reason", "") or type(exc).__name__
+                    ),
+                    getattr(exc, "status_code", None),
                 )
-                base["warnings"].append(code)
-                if recovery is None or time.monotonic() >= deadline:
-                    report_progress("routing", "warning", message)
-                    return {
-                        **base, "status": "partial",
-                        "answer": message + " Chưa truy vấn nguồn cho lượt này. "
-                        "Bạn có thể thử lại hoặc tách câu hỏi.",
-                    }
-                plan, fallback_partial = recovery, recovery_partial
-                recovered_planner = True
-                base["warnings"].append("ai_query_planner_fallback")
-                report_progress("routing", "warning", "Đang xử lý phần yêu cầu đã xác định rõ",
-                                agents=plan.services)
-            if recovery and recovery.action == plan.action == "execute":
-                # Preserve exact literal arithmetic even if the planner described it as a compare.
-                exact = [task for task in recovery.tasks if task.operation == "calculate"]
-                if (
-                    not recovery_partial
-                    and len(exact) == len(recovery.tasks) == len(plan.tasks) == 1
-                ):
-                    planned, literal = plan.tasks[0], exact[0]
-                    if planned.service == literal.service == "market":
-                        plan = recovery
+                report_progress("routing", "warning", message)
+                return {
+                    **base, "status": "partial", "warnings": [*base["warnings"], code],
+                    "answer": message + " Lượt này chưa truy vấn nguồn. Bạn có thể thử lại.",
+                }
+        if plan.services == ["news"] and plan.action == "execute" and pending is None:
+            # The AI must first establish that the current turn is a News request.
+            # A bare reference may then bind to the preceding owned read.
+            if continuation := previous_read_plan(request.question, context):
+                plan = continuation
+                continued_news = True
         recover_financial_equality(plan)
-        restore_missing_lookup_metrics(plan, recovery)
-        literal_news_tasks = bind_literal_news_categories(plan, recovery)
         resolve_plan_news_source_modes(plan, context)
         base["query_plan"] = plan.model_dump(mode="json")
+        compose_scalar = financial_ai and any(
+            task.service == "financial" and task.operation == "lookup" for task in plan.tasks
+        )
         report_progress("routing", "completed", "Đã xác định yêu cầu", agents=plan.services)
         if (
             "financial" in plan.services
@@ -759,13 +821,12 @@ async def execute_owned_ai_query(
             }
 
         async def market(task, dependencies):
-            report_progress("market", "running", "Đang cập nhật nguồn và truy vấn SQL")
+            report_progress("market", "running", "Đang truy vấn dữ liệu thị trường")
             response = await market_service.execute(
                 task,
                 user_id=user_id,
                 as_of=request.context.as_of,
                 snapshot_id=request.dataset_snapshot_id,
-                **({"prefer_scoped_sql": True} if recovered_planner else {}),
             )
             response = render_market_section(
                 task,
@@ -779,7 +840,7 @@ async def execute_owned_ai_query(
             report_progress(
                 "market",
                 "completed" if response["status"] == "complete" else "warning",
-                "Đã kiểm kết quả SQL và nguồn",
+                "Đã đối chiếu kết quả thị trường và nguồn",
             )
             return {**response, "task": task.model_dump(mode="json")}
 
@@ -795,14 +856,9 @@ async def execute_owned_ai_query(
                 as_of=source_boundary,
                 snapshot_id=request.dataset_snapshot_id,
                 top_k=request.options.top_k,
-                require_literal_event=(
-                    task.task_id in literal_news_tasks
-                    or (recovered_planner and task.operation == "verify"
-                        and bool(task.constraints.event))
-                ),
                 literal_question=(
                     task.interpreted_question
-                    if continued_news or literal_news_plan or len(plan.tasks) != 1
+                    if continued_news or len(plan.tasks) != 1
                     else plan.original_question
                 ),
             )
@@ -868,12 +924,7 @@ async def execute_owned_ai_query(
                     gateway,
                     user_id=user_id,
                     cache_root=None,
-                    allow_model=(
-                        not task.constraints.compare_previous and not recovered_planner
-                        and task.task_id not in literal_news_tasks
-                        and not (literal_news_plan and task.operation == "evolution")
-                        and task.task_id != "literal_saved_news"
-                    ),
+                    allow_model=not task.constraints.compare_previous,
                     interpretation_context={
                         "news_mode": query.mode,
                         "resolved_news_window": result.get("_news_query_context"),
@@ -921,7 +972,7 @@ async def execute_owned_ai_query(
 
         async def general(task, dependencies):
             return {
-                "status": "complete",
+                "status": "partial",
                 "answer": "Mình có thể hỗ trợ tra cứu giá, tin tức và báo cáo tài chính. "
                 "Bạn muốn tìm thông tin gì?",
                 "claims": [],
@@ -935,6 +986,8 @@ async def execute_owned_ai_query(
             ).date()
             executors["financial"] = FinancialTaskExecutor(
                 reports, owner, deadline, as_of=financial_as_of,
+                defer_scalar_composition=compose_scalar,
+                original_question=plan.original_question,
             )
         outcome = await execute_query_plan(plan, executors, deadline=deadline)
         sections = outcome["sections"]
@@ -951,6 +1004,8 @@ async def execute_owned_ai_query(
         for section in sections:
             if failure := _SECTION_FAILURES.get(section.get("reason")):
                 code, message = failure
+                if code == "query_section_dependency_incomplete" and section["service"] == "financial":
+                    message = "Chưa tính được kết quả vì ít nhất một số gốc chưa được xác minh."
                 section.setdefault("warnings", []).append(code)
                 section.setdefault("answer", message)
             section.setdefault(
@@ -969,6 +1024,25 @@ async def execute_owned_ai_query(
         clarification = outcome.get("clarification")
         if clarification:
             clarification["supported_option_indices"] = supported_choice_indices(plan, context)
+        composed_financial = False
+        if compose_scalar and not clarification:
+            for task, section in zip(plan.tasks, sections, strict=True):
+                if (task.service, task.operation) != ("financial", "lookup") or (
+                    section["status"] != "complete" or not section.get("verified_numeric", {}).get("unit")
+                ):
+                    continue
+                text = plan.original_question if len(sections) == 1 else task.interpreted_question
+                dialogue = [{"role": "user", "text": text}]
+                if (plan.request_relation == "clarification_reply" and pending
+                        and pending.clarification):
+                    dialogue[:0] = [
+                        {"role": "user", "text": pending.original_question},
+                        {"role": "assistant", "text": pending.clarification.question},
+                    ]
+                await _write_financial_lookup(reports, task, section, dialogue, deadline)
+                if interpreted_by_ai and (processing := section["financial"].get("ai_processing")):
+                    processing["interpretation"] = "gemini"
+                composed_financial = True
         labels = {
             "market": "Thị trường",
             "news": "Tin tức",
@@ -982,10 +1056,9 @@ async def execute_owned_ai_query(
         )
         if clarification:
             answer += "\n\n" + clarification["question"]
-        if fallback_partial:
-            base["warnings"].append("ai_query_planner_partial_fallback")
-            answer += "\n\nMột phần yêu cầu chưa được xác định. Bạn có thể hỏi riêng phần đó."
-        complete = outcome["status"] == "complete" and not fallback_partial
+        complete = outcome["status"] == "complete"
+        if composed_financial:
+            complete = complete and all(section["status"] == "complete" for section in sections)
         base.update(
             status="success" if complete else "partial",
             sections=sections,
@@ -1006,7 +1079,8 @@ async def execute_owned_ai_query(
             base["dataset_snapshot_id"] = (
                 next(iter(snapshots)) if len(snapshots) == 1 else "owned-multi-source"
             )
-        if (settings.query_synthesis_enabled or financial_context) and not clarification:
+        if ((settings.query_synthesis_enabled or financial_context)
+                and not clarification and not (composed_financial and len(sections) == 1)):
             synthesis_question = plan.original_question
             if plan.request_relation == "clarification_reply":
                 synthesis_question = "\n".join(task.interpreted_question for task in plan.tasks)

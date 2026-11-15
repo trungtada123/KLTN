@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173"
     financial_reports_enabled: bool = False
     financial_reports_unified_chat_enabled: bool = False
+    financial_reports_ai_dialogue_enabled: bool = True
     financial_reports_prewarm: bool = False
     financial_reports_explicit_fast_path: bool = False
     financial_reports_targeted_retry: bool = False
@@ -37,6 +38,7 @@ class Settings(BaseSettings):
     financial_reports_exact_index_sha256: str = ""
     financial_reports_python: Path | None = None
     financial_reports_gemini_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    financial_reports_gemini_model: str = "gemini-3.1-flash-lite"
     # Comma-separated browser origins/hosts. Keep production values explicit;
     # do not use wildcard CORS or wildcard trusted hosts.
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://app.trungai.io.vn"

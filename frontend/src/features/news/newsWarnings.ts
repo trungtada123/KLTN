@@ -98,6 +98,10 @@ const queryIssues = new Map([
     title: "Chưa xác minh được phép tính",
     detail: "Cần đối chiếu các ô số hoặc đơn vị dùng trong phép tính trên báo cáo.",
   }],
+  ["financial_calculation_plan_incomplete", {
+    title: "Bước lập phép tính chưa hoàn tất",
+    detail: "Hệ thống chưa xác định được thứ tự các toán hạng trước khi tìm nguồn.",
+  }],
   ["financial_calculation_comparison_unverified", {
     title: "Chưa xác minh được số để đối chiếu",
     detail: "Cần xác minh thêm số liệu hoặc nguồn dùng để đối chiếu với kết quả tính.",

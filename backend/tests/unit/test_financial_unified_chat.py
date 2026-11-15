@@ -3,6 +3,7 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
+from app.integrations import financial_ai_dialogue
 from app.integrations.financial_intent import classify_financial_intent
 from app.integrations.financial_reports import ReportError
 from test_conversation_history import _fake_query, _new_conversation, _request
@@ -26,8 +27,15 @@ REPORTS = "/api/v1/financial-reports"
         ("Tổng cộng tài sản SHS ở cột ngày 30/06/2025?", "financial"),
         ("Theo báo cáo tình hình tài chính giữa niên độ của SHS, mã 270?", "financial"),
         ("Tổng tài sản là bao nhiêu?", "financial"),
-        ("Cuối tháng 6/2025, khách hàng gửi tại ACB tổng cộng bao nhiêu tiền theo báo cáo riêng?", "financial"),
-        ("Lưu chuyển tiền thuần trong kỳ SAWACO lũy kế chín tháng 2025 thay đổi bao nhiêu?", "financial"),
+        (
+            "Cuối tháng 6/2025, khách hàng gửi tại ACB tổng cộng bao nhiêu tiền "
+            "theo báo cáo riêng?",
+            "financial",
+        ),
+        (
+            "Lưu chuyển tiền thuần trong kỳ SAWACO lũy kế chín tháng 2025 thay đổi bao nhiêu?",
+            "financial",
+        ),
         ("Theo báo cáo riêng HPG, ngày ký hợp đồng mã ZZX-9281 là ngày nào?", "financial"),
         ("Tin về báo cáo riêng HPG hôm nay", "ordinary"),
         ("Giá trị hợp lý theo thuyết minh BCTC HPG?", "financial"),
@@ -511,6 +519,78 @@ def test_selected_primary_date_uses_verified_cell_without_worker_resolve(unified
     answer = reply.json()["financial"]
     assert answer["status"] == "draft" and answer["revision"] == 2
     assert answer["turn_id"] == pending["turn_id"] and not worker.calls
+
+
+@pytest.mark.parametrize("reply", ["31/12/2025", "2025-12-31", "nào cũng được", "kỳ mới nhất"])
+def test_bare_report_edition_reply_preserves_scope_in_main_composer(unified, monkeypatch, reply):
+    client, conversation, reports, worker, _ = unified
+    question = "Tổng tài sản hợp nhất TCB"
+    catalog = reports.catalog()
+    template = catalog["documents"][0]
+    for doc_id, scope, period, day in (
+        ("tcb-annual", "hợp nhất", "năm 2025", "2025-12-31"),
+        ("tcb-q2", "hợp nhất", "quý 2 2025", "2025-06-30"),
+        ("tcb-separate", "riêng", "quý 1 2026", "2026-03-31"),
+    ):
+        catalog["documents"].append(dict(
+            template, document_id=doc_id, ticker="TCB",
+            period=f"Báo cáo {scope} {period}", period_end=day,
+        ))
+    monkeypatch.setattr(reports, "catalog", lambda: catalog)
+
+    class Lookup:
+        def find(self, text, document, confirmed_date):
+            assert (text, document["document_id"], confirmed_date) == (
+                question, "tcb-annual", "31/12/2025",
+            )
+            return {"answer": "Tổng tài sản TCB tại 31/12/2025", "citation": {"source_id": CELL}}
+
+    monkeypatch.setattr(reports, "_exact", Lookup())
+    options = {"financial_new_question": True}
+    pending = ask(client, conversation, question, options=options).json()["financial"]
+    assert pending["status"] == "clarify" and "phạm vi" not in pending["answer"]
+    answer = ask(client, conversation, reply, options=options).json()["financial"]
+    assert answer["status"] == "draft" and answer["document_id"] == "tcb-annual"
+    assert answer["turn_id"] == pending["turn_id"] and answer["revision"] == 2
+    assert not worker.calls
+
+
+def test_ai_reads_delegation_reply_and_writes_grounded_answer(unified, exact, monkeypatch):
+    client, conversation, reports, worker, _ = unified
+    lookup, source_doc, _, _ = exact
+    reports.settings.financial_reports_ai_dialogue_enabled = True
+    monkeypatch.setattr(reports, "_exact", lookup)
+    doc = dict(source_doc, status="ready", period="Báo cáo 6 tháng 2025")
+    monkeypatch.setattr(reports, "catalog", lambda: {"documents": [doc]})
+    calls = []
+
+    def interpret(_settings, dialogue, _documents, _selected, *, timeout):
+        calls.append(dialogue)
+        if len(dialogue) == 1:
+            return financial_ai_dialogue.ReportIntent(
+                action="clarify", message="Bạn hỏi báo cáo của công ty nào?",
+            )
+        assert dialogue[-1]["text"] == "SHS, cái nào cũng được"
+        return financial_ai_dialogue.ReportIntent(
+            action="lookup", ticker="SHS", metric="Tổng tài sản",
+        )
+
+    def write_answer(_settings, _dialogue, facts, _passages, *, timeout):
+        assert facts["amount"] == "17.333.232.799.014"
+        return "Theo báo cáo SHS tại 30/06/2025, tổng tài sản đạt 17.333.232.799.014 đồng."
+
+    monkeypatch.setattr(financial_ai_dialogue, "interpret", interpret)
+    monkeypatch.setattr(financial_ai_dialogue, "write_answer", write_answer)
+    monkeypatch.setattr(reports, "_registered_passages", lambda *_args: [{"page": 9}])
+    options = {"financial_new_question": True}
+    pending = ask(client, conversation, "Tổng tài sản bao nhiêu?", options=options).json()
+    assert pending["financial"]["clarification_kind"] == "ai_report_dialogue"
+    result = ask(client, conversation, "SHS, cái nào cũng được", options=options).json()
+    financial = result["financial"]
+    assert financial["status"] == "draft" and financial["citations"][0]["page"] == 9
+    assert financial["ai_processing"]["answer"] == "gemini"
+    assert financial["turn_id"] == pending["financial"]["turn_id"]
+    assert len(calls) == 2 and not worker.calls
 
 
 def test_verified_period_options_do_not_need_worker_interpretation(unified, monkeypatch):

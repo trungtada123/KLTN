@@ -908,8 +908,23 @@
 .financial-report-item { display: grid; gap: 8px; justify-items: start; min-width: 0; }
 .financial-report-group .financial-report-item + .financial-report-item { border-block-start: 1px solid var(--border-main); padding-block-start: 10px; }
 .financial-report-status { font-weight: 700; color: var(--brand-primary); }
+.financial-verified-fact {
+  padding: 10px 12px;
+  border: 1px solid var(--border-main);
+  border-radius: 8px;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  background: var(--bg-subtle);
+}
+.financial-verified-value { color: var(--text-main); font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .financial-report-answer, .financial-source-detail blockquote { white-space: pre-wrap; overflow-wrap: anywhere; }
 .financial-report-citations, .financial-clarification-history { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.financial-related-excerpts > summary { cursor: pointer; }
+.financial-related-excerpts > p { margin-block: 8px; }
+.financial-related-page, .financial-related-excerpt { display: grid; gap: 6px; justify-items: start; min-width: 0; }
+.financial-related-excerpt blockquote { margin: 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--border-main); white-space: pre-wrap; overflow-wrap: anywhere; }
+.financial-alternative { justify-self: start; }
 .financial-citation-page > summary { cursor: pointer; font-weight: 600; }
 .financial-citation-page > ul { margin-block-start: 8px; padding-inline-start: 14px; }
 .financial-clarification-history, .financial-source-detail blockquote { padding-inline-start: 10px; border-inline-start: 2px solid var(--border-main); }

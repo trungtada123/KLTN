@@ -162,3 +162,67 @@ def test_hnx_artifact_is_kept_separate_from_ssc(release_case):
     outcome = publish_report_version(**{**params, "source": "hnx"}, build=build_fixture)
     assert outcome["disclosure"]["source"] == "hnx"
     assert (params["artifact_root"] / f"raw/financial/hnx/{params['pdf_sha256']}.pdf").is_file()
+
+
+@pytest.fixture
+def cafef_case(release_case):
+    record, params = release_case
+    record.pop("download_status")
+    record.pop("source")
+    record.update(
+        current=True,
+        status="verified",
+        verification="verified",
+        source_page_url="https://cafef.vn/du-lieu/shs/report.chn",
+        attachment_url="https://cafefnew.mediacdn.vn/reports/shs.pdf",
+        download_url="https://cafef1.mediacdn.vn/reports/shs.pdf",
+        downloaded_at=record.pop("retrieved_at"),
+        observed_at="2025-08-01T00:00:00+07:00",
+        period_end="2025-06-30",
+    )
+    return record, {**params, "source": "cafef"}
+
+
+def write_rows(path: Path, *rows: dict) -> None:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def test_cafef_manifest_publishes_and_reuses_same_pdf(cafef_case):
+    record, params = cafef_case
+    write_rows(params["verified_manifest"], record, {**record, "source_identity": "alternate"})
+    outcome = publish_report_version(**params, build=build_fixture)
+    duplicate = publish_report_version(**params, build=lambda *args: pytest.fail("reindexed"))
+    assert outcome["status"] == "PUBLISHED"
+    assert duplicate["status"] == "REUSED"
+    assert duplicate["bundle"] == outcome["bundle"]
+    assert outcome["disclosure"]["source"] == "cafef"
+    assert outcome["disclosure"]["attachment_url"] == record["download_url"]
+    assert outcome["disclosure"]["observed_at"] == record["observed_at"]
+    assert (params["artifact_root"] / f"raw/financial/cafef/{params['pdf_sha256']}.pdf").is_file()
+
+
+@pytest.mark.parametrize("facts", [{"current": False}, {"verification": "review"}])
+def test_cafef_holds_unverified_and_historical_rows(cafef_case, facts):
+    record, params = cafef_case
+    write_rows(params["verified_manifest"], {**record, **facts})
+    with pytest.raises(ValueError, match="current verified PDF"):
+        publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
+
+
+def test_cafef_rejects_conflicting_periods_for_same_pdf(cafef_case):
+    record, params = cafef_case
+    alternate = {
+        **record, "source_identity": "q2", "report_frequency": "quarterly", "fiscal_quarter": 2,
+    }
+    write_rows(params["verified_manifest"], record, alternate)
+    with pytest.raises(ValueError, match="disagree on verified report metadata"):
+        publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
+
+
+def test_cafef_rechecks_bytes_when_handing_off(cafef_case):
+    record, params = cafef_case
+    write_rows(params["verified_manifest"], record)
+    path = params["workspace_root"] / record["local_path"]
+    path.write_bytes(NEW_PDF.replace(b"Catalog", b"Another"))
+    with pytest.raises(ValueError, match="artifact checksum mismatch"):
+        publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
