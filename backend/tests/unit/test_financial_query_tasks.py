@@ -605,7 +605,7 @@ def test_explicit_quarter_disambiguates_the_report_independently_of_cell_date():
     assert _bind_document(reports, requested) == (None, "financial_source_constraints_unavailable")
 
 
-def test_combined_report_is_eligible_for_narrative_only_with_compatible_scope():
+def test_combined_report_without_exact_rows_can_be_searched_with_compatible_scope_and_period():
     reports = Reports("PTX", rows=[])
     reports.document.update(period="Báo cáo tổng hợp quý 3 2026", report_scope="combined",
                             period_end="2026-09-30")
@@ -619,6 +619,8 @@ def test_combined_report_is_eligible_for_narrative_only_with_compatible_scope():
         assert _bind_document(reports, q)[0] is None
     q.constraints.scope = "combined"
     q.operation = "lookup"
+    assert _bind_document(reports, q) == (reports.document, "")
+    q.time_scope = q.time_scope.model_copy(update={"end": date(2027, 9, 30)})
     assert _bind_document(reports, q)[0] is None
 
 
@@ -741,8 +743,9 @@ async def test_shared_reports_are_serialized_across_two_executors():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior_unit,expected", [("vnd", "1500"), ("million_vnd", "300001200")])
+@pytest.mark.parametrize("prior_status", ["complete", "partial"])
 async def test_derived_decimal_uses_signed_source_cells_and_unit_conversion_not_worker_prose(
-    prior_unit, expected
+    prior_unit, expected, prior_status
 ):
     reports = Reports(rows=[cell(), cell("cell-b", "2024-06-30", quote="(300)", unit=prior_unit)])
     reports.outputs = [reports.public(), reports.public("cell-b", "(300)")]
@@ -753,6 +756,10 @@ async def test_derived_decimal_uses_signed_source_cells_and_unit_conversion_not_
         time_scope={"kind": "date_range", "start": "2024-01-01", "end": "2024-06-30"},
     )
     dependencies = {"left": await run(left, {}), "right": await run(right, {})}
+    dependencies["right"]["status"] = prior_status
+    if prior_status == "partial":
+        dependencies["right"]["financial"]["status"] = "partial"
+        dependencies["right"]["answer"] = "Composition failed after finding the source cell."
     derived = task(
         task_id="difference",
         operation="calculate",
@@ -770,7 +777,10 @@ async def test_derived_decimal_uses_signed_source_cells_and_unit_conversion_not_
 
 
 @pytest.mark.asyncio
-async def test_unproved_duration_or_unit_calls_whole_calculation_once_and_requires_review():
+@pytest.mark.parametrize("operand_status", ["review_required", "partial"])
+async def test_unproved_duration_or_unit_calls_whole_calculation_once_and_requires_review(
+    operand_status,
+):
     reports = Reports(rows=[cell(unit="unknown"), cell("cell-b", "2024-06-30", quote="300")])
     reports.outputs = [
         reports.public(),
@@ -784,6 +794,8 @@ async def test_unproved_duration_or_unit_calls_whole_calculation_once_and_requir
         time_scope={"kind": "date_range", "start": "2024-01-01", "end": "2024-06-30"},
     )
     dependencies = {"left": await run(left, {}), "right": await run(right, {})}
+    dependencies["left"]["status"] = operand_status
+    dependencies["left"]["verified_numeric"] = {"value": "999999", "unit": "vnd"}
     derived = task(
         task_id="difference",
         operation="calculate",
@@ -932,6 +944,77 @@ def pinned_report(rows):
 
 
 @pytest.mark.asyncio
+async def test_cash_shorthand_keeps_both_report_scopes_before_calculating_difference():
+    balance = "statement_of_financial_position"
+    label = "Tiền và các khoản tương đương tiền"
+    rows = [
+        cell("parent-cash", label=label, duration_months=None, statement=balance, code="110", quote="1.200"),
+        cell("parent-cash-only", label="Tiền", duration_months=None, statement=balance, code="111"),
+        cell("group-cash", label=label, duration_months=None, statement=balance, code="110",
+             quote="3.400", scope="consolidated"),
+    ]
+    reports = Reports(rows=rows[:2])
+    group = {**reports.document, "document_id": "group-aaa", "sha256": "b" * 64}
+    reports.documents.append(group)
+    reports._exact.documents[group["document_id"]] = {"sha256": group["sha256"], "rows": rows[2:]}
+
+    def publish(owner, document_id, source_id, **kwargs):
+        registered = reports._exact.documents[document_id]
+        row, = [item for key in ("rows", "duration_rows") for item in registered.get(key, [])
+                if item["source_id"] == source_id]
+        return reports.public(source_id, row["quote"], document_id=document_id)
+
+    reports.answer_registered_cell = publish
+    date_scope = {"kind": "date", "date": "2025-06-30"}
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=(
+        "Cuối tháng 6/2025, AAA có bao nhiêu tiền và tương đương tiền nếu tính cả nhóm? "
+        "Nếu chỉ nhìn công ty mẹ thì hai số lệch nhau bao nhiêu?"
+    ))
+    dependencies = {}
+    for doc, scope in ((group, "consolidated"), (reports.document, "separate")):
+        dependency = task(task_id=scope, interpreted_question="Tiền và tương đương tiền của AAA",
+                          metrics=["Tiền và tương đương tiền"], time_scope=date_scope,
+                          constraints={"scope": scope, "document_id": doc["document_id"]})
+        dependencies[scope] = await run(dependency, {})
+    result = await run(task(
+        operation="calculate", metrics=[], constraints={}, time_scope=date_scope,
+        parameters={"formula": "subtract", "comparison": "difference", "operands": list(dependencies)},
+        depends_on=list(dependencies),
+    ), dependencies)
+
+    assert result["status"] == "complete" and result["calculation"]["value"] == "2200"
+    assert [proof["source_id"] for proof in result["calculation"]["operand_proofs"]] == [
+        "group-cash", "parent-cash",
+    ]
+    assert reports.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cash_first", [True, False])
+async def test_cash_shortfall_answers_the_question_in_either_operand_order(cash_first):
+    balance = "statement_of_financial_position"
+    cash, debt = "Tiền và tương đương tiền", "Nợ ngắn hạn"
+    reports = pinned_report([
+        cell("cash", label="Tiền và các khoản tương đương tiền", duration_months=None,
+             statement=balance, code="110", quote="200"),
+        cell("debt", label="Nợ phải trả ngắn hạn", duration_months=None,
+             statement=balance, code="310", quote="800"),
+    ])
+    question = ("Nếu AAA chỉ lấy tiền và tương đương tiền để trả hết nợ ngắn hạn thì có đủ không? "
+                "Thiếu bao nhiêu?")
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)
+    result = await run(task(
+        interpreted_question=question, operation="calculate", metrics=[cash, debt],
+        time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "separate", "table": balance},
+        parameters={"formula": "subtract", "operands": [cash, debt] if cash_first else [debt, cash]},
+    ), {})
+    assert result["status"] == "complete" and "Còn thiếu 600 đồng." in result["answer"]
+    assert result["calculation"]["value"] == ("-600" if cash_first else "600")
+    assert reports.calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("equity, matches", [("900.000.000", True), ("899.999.999", False)])
 async def test_bound_subtraction_checks_third_verified_cell_across_pages_and_units(equity, matches):
     statement = "statement_of_financial_position"
@@ -998,6 +1081,96 @@ async def test_bound_two_period_subtraction_uses_explicit_order_without_dependen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("formula", "values", "expected", "unit"), [
+    ("add", ("1.200", "(300)", "600"), "1500", "vnd"),
+    ("mean", ("1.200", "(300)", "600"), "500", "vnd"),
+    ("mean", ("1.200", "(300)", "600", "100"), "400", "vnd"),
+    ("ratio", ("1.200", "300"), "4", "ratio"),
+    ("percent_of_total", ("300", "1.200"), "25.00", "percent"),
+    ("percent_change", ("300", "1.200"), "-75.00", "percent"),
+    ("percent_change", ("(300)", "(200)"), "50.0", "percent"),
+    ("loss_margin", ("(300)", "1.200"), "25.00", "percent"),
+])
+async def test_calculation_reads_each_verified_source_cell(formula, values, expected, unit):
+    metrics = [f"Chỉ tiêu {index}" for index in range(len(values))]
+    reports = pinned_report([
+        cell(f"cell-{index}", quote=quote, label=metrics[index], row=index + 1)
+        for index, quote in enumerate(values)
+    ])
+    result = await executor(reports)(task(
+        operation="calculate", metrics=metrics,
+        parameters={"formula": formula, "operands": metrics},
+        constraints={
+            "scope": "separate", "table": "cash_flow",
+            "unit": {"percent": "%", "ratio": "lần"}.get(unit),
+        },
+    ), {})
+    assert result["status"] == "complete"
+    calculation = result["calculation"]
+    assert calculation["value"] == expected and calculation["unit"] == unit
+    assert [proof["quote"] for proof in calculation["operand_proofs"]] == list(values)
+    assert len(result["source_turns"]) == len(values)
+    assert reports.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "factor", "expected"), [
+    ("Lấy số gốc nhân với 10%.", "0.1", "120.0"),
+    ("10% của số gốc là bao nhiêu?", "0.1", "120.0"),
+    ("Lấy số gốc nhân 1,5 lần.", "1.5", "1800.0"),
+    ("Lấy số gốc × -2.", "-2", "-2400"),
+    ("Lấy số gốc nhân với 0.", "0", "0"),
+    ("Lấy số gốc nhân với 2.", "3", None),
+    ("Lấy số gốc nhân với 2 triệu đồng.", "2", None),
+    ("Tính xem số tiền sẽ là bao nhiêu?", "2", None),
+])
+async def test_multiplication_revalidates_user_factor(question, factor, expected):
+    reports = pinned_report([cell()])
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)
+    result = await run(task(
+        operation="calculate", parameters={
+            "formula": "multiply", "factor": factor, "operands": ["Cash movement"],
+        },
+    ), {})
+    if expected is None:
+        assert result["warnings"] == ["financial_calculation_factor_unverified"]
+        assert "calculation" not in result
+    else:
+        calculation = result["calculation"]
+        assert calculation["value"] == expected and calculation["factor"] == factor
+        assert len(result["source_turns"]) == 1
+        assert calculation["unit"] == "vnd"
+    assert reports.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("formula", ["ratio", "percent_change", "percent_of_total", "loss_margin"])
+async def test_zero_denominator_keeps_both_sources_and_explains_undefined_result(formula):
+    reports = pinned_report([cell(quote="(300)"), cell("zero-base", label="Base", quote="0")])
+    result = await executor(reports)(task(
+        operation="calculate", metrics=["Cash movement", "Base"],
+        parameters={"formula": formula, "operands": ["Cash movement", "Base"]},
+    ), {})
+    assert result["status"] == "complete" and len(result["source_turns"]) == 2
+    assert "mẫu số bằng 0" in result["answer"] and "calculation" not in result
+    assert [proof["value"] for proof in result["verified_numerics"]] == ["-300", "0"]
+    assert reports.calls == []
+
+
+@pytest.mark.asyncio
+async def test_calculation_with_future_date_reports_missing_edition_without_substituting():
+    reports = pinned_report([cell()])
+    reports.document["period_end"] = "2025-06-30"
+    result = await executor(reports)(task(
+        operation="calculate", metrics=["Cash movement", "Assets"],
+        time_scope={"kind": "date", "date": "2035-06-30"},
+        parameters={"formula": "percent_of_total", "operands": ["Cash movement", "Assets"]},
+    ), {})
+    assert result["financial_stop"] == "report_missing" and "30/06/2035" in result["answer"]
+    assert "calculation" not in result and reports.calls == []
+
+
+@pytest.mark.asyncio
 async def test_note_calculation_recovers_literal_line_when_plan_broadens_metric():
     original = "Theo mục V.24, phí lãi vay ngân hàng lũy kế sáu tháng 2025 tăng bao nhiêu so với 2024?"
     source = {
@@ -1031,8 +1204,55 @@ async def test_note_calculation_recovers_literal_line_when_plan_broadens_metric(
     assert reports.calls == []
 
 
+@pytest.mark.asyncio
+async def test_dependent_margin_preserves_both_explicit_qualified_statement_lines():
+    profit = "Lợi nhuận gộp về cung cấp dịch vụ"
+    revenue = "Doanh thu thuần về cung cấp dịch vụ"
+    original = f"Sáu tháng đầu 2025, {profit} bằng bao nhiêu phần trăm {revenue}?"
+    statement = "income_statement"
+    table = {"statement": statement, "table_id": "income-table", "page": 9,
+             "period_start": "2025-01-01"}
+    rows = [
+        cell("gross-profit", label="Lợi nhuận gộp", code="20", row=8,
+             quote="100.000.000.000", **table),
+        cell("services-profit", label=f"{profit}<br>(20=10-11)", code="20", row=10,
+             quote="51.136.046.880", **table),
+        cell("services-gross-revenue", label="Doanh thu cung cấp dịch vụ", code="01", row=12,
+             quote="177.670.000.000", **table),
+        cell("services-net-revenue", label=f"{revenue}<br>(10=01-02)", code="10", row=14,
+             quote="177.661.419.641", **table),
+    ]
+    reports = pinned_report(rows)
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=original)
+    constraints = {"scope": "separate", "table": statement}
+    inputs = {}
+    for identity, metric, full_label in (
+        ("profit", "gross_profit", profit),
+        ("revenue", "Doanh thu cung cấp dịch vụ", revenue),
+    ):
+        inputs[identity] = await run(task(
+            task_id=identity, metrics=[metric], constraints=constraints,
+            interpreted_question=f"{full_label} sáu tháng đầu năm 2025",
+        ), {})
+    order = ["profit", "revenue"]
+    result = await run(task(
+        task_id="margin", operation="calculate", depends_on=order, metrics=["gross_profit"],
+        interpreted_question=original, constraints={**constraints, "unit": "%"},
+        parameters={"formula": "percent_of_total", "operands": order},
+    ), inputs)
+
+    assert result["status"] == "complete"
+    assert "28,78 %" in result["answer"]
+    calculation = result["calculation"]
+    assert calculation["value"] == "28.782865173165049549"
+    assert [proof["source_id"] for proof in calculation["operand_proofs"]] == [
+        "services-profit", "services-net-revenue",
+    ]
+    assert reports.calls == []
+
+
 def test_note_metric_recovery_declines_multiple_matching_lines_and_excluded_lines():
-    from app.integrations.financial_query_tasks import _reconcile_note_metric
+    from app.integrations.financial_query_tasks import _reconcile_printed_metric
 
     requested = task(
         metrics=["Chi phí lãi vay"], interpreted_question="Phí lãi vay ngân hàng sáu tháng 2025",
@@ -1040,10 +1260,10 @@ def test_note_metric_recovery_declines_multiple_matching_lines_and_excluded_line
     )
     line = cell(label="Phí lãi vay NH", section_ref="V.24", section_source_id="heading", statement="notes")
     question = "Phí lãi vay ngân hàng trong mục V.24 là bao nhiêu?"
-    assert _reconcile_note_metric(requested, question, [line]).metrics == ["Phí lãi vay NH"]
+    assert _reconcile_printed_metric(requested, question, [line]).metrics == ["Phí lãi vay NH"]
     duplicate = {**line, "source_id": "another-line", "row": line["row"] + 1}
-    assert _reconcile_note_metric(requested, question, [line, duplicate]) is requested
-    assert _reconcile_note_metric(requested, "Không lấy " + question, [line]) is requested
+    assert _reconcile_printed_metric(requested, question, [line, duplicate]) is requested
+    assert _reconcile_printed_metric(requested, "Không lấy " + question, [line]) is requested
 
 
 @pytest.mark.asyncio

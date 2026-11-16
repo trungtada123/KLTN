@@ -400,14 +400,22 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
 
 function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
   if (section.status !== "complete" || !section.calculation) return false;
-  const { operand_proofs: proofs, comparison } = section.calculation;
+  const { operand_proofs: proofs, comparison, formula, factor } = section.calculation;
   if (comparison !== undefined && (
     !comparison || typeof comparison !== "object" || !("kind" in comparison) || comparison.kind !== "equals"
     || !("matches" in comparison) || typeof comparison.matches !== "boolean"
   )) return false;
 
-  const arity = comparison === undefined ? 2 : 3;
-  return Array.isArray(proofs) && proofs.length === arity && proofs.every((proof: unknown) => (
+  if (!Array.isArray(proofs)) return false;
+  if (comparison !== undefined) {
+    if (proofs.length !== 3) return false;
+  } else if (formula === "multiply") {
+    if (proofs.length !== 1 || typeof factor !== "string" || !/^[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?$/.test(factor)) return false;
+  } else if (formula === "add" || formula === "mean") {
+    if (proofs.length < 2 || proofs.length > 4) return false;
+  } else if (proofs.length !== 2) return false;
+
+  return proofs.every((proof: unknown) => (
     proof !== null && typeof proof === "object" && "kind" in proof
     && (proof.kind === "registered_source_cell" || proof.kind === "pinned_exact_cell" || proof.kind === "registered_split_cell")
   ));
@@ -544,6 +552,10 @@ export function PlanQueryResult({ result, current, disabled = false, documents =
       if (result.conversation_id && sources?.length) {
         const stopTitle = section.financial_stop && sections.every((item) => item.financial_stop === section.financial_stop)
           ? FINANCIAL_STOP_LABELS[section.financial_stop] : undefined;
+        const calculations = sections.filter((item) => item.calculation);
+        const verifiedCalculation = calculations.length > 0
+          && sections.every((item) => item.status === "complete")
+          && calculations.every(hasVerifiedFinancialCalculation);
         const notices = new Set<string>();
         for (const item of sections) {
           if (item.reason === "dependency_not_complete") {
@@ -567,7 +579,7 @@ export function PlanQueryResult({ result, current, disabled = false, documents =
           reportTitleFor={(source) => reportFor(source.document_id)?.title}
           reportPeriodFor={(source) => reportFor(source.document_id)?.period ?? undefined}
           status={financialGroupStatus(sections, sources)}
-          statusTitle={stopTitle}
+          statusTitle={stopTitle ?? (verifiedCalculation ? "Đã đối chiếu nguồn PDF" : undefined)}
           pending={current} disabled={disabled} onReply={onFinancialReply}
           retryFor={current ? financialRetry : undefined}
           notices={[...notices].map((notice) => <p key={notice} className="financial-report-status" role="note">{notice}</p>)}

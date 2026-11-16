@@ -110,10 +110,17 @@ class TimeScope(PlanModel):
         return self
 
 
+FINANCIAL_FACTOR_PATTERN = r"^[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?$"
+
+
 class TaskParameters(PlanModel):
     period: int | None = Field(default=None, ge=1, le=10000)
     top_n: int | None = Field(default=None, ge=1, le=100)
-    formula: Literal["subtract", "add", "ratio", "percent_change", "percent_of_total"] | None = None
+    formula: Literal[
+        "subtract", "add", "multiply", "mean", "ratio", "percent_change", "percent_of_total",
+        "loss_margin",
+    ] | None = None
+    factor: str | None = Field(default=None, max_length=32, pattern=FINANCIAL_FACTOR_PATTERN)
     adjustment: Literal["unadjusted", "adjusted", "unspecified"] = "unspecified"
     comparison: Literal[
         "none", "difference", "percent_change", "ratio", "side_by_side", "equals",
@@ -347,6 +354,11 @@ class QueryTask(PlanModel):
             raise ValueError("An aggregation must remain aggregate or compare")
         if self.task_id in self.depends_on:
             raise ValueError("Task cannot depend on itself")
+        if self.parameters.factor is not None and (
+            self.service != "financial" or self.operation != "calculate"
+            or self.parameters.formula != "multiply"
+        ):
+            raise ValueError("A scalar factor requires a financial multiplication")
         if self.parameters.comparison == "equals" and (
             self.service != "financial" or self.operation != "calculate"
             or self.parameters.formula != "subtract" or len(self.parameters.operands) != 3

@@ -5,6 +5,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from itertools import islice
 
+from app.contexts.query.application.query_plan import FINANCIAL_FACTOR_PATTERN
+
 _USABLE = ("complete", "partial", "source_limited")
 _MAX_REFS = 32
 _MAX_PER_TASK = 8
@@ -182,22 +184,34 @@ def _financial(section, task):
     calculation = _dict(section.get("calculation"))
     formula = calculation.get("formula")
     value, unit = _number(calculation.get("value")), _text(calculation.get("unit"), 64)
-    operands = [_cell(proof, context) for proof in _items(calculation.get("operand_proofs"), 3)]
+    factor = calculation.get("factor") if formula == "multiply" else None
+    operands = [_cell(proof, context) for proof in _items(calculation.get("operand_proofs"), 5)]
+    if formula == "multiply":
+        valid_operands = (
+            len(operands) == 1 and isinstance(factor, str)
+            and re.fullmatch(FINANCIAL_FACTOR_PATTERN, factor) is not None
+        )
+    elif formula in ("add", "mean"):
+        valid_operands = 2 <= len(operands) <= 4
+    else:
+        valid_operands = (
+            formula in ("subtract", "ratio", "percent_change", "percent_of_total", "loss_margin")
+            and len(operands) == 2
+        )
     if (section.get("status") == "complete" and value is not None and unit
-            and formula in ("subtract", "add", "ratio", "percent_change", "percent_of_total")
-            and len(operands) == 2 and all(operands)):
-        order = list(_items(calculation.get("operand_order"), 3))
-        if len(order) != 2:
-            order = [None, None]
+            and valid_operands and all(operands)):
+        order = list(_items(calculation.get("operand_order"), 5))
+        if len(order) != len(operands):
+            order = [None] * len(operands)
         for cell, operand_task in zip(operands, order, strict=True):
             proved.add(cell[0])
             yield cell[0], {**cell[1], "_operand_task": operand_task}
         keys = tuple(cell[0] for cell in operands)
-        left, right = (cell[1] for cell in operands)
-        yield ("calculation", formula, keys), _present(
+        metrics = {cell[1].get("metric") for cell in operands}
+        yield ("calculation", formula, keys, factor), _present(
             kind="number", ticker=context.get("ticker"), operation="calculate",
-            metric=left.get("metric") if left.get("metric") == right.get("metric") else None,
-            value=value, unit=unit, formula=formula, _operand_keys=keys,
+            metric=next(iter(metrics)) if len(metrics) == 1 else None,
+            value=value, unit=unit, formula=formula, factor=factor, _operand_keys=keys,
             source={"name": "Báo cáo tài chính"},
         )
 

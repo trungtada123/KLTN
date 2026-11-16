@@ -423,6 +423,33 @@ async def test_financial_subtraction_equality_keeps_three_ordered_operands(with_
     assert len(gateway.calls) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("formula", "metrics", "extra", "question"), [
+    ("multiply", ["tổng tài sản"], {"factor": "1.5"}, "Tổng tài sản AAA nhân 1,5"),
+    ("mean", ["tổng tài sản", "nợ phải trả", "vốn chủ sở hữu"], {},
+     "Trung bình cộng tổng tài sản, nợ phải trả và vốn chủ sở hữu của AAA"),
+    ("loss_margin", ["lợi nhuận sau thuế", "doanh thu"], {},
+     "Lỗ sau thuế của AAA bằng bao nhiêu phần trăm doanh thu?"),
+])
+async def test_provider_and_typed_plan_share_new_financial_formulas(formula, metrics, extra, question):
+    task = market_task(
+        service="financial", operation="calculate", metrics=metrics,
+        time_scope={"kind": "date", "date": "2025-12-31"},
+        parameters={"formula": formula, "operands": metrics, **extra},
+    )
+    gateway = FakeGateway(payload(tasks=[task]))
+    plan = await interpret_question(question + " theo báo cáo AAA tại 31/12/2025", CONTEXT,
+                                    "owner", gateway)
+
+    provider_task = gateway.prompts[0][1]["properties"]["tasks"]["items"]["properties"]
+    provider_parameters = provider_task["parameters"]["properties"]
+    assert formula in provider_parameters["formula"]["enum"]
+    assert provider_parameters["factor"]["type"] == "STRING"
+    assert plan.tasks[0].parameters.formula == formula
+    assert plan.tasks[0].parameters.operands == metrics
+    assert plan.tasks[0].parameters.factor == extra.get("factor")
+
+
 def test_dependencies_are_validated_instead_of_silently_dropping_tasks():
     a = market_task(task_id="a", depends_on=["b"])
     b = market_task(task_id="b", depends_on=["a"])

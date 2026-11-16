@@ -23,6 +23,7 @@ from pathlib import Path
 from time import monotonic
 
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
+from app.integrations.financial_interim_primary_rows import recover_interim_rows
 from app.integrations.financial_statement_continuation import continuation_unit_witness
 
 _TABLE_ALIASES = {
@@ -164,8 +165,20 @@ def metric_names(value: object) -> set[str]:
     label = re.sub(r"^\s*(?:[IVXLCDM]+|[A-Z]|\d+)\s*\.\s*", "", label)
     name = fold(label)
     # Normalize equivalent wording while preserving all account qualifiers.
+    name = re.sub(r"^khoan (?=lo\b)", "", name)
     name = re.sub(r"^dau tu (?:nam )?giu den (?:ngay )?dao han\b", "dau tu nam giu den ngay dao han", name)
     name = re.sub(r"^chenh lech do (?=danh gia\b)", "chenh lech ", name)
+    name = re.sub(r"^tien (?:va|cong) (?:cac khoan )?tuong duong tien\b", "tien va tuong duong tien", name)
+    if name == "cash_and_cash_equivalents":
+        name = "tien va tuong duong tien"
+    if name in {"tong no", "tong no phai tra", "total_liabilities"}:
+        name = "no phai tra"
+    if name in {"no phai tra ngan han", "current_liabilities"}:
+        name = "no ngan han"
+    if name == "short_term_borrowings":
+        name = "vay ngan han"
+    name = re.sub(r"^(?:gia tri )?(?:hao mon|khau hao) luy ke\b", "hao mon luy ke", name)
+    name = re.sub(r"^ln sau thue\b", "loi nhuan sau thue", name)
     names = {name} - {""}
     if names & {"tong tai san", "tong cong tai san", "total_assets"}:
         names.update({"tong tai san", "tong cong tai san", "total_assets"})
@@ -268,7 +281,7 @@ def _asset_breakdown_parents(index, table, positions, metrics):
     parents = {}
     for position in positions:
         parent = label_at(position)
-        if not parent or not _ASSET_GROUP.fullmatch(fold(parent["markdown"])):
+        if not parent or not any(_ASSET_GROUP.fullmatch(name) for name in metric_names(parent["markdown"])):
             continue
         cost, accumulated = label_at(position + 1), label_at(position + 2)
         if (
@@ -309,9 +322,9 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             return False
     names_for = printed_metric_names if printed_names else metric_names
     labels = names_for(row.get("label", "")) | names_for(row.get("metric", ""))
-    parent = fold(row.get("parent_label", "")) if row.get("parent_source_id") else ""
-    if parent:
-        labels |= {name for label in labels for name in (
+    parents = names_for(row["parent_label"]) if row.get("parent_source_id") and row.get("parent_label") else ()
+    if parents:
+        labels |= {name for label in labels for parent in parents for name in (
             f"{label} {parent}", f"{label} cua {parent}", f"{parent} {label}",
         )}
     # A code-only request is valid, but neither a code nor an equal amount can
@@ -376,7 +389,8 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
                 return False
     if constraints.column and not _column_matches(constraints.column, row):
         return False
-    return all(fold(value) not in fold(row.get("label", "")) + " " + parent for value in constraints.exclude)
+    printed = " ".join([fold(row.get("label", "")), *parents])
+    return all(fold(value) not in printed for value in constraints.exclude)
 
 
 def preferred_candidates(task, rows, *, printed_names: bool = False) -> list[Mapping]:
@@ -1125,6 +1139,7 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
                 ):
                     merged_candidates.append((row, labels[0], code_cell))
     _note_comparison_scales(rows, document_id)
+    rows = recover_interim_rows(index, rows, source.metadata["candidates"].values(), resolve_source_context)
     if merged_candidates:
         import pymupdf
 

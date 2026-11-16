@@ -153,11 +153,30 @@ def test_note_group_order_and_asset_parent_do_not_erase_distinctions():
     depreciation = task(metrics=["Giá trị hao mòn lũy kế của tài sản cố định hữu hình"], constraints={
         "scope": "separate", "table": "statement_of_financial_position",
     }, time_scope={"kind": "date", "date": "2025-06-30"})
-    row = cell(label="Giá trị hao mòn luỹ kế", statement="statement_of_financial_position",
-               parent_label="Tài sản cố định hữu hình", parent_source_id="parent", duration_months=None)
+    row = cell(label="- Giá trị khấu hao luỹ kế", statement="statement_of_financial_position",
+               parent_label="1. Tài sản cố định hữu hình", parent_source_id="parent", duration_months=None)
     assert row_matches(depreciation, row, printed_names=True)
     assert not row_matches(depreciation, {**row, "parent_label": "Tài sản cố định vô hình"}, printed_names=True)
     assert not row_matches(depreciation, {**row, "parent_source_id": None}, printed_names=True)
+    assert not row_matches(depreciation.model_copy(update={
+        "constraints": depreciation.constraints.model_copy(update={"exclude": ["tài sản cố định hữu hình"]}),
+    }), row, printed_names=True)
+
+
+@pytest.mark.parametrize(("term", "correct", "neighbor"), [
+    ("tiền và tương đương tiền", "Tiền và các khoản tương đương tiền", "Tiền"),
+    ("tiền cộng tương đương tiền", "Tiền và các khoản tương đương tiền", "Tiền"),
+    ("cash_and_cash_equivalents", "Tiền và các khoản tương đương tiền", "Tiền"),
+    ("nợ ngắn hạn", "Nợ phải trả ngắn hạn", "Vay và nợ thuê tài chính ngắn hạn"),
+    ("total_liabilities", "Nợ phải trả", "Nợ dài hạn"),
+    ("short_term_borrowings", "Vay ngắn hạn", "Nợ phải trả ngắn hạn"),
+])
+def test_short_balance_labels_do_not_match_their_components(term, correct, neighbor):
+    lookup = task(metrics=[term], constraints={"scope": "separate"},
+                  time_scope={"kind": "date", "date": "2025-06-30"})
+    row = cell(label=correct, statement="statement_of_financial_position", duration_months=None)
+    assert row_matches(lookup, row)
+    assert not row_matches(lookup, {**row, "label": neighbor})
 
 
 def test_merged_cell_lines_preserve_only_ordered_amounts_located_in_pdf():

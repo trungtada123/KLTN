@@ -37,7 +37,10 @@ from app.integrations.financial_explicit_intent import (
     disclosure_subjects,
     reported_face_value_subject,
 )
+from app.integrations.financial_publication_validator import qualified_asset_metric
+from app.integrations.financial_publication_validator import unit_name as financial_unit_name
 from app.integrations.financial_report_selection import fold as _fold_source_text
+from app.integrations.financial_report_selection import requested_edition_dates
 from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -227,8 +230,15 @@ _TASK_SCHEMA = _object(
                 "period": {"type": "INTEGER", "minimum": 1, "maximum": 10000, "nullable": True},
                 "top_n": {"type": "INTEGER", "minimum": 1, "maximum": 100, "nullable": True},
                 "formula": _string(
-                    values=["subtract", "add", "ratio", "percent_change", "percent_of_total"],
+                    values=[
+                        "subtract", "add", "multiply", "mean", "ratio", "percent_change",
+                        "percent_of_total", "loss_margin",
+                    ],
                     nullable=True,
+                ),
+                "factor": _string(
+                    nullable=True,
+                    description="Explicit user-supplied decimal multiplier. Plain decimal string.",
                 ),
                 "adjustment": _string(values=["unadjusted", "adjusted", "unspecified"]),
                 "comparison": _string(
@@ -388,6 +398,12 @@ chỉ tiêu; không tự tạo truy vấn giá. Chỉ mặc định giá đóng 
 Tin báo chí nói về báo cáo vẫn là news; việc nhắc tên một báo cáo không tự bắt
 đọc PDF. Câu có nhiều nhu cầu thì dùng các service tương ứng; cài đặt nguồn tin
 trước đó không tự thêm news vào câu chỉ hỏi giá.
+Nếu người dùng chỉ định bản báo cáo ở cuối câu ("xem bản công ty mẹ nửa đầu
+2025"), áp dụng nguồn đó cho các ý hỏi đứng trước thuộc cùng doanh nghiệp.
+Đó là ràng buộc nguồn, không phải một task riêng chỉ đọc bìa. Ngày sự kiện và
+trích dẫn chính sách hay cổ tức trong thuyết minh vẫn là financial/narrative.
+Với tình huống giả định có số cổ phiếu và hỏi nhận thêm bao nhiêu, giữ nguyên
+số cổ phiếu và yêu cầu trong task đọc thuyết minh cổ tức cùng ngày chốt quyền.
 Khi người dùng hỏi báo cáo đã chọn có nêu, giải thích hoặc xác nhận một nguyên
 nhân hay không, dùng financial/narrative trong đúng PDF đó. Với câu vừa hỏi mức
 thay đổi vừa hỏi báo cáo có nêu lý do, giữ task financial/calculate và task
@@ -520,23 +536,61 @@ Với phép trừ số liệu, dùng calculate và parameters.formula=subtract. 
   interval và không gộp hai mốc số dư thành một khoảng hoạt động.
   "Tăng bao nhiêu đồng so với"
   và "tăng bao nhiêu giữa hai ngày" dùng calculate, formula=subtract,
-  comparison=difference. Chỉ dùng percent_change nếu yêu cầu phần trăm/tỷ lệ.
+  comparison=difference. Chỉ dùng percent_change khi hỏi phần trăm thay đổi giữa hai kỳ.
   Quy tắc này áp dụng cả khi toán hạng là task phụ thuộc. Với
   "tăng ... giữa A và B" lấy kỳ sau trừ kỳ trước, kể cả câu liệt kê A trước B.
   Với yêu cầu "A trừ B" giữ thứ tự được nêu. Không ghi giá trị các toán hạng.
 - Khi các toán hạng cần nguồn/ràng buộc riêng hoặc là các kết quả đã yêu cầu,
   đặt mỗi đầu vào thành lookup với metric, kỳ và ràng buộc riêng. Task calculate
   dùng depends_on và parameters.operands chứa đúng các task_id theo thứ tự tính.
+  Khi đã có depends_on, operands luôn chứa task_id, kể cả hai lookup hỏi cùng
+  một chỉ tiêu ở hai kỳ. Ngày ISO nằm ở time_scope của từng lookup.
   Dạng A-B=C vẫn dùng formula=subtract, comparison=equals và đúng ba task_id.
   Chỉ đặt ràng buộc nguồn lên task calculate nếu chúng dùng chung cho mọi đầu vào.
   Dạng chỉ yêu cầu đặt số cạnh nhau dùng compare, không tự biến thành phép trừ.
+Với phép tính BCTC khác, vẫn dùng service=financial, operation=calculate,
+aggregation=none. Điền parameters.formula theo yêu cầu:
+- add cho tổng các khoản được hỏi; mean cho trung bình cộng các khoản hoặc
+  các kỳ được hỏi. Cả hai cần 2–4 ô, không dùng mặc định cả bảng hay tự chọn kỳ.
+  Cùng kỳ dùng operands chứa đúng tên các chỉ tiêu. Cùng chỉ tiêu qua nhiều
+  kỳ dùng operands chứa ngày ISO của từng mốc hoặc ngày kết thúc từng khoảng.
+- ratio cho A chia B hoặc A gấp bao nhiêu lần B. percent_of_total cho A bằng
+  bao nhiêu phần trăm của B hoặc tỷ trọng A trong B. Thứ tự là [A,B].
+- percent_change cho A thay đổi bao nhiêu phần trăm so với B. Dùng
+  formula=percent_change, comparison=percent_change, thứ tự [kỳ đang xét,kỳ gốc].
+  loss_margin khi câu gốc yêu cầu độ lớn hoặc giá trị tuyệt đối của khoản lỗ
+  tính theo phần trăm một mốc dương. Dùng [khoản lỗ có dấu,doanh thu].
+  Dùng percent_of_total cho tỷ suất có dấu, và giữ dấu của các số liệu gốc.
+- multiply cho một ô nhân một hệ số người dùng nêu đích danh. Ví dụ “nhân lợi
+  nhuận với 1,5” dùng metrics và operands chứa duy nhất chỉ tiêu lợi nhuận,
+  parameters.factor="1.5". Nếu dùng lookup phụ thuộc, operands chỉ chứa một
+  task_id. Dùng dấu chấm thập phân, không dùng ký hiệu khoa học hoặc thêm đơn vị.
+  Không điền hệ số từ giả định hay từ giá trị của một ô chưa đọc.
+Với ratio, percent_of_total và loss_margin, chỉ tiêu khác nhau nhưng cùng kỳ
+và cùng ràng buộc nguồn có thể nằm trong cùng task với metrics và operands.
+Nếu từng chỉ tiêu hoặc kỳ có ràng buộc riêng, dùng lookup phụ thuộc, mỗi ô
+đúng một task và operands chứa task_id theo đúng thứ tự.
+Nếu người dùng hỏi giả định một khoản đã giảm thì khoản khác có giảm theo
+không, đối chiếu hai kỳ cho mỗi khoản và trả lời theo dấu của từng chênh lệch.
+"Tiền có đủ trả hết nợ ngắn hạn không, thiếu bao nhiêu" là một phép trừ hai
+chỉ tiêu cùng ngày. Tra "Tiền và các khoản tương đương tiền" và "Nợ phải trả
+ngắn hạn", dùng formula=subtract, comparison=difference, thứ tự [tiền,nợ].
+Chỉ dùng comparison=equals khi người dùng yêu cầu đối chiếu với ô thứ ba.
+Một câu yêu cầu cả nhóm và riêng công ty mẹ phải giữ hai scope và hai PDF ở
+các task tra số. Task chênh lệch tham chiếu hai task_id, không pin một PDF.
+Không dùng một lookup cho nhiều kỳ làm một toán hạng. Nếu cả hai kỳ tra cùng
+chỉ tiêu với cùng ràng buộc nguồn, ưu tiên một task calculate với các kỳ đó.
 Đơn vị đầu ra phải có trong constraints.unit, không chỉ nằm ở câu diễn giải.
+Đơn vị kết quả phần trăm hoặc số lần chỉ thuộc task calculate. Các task
+lookup tra số gốc giữ đơn vị của ô nguồn hoặc để unit=null nếu không được nêu.
 Với phép tính gồm nhiều task, task kết quả vẫn giữ đơn vị người dùng yêu cầu;
 không coi việc đã chọn được nguồn/toán hạng là đã giữ đủ yêu cầu đầu ra.
 metric_ontology là danh mục tên/value dùng để diễn đạt chỉ tiêu, không phải câu hỏi
 bắt buộc. Khi yêu cầu đã nêu một loại cụ thể, điền metric tương ứng và execute;
 không để metrics=[] rồi hỏi lại đúng loại đó. Chỉ hỏi nếu loại thật sự chưa được
 chọn trong câu hiện tại hoặc ngữ cảnh đã xác nhận.
+Nếu câu gốc nêu thêm thành phần của chỉ tiêu, giữ đầy đủ tên ở task lookup.
+Ví dụ “lợi nhuận gộp về cung cấp dịch vụ” giữ cả “về cung cấp dịch vụ”.
 
 News operations: latest tìm/điểm tin trong cửa sổ; verify kiểm chứng lời nghe nói;
 evolution đối chiếu các mốc sự kiện; impact diễn giải ảnh hưởng có điều kiện;
@@ -617,6 +671,10 @@ mà không nhắc lại tên. Câu hỏi hiện tại đổi công ty thì ghi �
 history xếp từ cũ đến mới. previous_financial_report là nguồn đã dẫn ngay lượt
 trước. Nếu lượt nối tiếp chỉ đổi phạm vi báo cáo, giữ công ty và chỉ tiêu của
 lượt đó. Khi đổi riêng/hợp nhất, chỉ gắn document_id nếu có đúng phạm vi.
+Nếu lượt trước hỏi giá trị còn lại của tài sản cố định, "trước khi trừ" hỏi
+nguyên giá, "đã trừ bao nhiêu" hỏi hao mòn lũy kế. Mỗi tên chỉ tiêu phải giữ
+đúng nhóm tài sản của lượt trước (hữu hình, vô hình, thuê tài chính...). Chỉ
+lập phép tính mới nếu người dùng thực sự yêu cầu tính thêm kết quả.
 'Báo cáo riêng/hợp nhất', tên kỳ và tên chỉ tiêu không phải tên doanh nghiệp;
 không đưa các cụm đó vào entities thay cho công ty đã được nói rõ.
 
@@ -1108,7 +1166,7 @@ def literal_evidence(question: str) -> dict[str, Any]:
     return {"dates": sorted(_dates([question])), "source_terms": terms}
 
 
-def _normalize_financial_sources(plan: QueryPlan) -> None:
+def _normalize_financial_sources(plan: QueryPlan, documents: Mapping[str, Mapping]) -> None:
     original = plan.original_question
     # A named or excluded source must survive a misfilled scope-only table.
     may_move_scope = not (
@@ -1119,8 +1177,20 @@ def _normalize_financial_sources(plan: QueryPlan) -> None:
         scope for phrase, scope in _REPORT_SCOPE_ONLY.items()
         if phrase.startswith(("bao cao ", "bctc ")) and _contains(original, phrase)
     } if may_move_scope else set()
+    group_wording = re.compile(r"\b(?:ca|toan|toan bo) (?:nhom|tap doan)\b")
+    group_requested = group_wording.search(_fold(original))
     for task in plan.tasks:
-        if task.service != "financial" or not (table := task.constraints.table):
+        if task.service != "financial":
+            continue
+        document = documents.get(task.constraints.document_id, {})
+        if (
+            group_requested and task.constraints.scope == "combined"
+            and document.get("scope") == "consolidated"
+            and group_wording.search(_fold(task.interpreted_question))
+            and "tong hop" not in _fold(task.interpreted_question)
+        ):
+            task.constraints.scope = "consolidated"
+        if not (table := task.constraints.table):
             continue
         label = _fold(table).replace("_", " ")
         if identity := _STATEMENT_LABELS.get(label):
@@ -1648,7 +1718,13 @@ _REPORT_CONTENT_REQUEST = re.compile(
     r".{0,120}\b(?:trong|theo)\s+(?:bao cao|bctc|thuyet minh)\b"
 )
 _NEWS_CONTENT_REQUEST = re.compile(
-    r"\b(?:bai bao|bao chi|tin tuc|tin moi|tim tin|doc tin|theo tin|tren web|ngoai bao cao)\b"
+    r"\b(?:bai bao|bao chi|tin tuc|tin moi|tim tin|doc tin|theo tin|tren web|"
+    r"ngoai (?:bao cao|bctc|thuyet minh)|tim thong bao)\b"
+)
+_REPORT_EDITION_DIRECTIVE = re.compile(
+    r"(?:xem|doc|coi|dung|lay|tra)(?: giup)?(?: toi| tui| minh| em)? "
+    r"(?:theo )?(?:ban (?:(?:bctc|bao cao(?: tai chinh)?) )?|(?:bctc|bao cao(?: tai chinh)?) )"
+    r"(?:cong ty me|rieng|hop nhat|tong hop)\b[\w ]*"
 )
 _ABSOLUTE_FINANCIAL_CHANGE = re.compile(
     r"\b(?:(?:tang|giam)(?: len| xuong)? bao nhieu|chenh lech bao nhieu|"
@@ -1664,6 +1740,9 @@ _CUMULATIVE_MONTHS = re.compile(
     rf"luy ke den (?:het )?thang\s+{_MONTH_COUNT})\b"
 )
 _CALENDAR_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+_PARALLEL_BALANCE_CHANGE = re.compile(
+    r"\b(?:(?:cung|deu) (?:tang|giam)|(?:tang|giam) theo|cung chieu|nguoc chieu)\b"
+)
 
 
 def _financial_difference_order(question: str, dates: set[str]) -> list[str] | None:
@@ -1737,6 +1816,244 @@ def _duration_difference_order(question: str, intervals: list[TimeInterval]) -> 
     return None
 
 
+def _bind_financial_dependency_operands(plan: QueryPlan) -> QueryPlan:
+    """Resolve supplied periods or metric labels to unique financial lookup tasks."""
+    by_id = {task.task_id: task for task in plan.tasks}
+    for task in plan.tasks:
+        order = task.parameters.operands
+        dependencies = task.depends_on
+        if (
+            task.service != "financial" or not dependencies or not order
+            or len(order) != len(dependencies) or set(order) == set(dependencies)
+        ):
+            continue
+        period_owners: dict[str, set[str]] = {}
+        metric_owners: dict[str, set[str]] = {}
+        for identity in dependencies:
+            source = by_id[identity]
+            scope = source.time_scope
+            if source.service != "financial" or source.operation != "lookup":
+                continue
+            if scope.kind in {"date", "date_range"} and (end := scope.date or scope.end) is not None:
+                period_owners.setdefault(end.isoformat(), set()).add(identity)
+            if len(source.metrics) == 1 and (label := _fold(source.metrics[0])):
+                metric_owners.setdefault(label, set()).add(identity)
+        resolved = []
+        for operand in order:
+            owners = {operand} if operand in dependencies else (
+                period_owners.get(operand, set()) | metric_owners.get(_fold(operand), set())
+            )
+            if len(owners) != 1:
+                break
+            resolved.append(next(iter(owners)))
+        if len(resolved) == len(order) and set(resolved) == set(dependencies):
+            task.parameters.operands = resolved
+    return plan
+
+
+def _fold_grouped_financial_lookup(plan: QueryPlan) -> QueryPlan:
+    """Use the complete period contract for a private same-source calculation."""
+    if plan.action != "execute":
+        return plan
+    by_id = {task.task_id: task for task in plan.tasks}
+    removed = set()
+    replacements = {}
+    for task in plan.tasks:
+        if task.service != "financial" or task.operation != "calculate" or len(task.depends_on) != 1:
+            continue
+        identity, = task.depends_on
+        source = by_id[identity]
+        scope = source.time_scope
+        destination = task.time_scope
+        formula = task.parameters.formula
+        intervals = scope.intervals
+        if (
+            formula in {"subtract", "ratio", "percent_change"}
+            and scope.kind in {"date", "date_range", "calendar_period"}
+            and not intervals and (scope.date or scope.start and scope.end)
+            and destination.kind == "comparison" and len(destination.intervals) == 2
+            and (scope.date, scope.start, scope.end) in {
+                (period.date, period.start, period.end) for period in destination.intervals
+            }
+        ):
+            scope = destination
+            intervals = scope.intervals
+        if (
+            source.service != "financial" or source.operation != "lookup" or source.depends_on
+            or len(source.metrics) != 1 or source.aggregation != "none"
+            or source.parameters.formula or source.parameters.comparison != "none"
+            or scope.kind != "comparison" or scope.date or scope.start or scope.end
+            or len({interval.date is None for interval in intervals}) != 1
+            or len(task.entities) != 1 or len(source.entities) != 1
+            or (source.entities[0].entity_id or source.entities[0].ticker)
+            != (task.entities[0].entity_id or task.entities[0].ticker)
+            or (task.metrics and list(map(_fold, task.metrics)) != list(map(_fold, source.metrics)))
+            or any(identity in other.depends_on for other in plan.tasks if other is not task)
+        ):
+            continue
+        if formula in {"add", "mean"}:
+            valid_count = 2 <= len(intervals) <= 4
+        else:
+            valid_count = formula in {"subtract", "ratio", "percent_change"} and len(intervals) == 2
+        if not valid_count or task.parameters.comparison == "equals":
+            continue
+
+        by_date = {(interval.date or interval.end).isoformat(): interval for interval in intervals}
+        if len(by_date) != len(intervals):
+            continue
+        if destination.kind == "comparison":
+            declared = [(period.date, period.start, period.end) for period in destination.intervals]
+            if (
+                destination.date or destination.start or destination.end
+                or len(declared) != len(intervals)
+                or set(declared) != {(period.date, period.start, period.end) for period in intervals}
+            ):
+                continue
+        elif destination.kind != "unspecified":
+            continue
+        if task.parameters.operands in ([], [identity]):
+            declared_intervals = destination.intervals if destination.kind == "comparison" else intervals
+            order = [(period.date or period.end).isoformat() for period in declared_intervals]
+        else:
+            order = task.parameters.operands
+            if len(order) != len(by_date) or set(order) != set(by_date):
+                continue
+
+        pinned = source.constraints.model_dump(exclude_defaults=True)
+        requested = task.constraints.model_dump(exclude_defaults=True)
+        if source.constraints.unit and (
+            formula not in {"add", "subtract", "mean"}
+            or financial_unit_name(source.constraints.unit) is None
+            or task.constraints.unit and financial_unit_name(task.constraints.unit) is None
+        ):
+            continue
+        if any(key != "unit" and key in requested and requested[key] != value for key, value in pinned.items()):
+            continue
+        provenance = {item.field: item for item in [*source.field_provenance, *task.field_provenance]}
+        if len(provenance) > 24:
+            continue
+        replacements[task.task_id] = task.model_copy(update={
+            "depends_on": [], "metrics": source.metrics,
+            "financial_search_query": task.financial_search_query or source.financial_search_query,
+            "time_scope": scope.model_copy(update={"intervals": [by_date[day] for day in order]}),
+            "parameters": task.parameters.model_copy(update={"operands": order}),
+            "constraints": task.constraints.model_copy(update={**pinned, **requested}),
+            "field_provenance": list(provenance.values()),
+        })
+        removed.add(identity)
+    if not removed:
+        return plan
+    return plan.model_copy(update={"tasks": [
+        replacements.get(task.task_id, task) for task in plan.tasks if task.task_id not in removed
+    ]})
+
+
+_RATE_UNITS = {
+    "%": "percent", "percent": "percent", "pct": "percent", "phan tram": "percent",
+    "ratio": "ratio", "lan": "ratio",
+}
+_RATE_LOOKUP = re.compile(
+    r"\b(?:phan tram|t[yi] (?:le|suat|trong)|bien loi nhuan|he so|bao nhieu lan)\b"
+)
+_LOSS_MAGNITUDE = re.compile(r"\b(?:do lon|gia tri tuyet doi)(?: cua)? (?:khoan )?lo\b")
+_SIGNED_PERCENTAGE = re.compile(
+    r"\b(?:co dau|giu (?:nguyen )?dau|giu so am|"
+    r"khong (?:lay|dung|tinh)(?: theo)? (?:do lon|gia tri tuyet doi))\b"
+)
+
+
+def _rate_unit(unit: str | None) -> str | None:
+    if unit is None:
+        return None
+    return _RATE_UNITS.get(unit.strip()) or _RATE_UNITS.get(_fold(unit))
+
+
+def _bind_financial_loss_magnitude(plan: QueryPlan) -> None:
+    """Use positive magnitude only when requested for the target calculation."""
+    question = _fold(plan.original_question)
+    if plan.action != "execute" or not _LOSS_MAGNITUDE.search(question) or _SIGNED_PERCENTAGE.search(question):
+        return
+    calculations = [task for task in plan.tasks if task.service == "financial" and task.operation == "calculate"]
+    candidates = [
+        task for task in calculations
+        if task.parameters.formula == "percent_of_total"
+        and (len(calculations) == 1 or _LOSS_MAGNITUDE.search(_fold(task.interpreted_question)))
+        and not _SIGNED_PERCENTAGE.search(_fold(task.interpreted_question))
+    ]
+    if len(candidates) == 1:
+        candidates[0].parameters.formula = "loss_margin"
+
+
+def _keep_rate_unit_on_calculation(plan: QueryPlan) -> QueryPlan:
+    """Remove a duplicate output unit from an otherwise monetary lookup."""
+    by_id = {task.task_id: task for task in plan.tasks}
+    for task in plan.tasks:
+        formula = task.parameters.formula
+        if task.service != "financial" or task.operation != "calculate" or formula not in {
+            "ratio", "percent_change", "percent_of_total", "loss_margin",
+        }:
+            continue
+        output_unit = "ratio" if formula == "ratio" else "percent"
+        if _rate_unit(task.constraints.unit) != output_unit:
+            continue
+        for identity in task.depends_on:
+            source = by_id[identity]
+            if (
+                source.service != "financial" or source.operation != "lookup"
+                or len(source.metrics) != 1 or _rate_unit(source.constraints.unit) != output_unit
+                or any(identity in other.depends_on for other in plan.tasks if other is not task)
+            ):
+                continue
+            lookup = " ".join([source.interpreted_question, *source.metrics])
+            if "%" in lookup or _RATE_LOOKUP.search(_fold(lookup)):
+                continue
+            source.constraints.unit = None
+            source.field_provenance = [
+                item for item in source.field_provenance if item.field != "constraints.unit"
+            ]
+    return plan
+
+
+_FINANCIAL_METRIC_RELATIONS = {
+    "subtract": r"tru(?: di)?",
+    "ratio": r"chia(?: cho)?|gap bao nhieu lan",
+    "percent_of_total": r"chiem bao nhieu phan tram(?: cua)?|bang bao nhieu phan tram(?: cua)?",
+}
+
+
+def _bind_financial_metric_operands(plan: QueryPlan) -> None:
+    """Use literal operator order for two named inputs within one period."""
+    if plan.action != "execute":
+        return
+    original = f" {_fold(plan.original_question.replace('%', ' phần trăm '))} "
+    for task in plan.tasks:
+        if (
+            (task.service, task.operation) != ("financial", "calculate") or task.depends_on
+            or task.time_scope.kind not in {"date", "date_range"} or task.time_scope.intervals
+            or task.parameters.comparison == "equals"
+        ):
+            continue
+        labels = {_fold(metric): metric for metric in task.metrics}
+        if "" in labels or len(labels) != len(task.metrics):
+            continue
+        formula = task.parameters.formula
+        if not task.parameters.operands and (
+            (formula in {"add", "mean"} and 2 <= len(labels) <= 4)
+            or (formula == "multiply" and len(labels) == 1)
+        ):
+            task.parameters.operands = list(task.metrics)
+        if len(labels) != 2 or not (relation := _FINANCIAL_METRIC_RELATIONS.get(formula)):
+            continue
+        first, second = labels
+        matches = [
+            [labels[left], labels[right]]
+            for left, right in ((first, second), (second, first))
+            if re.search(rf" {re.escape(left)} (?:{relation}) {re.escape(right)} ", original)
+        ]
+        if len(matches) == 1:
+            task.parameters.operands = matches[0]
+
+
 def _ground_financial_comparisons(plan: QueryPlan) -> QueryPlan:
     by_id = {task.task_id: task for task in plan.tasks}
     absolute_question = "?".join(
@@ -1766,6 +2083,14 @@ def _ground_financial_comparisons(plan: QueryPlan) -> QueryPlan:
             order = _financial_difference_order(question, set(by_date))
         else:
             order = _duration_difference_order(question, scope.intervals)
+        if relative and order is None and (
+            "%" in plan.original_question
+            or _RELATIVE_FINANCIAL_CHANGE.search(_fold(plan.original_question))
+        ):
+            if task.operation in {"calculate", "compare"}:
+                task.operation = "calculate"
+                task.parameters.formula = "percent_change"
+            continue
         if task.depends_on:
             if not order or len(task.depends_on) != 2:
                 continue
@@ -1820,6 +2145,60 @@ def _ground_financial_comparisons(plan: QueryPlan) -> QueryPlan:
         task.parameters.operands = order
         task.time_scope = scope.model_copy(update={"intervals": [by_date[day] for day in order]})
     return plan
+
+
+def _bind_parallel_balance_changes(plan: QueryPlan) -> QueryPlan:
+    """Turn two complete lookup pairs into the changes requested by the user."""
+    original = _fold(plan.original_question)
+    if (
+        plan.action != "execute" or len(plan.tasks) != 4 or plan.normalizations
+        or "?" not in plan.original_question or not _PARALLEL_BALANCE_CHANGE.search(original)
+        or _RELATIVE_FINANCIAL_CHANGE.search(original) or "%" in plan.original_question
+    ):
+        return plan
+    first = plan.tasks[0]
+    if len(first.entities) != 1:
+        return plan
+    ticker = first.entities[0].ticker
+    if not ticker or any(
+        (task.service, task.operation) != ("financial", "lookup") or task.depends_on
+        or task.aggregation != "none" or task.parameters.formula or task.parameters.comparison != "none"
+        or len(task.metrics) != 1 or task.time_scope.kind != "date"
+        or task.constraints.document_id != first.constraints.document_id or task.constraints.scope != first.constraints.scope
+        or [entity.ticker for entity in task.entities] != [ticker]
+        for task in plan.tasks
+    ):
+        return plan
+    grouped = {}
+    for task in plan.tasks:
+        grouped.setdefault(_fold(task.metrics[0]), []).append(task)
+    if len(grouped) != 2 or any(len(pair) != 2 for pair in grouped.values()):
+        return plan
+    periods = [{task.time_scope.date for task in pair} for pair in grouped.values()]
+    if len(periods[0]) != 2 or periods[0] != periods[1]:
+        return plan
+    current, baseline = sorted(periods[0], reverse=True)
+    order = [current.isoformat(), baseline.isoformat()]
+    requested_order = _financial_difference_order(plan.original_question, set(order))
+    if not requested_order and not (
+        re.search(r"\bso voi dau nam\b", original)
+        and baseline.month == baseline.day == 1 and current.year == baseline.year
+    ):
+        return plan
+    order = requested_order or order
+    tasks = []
+    for amount, comparator in grouped.values():
+        if amount.constraints != comparator.constraints:
+            return plan
+        question = f"Đối chiếu {amount.metrics[0]} giữa ngày {order[0]} và ngày {order[1]}."
+        tasks.append(amount.model_copy(update={
+            "operation": "calculate", "interpreted_question": question,
+            "time_scope": TimeScope(kind="comparison", intervals=[TimeInterval(date=day) for day in order]),
+            "parameters": amount.parameters.model_copy(update={
+                "formula": "subtract", "comparison": "difference", "operands": order,
+            }),
+        }))
+    return plan.model_copy(update={"tasks": tasks})
 
 
 def _ground_report_content_tasks(plan: QueryPlan) -> QueryPlan:
@@ -1887,6 +2266,156 @@ def _ground_report_content_tasks(plan: QueryPlan) -> QueryPlan:
             topics=[], event=None, compare_previous=False,
         )
         tasks.append(QueryTask.model_validate(payload))
+    return plan.model_copy(update={"tasks": tasks})
+
+
+def _apply_report_edition_directive(plan: QueryPlan, documents: Mapping[str, Mapping]) -> QueryPlan:
+    """Use a trailing report instruction as the source for one issuer's disclosure."""
+    clauses = [clause.strip() for clause in _FINANCIAL_TASK_CLAUSES.split(plan.original_question) if clause.strip()]
+    if (
+        plan.action != "execute" or len(clauses) < 2 or plan.normalizations
+        or not _REPORT_EDITION_DIRECTIVE.fullmatch(_fold(clauses[-1]))
+        or _NEWS_CONTENT_REQUEST.search(_fold(plan.original_question))
+    ):
+        return plan
+
+    def edition_window(document: Mapping):
+        period = document.get("report_period") or {}
+        edition = {"ticker": document.get("ticker"), "period": document.get("title"),
+                   "period_end": period.get("end")}
+        return requested_edition_dates(edition, clauses[-1])
+
+    financial = [task for task in plan.tasks if task.service == "financial"]
+    if not financial:
+        first = plan.tasks[0]
+        ticker = first.entities[0].ticker if len(first.entities) == 1 else None
+        if not ticker or any(
+            task.service != "news"
+            or task.depends_on or [entity.ticker for entity in task.entities] != [ticker]
+            for task in plan.tasks
+        ):
+            return plan
+        matches = [(doc_id, document, window) for doc_id, document in documents.items()
+                   if document.get("ticker") == ticker and (window := edition_window(document))]
+        if len(matches) != 1:
+            return plan
+        doc_id, document, window = matches[0]
+        task = QueryTask.model_validate({
+            "task_id": first.task_id, "service": "financial", "operation": "narrative",
+            "interpreted_question": plan.original_question, "entities": first.entities,
+            "constraints": {"document_id": doc_id, "scope": document.get("scope") or "unspecified"},
+            "time_scope": {"kind": "date_range", "start": window[0], "end": window[1]},
+        })
+        return plan.model_copy(update={"tasks": [task]})
+    if len(financial) != 1:
+        return plan
+    anchor = financial[0]
+    if len(plan.tasks) == 1:
+        document = documents.get(anchor.constraints.document_id, {})
+        if anchor.operation == "narrative" and (window := edition_window(document)):
+            return plan.model_copy(update={"tasks": [anchor.model_copy(update={
+                "interpreted_question": plan.original_question,
+                "time_scope": TimeScope(kind="date_range", start=window[0], end=window[1]),
+            })]})
+        return plan
+    if (
+        anchor.operation not in {"narrative", "lookup"} or (anchor.operation == "lookup" and anchor.metrics)
+        or not anchor.constraints.document_id
+        or len(anchor.entities) != 1 or not anchor.entities[0].entity_id
+        or not (
+            _REPORT_EDITION_DIRECTIVE.fullmatch(_fold(anchor.interpreted_question))
+            or anchor.operation == "lookup" and not anchor.constraints.table
+            and edition_window(documents.get(anchor.constraints.document_id, {}))
+        )
+        or any(
+            task.depends_on or (
+                task is not anchor and (
+                    task.service != "news"
+                    or [entity.entity_id for entity in task.entities] != [anchor.entities[0].entity_id]
+                )
+            )
+            for task in plan.tasks
+        )
+    ):
+        return plan
+    # Retain the full question for evidence selection. Prefer the requested
+    # contents over the report title for search and keep the pinned edition.
+    requested_content = ". ".join(clauses[:-1])
+    answer = anchor.model_copy(update={
+        "operation": "narrative",
+        "interpreted_question": plan.original_question,
+        "financial_search_query": requested_content if len(requested_content) <= 300 else None,
+    })
+    return plan.model_copy(update={"tasks": [answer]})
+
+
+def _bind_asset_breakdown_followup(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
+    """Keep the parent row and avoid recalculating an already stated net value."""
+    original = _fold(plan.original_question)
+    if plan.action != "execute" or not re.match(r"^(?:vay|con|the)\b", original):
+        return plan
+    before = re.search(r"\btruoc khi (?:tru|khau hao)\b", original)
+    deducted = re.search(r"\b(?:da|bi|duoc) (?:tru|khau hao)\b", original)
+    if not (before and deducted):
+        return plan
+    history = context.get("history") or []
+    previous = history[-1] if history else None
+    if not isinstance(previous, Mapping) or not previous.get("financial_report_id"):
+        return plan
+    try:
+        prior = QueryPlan.model_validate(previous.get("plan"))
+    except ValidationError:
+        return plan
+    if prior.action != "execute" or len(prior.tasks) != 1:
+        return plan
+    source = prior.tasks[0]
+    if (
+        (source.service, source.operation) != ("financial", "lookup") or len(source.entities) != 1
+        or len(source.metrics) != 1 or source.time_scope.kind != "date"
+        or source.constraints.document_id not in {None, previous["financial_report_id"]}
+    ):
+        return plan
+    parent = re.sub(r"^giá trị còn lại(?: của)?\s+", "", source.metrics[0], flags=re.IGNORECASE)
+    if not qualified_asset_metric(f"Nguyên giá {parent}"):
+        return plan
+    components = {}
+    for task in plan.tasks:
+        if (
+            (task.service, task.operation) != ("financial", "lookup") or len(task.metrics) != 1
+            or [entity.entity_id for entity in task.entities] != [source.entities[0].entity_id]
+            or task.constraints.document_id != previous["financial_report_id"]
+            or task.constraints.scope != source.constraints.scope or task.time_scope.date != source.time_scope.date
+        ):
+            continue
+        label = _fold(task.metrics[0])
+        if label.startswith("nguyen gia"):
+            component = "cost"
+        elif re.match(r"(?:gia tri )?(?:hao mon|khau hao) luy ke\b", label):
+            component = "depreciation"
+        else:
+            continue
+        # Accept a bare child label or one already scoped to the same parent.
+        scoped = _contains(task.metrics[0], parent)
+        if component in components or (qualified_asset_metric(task.metrics[0]) and not scoped):
+            return plan
+        components[component] = task.model_copy(update={
+            "metrics": [task.metrics[0] if scoped else f"{task.metrics[0]} {parent}"],
+        })
+    if components.keys() != {"cost", "depreciation"}:
+        return plan
+    updates = {task.task_id: task for task in components.values()}
+    requested_calculation = re.search(r"\b(?:tinh|chenh lech|kiem tra phep|con lai)\b", original)
+    referenced = {key for task in plan.tasks for key in task.depends_on}
+    referenced.update(item.task_id for item in plan.normalizations)
+    tasks = [
+        updates.get(task.task_id, task) for task in plan.tasks
+        if not (
+            not requested_calculation and task.service == "financial" and task.operation == "calculate"
+            and task.parameters.formula == "subtract" and set(task.depends_on) == updates.keys()
+            and task.task_id not in referenced and _contains(task.interpreted_question, parent)
+            and _contains(task.interpreted_question, "giá trị còn lại")
+        )
+    ]
     return plan.model_copy(update={"tasks": tasks})
 
 
@@ -2078,9 +2607,17 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
         plan = QueryPlan.model_validate(payload)
     _bind_explicit_trade_price(plan, context)
     _bind_explicit_market_subtraction(plan)
+    plan = _bind_asset_breakdown_followup(plan, context)
+    plan = _bind_financial_dependency_operands(plan)
+    plan = _fold_grouped_financial_lookup(plan)
+    plan = _bind_parallel_balance_changes(plan)
     plan = _ground_financial_comparisons(plan)
+    _bind_financial_metric_operands(plan)
+    _bind_financial_loss_magnitude(plan)
+    plan = _keep_rate_unit_on_calculation(plan)
+    plan = _apply_report_edition_directive(plan, documents)
     plan = _ground_report_content_tasks(plan)
-    _normalize_financial_sources(plan)
+    _normalize_financial_sources(plan, documents)
     plan = _bind_balance_column_followup(plan, context)
     plan = bind_explicit_catalog_metrics(plan, context)
     plan = _require_complete_calendar_periods(plan)
@@ -2145,7 +2682,7 @@ def _schema_fields(schema: Mapping[str, Any]):
 
 
 _PLAN_FIELD_NAMES = frozenset(_schema_fields(QUERY_PLAN_RESPONSE_SCHEMA)) | {"request_relation"}
-_SAFE_TIME_SCHEMA_MESSAGES = frozenset({
+_SAFE_PLAN_SCHEMA_MESSAGES = frozenset({
     "Use an exact date or a date interval, not both",
     "A comparison interval needs both start and end",
     "Interval start is after end",
@@ -2160,6 +2697,15 @@ _SAFE_TIME_SCHEMA_MESSAGES = frozenset({
     "Relative/calendar scope needs its requested expression",
     "Comparison scope needs at least two intervals",
     "Unspecified time cannot contain an inferred period",
+    "A field cannot have contradictory duplicate provenance",
+    "An aggregation must remain aggregate or compare",
+    "Task cannot depend on itself",
+    "A scalar factor requires a financial multiplication",
+    "Financial equality requires three ordered subtraction inputs",
+    "Task IDs must be unique",
+    "Missing fields must be clarified before execution",
+    "Unknown task dependency",
+    "Task dependency cycle",
 })
 
 
@@ -2171,7 +2717,7 @@ def _schema_error_summary(error: ValidationError) -> str:
             for part in item["loc"]
         )
         message = item["msg"].removeprefix("Value error, ")
-        detail = f": {message}" if message in _SAFE_TIME_SCHEMA_MESSAGES else ""
+        detail = f": {message}" if message in _SAFE_PLAN_SCHEMA_MESSAGES else ""
         issues.append(f"{path or '<plan>'} ({item['type']}){detail}")
     return ", ".join(issues)
 

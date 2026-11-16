@@ -46,6 +46,7 @@ from app.integrations.financial_explicit_intent import (
 )
 from app.integrations.financial_narrative_source import (
     find_registered_disclosure,
+    find_registered_stock_dividend,
     registered_quote_box,
 )
 from app.integrations.financial_publication_validator import (
@@ -1553,6 +1554,12 @@ class FinancialReports:
         # Recheck the registered PDF, not merely its model-visible title.
         pdf_source = exact.registered_pdf(selected)
         exact.pdf(pdf_source)
+        if task.operation == "narrative" and not task.constraints.section_ref:
+            dividend = find_registered_stock_dividend(
+                exact, selected, task.interpreted_question, original_question=original_question,
+            )
+            if dividend:
+                return self._publish_stock_dividend(owner, selected, dividend, pdf_source)
         question = financial_question_from_task(task)
         # This is report-selection context, not a new user choice or numeric
         # operand interval. Explicit typed dates remain exactly as supplied.
@@ -1612,6 +1619,28 @@ class FinancialReports:
             },
         }
         return public
+
+    def _publish_stock_dividend(self, owner, document, fact, pdf_source) -> dict:
+        """Publish a share calculation with the ratio and record date in the cited note."""
+        numeric = {key: f"{fact[key]:,d}".replace(",", ".") for key in ("held", "base", "issued", "received")}
+        answer = (
+            f"Nếu có {numeric['held']} cổ phiếu đủ điều kiện, bạn nhận thêm {numeric['received']} cổ phiếu "
+            f"theo mức {numeric['base']} cổ phiếu đang sở hữu nhận {numeric['issued']} cổ phiếu mới."
+        )
+        if record := fact["record_date"]:
+            answer += f" Ngày chốt danh sách là {record:%d/%m/%Y}."
+        identity, page, quote = fact["source_id"], fact["page"], fact["quote"]
+        turn_id, document_id = uuid4().hex, document["document_id"]
+        public = dict(
+            turn_id=turn_id, document_id=document_id, revision=1, status="draft",
+            report_title=document.get("title"), report_period=document.get("period"),
+            answer=answer, options=[], citations=[dict(source_id=identity, page=page, quote=quote)],
+        )
+        source = {**pdf_source, "page": page, "box": fact["box"]}
+        return self._save(turn_id, NarrativeTurn(
+            owner, document_id, {identity: source}, public,
+            verified_answer=answer, verified_citations=((identity, page, quote),),
+        ))
 
     def _narrative_lexical_passages(self, document_id: str, task: QueryTask) -> list[dict]:
         """Find matching text in the pinned OCR when search ranks tables first."""

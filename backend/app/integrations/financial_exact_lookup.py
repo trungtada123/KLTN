@@ -81,6 +81,8 @@ def _question_text(question: str) -> str:
 
 def _amount(quote: str) -> Decimal:
     text = quote.replace(".", "").replace("−", "-")
+    if _COMMA_GROUPED_NUMBER.fullmatch(quote):
+        text = text.replace(",", "")
     return Decimal(f"-{text[1:-1]}" if text.startswith("(") else text)
 
 
@@ -271,9 +273,7 @@ class ExactLookup:
     def _valid_cell(row: dict) -> bool:
         literal = row["quote"]
         # Multiple comma groups prove grouping. A single comma can denote a decimal.
-        numeric = _NUMBER.fullmatch(literal) or (
-            row.get("section_source_id") and _COMMA_GROUPED_NUMBER.fullmatch(literal)
-        )
+        numeric = _NUMBER.fullmatch(literal) or _COMMA_GROUPED_NUMBER.fullmatch(literal)
         return bool(numeric and _box(row["box"]) and _box(row["table_box"]))
 
     def pair(self, question: str, document: dict) -> tuple[str, list[dict]] | None:
