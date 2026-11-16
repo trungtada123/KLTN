@@ -26,7 +26,6 @@ def test_chart_opens_the_asset_page_with_an_optional_range(text: str, route: str
 @pytest.mark.parametrize(
     "text",
     [
-        "/chart",
         "/chart FPT X",
         "/chart FPT 5d",
         "/chart FPT 1m 3m",

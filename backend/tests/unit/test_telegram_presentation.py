@@ -27,7 +27,7 @@ def test_financial_sources_remain_complete_without_inaccessible_owner_trace():
     assert "Trang PDF 3" in "\n".join(result.parts)
     assert "21/10/1999" in "\n".join(result.parts)
     assert "Mở bằng chứng" not in str(result.reply_markup)
-    assert "Cuộc trò chuyện mới" in str(result.reply_markup)
+    assert "astro:menu" in str(result.reply_markup)
 
 
 def test_two_financial_columns_and_negative_value_keep_both_citations():
@@ -326,9 +326,8 @@ def test_keyboard_uses_real_evidence_route_and_static_short_callbacks() -> None:
 
     assert rendered.evidence_url == "https://app.trungai.io.vn/evidence/tr_safe_8"
     assert any(button.get("url") == rendered.evidence_url for button in flat)
-    assert any(button.get("url") == WEB for button in flat)
     assert all(0 < len(value.encode("utf-8")) <= 64 for value in callbacks)
-    assert [parse_callback_data(value) for value in callbacks] == ["new_question", "menu"]
+    assert [parse_callback_data(value) for value in callbacks] == ["menu"]
 
 
 def test_malicious_trace_or_base_url_cannot_create_external_evidence_button() -> None:

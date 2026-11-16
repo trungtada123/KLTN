@@ -363,15 +363,8 @@ def _keyboard(trace_id: object, web_base_url: object) -> dict[str, Any] | None:
     rows: list[list[dict[str, str]]] = []
     if evidence:
         rows.append([{"text": "Mở bằng chứng", "url": evidence}])
-    if base:
-        rows.append([{"text": "Astro Fi trên web", "url": base}])
-    callbacks = [
-        {"text": "Cuộc trò chuyện mới", "callback_data": "astro:new_question"},
-        {"text": "Menu", "callback_data": "astro:menu"},
-    ]
-    if all(0 < len(button["callback_data"].encode("utf-8")) <= 64 for button in callbacks):
-        rows.append(callbacks)
-    return {"inline_keyboard": rows} if rows else None
+    rows.append([{"text": "Menu", "callback_data": "astro:menu"}])
+    return {"inline_keyboard": rows}
 
 
 def _safe_markdown(value: str) -> str:

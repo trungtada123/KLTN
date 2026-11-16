@@ -57,8 +57,9 @@ Mỗi đợt có thể dùng một commit riêng để dễ xem phần thay đ�
 
 ## 6. Trạng thái triển khai ngày 16/11/2026
 
-- Đã nối kênh Telegram vào cùng AI router và luồng BCTC đang dùng trên web. Bộ lọc giữ câu hỏi công khai có chữ “số dư”. Menu dùng một danh mục lệnh để đăng ký `/`, có sáu nút chức năng và nút quay lại.
-- BCTC giữ tên báo cáo, trang, dòng/cột và trích dẫn. Nút PDF dùng tham chiếu ngẫu nhiên lưu theo chat, tải PDF qua API kiểm quyền rồi gửi tệp trực tiếp. Capability không xuất hiện trong nút hoặc URL. Bản đầu gửi PDF gốc và ghi trang, chưa có ảnh khoanh ô trên Telegram.
+- Đã nối kênh Telegram vào cùng AI router và luồng BCTC đang dùng trên web. Bộ lọc giữ câu hỏi công khai có chữ “số dư”. Menu chính có bốn chức năng và **Tính năng khác**. Danh sách `/` còn sáu lệnh. Các tác vụ cần mã hỏi người dùng nhập mã trước khi tra.
+- BCTC giữ tên báo cáo, trang, dòng/cột và trích dẫn. **Xem bằng chứng** dùng ảnh trang và tọa độ từ API thật để gửi ảnh khoanh vùng, sau đó người dùng có thể chọn **Tải PDF gốc**. Tham chiếu được lưu riêng theo chat.
+- `/price` yêu cầu cập nhật giá đóng cửa phiên gần nhất qua nguồn SSI. `/quote` đọc giá đã lưu. Hai lệnh ghi ngày phiên và thời điểm thu nhận từ nguồn tương ứng.
 - `/news saved FPT` dùng quan hệ bài–mã và cùng quy tắc liên quan doanh nghiệp với kho tin. `/news FPT` vẫn hỏi qua AI. `/chart FPT 3m` mở lại biểu đồ web với đúng khoảng xem.
 - Lượt thử Thị trường phát hiện người dùng Telegram mới chưa có chủ sở hữu phiên FCData trong database. Đã bổ sung khởi tạo chủ sở hữu cho phiên dữ liệu công khai, không tạo thông tin SSI cá nhân. Đã chuyển cửa sổ lịch sử theo tuần/tháng/quý/năm thành cận ngày trước SQL và tăng giới hạn khung SSE lên 4 MiB để nhận truy vết lịch sử một năm.
 - Nghiệm thu máy đã có kết quả trong [biên bản Telegram](../acceptance/telegram-20261116.md). Xác nhận menu, tải PDF và mở biểu đồ trên điện thoại còn chờ. Nhánh chưa đủ điều kiện gộp vào `main` trước khi hoàn tất bước đó.

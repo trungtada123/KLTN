@@ -177,6 +177,54 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     assert query.service.trace(body["trace_id"]) is None
 
 
+@pytest.mark.parametrize("channel", ["web", "telegram"])
+@pytest.mark.parametrize("force_refresh", [False, True])
+def test_channel_refresh_option_reaches_executed_market_task(client, channel, force_refresh):
+    browser, market, _ = client
+    response = browser.post(
+        "/api/v1/query", headers={"X-Conversation-Key": OWNER}, json={
+            "question": "Giá đóng cửa Alpha", "channel": channel,
+            "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+            "options": {"force_refresh": force_refresh},
+        },
+    )
+    assert response.status_code == 200
+    executed = market.calls[0]
+    assert executed.constraints.refresh is force_refresh
+    assert executed.metrics == ["price_bars.close"] and executed.quote_kind == "daily_close"
+    recorded = response.json()["query_plan"]["tasks"][0]
+    assert recorded["constraints"]["refresh"] is force_refresh
+
+
+@pytest.mark.parametrize("restriction", ["as_of", "snapshot", "pinned", "saved", "task_snapshot"])
+def test_channel_refresh_cannot_override_fixed_or_saved_source(client, monkeypatch, restriction):
+    browser, market, _ = client
+    data = {
+        "question": "Giá đóng cửa Alpha", "channel": "telegram",
+        "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+        "options": {"force_refresh": True},
+    }
+    if restriction == "as_of":
+        data["context"] = {"as_of": "2026-11-06T10:00:00+00:00"}
+    elif restriction == "snapshot":
+        data["dataset_snapshot_id"] = "market-sql-fixed-source"
+    elif restriction == "pinned":
+        market.pinned_scope = object()
+    else:
+        async def interpret(question, context, user_id, gateway):
+            result = plan(question)
+            result.tasks[0].constraints.source_mode = (
+                "saved" if restriction == "saved" else "snapshot"
+            )
+            return result
+
+        monkeypatch.setattr(runtime, "interpret_question", interpret)
+    response = browser.post("/api/v1/query", headers={"X-Conversation-Key": OWNER}, json=data)
+    assert response.status_code == 200
+    assert market.calls[0].constraints.refresh is False
+    assert response.json()["query_plan"]["tasks"][0]["constraints"]["refresh"] is False
+
+
 def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one_card(
     client, monkeypatch,
 ):

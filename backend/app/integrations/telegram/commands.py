@@ -9,6 +9,7 @@ from typing import Literal
 CommandKind = Literal[
     "query",
     "menu",
+    "prompt",
     "saved_news",
     "status",
     "source",
@@ -21,10 +22,10 @@ CommandKind = Literal[
     "error",
 ]
 WatchAction = Literal["list", "add", "remove", "clear"]
-MenuSection = Literal["ask", "financial", "market", "news", "watch", "help"]
+MenuSection = Literal["ask", "financial", "market", "news", "watch", "help", "more"]
 CallbackAction = Literal[
     "menu", "new_question", "ask", "financial", "market", "news", "watch", "help",
-    "price", "chart", "compare",
+    "price", "chart", "compare", "more",
 ]
 
 _TICKER = re.compile(r"^[A-Za-z]{2,5}$")
@@ -43,6 +44,19 @@ _CALLBACKS: dict[str, CallbackAction] = {
     "astro:price": "price",
     "astro:chart": "chart",
     "astro:compare": "compare",
+    "astro:more": "more",
+}
+
+_GUIDED_PROMPTS = {
+    "/price": "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT.",
+    "/quote": "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT.",
+    "/chart": "Bạn muốn xem biểu đồ mã nào? Gửi FPT hoặc FPT 3m.",
+    "/news": "Bạn muốn xem tin về mã nào? Gửi mã, ví dụ FPT, hoặc gõ câu hỏi đầy đủ.",
+    "/history": "Bạn muốn xem lịch sử giá mã nào? Gửi FPT hoặc FPT 1y.",
+    "/compare": "Bạn muốn so sánh những mã nào? Gửi ít nhất hai mã, ví dụ FPT VCB.",
+    "/technical": "Bạn muốn xem chỉ báo của mã nào? Gửi mã, ví dụ FPT.",
+    "/refresh": "Bạn muốn cập nhật giá mã nào? Gửi mã, ví dụ FPT.",
+    "/filings": "Bạn muốn xem công bố của mã nào? Gửi mã, ví dụ FPT.",
 }
 
 
@@ -59,6 +73,7 @@ class CommandResult:
     ticker: str | None = None
     watch_action: WatchAction | None = None
     menu_section: MenuSection | None = None
+    pending_command: str | None = None
 
 
 def _error(command: str, usage: str) -> CommandResult:
@@ -96,6 +111,12 @@ def parse_command(text: str) -> CommandResult:
     head, _, argument = raw.partition(" ")
     command = head.split("@", 1)[0].lower()
     argument = argument.strip()
+
+    if not argument and command in _GUIDED_PROMPTS:
+        return CommandResult(
+            kind="prompt", command=command, pending_command=command,
+            reply=_GUIDED_PROMPTS[command],
+        )
 
     if command in {"/start", "/menu"}:
         return CommandResult(kind="menu", command=command)
@@ -159,12 +180,13 @@ def parse_command(text: str) -> CommandResult:
                 "/refresh": "Dùng /refresh FPT để đọc lại dữ liệu qua query pipeline.",
             }[command]
             return _error(command, usage)
-        prompt = (
-            f"Phân tích kỹ thuật của {symbol}"
-            if command == "/technical"
-            else f"Giá gần nhất của {symbol}"
-        )
-        return _query(command, prompt, force_refresh=command == "/refresh")
+        if command == "/technical":
+            prompt = f"Phân tích kỹ thuật của {symbol}"
+        elif command == "/quote":
+            prompt = f"Giá gần nhất của {symbol}"
+        else:
+            prompt = f"Cập nhật giá đóng cửa phiên gần nhất của {symbol}"
+        return _query(command, prompt, force_refresh=command in {"/price", "/refresh"})
 
     if command == "/history":
         tokens = argument.split()

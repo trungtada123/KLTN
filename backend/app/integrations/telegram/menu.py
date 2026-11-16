@@ -2,19 +2,10 @@
 
 COMMANDS = (
     ("start", "Mở menu Astro Fi"),
-    ("menu", "Chọn chức năng"),
-    ("ask", "Hỏi AI bằng tiếng Việt"),
-    ("bctc", "Hỏi báo cáo tài chính và mở nguồn PDF"),
-    ("news", "Tin tức theo mã hoặc câu hỏi"),
-    ("price", "Giá SSI đã lưu, kèm thời điểm"),
-    ("chart", "Mở biểu đồ theo mã và khoảng thời gian"),
-    ("history", "Lịch sử giá của một mã"),
-    ("compare", "So sánh từ hai mã cổ phiếu"),
-    ("technical", "Chỉ báo kỹ thuật đang có"),
-    ("watch", "Thêm, xem hoặc bỏ mã theo dõi"),
-    ("new", "Bắt đầu cuộc trò chuyện mới"),
-    ("cancel", "Hủy câu hỏi đang xử lý"),
-    ("status", "Kiểm tra trạng thái nguồn"),
+    ("price", "Xem giá phiên gần nhất"),
+    ("chart", "Xem biểu đồ cổ phiếu"),
+    ("news", "Đọc tin theo mã cổ phiếu"),
+    ("bctc", "Hỏi báo cáo tài chính"),
     ("help", "Hướng dẫn sử dụng"),
 )
 
@@ -26,9 +17,8 @@ SECTIONS = {
     ),
     "financial": (
         "Báo cáo tài chính",
-        "Gõ tên doanh nghiệp, kỳ và điều bạn muốn biết. Ví dụ “Theo BCTC hợp nhất PMS quý "
-        "III/2026, công ty được cấp đăng ký doanh nghiệp lần đầu ngày nào?” "
-        "Hoặc dùng /bctc cùng câu hỏi. Sau kết quả, chọn PDF nguồn để xem báo cáo.",
+        "Gõ câu hỏi cùng công ty và kỳ báo cáo. Ví dụ: “Tiền của công ty mẹ FPT cuối tháng "
+        "6/2026 là bao nhiêu?” Sau câu trả lời, bấm xem nguồn ngay trong chat.",
     ),
     "market": (
         "Thị trường",
@@ -37,8 +27,7 @@ SECTIONS = {
     ),
     "news": (
         "Tin tức",
-        "Dùng /news FPT để hỏi tin mới, /news saved FPT để xem bài đã lưu theo mã. "
-        "Bạn cũng có thể hỏi một chủ đề và khoảng thời gian bằng câu tự nhiên.",
+        "Bạn muốn xem tin về mã nào? Gửi mã, ví dụ FPT, hoặc gõ câu hỏi đầy đủ.",
     ),
     "watch": (
         "Theo dõi",
@@ -47,13 +36,16 @@ SECTIONS = {
     ),
     "help": (
         "Trợ giúp",
-        "Gõ / để xem các lệnh hoặc gửi câu hỏi trực tiếp. Dùng /cancel khi cần hủy lượt đang "
-        "xử lý, /new để bắt đầu cuộc trò chuyện mới, /status để xem trạng thái nguồn. "
-        "Danh mục SSI xem trên web Astro Fi. Khóa API và OTP được nhập ở trang Kết nối.",
+        "Chọn chức năng rồi trả lời câu hỏi tiếp theo, hoặc gõ câu hỏi tự nhiên. "
+        "Ví dụ bấm Giá phiên gần nhất rồi gửi FPT. "
+        "Dùng /cancel để hủy, /new để bắt đầu lại. "
+        "Lệnh nâng cao: /history FPT 1y, /compare FPT VCB, /technical FPT, "
+        "/watch FPT và /news saved FPT. Danh mục SSI xem trên web.",
     ),
-    "price": ("Giá cổ phiếu", "Gửi /price FPT để đọc giá SSI đã lưu cùng thời điểm của giá."),
-    "chart": ("Biểu đồ", "Gửi /chart FPT để mở biểu đồ. Có thể chọn kỳ bằng /chart FPT 3m."),
-    "compare": ("So sánh", "Gửi /compare FPT VCB hoặc hỏi tự nhiên về các mã và kỳ cần so sánh."),
+    "price": ("Giá phiên gần nhất", "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT."),
+    "chart": ("Biểu đồ", "Bạn muốn xem biểu đồ mã nào? Gửi FPT hoặc FPT 3m."),
+    "compare": ("So sánh", "Bạn muốn so sánh những mã nào? Gửi hai mã, ví dụ FPT VCB."),
+    "more": ("Tính năng khác", "Theo dõi mã, so sánh hoặc xem hướng dẫn."),
 }
 
 
@@ -61,16 +53,22 @@ def menu_content(web_url: str, section: str | None = None) -> tuple[str, dict]:
     if section in SECTIONS:
         title, content = SECTIONS[section]
         rows = [[{"text": "Quay lại menu", "callback_data": "astro:menu"}]]
-        if section == "market":
-            rows.insert(0, [{"text": SECTIONS[key][0], "callback_data": "astro:" + key}
-                            for key in ("price", "chart", "compare")])
+        if section in {"market", "more"}:
+            rows = [
+                [{"text": SECTIONS[key][0], "callback_data": "astro:" + key} for key in pair]
+                for pair in (("watch", "compare"), ("ask", "help"))
+            ] + [
+                [{"text": "Cuộc trò chuyện mới", "callback_data": "astro:new_question"}],
+                [{"text": "Mở Astro Fi", "url": web_url + "/chat"}],
+                [{"text": "Quay lại menu", "callback_data": "astro:menu"}],
+            ]
         return f"{title}\n\n{content}", {"inline_keyboard": rows}
     rows = [
         [{"text": SECTIONS[key][0], "callback_data": "astro:" + key} for key in pair]
-        for pair in (("ask", "financial"), ("market", "news"), ("watch", "help"))
+        for pair in (("price", "chart"), ("financial", "news"))
     ]
-    rows.append([{"text": "Mở Astro Fi", "url": web_url + "/chat"}])
+    rows.append([{"text": "Tính năng khác", "callback_data": "astro:more"}])
     return (
-        "Astro Fi\n\nChọn chức năng hoặc gửi câu hỏi trực tiếp bằng tiếng Việt.",
+        "Astro Fi\n\nBạn muốn xem gì? Chọn bên dưới hoặc gõ câu hỏi trực tiếp.",
         {"inline_keyboard": rows},
     )

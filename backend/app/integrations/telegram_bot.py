@@ -32,9 +32,11 @@ from app.integrations.telegram.backend_client import (
 from app.integrations.telegram.commands import parse_callback_data, parse_command
 from app.integrations.telegram.financial_sources import (
     fetch_pdf,
-    financial_turns,
-    source_description,
+    fetch_preview,
+    source_groups,
+    upgrade_legacy_source,
 )
+from app.integrations.telegram.interaction import begin_guided, cancel_guided, resolve_guided
 from app.integrations.telegram.menu import COMMANDS, menu_content
 from app.integrations.telegram.presentation import (
     format_query_response as format_query_response,
@@ -50,6 +52,7 @@ from app.integrations.telegram.security import (
     protect_telegram_logs,
     valid_bot_token,
 )
+from app.integrations.telegram.source_preview import render_source_image
 from app.integrations.telegram.state import (
     PollingLock,
     QueueFull,
@@ -224,9 +227,12 @@ class TelegramBot:
         return chat_id, message
 
     async def _telegram_call(
-        self, client: httpx.AsyncClient, method: str, payload: dict[str, Any]
+        self, client: httpx.AsyncClient, method: str, payload: dict[str, Any], *,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
     ) -> Any:
-        if self._pace_outbound and method in {"sendMessage", "editMessageText"}:
+        if self._pace_outbound and method in {
+            "sendMessage", "editMessageText", "sendPhoto", "sendDocument",
+        }:
             chat_id = payload["chat_id"]
             async with self._send_lock:
                 now = time.monotonic()
@@ -243,6 +249,8 @@ class TelegramBot:
                 self._outbound_at[chat_id] = now
                 self._global_outbound.append(now)
         transport = self._transport or TelegramTransport(self.token, client=client)
+        if files:
+            return await transport.call(method, payload, files=files)
         return await transport.call(method, payload)
 
     async def _send(
@@ -262,6 +270,7 @@ class TelegramBot:
     async def _menu(
         self, client: httpx.AsyncClient, chat_id: int, section: str | None = None,
     ) -> None:
+        cancel_guided(self.state, chat_id)
         text, markup = menu_content(self.web_url, section)
         await self._send(
             client,
@@ -270,51 +279,76 @@ class TelegramBot:
             markup=markup,
         )
 
-    async def _send_pdf(self, client: httpx.AsyncClient, chat_id: int, key: str) -> None:
+    async def _prompt_for_ticker(
+        self, client: httpx.AsyncClient, chat_id: int, command: str,
+    ) -> None:
+        prompt = begin_guided(self.state, chat_id, command)
+        await self._send(client, chat_id, prompt.reply or "Bạn muốn xem mã nào?",
+                         markup={"inline_keyboard": [[
+            {"text": "Quay lại menu", "callback_data": "astro:menu"},
+        ]]})
+
+    async def _show_source(
+        self, client: httpx.AsyncClient, chat_id: int, key: str, *, download: bool = False,
+    ) -> None:
         source = self.state.pdf_source(chat_id, key)
         if source is None:
             await self._send(
                 client, chat_id, "Nguồn này đã hết hạn hoặc thuộc cuộc trò chuyện khác."
             )
             return
+        save_pdf = {"inline_keyboard": [[
+            {"text": "Tải PDF gốc", "callback_data": "astro:document:" + key},
+        ]]}
         try:
-            data = await fetch_pdf(client, self._api_root, source)
-            transport = self._transport or TelegramTransport(self.token, client=client)
-            await transport.call(
-                "sendDocument", {"chat_id": chat_id, "caption": source["description"][:1000]},
-                files={"document": ("bao-cao-tai-chinh.pdf", data, "application/pdf")},
+            if download:
+                data = await fetch_pdf(client, self._api_root, source)
+                await self._telegram_call(
+                    client, "sendDocument",
+                    {"chat_id": chat_id, "caption": source["description"][:850]},
+                    files={"document": ("bao-cao-tai-chinh.pdf", data, "application/pdf")},
+                )
+                return
+            source = await upgrade_legacy_source(client, self._api_root, source)
+            previews = await asyncio.gather(*(
+                fetch_preview(client, self._api_root, source, ref)
+                for ref in source["references"]
+            ))
+            image = await asyncio.to_thread(render_source_image, previews)
+            caption = source["description"][:850]
+            if source["related"]:
+                caption += "\nĐoạn tham khảo · chưa đủ căn cứ xác nhận đáp án."
+            if not image.highlighted:
+                caption += "\nĐã xác định trang. Chưa có vị trí để khoanh vùng."
+            await self._telegram_call(
+                client, "sendPhoto", {"chat_id": chat_id, "caption": caption,
+                                      "reply_markup": save_pdf},
+                files={"photo": (f"nguon-trang-{image.page}.png", image.png, "image/png")},
             )
         except (httpx.HTTPError, BackendQueryError):
             await self._send(
                 client, chat_id,
-                "Chưa mở được PDF của lượt hỏi này. Bạn có thể hỏi lại để lấy nguồn mới.",
+                "Chưa tải được PDF gốc. Bạn có thể hỏi lại để lấy nguồn mới."
+                if download else "Chưa xem được ảnh trang nguồn. Bạn vẫn có thể mở PDF gốc.",
+                markup=None if download else save_pdf,
             )
 
-    def _pdf_buttons(self, chat_id: int, result: dict, capability: str) -> list[list[dict]]:
-        rows, seen = [], set()
-        for turn in financial_turns(result):
-            if not turn.get("citations") and not turn.get("candidate_pdf_available"):
-                continue
-            document = turn.get("document_id") or turn["turn_id"]
-            if document in seen:
-                continue
-            seen.add(document)
-            section = next(
-                (
-                    section for section in (result.get("sections") or [])
-                    if isinstance(section, dict)
-                    and (section.get("financial") or {}).get("turn_id") == turn["turn_id"]
-                ), {}
-            )
-            description = source_description(turn, section)
+    def _source_buttons(self, chat_id: int, result: dict, capability: str) -> list[list[dict]]:
+        rows = []
+        groups = source_groups(result)
+        for group in groups:
             key = secrets.token_hex(6)
             self.state.save_pdf_source(chat_id, key, {
-                "turn_id": turn["turn_id"], "revision": turn["revision"],
+                **group,
                 "conversation_id": result["conversation_id"], "capability": capability,
-                "document_sha256": turn.get("document_sha256"), "description": description,
             })
+            label = "Xem bằng chứng"
+            if group["related"]:
+                label = "Xem đoạn tham khảo"
+            if len(groups) > 1:
+                label += f" · Trang {group['page']} · {group['title'][:30]}"
             rows.append([{
-                "text": "PDF nguồn · " + description[:44], "callback_data": "astro:pdf:" + key,
+                "text": label, "callback_data": "astro:pdf:" + key,
             }])
         return rows
 
@@ -356,6 +390,7 @@ class TelegramBot:
         silent_if_idle: bool = False,
         wait_for_stop: bool = False,
     ) -> None:
+        guided = cancel_guided(self.state, chat_id) if nonce is None else False
         active = self._active.get(chat_id)
         if before_update_id is not None and (
             type(before_update_id) is not int or before_update_id < 0
@@ -378,6 +413,8 @@ class TelegramBot:
         if not active:
             if queued:
                 await self._send(client, chat_id, "Đã hủy câu hỏi đang chờ xử lý.")
+            elif guided and not silent_if_idle:
+                await self._send(client, chat_id, "Đã hủy bước nhập mã.")
             elif not silent_if_idle:
                 await self._send(client, chat_id, "Không có câu hỏi tương ứng đang chạy.")
             return
@@ -473,9 +510,13 @@ class TelegramBot:
                     client, "answerCallbackQuery", {"callback_query_id": callback_id}
                 )
             data = str(callback.get("data") or "")
-            if re.fullmatch(r"astro:pdf:[a-f0-9]{12}", data):
+            if source_action := re.fullmatch(r"astro:(pdf|document):([a-f0-9]{12})", data):
                 if self.limiter.allow(str(chat_id)):
-                    await self._send_pdf(client, chat_id, data.rsplit(":", 1)[1])
+                    await self._show_source(
+                        client, chat_id, source_action[2], download=source_action[1] == "document",
+                    )
+                else:
+                    await self._send(client, chat_id, "Bạn đã xem nhiều nguồn. Chờ một chút nhé.")
                 return
             if re.fullmatch(r"astro:cancel:[a-f0-9]{12}", data):
                 await self._cancel(client, chat_id, data.rsplit(":", 1)[1])
@@ -498,7 +539,9 @@ class TelegramBot:
                 )
                 await self._new_conversation(client, chat_id)
                 return
-            if action:
+            if action in {"price", "chart", "news", "compare"}:
+                await self._prompt_for_ticker(client, chat_id, f"/{action}")
+            elif action:
                 await self._menu(client, chat_id, None if action == "menu" else action)
             return
         else:
@@ -518,7 +561,7 @@ class TelegramBot:
                 "trên máy của bạn; nếu đã gửi khóa, hãy thu hồi khóa đó.",
             )
             return
-        command = parse_command(text)
+        command = parse_command(resolve_guided(self.state, chat_id, text) or text)
         if command.kind == "cancel":
             await self._cancel(client, chat_id, before_update_id=update.get("update_id"))
             return
@@ -563,7 +606,9 @@ class TelegramBot:
                     client, chat_id, "Đã đạt giới hạn lượt hỏi. Chờ khoảng một phút rồi thử lại."
                 )
             return
-        if command.kind == "menu":
+        if command.kind == "prompt" and command.pending_command:
+            await self._prompt_for_ticker(client, chat_id, command.pending_command)
+        elif command.kind == "menu":
             await self._menu(client, chat_id, command.menu_section)
         elif command.kind == "chart":
             await self._send(
@@ -661,7 +706,7 @@ class TelegramBot:
                         command.force_refresh,
                         nonce,
                         update_id=update_id,
-                        cached_price=command.command in {"/price", "/quote"},
+                        cached_price=command.command == "/quote",
                     )
                 )
                 self._active[chat_id] = (task, nonce)
@@ -815,8 +860,8 @@ class TelegramBot:
                 )
                 result["conversation_id"] = conversation_id
             rendered = render_answer(result, web_base_url=self.web_url, max_messages=4)
-            if not cached_price and financial_turns(result):
-                source_buttons = self._pdf_buttons(chat_id, result, conversation_capability)
+            if not cached_price:
+                source_buttons = self._source_buttons(chat_id, result, conversation_capability)
                 if source_buttons:
                     markup = rendered.reply_markup or {"inline_keyboard": []}
                     markup["inline_keyboard"] = source_buttons + markup.get("inline_keyboard", [])
@@ -920,7 +965,7 @@ class TelegramBot:
         if isinstance(callback, dict):
             data = str(callback.get("data") or "")
             if parse_callback_data(data) is None and not re.fullmatch(
-                r"astro:(?:cancel|pdf):[a-f0-9]{12}", data
+                r"astro:(?:cancel|pdf|document):[a-f0-9]{12}", data
             ):
                 data = ""
             return {

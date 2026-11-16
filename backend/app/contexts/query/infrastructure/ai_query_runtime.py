@@ -804,6 +804,17 @@ async def execute_owned_ai_query(
                 continued_news = True
         recover_financial_equality(plan)
         resolve_plan_news_source_modes(plan, context)
+        # The channel's explicit refresh control must not depend on whether
+        # the planner repeated that request in its natural-language rewrite.
+        # Fixed-source replay and saved-only requests retain their boundaries.
+        if (
+            request.options.force_refresh
+            and request.context.as_of is None and request.dataset_snapshot_id is None
+            and getattr(market_service, "pinned_scope", None) is None
+        ):
+            for task in plan.tasks:
+                if task.service == "market" and task.constraints.source_mode in {"auto", "live"}:
+                    task.constraints.refresh = True
         base["query_plan"] = plan.model_dump(mode="json")
         compose_scalar = financial_ai and any(
             task.service == "financial" and task.operation == "lookup" for task in plan.tasks

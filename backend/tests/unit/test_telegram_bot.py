@@ -1,5 +1,6 @@
 """Channel contract tests: real HTTP/SSE framing with no Telegram/provider network."""
 
+import base64
 import hashlib
 import json
 from uuid import UUID
@@ -54,7 +55,7 @@ def test_reference_excerpt_only_offers_pdf_when_backend_registered_it(bot, pdf_a
             "candidate_sources": [{"page": 47, "quote": "Đoạn liên quan", "source_id": "note"}],
         },
     }
-    rows = bot._pdf_buttons(42, result, "C" * 43)
+    rows = bot._source_buttons(42, result, "C" * 43)
     assert bool(rows) is pdf_available
     if rows:
         source_key = rows[0][0]["callback_data"].removeprefix("astro:pdf:")
@@ -165,22 +166,22 @@ async def test_news_uses_shared_synthesis_real_progress_and_correct_sources(bot)
     )
 
 
-@pytest.mark.parametrize("command", ["/price fpt", "/quote F P T"])
 @pytest.mark.asyncio
-async def test_price_is_cache_only_not_a_costly_query(bot, command):
+async def test_quote_is_cache_only_not_a_costly_query(bot):
     channel = Channel()
     async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
-        await bot.handle_update(client, update(command))
+        await bot.handle_update(client, update("/quote F P T"))
     backend = [call for call in channel.calls if call[0].startswith("/api/")]
     assert [call[0] for call in backend] == ["/api/v1/integrations/telegram/price/FPT"]
     assert backend[0][1] == "GET"
 
 
+@pytest.mark.parametrize("command", ["/price FPT", "/refresh FPT"])
 @pytest.mark.asyncio
-async def test_refresh_is_explicit_and_uses_normal_shared_query(bot):
+async def test_refresh_is_explicit_and_uses_normal_shared_query(bot, command):
     channel = Channel()
     async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
-        await bot.handle_update(client, update("/refresh FPT"))
+        await bot.handle_update(client, update(command))
     query = next(call for call in channel.calls if call[0] == "/api/v1/query/stream")
     assert query[2]["options"]["force_refresh"] is True
 
@@ -243,7 +244,7 @@ async def test_public_balance_reaches_backend_and_menu_preserves_conversation(bo
         assert safe["message"]["text"] == question
         await bot.handle_update(client, safe)
         binding = bot.state.get_backend_conversation("42")
-        sections = ("menu", "financial", "news", "market", "watch", "help", "ask")
+        sections = ("menu", "financial", "news", "market", "watch", "help", "ask", "more")
         for index, name in enumerate(sections):
             safe = bot._safe_update(callback("astro:" + name, update_id=200 + index))
             bot.state.enqueue_update(200 + index, safe)
@@ -253,8 +254,23 @@ async def test_public_balance_reaches_backend_and_menu_preserves_conversation(bo
     assert channel.questions == [question]
     texts = [call[2]["text"] for call in channel.calls if call[0].endswith("sendMessage")]
     assert any("Báo cáo tài chính" in text for text in texts)
-    menu = next(call[2] for call in channel.calls if "Chọn chức năng" in call[2].get("text", ""))
-    assert [len(row) for row in menu["reply_markup"]["inline_keyboard"]] == [2, 2, 2, 1]
+    menu = next(call[2] for call in channel.calls if "Bạn muốn xem gì?" in call[2].get("text", ""))
+    assert [len(row) for row in menu["reply_markup"]["inline_keyboard"]] == [2, 2, 1]
+
+
+@pytest.mark.parametrize("start", [update("/price"), callback("astro:price")])
+@pytest.mark.asyncio
+async def test_price_without_ticker_prompts_then_uses_reply(bot, start):
+    channel = Channel()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, bot._safe_update(start))
+        assert "Bạn muốn xem giá mã nào?" in channel.calls[-1][2]["text"]
+        assert channel.questions == []
+        await bot.handle_update(client, update("FPT", update_id=501))
+    query = next(call for call in channel.calls if call[0] == "/api/v1/query/stream")
+    assert "giá đóng cửa" in query[2]["question"]
+    assert "FPT" in query[2]["question"]
+    assert query[2]["options"]["force_refresh"] is True
 
 
 @pytest.mark.asyncio
@@ -268,8 +284,12 @@ async def test_chart_sends_web_link_with_validated_range_without_query(bot):
 
 
 @pytest.mark.asyncio
-async def test_pdf_is_retrieved_with_owner_key_and_delivered_to_same_chat_after_restart(bot):
+async def test_source_photo_uses_owner_key_and_pdf_download_is_separate_after_restart(bot):
+    pymupdf = pytest.importorskip("pymupdf")
     pdf = b"%PDF-1.7\nsource-pdf\n%%EOF"
+    with pymupdf.open() as document:
+        page = document.new_page(width=120, height=160)
+        image = page.get_pixmap().tobytes("png")
     channel = Channel()
     channel.result.update({
         "trace_id": "aq_test", "owner_scoped": True,
@@ -283,6 +303,19 @@ async def test_pdf_is_retrieved_with_owner_key_and_delivered_to_same_chat_after_
     calls = []
 
     def handle(request):
+        if request.url.path.endswith("/sources/note-3"):
+            calls.append(request)
+            assert request.headers["x-conversation-key"]
+            assert "capability" not in str(request.url)
+            return httpx.Response(200, json={
+                "page": 3, "png_base64": base64.b64encode(image).decode(),
+                "boxes": [{"x": .1, "y": .2, "w": .7, "h": .1}], "context_boxes": [],
+            })
+        if request.url.path.endswith("/sendPhoto"):
+            calls.append(request)
+            assert b"\x89PNG\r\n\x1a\n" in request.content
+            assert b"nguon-trang-3.png" in request.content
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 24}})
         if request.url.path.endswith("/pdf"):
             calls.append(request)
             assert request.headers["x-conversation-key"]
@@ -308,7 +341,11 @@ async def test_pdf_is_retrieved_with_owner_key_and_delivered_to_same_chat_after_
         await restarted.handle_update(client, restarted._safe_update(callback(action, chat=99)))
         assert calls == []
         await restarted.handle_update(client, restarted._safe_update(callback(action)))
-    assert [call.url.path.rsplit("/", 1)[-1] for call in calls] == ["pdf", "sendDocument"]
+        assert [call.url.path.rsplit("/", 1)[-1] for call in calls] == ["note-3", "sendPhoto"]
+        download = action.replace("astro:pdf:", "astro:document:")
+        assert download.encode() in calls[-1].content
+        await restarted.handle_update(client, restarted._safe_update(callback(download)))
+    assert [call.url.path.rsplit("/", 1)[-1] for call in calls[2:]] == ["pdf", "sendDocument"]
     assert b'name="chat_id"\r\n\r\n42' in calls[-1].content
 
 
