@@ -7,7 +7,8 @@ import os
 import sys
 from pathlib import Path
 
-from bootstrap import EXPECTED, config, digest
+from bootstrap import config
+from releases import default_release, load_release
 
 
 def linux_artifacts(value: str, distro: str) -> str:
@@ -27,7 +28,7 @@ def linux_artifacts(value: str, distro: str) -> str:
     return value
 
 
-def configure(repo: Path, runtime: Path, financial: bool) -> dict:
+def configure(repo: Path, runtime: Path, financial: bool, descriptor: Path | None = None) -> dict:
     backend = repo / "backend"
     if not (backend / "app/main.py").is_file():
         raise ValueError("Main backend source is missing")
@@ -52,13 +53,22 @@ def configure(repo: Path, runtime: Path, financial: bool) -> dict:
     )
     if financial:
         home = cfg["home"]
-        exact = home / "assets/exact-lookup.json"
-        if not exact.is_file() or digest(exact) != EXPECTED["exact-lookup.json"]:
-            raise ValueError("Pinned exact index is missing; run Start.ps1/preflight first")
+        release = load_release(home, descriptor)
+        baseline = default_release(home)
+        # A newly activated catalog must be ready when its first user asks a
+        # financial question. The original cold-start option remains for R2.
+        if release != baseline:
+            os.environ["FINANCIAL_REPORTS_PREWARM"] = "true"
+            if base.financial_reports_worker_cpu_threads is None:
+                os.environ["FINANCIAL_REPORTS_WORKER_CPU_THREADS"] = "2"
         os.environ.update(
-            FINANCIAL_REPORTS_BUNDLE=str(home / "catalog"),
-            FINANCIAL_REPORTS_EXACT_INDEX=str(exact),
-            FINANCIAL_REPORTS_EXACT_INDEX_SHA256=EXPECTED["exact-lookup.json"],
+            FINANCIAL_REPORTS_BUNDLE=release["bundle"],
+            FINANCIAL_REPORTS_EXACT_INDEX=release["exact_index"],
+            FINANCIAL_REPORTS_EXACT_INDEX_SHA256=release["exact_index_sha256"],
+            FINANCIAL_REPORTS_SOURCE_HISTORY=str(home / "state/report-sources.sqlite3"),
+            FINANCIAL_REPORTS_LEGACY_BUNDLE=baseline["bundle"],
+            FINANCIAL_REPORTS_LEGACY_EXACT_INDEX=baseline["exact_index"],
+            FINANCIAL_REPORTS_LEGACY_EXACT_INDEX_SHA256=baseline["exact_index_sha256"],
             FINANCIAL_REPORTS_PYTHON=str(home / "worker-python"),
             SENTENCE_TRANSFORMERS_HOME=str(cfg["embedding_cache"]),
             TIKTOKEN_CACHE_DIR=str(cfg["tokenizer_cache"]),
@@ -100,9 +110,11 @@ def main() -> None:
     parser.add_argument("mode", choices=("serve", "check"))
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--financial", choices=("true", "false"), required=True)
+    parser.add_argument("--release", type=Path)
     args = parser.parse_args()
     runtime = Path(__file__).resolve().parent
-    report = configure(args.repo.resolve(), runtime, args.financial == "true")
+    descriptor = args.release.resolve(strict=True) if args.release is not None else None
+    report = configure(args.repo.resolve(), runtime, args.financial == "true", descriptor)
     if args.mode == "check":
         from app.core.config import Settings
         from alembic.config import Config

@@ -70,7 +70,7 @@ def cafef_publication_record(record: dict) -> dict:
         or record.get("current") is not True
     ):
         raise ManifestImportError("CafeF publication requires a current verified PDF")
-    if record.get("report_scope") not in {"consolidated", "parent", "separate"}:
+    if record.get("report_scope") not in {"combined", "consolidated", "parent", "separate"}:
         raise ManifestImportError("CafeF publication requires a supported verified scope")
     page = urlsplit(_required_text(record, "source_page_url"))
     if page.scheme != "https" or page.netloc not in {"cafef.vn", "www.cafef.vn"} or not page.path:

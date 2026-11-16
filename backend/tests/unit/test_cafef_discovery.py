@@ -70,6 +70,28 @@ def test_aggregate_refuses_to_advance_on_repeated_page():
             CafeFDiscovery(client, page_size=1).aggregate(date(2026, 8, 14), date(2026, 8, 14))
 
 
+def test_scoped_aggregate_counts_untracked_zip_but_only_validates_tracked_attachments():
+    timestamp = "2026-09-16T12:00:00+07:00"
+    untracked = _row("untracked", timestamp, ticker="TCB", filename="TCB_20Q2_BCTC_HNSX.zip")
+    untracked["LinkFile"] = "Images/Uploaded/DuLieuDownload/2020/TCB_20Q2_BCTC_HNSX.zip"
+    tracked = _row("tracked", timestamp)
+    pages = []
+
+    def respond(request):
+        page = request.url.params["pageindex"]
+        pages.append(page)
+        return _listing(2, untracked if page == "1" else tracked)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        discovery = CafeFDiscovery(client, page_size=1)
+        day = date(2026, 9, 16)
+        found = discovery.aggregate(day, day, tickers=frozenset({"PMS", "FPT", "PTX"}))
+        assert [record.source_identity for record in found] == ["cafef:aggregate:FPT:tracked"]
+        assert pages == ["1", "2"]
+        with pytest.raises(DiscoveryError, match="Unexpected CafeF attachment URL"):
+            discovery.aggregate(day, day, tickers=frozenset({"FPT", "TCB"}))
+
+
 def test_temporary_failure_on_later_page_can_finish_in_same_scan(monkeypatch):
     waits = []
     monkeypatch.setattr(
@@ -91,7 +113,8 @@ def test_temporary_failure_on_later_page_can_finish_in_same_scan(monkeypatch):
     assert calls == ["1", "2", "2"] and waits == [2]
 
 
-def test_single_day_ceiling_splits_by_cafef_board(monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_single_day_ceiling_splits_by_cafef_board(monkeypatch, scoped):
     from app.contexts.ingestion.infrastructure import cafef_discovery
 
     monkeypatch.setattr(cafef_discovery, "_AGGREGATE_COUNT_LIMIT", 4)
@@ -100,13 +123,14 @@ def test_single_day_ceiling_splits_by_cafef_board(monkeypatch):
         board = request.url.params["center"]
         if not board:
             return _listing(4)
-        row = {**_row(board, "2026-08-14T12:00:00+07:00"), "TradeCenterId": int(board)}
+        ticker = "FPT" if board == "1" else "TCB"
+        row = {**_row(board, "2026-08-14T12:00:00+07:00", ticker=ticker), "TradeCenterId": int(board)}
         return _listing(1, row)
 
     day = date(2026, 8, 14)
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        records = CafeFDiscovery(client).aggregate(day, day)
-    assert {row.metadata["exchange_id"] for row in records} == {1, 2, 8, 9}
+        records = CafeFDiscovery(client).aggregate(day, day, tickers=frozenset({"FPT"}) if scoped else None)
+    assert {row.metadata["exchange_id"] for row in records} == ({1} if scoped else {1, 2, 8, 9})
 
 
 def test_issuer_does_not_follow_redirect_to_untrusted_host():

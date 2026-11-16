@@ -56,8 +56,10 @@ class Reports:
         }
 
 
-def build(reports=None):
-    return build_public_query_context(Db(), now=datetime(2026, 1, 2, tzinfo=UTC), reports=reports)
+def build(reports=None, **kwargs):
+    return build_public_query_context(
+        Db(), now=datetime(2026, 1, 2, tzinfo=UTC), reports=reports, **kwargs,
+    )
 
 
 def test_source_catalog_yields_own_dates_scope_and_choices_without_numeric_rows():
@@ -75,6 +77,22 @@ def test_unregistered_exact_index_cannot_supply_dates_or_choices():
     context = build(Reports(registered=False))
     assert context["documents"][0]["instant_dates"] == []
     assert context["metric_ambiguities"] == []
+
+
+def test_public_planner_uses_cafef_revision_and_retains_explicit_pinned_report():
+    reports = Reports()
+    original = {
+        **reports.catalog()["documents"][0], "provenance": "cafef", "status": "ready",
+        "period": "Báo cáo riêng 6 tháng 2025", "period_end": "2025-06-30",
+    }
+    replacement = {
+        **original, "document_id": "report-b", "sha256": "pdf-version-b",
+        "replaces_sha256": original["sha256"],
+    }
+    reports.catalog = lambda: {"documents": [original, replacement]}
+    assert [doc["id"] for doc in build(reports)["documents"]] == ["report-b"]
+    pinned = build(reports, pinned_document_id="report-a")
+    assert [doc["id"] for doc in pinned["documents"]] == ["report-a", "report-b"]
 
 
 def test_another_pdf_version_is_rejected_instead_of_reusing_old_metadata():

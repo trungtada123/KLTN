@@ -15,7 +15,7 @@ from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.news.application.planner import _COMPANY_ALIASES
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
 from app.db.models import InstrumentRecord
-from app.integrations.financial_report_selection import COMPANY_ALIASES
+from app.integrations.financial_report_selection import COMPANY_ALIASES, current_report_documents
 from sqlalchemy import select
 
 
@@ -42,6 +42,7 @@ def build_public_query_context(
     as_of: datetime | None = None,
     snapshot_id: str | None = None,
     question: str = "",
+    pinned_document_id: str | None = None,
 ) -> dict:
     if now.tzinfo is None:
         raise ValueError("Interpreter calendar clock must include timezone")
@@ -69,7 +70,7 @@ def build_public_query_context(
         catalog = reports.catalog()
         exact = getattr(reports, "_exact", None)
         index = exact.documents if exact is not None and exact._registered() else {}
-        for public in catalog["documents"]:
+        for public in current_report_documents(catalog["documents"], pinned_id=pinned_document_id):
             doc_id, ticker = public["document_id"], public.get("ticker")
             entry = index.get(doc_id, {})
             if entry and entry.get("sha256") != public["sha256"]:
@@ -81,7 +82,7 @@ def build_public_query_context(
                 id=doc_id,
                 ticker=ticker,
                 title=public["title"],
-                scope=next(iter(scopes)) if len(scopes) == 1 else None,
+                scope=public.get("report_scope") or (next(iter(scopes)) if len(scopes) == 1 else None),
                 report_period=period.get("value"),
                 instant_dates=sorted({row["day"] for row in rows if row.get("day")}),
                 metadata_note="Report cover is not evidence that every metric has every period.",

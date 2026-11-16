@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -11,8 +12,13 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from uuid import uuid4
 
 from bootstrap import config, stage
+from releases import (
+    ACTIVE, catalog_matches, default_release, document_pins, load_release, read_json, selected_releases,
+    validate_release, write_json,
+)
 
 
 def process_info(pid: int) -> dict | None:
@@ -120,7 +126,7 @@ def stop_owned(record: dict, repo: Path, runtime: Path, *,
         raise RuntimeError("The managed backend or worker did not stop")
 
 
-def preflight(repo: Path, runtime: Path, financial: bool) -> None:
+def preflight(repo: Path, runtime: Path, financial: bool, descriptor: Path | None = None) -> None:
     cfg = config(runtime)
     if sys.version_info[:2] != (3, 12):
         raise ValueError("Use the configured Python 3.12 host environment")
@@ -133,23 +139,142 @@ def preflight(repo: Path, runtime: Path, financial: bool) -> None:
         ).strip()
         if version != "3.11":
             raise ValueError("R2 requires its isolated Python 3.11 worker")
-    subprocess.run([str(cfg["host_python"]), "-B", str(runtime / "launch.py"), "check",
-                    "--repo", str(repo), "--financial", str(financial).lower()],
+    subprocess.run(launch_command(cfg, runtime, repo, "check", financial, descriptor),
                    check=True, timeout=30)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("status", "preflight", "start", "stop"))
-    parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--financial", choices=("true", "false"), default="true")
-    args = parser.parse_args()
-    repo = args.repo.resolve(strict=True)
-    runtime = Path(__file__).resolve().parent
-    cfg = config(runtime)
+def launch_command(cfg: dict, runtime: Path, repo: Path, mode: str, financial: bool,
+                   descriptor: Path | None = None) -> list[str]:
+    result = [str(cfg["host_python"]), "-B", str(runtime / "launch.py"), mode,
+              "--repo", str(repo), "--financial", str(financial).lower()]
+    if descriptor is not None:
+        result.extend(("--release", str(descriptor)))
+    return result
+
+
+def http_catalog(release: dict, *, ready: bool = False) -> bool:
+    request = urllib.request.Request("http://127.0.0.1:8000/api/v1/financial-reports",
+                                     headers={"X-Conversation-Key": uuid4().hex})
+    with urllib.request.urlopen(request, timeout=4) as response:
+        catalog = json.load(response)
+    if not catalog_matches(catalog, release):
+        return False
+    if not ready:
+        return True
+    if catalog.get("worker_startup") == "unavailable":
+        raise RuntimeError("The financial worker could not load the selected catalog")
+    return catalog.get("worker_startup") == "ready"
+
+
+def wait_for_financial_worker(release: dict) -> None:
+    deadline = time.monotonic() + 210
+    while time.monotonic() < deadline:
+        if http_catalog(release, ready=True):
+            return
+        time.sleep(1)
+    raise RuntimeError("The financial worker did not become ready for the selected catalog")
+
+
+def start_backend(cfg: dict, repo: Path, runtime: Path, financial: bool,
+                  descriptor: Path | None = None, release: dict | None = None) -> None:
     state = cfg["home"] / "state"
     record_path = state / "backend.json"
-    record = json.loads(record_path.read_text()) if record_path.is_file() else {}
+    if busy():
+        raise RuntimeError("Port 8000 is in use; existing processes were left running")
+    with (state / "backend.log").open("ab") as log:
+        process = subprocess.Popen(
+            launch_command(cfg, runtime, repo, "serve", financial, descriptor),
+            cwd=repo / "backend", stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    record = {"pid": process.pid, "start_ticks": start_ticks(process.pid),
+              "repo": str(repo), "financial": financial}
+    try:
+        write_json(record_path, record)
+        for _ in range(60):
+            if process.poll() is not None:
+                raise RuntimeError("Main backend exited; inspect the private runtime backend.log")
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=1) as response:
+                    if response.status == 200:
+                        if release is not None and not http_catalog(release):
+                            raise RuntimeError("Main API reported a different financial catalog")
+                        if release is not None and release != default_release(cfg["home"]):
+                            wait_for_financial_worker(release)
+                        print("Main API ready at http://127.0.0.1:8000")
+                        return
+            except OSError:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("Main backend did not become healthy; inspect its private runtime backend.log")
+    except BaseException:
+        stop_owned(record, repo, runtime)
+        record_path.unlink(missing_ok=True)
+        raise
+
+
+def change_release(args, cfg: dict, repo: Path, runtime: Path, record: dict, running: bool) -> None:
+    home = cfg["home"]
+    state = home / "state"
+    pair = selected_releases(home)
+    # An active asset may be damaged. Rollback must still be able to validate and start
+    # the last selected pair independently of it.
+    current = pair["active"] or default_release(home)
+    if running and record.get("financial") is not True:
+        raise RuntimeError("The managed backend has BCTC disabled; enable it before changing releases")
+    if args.mode == "rollback":
+        if pair["previous"] is None:
+            raise RuntimeError("There is no previous financial release to restore")
+        desired = validate_release(pair["previous"], home, verify_pdfs=True)
+    else:
+        descriptor = args.release.resolve(strict=True)
+        desired = validate_release(read_json(descriptor), descriptor.parent, verify_pdfs=True)
+        current_pins, desired_pins = document_pins(current), document_pins(desired)
+        if current_pins.items() - desired_pins.items():
+            raise RuntimeError("Candidate omits or changes a PDF in the current financial catalog")
+    previous = pair["previous"] if desired == current else current
+    matches = False
+    if running:
+        try:
+            matches = http_catalog(desired, ready=desired != default_release(home))
+        except (OSError, RuntimeError):
+            pass
+    if matches:
+        if desired != current:
+            write_json(state / ACTIVE, {"active": desired, "previous": previous})
+        print("Main API already serves the requested financial release")
+        return
+    # Test settings/database before interrupting the web. The candidate launch descriptor is private
+    # and immutable for this run, including after the selected pair is committed.
+    releases = state / "releases"
+    releases.mkdir(exist_ok=True)
+    descriptor = releases / f"{desired['source_manifest_sha256']}-{desired['exact_index_sha256']}.json"
+    write_json(descriptor, desired)
+    preflight(repo, runtime, True, descriptor)
+    if running:
+        stop_owned(record, repo, runtime)
+        (state / "backend.json").unlink(missing_ok=True)
+    started = False
+    try:
+        start_backend(cfg, repo, runtime, True, descriptor, desired)
+        started = True
+        write_json(state / ACTIVE, {"active": desired, "previous": previous})
+    except BaseException as error:
+        if started:
+            stop_owned(read_json(state / "backend.json"), repo, runtime)
+            (state / "backend.json").unlink(missing_ok=True)
+        if running:
+            try:
+                start_backend(cfg, repo, runtime, True, release=current)
+            except Exception as restore_error:
+                raise RuntimeError("Activation failed and the previous API could not be restarted") from restore_error
+        raise RuntimeError("Financial release was not selected; previous selection retained") from error
+    print(json.dumps({"active": desired, "previous": previous}, ensure_ascii=False))
+
+
+def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
+    record_path = cfg["home"] / "state/backend.json"
+    record = read_json(record_path) if record_path.is_file() else {}
     running = owned(record, repo, runtime)
     recorded_pid = record.get("pid")
     leftover_group = (not running and type(recorded_pid) is int and recorded_pid > 0
@@ -157,7 +282,8 @@ def main() -> None:
     if args.mode == "status":
         print(json.dumps({"owned_backend_running": running, "port_in_use": busy(),
                           "unverified_recorded_group_remains": leftover_group,
-                          "financial_reports_enabled": record.get("financial") if running else None}))
+                          "financial_reports_enabled": record.get("financial") if running else None,
+                          "financial_releases": selected_releases(cfg["home"])}))
         return
     if leftover_group:
         raise RuntimeError("Recorded backend leader is gone but a process group remains; inspect it before starting/stopping")
@@ -173,6 +299,9 @@ def main() -> None:
         return
     if busy() and not running:
         raise RuntimeError("Port 8000 is in use by another process; it was left running")
+    if args.mode in {"activate", "rollback"}:
+        change_release(args, cfg, repo, runtime, record, running)
+        return
     financial = args.financial == "true"
     if args.mode == "preflight":
         preflight(repo, runtime, financial)
@@ -182,36 +311,34 @@ def main() -> None:
             raise RuntimeError("Existing backend has a different BCTC mode; stop it before changing mode")
         print("Main backend is already running in the requested mode")
         return
-    os.umask(0o077)
     preflight(repo, runtime, financial)
+    release = load_release(cfg["home"]) if financial else None
+    start_backend(cfg, repo, runtime, financial, release=release)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("status", "preflight", "start", "stop", "activate", "rollback"))
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--financial", choices=("true", "false"), default="true")
+    parser.add_argument("--release", type=Path)
+    args = parser.parse_args()
+    if (args.mode == "activate") != (args.release is not None):
+        parser.error("--release is required for activate only")
+    if args.mode in {"activate", "rollback"} and args.financial != "true":
+        parser.error("Release operations require financial reports enabled")
+    repo = args.repo.resolve(strict=True)
+    runtime = Path(__file__).resolve().parent
+    cfg = config(runtime)
+    state = cfg["home"] / "state"
+    if args.mode == "status":
+        run_operation(args, cfg, repo, runtime)
+        return
+    os.umask(0o077)
     state.mkdir(parents=True, exist_ok=True)
-    with (state / "backend.log").open("ab") as log:
-        process = subprocess.Popen(
-            [str(cfg["host_python"]), "-B", str(runtime / "launch.py"), "serve",
-             "--repo", str(repo), "--financial", str(financial).lower()],
-            cwd=repo / "backend", stdin=subprocess.DEVNULL,
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-    record = {"pid": process.pid, "start_ticks": start_ticks(process.pid),
-              "repo": str(repo), "financial": financial}
-    record_path.write_text(json.dumps(record) + "\n")
-    try:
-        for _ in range(60):
-            if process.poll() is not None:
-                raise RuntimeError("Main backend exited; inspect the private runtime backend.log")
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=1) as response:
-                    if response.status == 200:
-                        print("Main API ready at http://127.0.0.1:8000; BCTC warms separately")
-                        return
-            except OSError:
-                pass
-            time.sleep(0.5)
-        raise RuntimeError("Main backend did not become healthy; inspect its private runtime backend.log")
-    except BaseException:
-        stop_owned(record, repo, runtime)
-        record_path.unlink(missing_ok=True)
-        raise
+    with (state / "backend.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run_operation(args, cfg, repo, runtime)
 
 
 if __name__ == "__main__":

@@ -97,7 +97,7 @@ def _registry(exact, document):
 
 
 def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
-    """Locate a unique verbatim citation in the pinned text for this PDF page."""
+    """Locate a quote across adjacent registered text units on the same page."""
     quote = quote.strip()
     if not 24 <= len(quote) <= 4096:
         return None
@@ -105,7 +105,7 @@ def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
     if registered is None:
         return None
     document_id, rows = registered
-    match = None
+    segments, units = [], []
     for raw in rows:
         unit = json.loads(raw)
         text = unit.get("text")
@@ -114,17 +114,47 @@ def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
             or unit.get("page") != page or unit.get("source_type") != "text"
             or unit.get("table") is not None or not isinstance(text, str)
         ):
+            if units:
+                segments.append(units)
+                units = []
             continue
-        start = text.find(quote)
+        units.append(unit)
+    if units:
+        segments.append(units)
+
+    wanted = "".join(quote.split())
+    matches = []
+    for segment in segments:
+        positions = [
+            (index, offset, character)
+            for index, unit in enumerate(segment)
+            for offset, character in enumerate(unit["text"])
+            if not character.isspace()
+        ]
+        text = "".join(character for _, _, character in positions)
+        start = text.find(wanted)
         if start < 0:
             continue
-        if match is not None or text.find(quote, start + 1) >= 0:
+        if matches or text.find(wanted, start + 1) >= 0:
             return None
-        match = unit, start
-    if match is None:
+        first, first_offset, _ = positions[start]
+        last, last_offset, _ = positions[start + len(wanted) - 1]
+        boxes = []
+        for index in range(first, last + 1):
+            unit = segment[index]
+            left = first_offset if index == first else 0
+            right = last_offset + 1 if index == last else len(unit["text"])
+            box = _passage_box(unit, left, right)
+            if box is None:
+                return None
+            boxes.append(box)
+        matches = boxes
+    if not matches:
         return None
-    unit, start = match
-    return _passage_box(unit, start, start + len(quote))
+    return {
+        name: aggregate(box[name] for box in matches)
+        for name, aggregate in (("xmin", min), ("ymin", min), ("xmax", max), ("ymax", max))
+    }
 
 
 def find_registered_disclosure(exact, document, question):

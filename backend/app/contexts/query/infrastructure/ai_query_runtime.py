@@ -741,6 +741,7 @@ async def execute_owned_ai_query(
             source_mode=request.options.news_mode or "auto",
             as_of=request.context.as_of,
             snapshot_id=request.dataset_snapshot_id,
+            pinned_document_id=request.context.document_id,
         )
         try:
             context = build_public_query_context(db, reports=reports, **arguments)

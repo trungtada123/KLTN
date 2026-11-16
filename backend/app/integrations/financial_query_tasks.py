@@ -48,6 +48,7 @@ from app.integrations.financial_publication_validator import (
 )
 from app.integrations.financial_report_selection import (
     EDITION_NOT_AVAILABLE,
+    current_report_documents,
     describe_requested_report_edition,
     filter_requested_report_editions,
     has_requested_scope,
@@ -67,7 +68,7 @@ _STATUS = {
 }
 _UNIT_SCALE = {"vnd": Decimal(1), "million_vnd": Decimal(1000000)}
 _UNIT_LABEL = {"vnd": "đồng", "million_vnd": "triệu đồng"}
-_REPORT_SCOPE_LABEL = {"consolidated": "hợp nhất", "separate": "riêng"}
+_REPORT_SCOPE_LABEL = {"combined": "tổng hợp", "consolidated": "hợp nhất", "separate": "riêng"}
 _VI_NUMBER_SEPARATORS = str.maketrans(",.", ".,")
 _SOURCE_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
 _REPEATED_STATEMENT_HEADING = re.compile(
@@ -133,11 +134,14 @@ def _registered_entry(reports: FinancialReports, document: Mapping) -> Mapping |
     return None
 
 
-def _document_supports(task: QueryTask, entry: Mapping, *, for_search: bool = False) -> bool:
+def _document_supports(task: QueryTask, entry: Mapping, *, for_search: bool = False,
+                       document: Mapping | None = None) -> bool:
     rows = _rows(entry)
     scope = task.constraints.scope
     if scope != "unspecified":
         known = {row.get("scope") for row in rows if row.get("scope")}
+        if task.operation == "narrative" and document and document.get("report_scope") == "combined":
+            known = {"combined"}
         compatible = (not known or scope in known) if for_search else known == {scope}
         if not compatible:
             return False
@@ -158,27 +162,34 @@ def _document_supports(task: QueryTask, entry: Mapping, *, for_search: bool = Fa
     # them. Bind a possible report for source search; never certify a cell from
     # cover overlap. A requested future numeric date beyond every report period
     # cannot be replaced with current figures.
+    if task.operation == "narrative" and document is not None:
+        if end := _day(document.get("period_end")):
+            periods.append((end, end))
     if not periods:
         return for_search
     return any(a <= max(end for _, end in periods) for a, _ in requested)
 
 
-def _issuer_documents(reports, ticker) -> list[dict]:
-    return [
+def _issuer_documents(reports, ticker, *, pinned_id=None) -> list[dict]:
+    return current_report_documents([
         doc
         for doc in reports.catalog().get("documents", [])
         if isinstance(doc, dict)
         and doc.get("status") == "ready"
         and doc.get("document_id")
         and doc.get("ticker") == ticker
-    ]
+    ], pinned_id=pinned_id)
 
 
 def _documents_for_task(reports, task, original_question=None) -> tuple[list[dict], str | None]:
     if len(task.entities) != 1 or not (ticker := task.entities[0].ticker):
         return [], "financial_entity_unresolved"
-    documents = _issuer_documents(reports, ticker)
     explicit = task.constraints.document_id
+    documents = _issuer_documents(reports, ticker, pinned_id=explicit)
+    scope = task.constraints.scope
+    if scope != "unspecified":
+        documents = [doc for doc in documents
+                     if (doc.get("report_scope") == "combined") == (scope == "combined")]
     edition = filter_requested_report_editions(documents, original_question or "")
     if edition is None:
         edition = filter_requested_report_editions(documents, task.interpreted_question)
@@ -190,17 +201,18 @@ def _documents_for_task(reports, task, original_question=None) -> tuple[list[dic
             return [], "financial_source_constraints_unavailable"
         return pinned or edition, None
     if task.operation == "lookup" and documents:
+        selectable = [doc for doc in documents if doc["document_id"] == explicit] or documents
         scope = _REPORT_SCOPE_LABEL.get(task.constraints.scope)
         if (
             scope and has_requested_scope(
                 original_question or task.interpreted_question, scope=task.constraints.scope,
             )
-            and all(has_requested_scope(doc.get("period") or "") for doc in documents)
-            and select_report(documents, f"{ticker} bản {scope}", None)[2] == EDITION_NOT_AVAILABLE
+            and all(has_requested_scope(doc.get("period") or "") for doc in selectable)
+            and select_report(selectable, f"{ticker} bản {scope}", None)[2] == EDITION_NOT_AVAILABLE
         ):
             return [], "financial_report_edition_unavailable"
-        selected, _, reason = select_report(documents, task.interpreted_question, None)
-        if reason == EDITION_NOT_AVAILABLE and all(doc.get("period") for doc in documents):
+        selected, _, reason = select_report(selectable, task.interpreted_question, None)
+        if reason == EDITION_NOT_AVAILABLE and all(doc.get("period") for doc in selectable):
             return [], "financial_source_constraints_unavailable"
         if selected and explicit and explicit != selected:
             return [], "financial_source_constraints_unavailable"
@@ -217,7 +229,7 @@ def _bind_document(
     eligible = [
         document for document in documents
         if (entry := _registered_entry(reports, document)) is not None
-        and _document_supports(task, entry)
+        and _document_supports(task, entry, document=document)
     ]
     if len(eligible) == 1:
         return eligible[0], ""
@@ -225,7 +237,7 @@ def _bind_document(
         search_only = [
             document for document in documents
             if (entry := _registered_entry(reports, document)) is not None
-            and _document_supports(task, entry, for_search=True)
+            and _document_supports(task, entry, for_search=True, document=document)
         ]
         if len(search_only) == 1:
             return search_only[0], ""

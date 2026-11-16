@@ -1,0 +1,2 @@
+# Install into the dedicated Prefect Python environment.
+prefect==3.9.3

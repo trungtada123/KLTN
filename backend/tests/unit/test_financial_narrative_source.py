@@ -1,10 +1,12 @@
 import hashlib
 import json
 from base64 import b64encode
+from types import SimpleNamespace
 
 import pytest
 from app.contexts.query.application.query_plan import QueryTask
 from app.core.config import Settings
+from app.integrations.financial_narrative_source import registered_quote_box
 from app.integrations.financial_reports import FinancialReports, ReportError, Turn
 
 FX_QUESTION = "SAWACO đánh giá lại các khoản mục tiền tệ có gốc ngoại tệ theo tỷ giá nào?"
@@ -94,6 +96,44 @@ LAND_SOURCE = (
     "phân bổ theo thời gian sử dụng đất.\n"
     "**Đoạn khác**\n"
 )
+
+
+@pytest.mark.parametrize("separator", [None, "table", "page"])
+def test_quote_spans_adjacent_registered_units_without_crossing_table_or_page(
+    registered_report, separator,
+):
+    heading = "Đối với các khoản nợ đang được theo dõi ngoại bảng\n"
+    body = "Số tiền bán khoản nợ được ghi nhận vào thu nhập khác.\n"
+    reports, registry = registered_report("ACB", heading + body, _failed_worker)
+    original = json.loads(registry.read_text())
+    units = []
+    for index, text in enumerate((heading, body)):
+        start = 0 if index == 0 else len(heading)
+        box = {"xmin": .1, "ymin": .2 + index * .1, "xmax": .8, "ymax": .3 + index * .1}
+        grounding = {"page": 1, "range": {"start": start, "end": start + len(text)}, "box": box}
+        units.append({
+            **original, "source_unit_id": f"paragraph-{index}", "text": text,
+            "grounding": grounding, "atomic_grounding": [grounding],
+        })
+    if separator == "table":
+        units.insert(1, {**original, "source_type": "table", "text": "intervening table"})
+    if separator == "page":
+        units[1]["page"] = 2
+    registry.write_text("\n".join(json.dumps(row) for row in units) + "\n")
+    manifest = reports._exact.manifest
+    registered = json.loads(manifest.read_text())
+    entry = registered["documents"]["report"]
+    entry["input_pins"][entry["registry_path"]] = hashlib.sha256(registry.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(registered))
+    exact = SimpleNamespace(
+        manifest=manifest, manifest_hash=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+    )
+    box = registered_quote_box(exact, {"document_id": "report", "sha256": entry["pdf_sha256"]},
+                               1, heading.strip() + "\n\n" + body.strip())
+    if separator is None:
+        assert box == pytest.approx({"xmin": .1, "ymin": .2, "xmax": .8, "ymax": .4})
+    else:
+        assert box is None
 
 
 @pytest.mark.parametrize(("ticker", "question", "source", "excerpt"), [

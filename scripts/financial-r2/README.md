@@ -87,6 +87,21 @@ Lệnh dừng chỉ dừng frontend/backend do chính launcher ghi nhận, gồm
 
 Worker dùng stdin/stdout nội bộ, không có cổng HTTP riêng để mọi ứng dụng cùng gọi. Mỗi backend giữ worker và phiên làm rõ riêng; không chia sẻ worker giữa bản gốc và bản chụp.
 
+## Chuyển phiên bản kho BCTC đã kiểm thử
+
+Trong WSL, từ thư mục gốc của repo, dùng đường dẫn `host_python` trong `local/machine.json` để chạy các lệnh sau. `release.json` là descriptor của kho đã qua kiểm thử web riêng.
+
+```bash
+R2_HOST_PYTHON=/path/to/host-venv/bin/python
+"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py status --repo "$PWD"
+"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py activate --repo "$PWD" --release /path/to/release.json
+"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py rollback --repo "$PWD"
+```
+
+`activate` kiểm manifest, chỉ mục và SHA-256 của các PDF trước khi khởi động lại API/worker đang do launcher quản lý. Catalog mới cần giữ đủ PDF đang phục vụ. Có thể có một khoảng gián đoạn ngắn trên API. Sau khi API trả danh mục đúng bản mới, launcher ghi cặp release đang dùng và release trước vào `home/state/financial-releases.json`. Nếu khởi động hoặc kiểm danh mục thất bại, launcher thử khởi động lại bản trước. Frontend và PostgreSQL dùng các tiến trình hiện có.
+
+`rollback` chuyển lại cả catalog và chỉ mục liền trước. Giữ các thư mục release cũ để người dùng còn mở được PDF từ lịch sử. Launcher lưu bằng chứng nguồn theo cuộc trò chuyện, lượt và revision trong `home/state/report-sources.sqlite3`. Các lượt tạo trước khi có nơi lưu này có thể mở lại nguồn trong catalog R2 gốc nếu lịch sử đã lưu trích dẫn của báo cáo đó.
+
 ## Tắt BCTC / quay lui vận hành
 
 ```powershell

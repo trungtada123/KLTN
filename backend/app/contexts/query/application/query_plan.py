@@ -131,7 +131,7 @@ class SourceConstraints(PlanModel):
     source_mode: Literal["auto", "live", "saved", "snapshot"] = "auto"
     refresh: bool = False
     table: str | None = Field(default=None, max_length=200)
-    scope: Literal["separate", "consolidated", "unspecified"] = "unspecified"
+    scope: Literal["separate", "consolidated", "combined", "unspecified"] = "unspecified"
     column: str | None = Field(default=None, max_length=200)
     row_code: str | None = Field(default=None, max_length=40)
     section_ref: str | None = Field(

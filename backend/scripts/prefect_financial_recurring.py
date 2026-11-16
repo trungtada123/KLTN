@@ -1,0 +1,848 @@
+"""Discover CafeF statements and publish verified releases on a daily schedule."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from tempfile import mkdtemp
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+import httpx
+from prefect import flow, get_run_logger, task
+from prefect.cache_policies import NO_CACHE
+from prefect.runtime import flow_run
+from prefect.schedules import Cron
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt
+from scripts.financial_etl_scope import COLLECTION_PROFILES, load_issuers
+from scripts.prefect_financial_etl import (
+    SOURCE_MANIFEST,
+    _command,
+    _exclusive_run,
+    _hash,
+    _isolated_path,
+    _output,
+    _read_json,
+    _save_json,
+    build_exact_index,
+    validate_index,
+)
+
+VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
+AUDIT_DAYS = 90
+AUDIT_INTERVAL = timedelta(days=7)
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS job (
+    ticker TEXT NOT NULL, sha256 TEXT NOT NULL, record TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'ready', attempts INTEGER NOT NULL DEFAULT 0,
+    retry_after TEXT, reason TEXT, release TEXT,
+    PRIMARY KEY (ticker, sha256)
+);
+CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+PRAGMA user_version = 1;
+"""
+
+
+class ExpectedReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ticker: str
+    report_frequency: Literal["quarterly", "semiannual", "annual"]
+    fiscal_year: PositiveInt
+    fiscal_quarter: Literal[1, 2, 3, 4] | None = None
+    report_scope: Literal["combined", "consolidated", "parent", "separate"] | None = None
+    check_after: date
+
+
+class RecurringConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    qa_root: Path
+    archive: Path
+    issuer_catalog: Path
+    base_bundle: Path
+    backend_python: Path
+    research_python: Path
+    web_case: Path
+    profile: Literal["demo", "pilot"] = "pilot"
+    credential_env: Path | None = None
+    parser_packages: Path | None = None
+    prepared_receipts: dict[str, Path] = {}
+    expected_reports: tuple[ExpectedReport, ...] = ()
+    ocr: str | None = None
+    activate_command: list[str] | None = None
+    main_start_command: list[str] | None = None
+    main_catalog_url: str = "http://127.0.0.1:8000/api/v1/financial-reports"
+    catalog_capacity: PositiveInt = 16
+    max_documents: PositiveInt = 20
+    max_new_ocr: NonNegativeInt = 2
+    max_publications: PositiveInt = 3
+    recheck_budget: NonNegativeInt = 6
+    standard_min_pages: PositiveInt = 30
+    parser_poll_seconds: PositiveInt = 120
+    collection_timeout: PositiveInt = 600
+    publication_timeout: PositiveInt = 1900
+    index_timeout: PositiveInt = 300
+    verification_timeout: PositiveInt = 900
+    activation_timeout: PositiveInt = 600
+
+    @property
+    def tickers(self) -> tuple[str, ...]:
+        return COLLECTION_PROFILES[self.profile]
+
+
+def read_config(path: Path) -> RecurringConfig:
+    config = RecurringConfig.model_validate(_read_json(path))
+    if not config.qa_root.is_absolute() or not config.archive.is_absolute():
+        raise ValueError("Recurring ETL requires absolute workspace and archive paths")
+    root = config.qa_root.resolve()
+    archive = _isolated_path(root, config.archive)
+    for name in ("runs", "releases", "artifacts", "preparation", "etl.lock", "recurring.sqlite3"):
+        output = _isolated_path(root, root / name)
+        if output == archive or output.is_relative_to(archive) or archive.is_relative_to(output):
+            raise ValueError("Use an archive separate from recurring ETL state and outputs")
+    for required in (
+        config.issuer_catalog,
+        config.backend_python,
+        config.research_python,
+        config.web_case,
+    ):
+        if not required.is_absolute() or not required.is_file():
+            raise ValueError(f"Recurring ETL requires an absolute existing {required.name}")
+    bundle = config.base_bundle
+    if not bundle.is_absolute() or not (bundle / SOURCE_MANIFEST).is_file():
+        raise ValueError("Recurring ETL requires a base bundle with a source manifest")
+    if _read_json(bundle / "BUNDLE_MANIFEST.json").get("worker_input_accounting"):
+        raise ValueError("Use the build catalog as the base bundle")
+    for command in (config.activate_command, config.main_start_command):
+        if command is not None and (not command or not Path(command[0]).is_absolute()):
+            raise ValueError("The release runtime commands require absolute executables")
+    for digest, receipt in config.prepared_receipts.items():
+        if (
+            not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or not receipt.is_absolute()
+            or not receipt.is_file()
+        ):
+            raise ValueError("Use absolute checked preparation receipts keyed by PDF SHA-256")
+    load_issuers(config.issuer_catalog, list(config.tickers))
+    if any(
+        item.ticker not in config.tickers
+        or ((item.report_frequency == "quarterly") != (item.fiscal_quarter is not None))
+        for item in config.expected_reports
+    ):
+        raise ValueError("Expected reports must specify a tracked issuer and a compatible period")
+    return config.model_copy(
+        update={"qa_root": root, "archive": archive, "base_bundle": bundle.resolve()}
+    )
+
+
+def open_state(root: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(root / "recurring.sqlite3")
+    if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+        db.close()
+        raise ValueError("Unsupported recurring ETL state version")
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    return db
+
+
+def get_state(db: sqlite3.Connection, key: str) -> str | None:
+    row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_state(db: sqlite3.Connection, key: str, value: str) -> None:
+    with db:
+        db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, value))
+
+
+@task(name="Scan CafeF disclosures and verify PDFs", cache_policy=NO_CACHE)
+def collect(config: RecurringConfig, run_dir: Path, today: date, audit: bool) -> dict:
+    start = today - timedelta(days=AUDIT_DAYS - 1)
+    command = [
+        str(config.backend_python),
+        "-m",
+        "scripts.download_financial_disclosures",
+        "--issuers",
+        str(config.issuer_catalog),
+        "--archive",
+        str(config.archive),
+        "--profile",
+        config.profile,
+        "--mode",
+        "incremental",
+        "--start",
+        start.isoformat(),
+        "--end",
+        today.isoformat(),
+        "--max-documents",
+        str(config.max_documents),
+        "--recheck-budget",
+        str(config.recheck_budget),
+    ]
+    if audit:
+        command.extend(("--audit-start", start.isoformat()))
+    if config.ocr:
+        command.extend(("--ocr", config.ocr))
+    result = _command(command, timeout=config.collection_timeout)
+    summary = _output(result, "Recurring CafeF collection")
+    _save_json(run_dir / "collection.json", summary)
+    if result.returncode not in {0, 1} or "counts" not in summary or "problems" not in summary:
+        raise RuntimeError(f"CafeF collection failed (exit {result.returncode})")
+    get_run_logger().info("CafeF %s through %s, counts=%s", start, today, summary["counts"])
+    return summary
+
+
+def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
+    manifest = config.archive / "manifest.jsonl"
+    if not manifest.is_file():
+        return 0
+    selected: dict[tuple[str, str], dict] = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        ticker, digest = row.get("ticker"), row.get("sha256", "")
+        if (
+            row.get("current") is not True
+            or ticker not in config.tickers
+            or not re.fullmatch(r"[a-f0-9]{64}", digest or "")
+            or row.get("status") not in {"verified", "review"}
+        ):
+            continue
+        key = ticker, digest
+        if key not in selected or row.get("verification") == row["status"] == "verified":
+            selected[key] = row
+    with db:
+        # Unprocessed old revisions are retained in the collector manifest. Only
+        # the current verified version is eligible for a new catalog attempt.
+        existing = db.execute(
+            "SELECT ticker, sha256 FROM job WHERE stage NOT IN ('verified','served','superseded')"
+        )
+        for job in existing.fetchall():
+            if tuple(job) not in selected:
+                db.execute(
+                    "UPDATE job SET stage='superseded' WHERE ticker=? AND sha256=?", tuple(job)
+                )
+        added = 0
+        for (ticker, digest), row in selected.items():
+            stage = (
+                "ready"
+                if row.get("verification") == row["status"] == "verified"
+                else "waiting_review"
+            )
+            saved = db.execute(
+                "INSERT OR IGNORE INTO job(ticker,sha256,record,stage) VALUES (?,?,?,?)",
+                (ticker, digest, json.dumps(row), stage),
+            )
+            added += saved.rowcount
+            db.execute(
+                """UPDATE job SET record=?, stage=CASE
+                   WHEN stage IN ('waiting_review','superseded') OR ?='waiting_review' THEN ?
+                   ELSE stage END
+                   WHERE ticker=? AND sha256=? AND stage NOT IN ('verified','served')""",
+                (json.dumps(row), stage, stage, ticker, digest),
+            )
+    return added
+
+
+def next_jobs(db: sqlite3.Connection, now: datetime) -> list[sqlite3.Row]:
+    return db.execute(
+        """SELECT * FROM job
+           WHERE stage IN ('ready','pending_capacity','ocr_submitted','prepared','indexed')
+           AND (retry_after IS NULL OR retry_after <= ?)
+           ORDER BY attempts, json_extract(record,'$.observed_at'), ticker, sha256""",
+        (now.isoformat(),),
+    ).fetchall()
+
+
+def publication_jobs(config: RecurringConfig, db: sqlite3.Connection, now: datetime):
+    jobs = next_jobs(db, now)
+    # Give retained work a chance even if more fresh PDFs are queued than the
+    # OCR provider or this machine can process today.
+    jobs.sort(
+        key=lambda job: (
+            job["stage"] not in {"prepared", "indexed", "ocr_submitted"}
+            and job["sha256"] not in config.prepared_receipts
+        )
+    )
+    return jobs[: config.max_publications]
+
+
+def watch_expected_reports(config, db, today, collection):
+    if not config.expected_reports:
+        return []
+    discovered = [
+        json.loads(row[0])
+        for row in db.execute(
+            "SELECT record FROM job WHERE stage NOT IN ('waiting_review','superseded')",
+        )
+    ]
+    recent = collection.get("discovery", {})
+    fields = ("ticker", "report_frequency", "fiscal_year", "fiscal_quarter", "report_scope")
+    pending = []
+    for item in config.expected_reports:
+        wanted = item.model_dump(mode="json")
+        if item.check_after > today or any(
+            all(
+                wanted[key] == row.get(key) or (key == "report_scope" and wanted[key] is None)
+                for key in fields
+            )
+            for row in discovered
+        ):
+            continue
+        issuer = recent.get("channels", {}).get(f"issuer:{item.ticker}", {})
+        complete = issuer.get("complete") is True
+        pending.append(
+            {
+                **wanted,
+                "source": "CafeF",
+                "checked_through": issuer.get("cursor_after"),
+                "status": "not_found_on_scanned_source" if complete else "scan_incomplete",
+            }
+        )
+    return pending
+
+
+def defer(db: sqlite3.Connection, job: sqlite3.Row, now: datetime, reason: str) -> None:
+    retry = now + timedelta(minutes=min(6 * 60, 15 * 2 ** min(job["attempts"], 5)))
+    with db:
+        db.execute(
+            "UPDATE job SET attempts=attempts+1, retry_after=?, reason=? "
+            "WHERE ticker=? AND sha256=?",
+            (retry.isoformat(), reason, job["ticker"], job["sha256"]),
+        )
+
+
+def checkpoint(
+    db: sqlite3.Connection, job: sqlite3.Row, stage: str, *, reason=None, release=None
+) -> None:
+    with db:
+        db.execute(
+            "UPDATE job SET stage=?, reason=?, release=COALESCE(?, release) "
+            "WHERE ticker=? AND sha256=?",
+            (stage, reason, release, job["ticker"], job["sha256"]),
+        )
+
+
+def accepted_bundle(config: RecurringConfig) -> Path:
+    pointer = config.qa_root / "last-verified.json"
+    if not pointer.is_file():
+        return config.base_bundle
+    from scripts.verify_financial_etl_web import validate_pair
+
+    release = _read_json(pointer)
+    bundle, _, _ = validate_pair(release)
+    if bundle != config.base_bundle:
+        _isolated_path(config.qa_root / "releases", bundle, existing=True)
+    return bundle
+
+
+@task(name="Prepare and publish a financial PDF", cache_policy=NO_CACHE)
+def publish(config: RecurringConfig, run_dir: Path, base: Path, row: dict, allow_ocr: bool) -> dict:
+    command = [
+        str(config.backend_python),
+        "-m",
+        "scripts.publish_financial_report",
+        "--source",
+        "cafef",
+        "--verified-manifest",
+        str(config.archive / "manifest.jsonl"),
+        "--workspace-root",
+        str(config.archive),
+        "--artifact-root",
+        str(config.qa_root / "artifacts"),
+        "--releases-root",
+        str(config.qa_root / "releases"),
+        "--base-bundle",
+        str(base),
+        "--research-python",
+        str(config.research_python),
+        "--preparation-root",
+        str(config.qa_root / "preparation"),
+        "--pdf-sha256",
+        row["sha256"],
+        "--catalog-limit",
+        str(config.catalog_capacity),
+        "--standard-min-pages",
+        str(config.standard_min_pages),
+        "--parser-poll-seconds",
+        str(config.parser_poll_seconds),
+        "--build-timeout-seconds",
+        str(max(1, config.publication_timeout - 30)),
+    ]
+    existing = config.prepared_receipts.get(row["sha256"])
+    if existing:
+        command.extend(("--prepared-receipt", str(existing)))
+    else:
+        command.extend(("--resume-preparation", "--run-parser"))
+        if not allow_ocr:
+            command.append("--reuse-preparation-only")
+    for flag, path in (
+        ("--credential-env", config.credential_env),
+        ("--parser-packages", config.parser_packages),
+    ):
+        if path:
+            command.extend((flag, str(path)))
+    result = _command(command, timeout=config.publication_timeout)
+    receipt = _output(result, "Recurring catalog publication")
+    _save_json(run_dir / "publication.json", receipt)
+    get_run_logger().info(
+        "%s %s, parser submissions: %s",
+        row["ticker"],
+        receipt.get("status"),
+        receipt.get("parser_calls_this_run"),
+    )
+    if result.returncode:
+        if receipt.get("status") not in {
+            "PENDING_CAPACITY",
+            "OCR_PENDING",
+            "OCR_SUBMISSION_UNKNOWN",
+            "OCR_PROVIDER_BILLING",
+            "OCR_BUDGET",
+            "PREPARATION_REVIEW",
+            "BUILD_FAILED",
+            "BUILD_TIMEOUT",
+            "PUBLISH_FAILED",
+        }:
+            raise RuntimeError(
+                f"Catalog publication failed (exit {result.returncode}); inspect preparation"
+            )
+    elif receipt.get("pdf_sha256") != row["sha256"] or receipt.get("status") not in {
+        "PUBLISHED",
+        "REUSED",
+    }:
+        raise ValueError("Publication receipt does not identify the requested PDF")
+    return receipt
+
+
+@task(name="Check the release and its sources on QA web", cache_policy=NO_CACHE)
+def verify_release(
+    config: RecurringConfig, work: Path, index: Path, receipt: dict, row: dict, base: Path
+) -> dict:
+    bundle = Path(receipt["bundle"]).resolve(strict=True)
+    if bundle != base:
+        _isolated_path(config.qa_root / "releases", bundle, existing=True)
+    original = _read_json(base / SOURCE_MANIFEST)["documents"]
+    current = _read_json(bundle / SOURCE_MANIFEST)["documents"]
+    if any(current.get(key) != entry for key, entry in original.items()):
+        raise ValueError("New catalog lost a previously verified document")
+    release = {
+        "run_id": str(flow_run.id),
+        "bundle": str(bundle),
+        "document_id": receipt["document_id"],
+        "ticker": row["ticker"],
+        "pdf_sha256": row["sha256"],
+        "source_manifest_sha256": validate_index(
+            bundle, index, receipt["document_id"], row["sha256"]
+        ),
+        "base_manifest_sha256": _hash(base / SOURCE_MANIFEST),
+        "exact_index": str(index),
+        "exact_index_sha256": _hash(index),
+        "publication_status": receipt["status"],
+        "parser_calls_this_run": receipt["parser_calls_this_run"],
+        "disclosure": {
+            k: row.get(k)
+            for k in (
+                "ticker",
+                "fiscal_year",
+                "fiscal_quarter",
+                "report_scope",
+                "report_frequency",
+                "period_end",
+            )
+        },
+    }
+    descriptor = work / "release.json"
+    _save_json(descriptor, release)
+    result = _command(
+        [
+            str(config.backend_python),
+            "-m",
+            "scripts.verify_financial_etl_web",
+            "--case",
+            str(config.web_case),
+            "--recurring",
+            str(descriptor),
+        ],
+        timeout=config.verification_timeout,
+    )
+    evidence_path = work / "web-evidence.json"
+    if result.returncode or not evidence_path.is_file():
+        raise RuntimeError("Isolated web verification failed; inspect web-evidence.json")
+    evidence = _read_json(evidence_path)
+    keys = ("run_id", "document_id", "pdf_sha256", "source_manifest_sha256", "exact_index_sha256")
+    if evidence.get("status") != "passed" or any(evidence.get(key) != release[key] for key in keys):
+        raise ValueError("Web verification receipt belongs to a different release")
+    release["web_evidence"] = str(evidence_path)
+    if _hash(accepted_bundle(config) / SOURCE_MANIFEST) != release["base_manifest_sha256"]:
+        raise ValueError("Verified catalog base changed during publication")
+    _save_json(config.qa_root / "last-verified.json", release)
+    get_run_logger().info(
+        "Verified %s PDF and QA web source for release %s",
+        row["ticker"],
+        release["source_manifest_sha256"],
+    )
+    return release
+
+
+def process_jobs(
+    config: RecurringConfig, db: sqlite3.Connection, run_dir: Path, now: datetime, summary: dict
+) -> None:
+    for job in publication_jobs(config, db, now):
+        row = json.loads(job["record"])
+        try:
+            base = accepted_bundle(config)
+            documents = _read_json(base / SOURCE_MANIFEST)["documents"]
+            existing = next(
+                (key for key, entry in documents.items() if entry["pdf_sha256"] == job["sha256"]),
+                None,
+            )
+            if existing:
+                checkpoint(db, job, "verified")
+                continue
+            if len(documents) >= config.catalog_capacity:
+                checkpoint(
+                    db, job, "pending_capacity", reason="Catalog capacity reached before OCR"
+                )
+                continue
+            work = run_dir / f"{job['ticker']}-{job['sha256']}"
+            work.mkdir()
+            # A failed attempt can still have submitted work. Budget its potential
+            # submission before running the subprocess, then reconcile a receipt.
+            allow_ocr = summary["ocr_budget_used"] < config.max_new_ocr and not summary.get(
+                "ocr_new_requests_paused"
+            )
+            summary["ocr_budget_used"] += int(allow_ocr)
+            receipt = publish(config, work, base, row, allow_ocr)
+            calls = receipt.get("parser_calls_this_run")
+            if calls is None:
+                summary["unconfirmed_parser_calls"] += int(allow_ocr)
+            else:
+                if type(calls) is not int or not 0 <= calls <= int(allow_ocr):
+                    raise ValueError(
+                        "Publication receipt exceeded the allowed number of OCR submissions"
+                    )
+                summary["parser_calls_from_receipts"] += calls
+                summary["ocr_budget_used"] += calls - int(allow_ocr)
+            status = receipt["status"]
+            if status == "OCR_BUDGET":
+                summary["deferred_ocr"] += 1
+                defer(db, job, now, status)
+                continue
+            if status == "PENDING_CAPACITY":
+                checkpoint(db, job, "pending_capacity", reason=status)
+                continue
+            if status == "OCR_PENDING":
+                code = receipt.get("code")
+                reason = f"{status}: {code}" if code else status
+                checkpoint(
+                    db, job, "ocr_submitted", reason=reason, release=str(work / "publication.json")
+                )
+                defer(db, job, now, reason)
+                continue
+            if status == "OCR_PROVIDER_BILLING":
+                summary["ocr_new_requests_paused"] = "PARSER_HTTP_402"
+            if status in {
+                "OCR_SUBMISSION_UNKNOWN",
+                "OCR_PROVIDER_BILLING",
+                "PREPARATION_REVIEW",
+                "BUILD_FAILED",
+                "BUILD_TIMEOUT",
+                "PUBLISH_FAILED",
+            }:
+                # Keep the publisher's receipt authoritative. A reconciliation or
+                # a successful rebuild can unblock the same digest next run.
+                detail = receipt.get("code") or receipt.get("type") or "see publication receipt"
+                raise RuntimeError(f"{status}: {detail}")
+            index = None
+            if job["stage"] == "indexed" and job["release"]:
+                try:
+                    snapshot = json.loads(job["release"])
+                    saved_index = _isolated_path(
+                        config.qa_root / "runs",
+                        Path(snapshot["path"]),
+                        existing=True,
+                    )
+                    if _hash(saved_index) != snapshot["sha256"]:
+                        raise ValueError("Saved exact index differs from its recorded hash")
+                    validate_index(
+                        Path(receipt["bundle"]).resolve(strict=True),
+                        saved_index,
+                        receipt["document_id"],
+                        row["sha256"],
+                    )
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    index = saved_index
+            if index is None:
+                checkpoint(db, job, "prepared", release=str(work / "publication.json"))
+                index = build_exact_index(config, work, receipt)
+                checkpoint(
+                    db,
+                    job,
+                    "indexed",
+                    release=json.dumps(
+                        {
+                            "path": str(index),
+                            "sha256": _hash(index),
+                        }
+                    ),
+                )
+            release = verify_release(config, work, index, receipt, row, base)
+            checkpoint(db, job, "verified", release=release["source_manifest_sha256"])
+            summary["verified"].append(
+                {
+                    "ticker": job["ticker"],
+                    "sha256": job["sha256"],
+                    "document_id": release["document_id"],
+                }
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            reason = (
+                str(error)
+                if isinstance(error, (RuntimeError, ValueError))
+                else type(error).__name__
+            )
+            defer(db, job, now, reason)
+            summary["errors"].append(
+                {"ticker": job["ticker"], "sha256": job["sha256"], "reason": reason}
+            )
+
+
+def activate(config: RecurringConfig, db: sqlite3.Connection, summary: dict) -> None:
+    path = config.qa_root / "last-verified.json"
+    if not config.activate_command or not path.is_file():
+        return
+    release = _read_json(path)
+    digest = release["source_manifest_sha256"]
+    documents = _read_json(Path(release["bundle"]) / SOURCE_MANIFEST)["documents"]
+    pins = {key: entry["pdf_sha256"] for key, entry in documents.items()}
+
+    def catalog():
+        response = httpx.get(
+            config.main_catalog_url,
+            headers={"X-Conversation-Key": secrets.token_hex(32)},
+            timeout=10,
+            trust_env=False,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def matches(current):
+        served = current.get("catalog_release", {})
+        return (
+            served.get("source_manifest_sha256") == digest
+            and served.get("exact_index_sha256") == release["exact_index_sha256"]
+            and current.get("worker_startup") == "ready"
+            and {item["document_id"]: item["sha256"] for item in current["documents"]} == pins
+        )
+
+    try:
+        current = catalog()
+    except httpx.ConnectError:
+        if config.main_start_command is None:
+            raise
+        start_main(config)
+        current = catalog()
+    if not matches(current):
+        previous = get_state(db, "activated_manifest")
+        previous_index = get_state(db, "activated_exact_index")
+        served = current.get("catalog_release", {})
+        if (previous and served.get("source_manifest_sha256") != previous
+                or previous_index and served.get("exact_index_sha256") != previous_index):
+            raise ValueError(
+                "Main web reverted or changed outside recurring ETL; review before activation"
+            )
+    # A manager interrupted after startup can leave the right API live with the
+    # old release still selected on disk. Reconcile both before recording served.
+    result = _command([*config.activate_command, str(path)], timeout=config.activation_timeout)
+    if result.returncode:
+        raise RuntimeError(f"Serving activation failed (exit {result.returncode})")
+    if not matches(catalog()):
+        raise ValueError("Main API did not confirm the activated financial release")
+    confirmed_at = datetime.now(VIETNAM).isoformat()
+    with db:
+        selected_index = release["exact_index_sha256"]
+        if (get_state(db, "activated_manifest") != digest
+                or get_state(db, "activated_exact_index") != selected_index):
+            db.executemany("INSERT OR REPLACE INTO state VALUES (?, ?)", (
+                ("activated_manifest", digest), ("activated_exact_index", selected_index),
+                ("activated_at", confirmed_at),
+            ))
+        for entry in documents.values():
+            db.execute(
+                "UPDATE job SET stage='served' WHERE stage='verified' AND sha256=?",
+                (entry["pdf_sha256"],),
+            )
+    summary["served_manifest"] = digest
+    summary["served_confirmed_at"] = confirmed_at
+
+
+def start_main(config: RecurringConfig) -> None:
+    if config.main_start_command:
+        result = _command(config.main_start_command, timeout=config.activation_timeout)
+        if result.returncode:
+            raise RuntimeError(f"Managed main backend start failed (exit {result.returncode})")
+
+
+@flow(name="financial-etl-recurring")
+def recurring_etl(config_path: str) -> dict:
+    logger = get_run_logger()
+    config = read_config(Path(config_path))
+    now = datetime.now(VIETNAM)
+    today = now.date()
+    with _exclusive_run(config.qa_root), closing(open_state(config.qa_root)) as db:
+        run_dir = _isolated_path(config.qa_root, config.qa_root / "runs" / str(flow_run.id))
+        if run_dir.exists():
+            run_dir = Path(mkdtemp(prefix="attempt-", dir=run_dir))
+        else:
+            run_dir.mkdir(parents=True)
+        last_audit = get_state(db, "last_full_audit")
+        audit = last_audit is None or today - date.fromisoformat(last_audit) >= AUDIT_INTERVAL
+        summary = {
+            "run_date": today.isoformat(),
+            "run_started_at": now.isoformat(),
+            "tickers": config.tickers,
+            "audit_due": audit,
+            "verified": [],
+            "errors": [],
+            "ocr_budget_used": 0,
+            "parser_calls_from_receipts": 0,
+            "unconfirmed_parser_calls": 0,
+            "deferred_ocr": 0,
+        }
+        started = time.monotonic()
+        try:
+            scheduled_day = flow_run.scheduled_start_time.astimezone(VIETNAM).date()
+            if (
+                scheduled_day < today
+                and get_state(db, "last_completed_pipeline") == today.isoformat()
+            ):
+                summary["coalesced"] = {
+                    "scheduled_date": scheduled_day.isoformat(),
+                    "covered_through": today.isoformat(),
+                }
+                return summary
+            try:
+                summary["collection"] = collection = collect(config, run_dir, today, audit)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                summary["errors"].append({"stage": "collect", "reason": str(error)})
+            else:
+                if audit and collection.get("discovery", {}).get("audit_complete") is True:
+                    set_state(db, "last_full_audit", today.isoformat())
+            summary["new_jobs"] = sync_jobs(db, config)
+            logger.info("%s new PDF jobs for %s", summary["new_jobs"], ", ".join(config.tickers))
+            process_jobs(config, db, run_dir, now, summary)
+            activate(config, db, summary)
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            subprocess.SubprocessError,
+            httpx.HTTPError,
+        ) as error:
+            summary["errors"].append({"reason": str(error)})
+            raise
+        finally:
+            summary["elapsed_seconds"] = round(time.monotonic() - started, 1)
+            summary["queue"] = dict(db.execute("SELECT stage, COUNT(*) FROM job GROUP BY stage"))
+            pending = db.execute(
+                """SELECT ticker, sha256, stage, attempts, retry_after, reason,
+                          json_extract(record, '$.observed_at') AS observed_at
+                   FROM job WHERE stage NOT IN ('verified', 'served', 'superseded')
+                   ORDER BY observed_at, ticker, sha256""",
+            ).fetchall()
+            summary["oldest_pending"] = pending[0]["observed_at"] if pending else None
+            summary["pending_pdfs"] = [dict(job) for job in pending]
+            collection = summary.get("collection", {})
+            summary["expected_reports_pending"] = watch_expected_reports(
+                config,
+                db,
+                today,
+                collection,
+            )
+            recheck = collection.get("recheck") or {}
+            if summary.get("coalesced"):
+                summary["status"] = "coalesced"
+            elif (
+                summary["errors"]
+                or collection.get("problems")
+                or collection.get("discovery", {}).get("complete") is not True
+            ):
+                summary["status"] = "incomplete"
+            elif summary["verified"]:
+                summary["status"] = "verified"
+            elif (
+                any(stage not in {"verified", "served", "superseded"} for stage in summary["queue"])
+                or any(
+                    collection.get("inventory", {}).get(key)
+                    for key in ("pending", "retry", "invalid_local")
+                )
+                or any(recheck.get(key) for key in ("waiting", "deferred"))
+            ):
+                summary["status"] = "work_pending"
+            else:
+                summary["status"] = "no_new_reports"
+            _save_json(run_dir / "summary.json", summary)
+            logger.info(
+                "Recurring ETL %s. Run summary: %s", summary["status"], run_dir / "summary.json"
+            )
+        if summary["status"] == "incomplete":
+            raise RuntimeError(
+                "Some CafeF or publication work remains incomplete; read summary.json"
+            )
+        set_state(db, "last_completed_pipeline", today.isoformat())
+        return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("serve", "run"))
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--name", default="daily")
+    parser.add_argument(
+        "--schedule", action="store_true", help="Enable the regular 20:00 Vietnam schedule"
+    )
+    args = parser.parse_args()
+    path = args.config.resolve(strict=True)
+    config = read_config(path)
+    if args.action == "serve":
+        try:
+            start_main(config)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            print(
+                "Main API recovery is pending. The collection runner will still start.",
+                file=sys.stderr,
+                flush=True,
+            )
+        schedules = (
+            [Cron("0 20 * * *", timezone=str(VIETNAM), slug="daily-20h-vietnam")]
+            if args.schedule
+            else None
+        )
+        recurring_etl.serve(
+            name=args.name,
+            parameters={"config_path": str(path)},
+            schedules=schedules,
+            global_limit=1,
+            limit=1,
+            pause_on_shutdown=False,
+        )
+    else:
+        recurring_etl(str(path))
+
+
+if __name__ == "__main__":
+    main()

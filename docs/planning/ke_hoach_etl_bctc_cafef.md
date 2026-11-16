@@ -14,6 +14,8 @@ Một hồ sơ có thể ở trạng thái **PDF đã xác minh**, **đã dựng
 
 ## Quyết định về lập lịch
 
+Phần chuyển từ pilot ghim PDF sang lịch dữ liệu mới được cụ thể hóa trong [kế hoạch vận hành ETL BCTC định kỳ](ke_hoach_van_hanh_etl_bctc_dinh_ky.md). Tài liệu đó ghi lịch 20:00, cách quét bù, hàng chờ OCR, kiểm phiên bản và điều kiện kích hoạt web chính.
+
 **Chọn Prefect 3 cho lượt thử ETL BCTC trên Windows/WSL2.** Một flow gọi lại các lệnh Python hiện có. Prefect cung cấp nút chạy, lịch và log theo bước. Thử một lịch tạm trên kho riêng trước. Giờ **20:00 mỗi ngày theo giờ Việt Nam** là lịch dự kiến sau khi đạt điều kiện nghiệm thu vận hành.
 
 - **Thử nghiệm và demo trên máy hiện có.** Chạy Prefect Server cục bộ và tiến trình `flow.serve()` trong distro WSL đang chạy BCTC. Dùng một bộ lập lịch cho mỗi kho. Windows Task Scheduler đã được kiểm trước đây với lượt tải PMS một lần. [Prefect Server cục bộ](https://www.prefect.io/docs/v3/how-to-guides/self-hosted/server-cli) · [Chạy flow trong tiến trình cục bộ](https://www.prefect.io/docs/v3/how-to-guides/deployment_infra/run-flows-in-local-processes)

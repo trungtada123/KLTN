@@ -1,0 +1,440 @@
+import json
+import logging
+from contextlib import closing
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("prefect")
+
+from scripts import prefect_financial_recurring as recurring  # noqa: E402
+from scripts.verify_financial_etl_web import new_report_check  # noqa: E402
+
+
+def config_for(root, **overrides):
+    archive = root / "archive"
+    archive.mkdir()
+    return recurring.RecurringConfig.model_construct(
+        qa_root=root,
+        archive=archive,
+        base_bundle=root / "base",
+        **overrides,
+    )
+
+
+def manifest(config, *rows):
+    (config.archive / "manifest.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+
+def disclosure(digest, **extra):
+    return {
+        "ticker": "FPT",
+        "sha256": digest,
+        "status": "verified",
+        "verification": "verified",
+        "current": True,
+        "observed_at": "2026-11-15T20:00:00+07:00",
+        **extra,
+    }
+
+
+def test_manifest_sync_deduplicates_preserves_served_and_holds_review(tmp_path):
+    config = config_for(tmp_path)
+    a, b, c = (letter * 64 for letter in "abc")
+    manifest(config, disclosure(a), disclosure(a, channel="issuer"), disclosure(b))
+    with closing(recurring.open_state(tmp_path)) as db:
+        assert recurring.sync_jobs(db, config) == 2
+        assert recurring.sync_jobs(db, config) == 0
+        jobs = {
+            row["sha256"]: row for row in recurring.next_jobs(db, datetime.now(recurring.VIETNAM))
+        }
+        recurring.checkpoint(db, jobs[a], "served")
+        recurring.checkpoint(db, jobs[b], "ocr_submitted")
+        manifest(
+            config, disclosure(b) | {"status": "review", "verification": "review"}, disclosure(c)
+        )
+        assert recurring.sync_jobs(db, config) == 1
+        assert dict(db.execute("SELECT sha256, stage FROM job")) == {
+            a: "served",
+            b: "waiting_review",
+            c: "ready",
+        }
+        manifest(config, disclosure(c))
+        recurring.sync_jobs(db, config)
+        assert dict(db.execute("SELECT sha256, stage FROM job")) == {
+            a: "served",
+            b: "superseded",
+            c: "ready",
+        }
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_each_pdf_uses_the_last_verified_base(tmp_path, monkeypatch, first_fails):
+    config = config_for(tmp_path, max_new_ocr=2)
+    a, b = "a" * 64, "b" * 64
+    manifest(config, disclosure(a), disclosure(b))
+    base = config.base_bundle
+    seen = []
+    receipts = set()
+
+    def store(bundle, documents):
+        target = bundle / recurring.SOURCE_MANIFEST
+        target.parent.mkdir(parents=True)
+        target.write_text(json.dumps({"documents": documents}), encoding="utf-8")
+
+    store(base, {"old": {"pdf_sha256": "old"}})
+    monkeypatch.setattr(recurring, "accepted_bundle", lambda config: base)
+
+    def publish(config, work, bundle, row, allow_ocr):
+        digest = row["sha256"]
+        seen.append((digest, bundle, allow_ocr))
+        calls = int(digest not in receipts)
+        receipts.add(digest)
+        return {"parser_calls_this_run": calls, "status": "PUBLISHED"}
+
+    def verify(config, work, index, receipt, row, current):
+        nonlocal base
+        digest = row["sha256"]
+        if first_fails and digest == a and current == config.base_bundle:
+            raise RuntimeError("simulated transient QA outage")
+        documents = recurring._read_json(current / recurring.SOURCE_MANIFEST)["documents"]
+        base = tmp_path / ("release-" + digest)
+        store(base, documents | {digest: {"pdf_sha256": digest}})
+        return {"document_id": digest, "source_manifest_sha256": digest}
+
+    monkeypatch.setattr(recurring, "publish", publish)
+
+    def build_index(config, work, receipt):
+        index = work / "index.json"
+        index.write_text("{}", encoding="utf-8")
+        return index
+
+    monkeypatch.setattr(recurring, "build_exact_index", build_index)
+    monkeypatch.setattr(recurring, "verify_release", verify)
+    now = datetime.now(recurring.VIETNAM)
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        moments = (now, now + timedelta(hours=1)) if first_fails else (now,)
+        for number, moment in enumerate(moments, 1):
+            work = tmp_path / str(number)
+            work.mkdir()
+            summary = {
+                "ocr_budget_used": 0,
+                "parser_calls_from_receipts": 0,
+                "errors": [],
+                "verified": [],
+            }
+            recurring.process_jobs(config, db, work, moment, summary)
+            assert summary["parser_calls_from_receipts"] == (2 if number == 1 else 0)
+        assert dict(db.execute("SELECT sha256, stage FROM job")) == {a: "verified", b: "verified"}
+    assert seen[0] == (a, config.base_bundle, True)
+    if first_fails:
+        assert seen[1:] == [(b, config.base_bundle, True), (a, tmp_path / ("release-" + b), True)]
+    else:
+        assert seen[1:] == [(b, tmp_path / ("release-" + a), True)]
+    assert set(recurring._read_json(base / recurring.SOURCE_MANIFEST)["documents"]) == {"old", a, b}
+
+
+def test_inaccessible_saved_job_keeps_reason_and_allows_other_publications(tmp_path, monkeypatch):
+    config = config_for(tmp_path, max_new_ocr=1)
+    saved, fresh = "a" * 64, "b" * 64
+    manifest(config, disclosure(saved), disclosure(fresh, ticker="PTX"))
+    base = config.base_bundle / recurring.SOURCE_MANIFEST
+    base.parent.mkdir(parents=True)
+    base.write_text('{"documents":{}}')
+    requests = []
+
+    def publish(config, work, bundle, row, allow_ocr):
+        digest = row["sha256"]
+        requests.append((digest, allow_ocr))
+        if digest == saved:
+            return {
+                "parser_calls_this_run": 0,
+                "status": "OCR_PENDING",
+                "code": "PARSER_SAVED_JOB_HTTP_404",
+            }
+        return {"parser_calls_this_run": 1, "status": "PUBLISHED"}
+
+    def build_index(config, work, receipt):
+        index = work / "exact-index.json"
+        index.touch()
+        return index
+
+    monkeypatch.setattr(recurring, "publish", publish)
+    monkeypatch.setattr(recurring, "build_exact_index", build_index)
+    monkeypatch.setattr(
+        recurring, "verify_release",
+        lambda *args: {"document_id": "ptx", "source_manifest_sha256": "verified"},
+    )
+    now = datetime.now(recurring.VIETNAM)
+    summary = {"ocr_budget_used": 0, "parser_calls_from_receipts": 0, "errors": [], "verified": []}
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        recurring.checkpoint(db, recurring.next_jobs(db, now)[0], "ocr_submitted")
+        recurring.process_jobs(config, db, tmp_path, now, summary)
+        assert dict(db.execute("SELECT sha256, stage FROM job")) == {
+            saved: "ocr_submitted", fresh: "verified",
+        }
+        row = db.execute("SELECT reason, retry_after FROM job WHERE sha256=?", (saved,)).fetchone()
+        assert row["reason"] == "OCR_PENDING: PARSER_SAVED_JOB_HTTP_404"
+        assert datetime.fromisoformat(row["retry_after"]) > now
+    assert requests == [(saved, True), (fresh, True)]
+    assert summary["parser_calls_from_receipts"] == summary["ocr_budget_used"] == 1
+    assert summary["verified"] == [{"ticker": "PTX", "sha256": fresh, "document_id": "ptx"}]
+    assert summary["errors"] == []
+
+
+def test_same_release_reuses_index_after_web_interruption(tmp_path, monkeypatch):
+    config = config_for(tmp_path, max_new_ocr=0)
+    digest = "b" * 64
+    manifest(config, disclosure(digest))
+    base_manifest = config.base_bundle / recurring.SOURCE_MANIFEST
+    base_manifest.parent.mkdir(parents=True)
+    base_manifest.write_text('{"documents":{}}')
+    old_run = tmp_path / "runs" / "old"
+    old_run.mkdir(parents=True)
+    index = old_run / "exact-index.json"
+    index.touch()
+    receipt = {
+        "status": "REUSED",
+        "bundle": str(config.base_bundle),
+        "parser_calls_this_run": 0,
+        "document_id": "doc",
+    }
+    monkeypatch.setattr(recurring, "publish", lambda *args: receipt)
+    monkeypatch.setattr(
+        recurring,
+        "build_exact_index",
+        lambda *args: pytest.fail("verified candidate index was rebuilt"),
+    )
+    checks = []
+
+    def validate(bundle, path, document, sha256):
+        checks.append((bundle, path, document, sha256))
+
+    def verify(config, work, saved_index, receipt, row, base):
+        assert saved_index == index
+        return {"document_id": "doc", "source_manifest_sha256": "verified"}
+
+    monkeypatch.setattr(recurring, "validate_index", validate)
+    monkeypatch.setattr(recurring, "verify_release", verify)
+    now = datetime.now(recurring.VIETNAM)
+    summary = {"ocr_budget_used": 0, "parser_calls_from_receipts": 0, "errors": [], "verified": []}
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        recurring.checkpoint(
+            db,
+            recurring.next_jobs(db, now)[0],
+            "indexed",
+            release=json.dumps(
+                {
+                    "path": str(index),
+                    "sha256": recurring._hash(index),
+                }
+            ),
+        )
+        recurring.process_jobs(config, db, tmp_path, now, summary)
+        assert db.execute("SELECT stage FROM job").fetchone()[0] == "verified"
+    assert checks == [(config.base_bundle, index, "doc", digest)]
+    assert summary["parser_calls_from_receipts"] == 0
+
+
+def test_capacity_and_shared_lock(tmp_path, monkeypatch):
+    config = config_for(tmp_path, catalog_capacity=1)
+    digest = "c" * 64
+    manifest(config, disclosure(digest))
+    target = config.base_bundle / recurring.SOURCE_MANIFEST
+    target.parent.mkdir(parents=True)
+    target.write_text('{"documents":{"old":{"pdf_sha256":"old"}}}')
+    monkeypatch.setattr(
+        recurring, "publish", lambda *args: pytest.fail("capacity should precede OCR")
+    )
+    with recurring._exclusive_run(tmp_path), closing(recurring.open_state(tmp_path)) as db:
+        with pytest.raises(RuntimeError, match="Another financial ETL run"):
+            with recurring._exclusive_run(tmp_path):
+                pytest.fail("same root admitted a second writer")
+        recurring.sync_jobs(db, config)
+        recurring.process_jobs(config, db, tmp_path, datetime.now(recurring.VIETNAM), {})
+        assert db.execute("SELECT stage FROM job").fetchone()[0] == "pending_capacity"
+
+
+def test_dynamic_web_sample_keeps_exact_scope_period_and_cell():
+    metadata = {
+        "ticker": "FPT",
+        "report_frequency": "semiannual",
+        "report_scope": "consolidated",
+        "fiscal_year": 2026,
+        "fiscal_quarter": None,
+        "period_end": "2026-06-30",
+    }
+    row = {
+        "label": "Tổng tài sản",
+        "code": "270",
+        "unit": "million_vnd",
+        "day": "2026-06-30",
+        "scope": "consolidated",
+        "quote": "1.037.645",
+        "source_id": "cell",
+        "table_id": "table-1",
+        "box": {"xmin": 0.2, "ymin": 0.5, "xmax": 0.5, "ymax": 0.7},
+        "row": 9,
+        "col": 3,
+        "page": 6,
+    }
+    check = new_report_check(metadata, [row | {"day": "2025-12-31"}, row])
+    assert "BCTC hợp nhất FPT bán niên 2026" in check["question"]
+    assert check["exact"]["value"] == "1037645"
+    assert check["exact"]["scope"] == "consolidated"
+    assert check["page"] == 6 and check["exact"]["col"] == 3
+
+
+def test_serving_confirmation_honors_out_of_band_rollback(tmp_path, monkeypatch):
+    config = config_for(tmp_path, activate_command=["/manage", "activate"])
+    target = config.base_bundle / recurring.SOURCE_MANIFEST
+    target.parent.mkdir(parents=True)
+    target.write_text('{"documents":{"new":{"pdf_sha256":"new-sha"}}}')
+    release = {
+        "bundle": str(config.base_bundle),
+        "source_manifest_sha256": "new-catalog",
+        "exact_index_sha256": "new-exact",
+    }
+    (tmp_path / "last-verified.json").write_text(json.dumps(release))
+    active = {"catalog_release": {"source_manifest_sha256": "previous-catalog"}, "documents": []}
+    served = {
+        "catalog_release": release,
+        "documents": [{"document_id": "new", "sha256": "new-sha"}],
+        "worker_startup": "ready",
+    }
+    from httpx import Request, Response
+
+    def catalog(url, **kwargs):
+        return Response(200, json=active, request=Request("GET", url))
+
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.set_state(db, "activated_manifest", "new-catalog")
+        monkeypatch.setattr(recurring.httpx, "get", catalog)
+        monkeypatch.setattr(
+            recurring, "_command", lambda *args, **kwargs: pytest.fail("rollback was overwritten")
+        )
+        with pytest.raises(ValueError, match="changed outside recurring"):
+            recurring.activate(config, db, {})
+        active.update(served)
+        requests = []
+
+        def reconcile(argv, **kwargs):
+            requests.append(argv)
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(recurring, "_command", reconcile)
+        summary = {}
+        recurring.activate(config, db, summary)
+        assert requests == [[*config.activate_command, str(tmp_path / "last-verified.json")]]
+        assert summary["served_manifest"] == "new-catalog"
+
+
+def test_stopped_main_web_recovers_the_selected_release(tmp_path, monkeypatch):
+    from httpx import ConnectError, Request, Response
+
+    config = config_for(
+        tmp_path, activate_command=["/manage", "activate"], main_start_command=["/manage", "start"]
+    )
+    target = config.base_bundle / recurring.SOURCE_MANIFEST
+    target.parent.mkdir(parents=True)
+    target.write_text('{"documents":{"new":{"pdf_sha256":"new-sha"}}}')
+    release = {
+        "bundle": str(config.base_bundle),
+        "source_manifest_sha256": "new-catalog",
+        "exact_index_sha256": "new-exact",
+    }
+    (tmp_path / "last-verified.json").write_text(json.dumps(release))
+    started = []
+
+    def catalog(url, **kwargs):
+        request = Request("GET", url)
+        if not started:
+            raise ConnectError("test connection refused", request=request)
+        return Response(
+            200,
+            request=request,
+            json={
+                "catalog_release": release,
+                "worker_startup": "ready",
+                "documents": [{"document_id": "new", "sha256": "new-sha"}],
+            },
+        )
+
+    def command(argv, **kwargs):
+        started.append(argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(recurring.httpx, "get", catalog)
+    monkeypatch.setattr(recurring, "_command", command)
+    with closing(recurring.open_state(tmp_path)) as db:
+        summary = {}
+        recurring.activate(config, db, summary)
+        assert started == [
+            config.main_start_command,
+            [*config.activate_command, str(tmp_path / "last-verified.json")],
+        ]
+        assert summary["served_manifest"] == "new-catalog"
+
+
+def test_empty_day_and_multiple_missed_runs_share_discovery(tmp_path, monkeypatch):
+    config = config_for(tmp_path)
+    now = datetime.now(recurring.VIETNAM)
+    ctx = SimpleNamespace(id="catchup-1", scheduled_start_time=now - timedelta(days=10))
+    scans = []
+
+    def collect(config, path, day, audit):
+        scans.append((day, audit))
+        return {
+            "counts": {},
+            "problems": {},
+            "discovery": {"complete": True, "audit_complete": True},
+        }
+
+    monkeypatch.setattr(recurring, "read_config", lambda _: config)
+    monkeypatch.setattr(recurring, "get_run_logger", lambda: logging.getLogger(__name__))
+    monkeypatch.setattr(recurring, "flow_run", ctx)
+    monkeypatch.setattr(recurring, "collect", collect)
+    first = recurring.recurring_etl.fn("config.json")
+    assert first["status"] == "no_new_reports"
+    assert first["parser_calls_from_receipts"] == 0
+    ctx.id = "catchup-2"
+    ctx.scheduled_start_time += timedelta(days=1)
+    second = recurring.recurring_etl.fn("config.json")
+    assert second["status"] == "coalesced"
+    assert len(scans) == 1
+
+
+def test_failed_catchup_retries_same_run_without_losing_original_summary(tmp_path, monkeypatch):
+    config = config_for(tmp_path)
+    now = datetime.now(recurring.VIETNAM)
+    ctx = SimpleNamespace(id="missed-run", scheduled_start_time=now - timedelta(days=2))
+    scans = []
+
+    def collect(config, path, day, audit):
+        scans.append(path)
+        return {"discovery": {"complete": True, "audit_complete": True}}
+
+    def sync_jobs(db, config):
+        if len(scans) == 1:
+            raise RuntimeError("interrupted after collection")
+        return 0
+
+    monkeypatch.setattr(recurring, "read_config", lambda _: config)
+    monkeypatch.setattr(recurring, "get_run_logger", lambda: logging.getLogger(__name__))
+    monkeypatch.setattr(recurring, "flow_run", ctx)
+    monkeypatch.setattr(recurring, "collect", collect)
+    monkeypatch.setattr(recurring, "sync_jobs", sync_jobs)
+    with pytest.raises(RuntimeError, match="interrupted after collection"):
+        recurring.recurring_etl.fn("config.json")
+    result = recurring.recurring_etl.fn("config.json")
+    assert result["status"] == "no_new_reports"
+    assert len(scans) == 2 and scans[1].parent == scans[0]
+    assert recurring._read_json(scans[0] / "summary.json")["status"] == "incomplete"
+    assert recurring._read_json(scans[1] / "summary.json")["status"] == "no_new_reports"

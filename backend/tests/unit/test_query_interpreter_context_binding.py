@@ -6,6 +6,7 @@ import pytest
 from app.contexts.query.application.query_plan import QueryTask, TimeScope
 from app.contexts.query.infrastructure.query_interpreter import (
     InterpretationError,
+    _schema_error_summary,
     interpret_question,
     interpreter_context,
 )
@@ -625,10 +626,63 @@ async def test_financial_subtraction_comparison_repairs_missing_operand_order(op
 
     assert len(gateway.inputs) == 2
     assert "parameters.operands" in gateway.inputs[1]["plan_correction"]
+    assert "Available interval keys are ['2025-01-01', '2025-09-30']" in (
+        gateway.inputs[1]["plan_correction"]
+    )
     calculation = plan.tasks[0]
     assert calculation.operation == "calculate"
     assert calculation.parameters.operands == expected
     assert [interval.date.isoformat() for interval in calculation.time_scope.intervals] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duration", [False, True])
+async def test_financial_interval_schema_correction_explains_conflict_before_retry(duration):
+    question = (
+        "Theo BCTC riêng AAA, lợi nhuận lũy kế chín tháng 2026 tăng bao nhiêu so với cùng kỳ 2025?"
+        if duration else
+        "Theo BCTC riêng AAA, nợ dài hạn cuối tháng 9/2025 tăng bao nhiêu so với đầu năm?"
+    )
+    intervals = (
+        [{"start": "2026-01-01", "end": "2026-09-30"},
+         {"start": "2025-01-01", "end": "2025-09-30"}]
+        if duration else
+        [{"date": "2025-09-30"}, {"date": "2025-01-01"}]
+    )
+    expected = [item.get("date") or item["end"] for item in intervals]
+    corrected = disclosure_task(
+        "difference", "Lợi nhuận" if duration else "Nợ dài hạn", question,
+        operation="calculate", time_scope={"kind": "comparison", "intervals": intervals},
+        parameters={"formula": "subtract", "comparison": "difference", "operands": expected},
+    )
+    conflicting = {"date": expected[0], "start": intervals[0].get("start", "2025-01-01"),
+                   "end": expected[0]}
+    invalid = {**corrected, "time_scope": {
+        "kind": "comparison",
+        "intervals": [conflicting, intervals[1]],
+    }}
+    gateway = CorrectionGateway(invalid, corrected)
+
+    result = await interpret_question(question, DISCLOSURE_CATALOG, "owner", gateway)
+
+    correction = gateway.inputs[1]["plan_correction"]
+    assert "tasks.0.time_scope.intervals.0 (value_error)" in correction
+    assert "Use an exact date or a date interval, not both" in correction
+    assert result.tasks[0].parameters.operands == expected
+    assert all((item.date is None) == duration for item in result.tasks[0].time_scope.intervals)
+    assert gateway.debits == [("owner", 1), ("owner", 1)]
+
+
+def test_unrecognized_schema_validator_message_is_not_exposed_to_plan_correction():
+    from pydantic import ValidationError
+
+    error = ValidationError.from_exception_data("QueryPlan", [{
+        "type": "value_error", "loc": ("tasks", 0, "time_scope"),
+        "input": {"date": "SENSITIVE_INPUT"},
+        "ctx": {"error": ValueError("SENSITIVE_VALIDATOR_MESSAGE")},
+    }])
+
+    assert _schema_error_summary(error) == "tasks.0.time_scope (value_error)"
 
 
 @pytest.mark.asyncio

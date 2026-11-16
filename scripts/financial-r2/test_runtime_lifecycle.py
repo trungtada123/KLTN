@@ -10,9 +10,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import manage
+from bootstrap import digest
 from launch import linux_artifacts
+from releases import ACTIVE, MANIFEST, catalog_matches, selected_releases, validate_release, write_json
 
 
 @unittest.skipUnless(sys.platform == "linux", "Lifecycle ownership uses Linux /proc")
@@ -110,6 +114,127 @@ class ArtifactPathChecks(unittest.TestCase):
             linux_artifacts(r"\\wsl.localhost\OtherDistro\var\tmp\news", "FinAgentFinalV1")
         with self.assertRaises(ValueError):
             linux_artifacts(r"\\fileserver\shared\news", "FinAgentFinalV1")
+
+
+class ReleaseChecks(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="kltn-r2-releases-")
+        self.addCleanup(self.temporary.cleanup)
+        self.home = Path(self.temporary.name)
+        self.state = self.home / "state"
+        self.state.mkdir()
+
+    def make_release(self, name, *, include=None):
+        bundle = self.home / name
+        manifest = bundle / MANIFEST
+        manifest.parent.mkdir(parents=True)
+        client = bundle / "integration/client.py"
+        client.parent.mkdir()
+        client.touch()
+        pdf = bundle / "assets/pdfs/report.pdf"
+        pdf.parent.mkdir(parents=True)
+        pdf.write_bytes(b"%PDF-" + name.encode())
+        documents = {name: {"document_id": name, "pdf_sha256": digest(pdf)}}
+        indexed = {name: {"sha256": digest(pdf), "pdf": "assets/pdfs/report.pdf"}}
+        if include:
+            base = Path(include["bundle"])
+            base_docs = json.loads((base / MANIFEST).read_text())["documents"]
+            documents.update(base_docs)
+            for prior, data in json.loads(Path(include["exact_index"]).read_text())["documents"].items():
+                previous = f"assets/pdfs/{prior}.pdf"
+                (bundle / previous).write_bytes((base / data["pdf"]).read_bytes())
+                indexed[prior] = {**data, "pdf": previous}
+        write_json(manifest, {"documents": documents})
+        index = self.home / f"{name}.json"
+        write_json(index, {"source_manifest_sha256": digest(manifest), "documents": indexed})
+        return {"bundle": str(bundle), "exact_index": str(index), "source_manifest_sha256": digest(manifest),
+                "exact_index_sha256": digest(index)}
+
+    def test_release_requires_all_pdf_pins_and_main_catalog_agreement(self):
+        release = self.make_release("candidate")
+        self.assertEqual(validate_release(release, self.home, verify_pdfs=True), release)
+        pdf = Path(release["bundle"]) / "assets/pdfs/report.pdf"
+        catalog = {"catalog_release": release, "documents": [{"document_id": "candidate", "sha256": digest(pdf)}]}
+        self.assertTrue(catalog_matches(catalog, release))
+        self.assertFalse(catalog_matches({**catalog, "documents": []}, release))
+        pdf.write_bytes(b"%PDF-wrong")
+        with self.assertRaisesRegex(ValueError, "PDF differs"):
+            validate_release(release, self.home, verify_pdfs=True)
+
+    def test_main_catalog_needs_a_ready_worker_for_a_new_release(self):
+        release = self.make_release("candidate")
+        pdf = Path(release["bundle"]) / "assets/pdfs/report.pdf"
+        catalog = {"catalog_release": release, "worker_startup": "warming",
+                   "documents": [{"document_id": "candidate", "sha256": digest(pdf)}]}
+        with patch.object(manage.urllib.request, "urlopen"), patch.object(
+            manage.json, "load", return_value=catalog,
+        ):
+            self.assertFalse(manage.http_catalog(release, ready=True))
+            catalog["worker_startup"] = "unavailable"
+            with self.assertRaisesRegex(RuntimeError, "worker could not load"):
+                manage.http_catalog(release, ready=True)
+            catalog["worker_startup"] = "ready"
+            self.assertTrue(manage.http_catalog(release, ready=True))
+
+    def test_activation_failed_http_gate_restores_previous_selection(self):
+        prior = self.make_release("prior")
+        candidate = self.make_release("candidate", include=prior)
+        previous = self.make_release("previous")
+        write_json(self.state / ACTIVE, {"active": prior, "previous": previous})
+        descriptor = self.home / "candidate-release.json"
+        write_json(descriptor, candidate)
+        args = SimpleNamespace(mode="activate", release=descriptor)
+        with patch.object(manage, "preflight"), patch.object(manage, "stop_owned") as stop, patch.object(
+            manage, "start_backend", side_effect=[RuntimeError("wrong catalog"), None],
+        ) as start, self.assertRaisesRegex(RuntimeError, "previous selection retained"):
+            manage.change_release(args, {"home": self.home}, self.home, self.home, {"financial": True}, True)
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(start.call_args_list[0].args[-1], candidate)
+        self.assertEqual(start.call_args_list[1].kwargs["release"], prior)
+        self.assertEqual(selected_releases(self.home), {"active": prior, "previous": previous})
+
+    def test_activation_and_rollback_preserve_the_pair(self):
+        first = self.make_release("first")
+        second = self.make_release("second", include=first)
+        write_json(self.state / ACTIVE, {"active": first, "previous": None})
+        descriptor = self.home / "second-release.json"
+        write_json(descriptor, second)
+        with patch.object(manage, "preflight"), patch.object(manage, "start_backend") as start:
+            manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
+                                  {"home": self.home}, self.home, self.home, {}, False)
+            self.assertEqual(selected_releases(self.home), {"active": second, "previous": first})
+            # Corruption of the active pair cannot prevent validation of the rollback pair.
+            Path(second["exact_index"]).write_text("{}")
+            manage.change_release(SimpleNamespace(mode="rollback"), {"home": self.home},
+                                  self.home, self.home, {}, False)
+            self.assertEqual(selected_releases(self.home), {"active": first, "previous": second})
+        self.assertEqual([call.args[-1] for call in start.call_args_list], [second, first])
+
+    def test_unrelated_candidate_does_not_stop_existing_service(self):
+        prior = self.make_release("prior")
+        write_json(self.state / ACTIVE, {"active": prior, "previous": None})
+        descriptor = self.home / "unrelated-release.json"
+        write_json(descriptor, self.make_release("unrelated"))
+        with patch.object(manage, "stop_owned") as stop, self.assertRaisesRegex(RuntimeError, "Candidate omits"):
+            manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
+                                  {"home": self.home}, self.home, self.home, {"financial": True}, True)
+        stop.assert_not_called()
+
+    def test_ready_candidate_is_committed_after_interruption_without_another_restart(self):
+        prior = self.make_release("prior")
+        candidate = self.make_release("candidate", include=prior)
+        write_json(self.state / ACTIVE, {"active": prior, "previous": None})
+        descriptor = self.home / "candidate-release.json"
+        write_json(descriptor, candidate)
+        with patch.object(manage, "default_release", return_value=prior), patch.object(
+            manage, "http_catalog", return_value=True,
+        ) as serving, patch.object(manage, "stop_owned") as stop:
+            manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
+                                  {"home": self.home}, self.home, self.home,
+                                  {"financial": True}, True)
+        serving.assert_called_once_with(candidate, ready=True)
+        stop.assert_not_called()
+        self.assertEqual(selected_releases(self.home), {"active": candidate, "previous": prior})
 
 
 if __name__ == "__main__":

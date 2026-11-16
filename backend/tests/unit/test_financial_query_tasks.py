@@ -159,6 +159,31 @@ def executor(reports, seconds=3):
     )
 
 
+def test_current_cafef_revision_binds_by_default_and_old_id_remains_addressable():
+    reports = Reports()
+    previous = reports.document
+    previous.update(
+        provenance="cafef", period="Báo cáo riêng 6 tháng 2025", period_end="2025-06-30",
+    )
+    successor = {
+        **previous, "document_id": "report-successor", "sha256": "b" * 64,
+        "replaces_sha256": previous["sha256"],
+    }
+    reports.documents.append(successor)
+    reports._exact.documents[successor["document_id"]] = {
+        **reports._exact.documents[previous["document_id"]], "sha256": successor["sha256"],
+    }
+    lookup = task(interpreted_question="Đọc số của AAA")
+    assert _bind_document(reports, lookup) == (successor, "")
+    pinned = lookup.model_copy(update={"constraints": lookup.constraints.model_copy(
+        update={"document_id": previous["document_id"]},
+    )})
+    assert _bind_document(reports, pinned) == (previous, "")
+
+    successor["provenance"] = "hnx"
+    assert _bind_document(reports, lookup) == (None, "financial_report_ambiguous")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("selection", "correct_in_results", "expected"),
@@ -578,6 +603,23 @@ def test_explicit_quarter_disambiguates_the_report_independently_of_cell_date():
     assert _bind_document(reports, requested) == (quarter, "")
     requested.constraints.document_id = annual["document_id"]
     assert _bind_document(reports, requested) == (None, "financial_source_constraints_unavailable")
+
+
+def test_combined_report_is_eligible_for_narrative_only_with_compatible_scope():
+    reports = Reports("PTX", rows=[])
+    reports.document.update(period="Báo cáo tổng hợp quý 3 2026", report_scope="combined",
+                            period_end="2026-09-30")
+    q = task("PTX", operation="narrative",
+             interpreted_question="Theo BCTC tổng hợp quý III/2026 của PTX, cơ sở lập là gì?",
+             time_scope={"kind": "date_range", "start": "2026-07-01", "end": "2026-09-30"},
+             constraints={"scope": "combined"})
+    assert _bind_document(reports, q) == (reports.document, "")
+    for wrong_scope in ("consolidated", "separate"):
+        q.constraints.scope = wrong_scope
+        assert _bind_document(reports, q)[0] is None
+    q.constraints.scope = "combined"
+    q.operation = "lookup"
+    assert _bind_document(reports, q)[0] is None
 
 
 @pytest.mark.asyncio

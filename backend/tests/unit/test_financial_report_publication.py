@@ -6,6 +6,7 @@ import pytest
 from app.contexts.financial.application.report_publication import (
     BUNDLE_MANIFEST,
     SOURCE_MANIFEST,
+    CatalogCapacityError,
     file_hash,
     publish_report_version,
     read_json,
@@ -127,6 +128,47 @@ def test_failed_preparation_preserves_ready_release(release_case):
     assert (params["artifact_root"] / f"raw/financial/ssc/{params['pdf_sha256']}.pdf").is_file()
 
 
+def test_capacity_stops_before_builder_and_reuse_still_works_at_capacity(release_case):
+    _, params = release_case
+    with pytest.raises(CatalogCapacityError) as error:
+        publish_report_version(
+            **params, build=lambda *args: pytest.fail("builder called before capacity check"),
+            catalog_limit=1,
+        )
+    assert (error.value.count, error.value.limit) == (1, 1)
+
+    built = publish_report_version(**params, build=build_fixture, catalog_limit=2)
+    base_hash = file_hash(params["base_bundle"] / SOURCE_MANIFEST)
+    assert built["base_source_manifest_sha256"] == base_hash
+    for base in (params["base_bundle"], Path(built["bundle"])):
+        replayed = publish_report_version(
+            **{**params, "base_bundle": base},
+            build=lambda *args: pytest.fail("known PDF must reuse at capacity"),
+            catalog_limit=1,
+        )
+        assert replayed["status"] == "REUSED"
+
+
+def test_catalog_limit_can_be_raised_for_a_larger_release(release_case):
+    _, params = release_case
+    base = params["base_bundle"]
+    source_manifest, bundle_manifest = base / SOURCE_MANIFEST, base / BUNDLE_MANIFEST
+    source_manifest.unlink()
+    write_json(source_manifest, {
+        "documents": {f"old_{i}": {"pdf_sha256": f"{i:064x}"} for i in range(16)}
+    })
+    bundle = read_json(bundle_manifest)
+    record = bundle["files"][0]
+    record.update(sha256=file_hash(source_manifest), size_bytes=source_manifest.stat().st_size)
+    bundle_manifest.unlink()
+    write_json(bundle_manifest, bundle)
+
+    with pytest.raises(CatalogCapacityError):
+        publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
+    outcome = publish_report_version(**params, build=build_fixture, catalog_limit=17)
+    assert len(read_json(Path(outcome["bundle"]) / SOURCE_MANIFEST)["documents"]) == 17
+
+
 def test_publication_requires_base_without_demo_worker_overlay(release_case):
     _, params = release_case
     bundle_manifest = params["base_bundle"] / BUNDLE_MANIFEST
@@ -209,6 +251,14 @@ def test_cafef_holds_unverified_and_historical_rows(cafef_case, facts):
         publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
 
 
+def test_cafef_verified_combined_scope_is_preserved(cafef_case):
+    record, params = cafef_case
+    write_rows(params["verified_manifest"], {**record, "report_scope": "combined"})
+    outcome = publish_report_version(**params, build=build_fixture)
+    assert outcome["disclosure"]["report_scope"] == "combined"
+    assert "tổng hợp" in outcome["disclosure"]["display_name"]
+
+
 def test_cafef_rejects_conflicting_periods_for_same_pdf(cafef_case):
     record, params = cafef_case
     alternate = {
@@ -226,3 +276,25 @@ def test_cafef_rechecks_bytes_when_handing_off(cafef_case):
     path.write_bytes(NEW_PDF.replace(b"Catalog", b"Another"))
     with pytest.raises(ValueError, match="artifact checksum mismatch"):
         publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
+
+
+@pytest.mark.parametrize("extra, linked", [
+    ({}, True),
+    ({"attachment_url": "https://cafefnew.mediacdn.vn/reports/other.pdf"}, False),
+    ({"report_scope": "consolidated"}, False),
+    ({"current": True}, False),
+    ({"verification": "review"}, False),
+])
+def test_cafef_revision_requires_same_verified_disclosure(cafef_case, extra, linked):
+    current, params = cafef_case
+    former_sha = "0" * 64
+    current["replaces_sha256"] = former_sha
+    previous = {
+        **current, "current": False, "sha256": former_sha,
+        "downloaded_at": "2026-09-30T00:00:00Z", **extra,
+    }
+    write_rows(params["verified_manifest"], current, previous)
+    outcome = publish_report_version(**params, build=build_fixture)
+    assert outcome["disclosure"].get("replaces_sha256") == (former_sha if linked else None)
+    documents = read_json(Path(outcome["bundle"]) / SOURCE_MANIFEST)["documents"]
+    assert documents["old"] == {"pdf_sha256": former_sha}

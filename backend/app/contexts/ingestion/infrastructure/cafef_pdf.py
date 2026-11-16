@@ -168,6 +168,15 @@ def _read_heading(heading, title, hints):
     )
     nine_months = re.search(r"\b30 (?:thang )?0?9 (?:nam )?(20\d{2})\b", heading)
     half_year = re.search(r"\b(?:ban nien|6 thang|sau thang)\b", heading[:180])
+    if not half_year:
+        # "Giữa niên độ" can also describe nine-month statements. Use it for
+        # a half-year only when the same heading explicitly closes on June 30.
+        half_year = re.search(
+            r"\bgiua nien do(?: rieng| hop nhat)?(?: da duoc soat xet)?(?: tiep theo)?"
+            r"(?: cho ky (?:ke toan|tai chinh|hoat dong))?"
+            r" (?:tai ngay|ket thuc ngay) 30 (?:thang )?0?6 (?:nam )?20\d{2}\b",
+            heading[:180],
+        )
     annual = re.search(r"\b(?:ket thuc ngay 31 (?:thang )?12|ca nam|nam tai chinh)\b", heading)
     if quarter:
         frequency, year = "quarterly", quarter[2]

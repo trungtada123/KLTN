@@ -33,10 +33,12 @@ from app.contexts.query.application.query_plan import (
     TimeInterval,
     TimeScope,
 )
-from app.integrations.financial_explicit_intent import disclosure_subjects, reported_face_value_subject
+from app.integrations.financial_explicit_intent import (
+    disclosure_subjects,
+    reported_face_value_subject,
+)
 from app.integrations.financial_report_selection import fold as _fold_source_text
 from pydantic import ValidationError
-
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +160,7 @@ _CONSTRAINT_SCHEMA = _object(
                 "Use null only when the request imposes no table/statement restriction."
             ),
         ),
-        "scope": _string(values=["separate", "consolidated", "unspecified"]),
+        "scope": _string(values=["separate", "consolidated", "combined", "unspecified"]),
         "column": _string(nullable=True),
         "row_code": _string(nullable=True),
         "section_ref": _string(
@@ -478,7 +480,8 @@ khoảng thời gian của số liệu. time_scope giữ mốc hoặc khoảng c
 người dùng nêu. Nếu người dùng hỏi bảng được lập theo phương pháp gì, áp dụng
 từ ngày nào đến ngày nào, giữ cả hai ý và lấy câu trả lời từ PDF. Không điền
 trước các giá trị cần tìm vào time_scope hoặc field_provenance.
-“Báo cáo riêng” hoặc “BCTC hợp nhất” chỉ xác định constraints.scope. Khi người
+“Báo cáo riêng”, “BCTC hợp nhất” và “BCTC tổng hợp” chỉ xác định constraints.scope.
+Với báo cáo tổng hợp của doanh nghiệp và các đơn vị trực thuộc, dùng scope combined. Khi người
 dùng không nêu báo cáo thành phần hoặc bảng cụ thể, để constraints.table là null.
 literal_evidence.source_terms chỉ nhận diện tên báo cáo thành phần xuất hiện
 nguyên văn, không xác nhận người dùng yêu cầu bảng đó: vẫn phân tích phủ định
@@ -505,7 +508,17 @@ Với phép trừ số liệu, dùng calculate và parameters.formula=subtract. 
 - Cùng một chỉ tiêu qua hai kỳ đã nêu: dùng một metric, time_scope.kind=comparison
   và đúng hai intervals theo thứ tự kỳ được so trước, kỳ đối chiếu sau. Điền
   parameters.operands theo thứ tự đó, dùng ngày ISO của mỗi mốc hoặc ngày
-  kết thúc mỗi khoảng lũy kế. "Tăng bao nhiêu đồng so với"
+  kết thúc mỗi khoảng lũy kế. Hai operands là hai khóa ngày khác nhau có thật
+  trong intervals, không dùng nhãn kỳ, tên chỉ tiêu hoặc giá trị số làm khóa.
+  Chọn thứ tự từ ý người dùng rồi ghi rõ trong cả intervals và operands.
+  Với số dư tại một thời điểm, mỗi interval chỉ có date, còn start/end là null.
+  Ví dụ so số dư cuối tháng 9 với đầu năm dùng date=2025-09-30 và date=2025-01-01,
+  operands=["2025-09-30","2025-01-01"]. Với dòng tiền, doanh thu hoặc lợi nhuận
+  lũy kế, mỗi interval có start/end và date=null. Ví dụ so chín tháng 2026 với
+  chín tháng 2025 dùng 2026-01-01..2026-09-30 và 2025-01-01..2025-09-30,
+  operands=["2026-09-30","2025-09-30"]. Không đặt date cùng start/end trên một
+  interval và không gộp hai mốc số dư thành một khoảng hoạt động.
+  "Tăng bao nhiêu đồng so với"
   và "tăng bao nhiêu giữa hai ngày" dùng calculate, formula=subtract,
   comparison=difference. Chỉ dùng percent_change nếu yêu cầu phần trăm/tỷ lệ.
   Quy tắc này áp dụng cả khi toán hạng là task phụ thuộc. Với
@@ -952,8 +965,9 @@ _REPORT_SCOPE_ONLY = {
     for prefix in ("", "bản", "báo cáo", "báo cáo tài chính", "BCTC")
     for suffix, scope in (
         ("riêng", "separate"), ("riêng lẻ", "separate"), ("công ty mẹ", "separate"),
-        ("hợp nhất", "consolidated"),
+        ("hợp nhất", "consolidated"), ("tổng hợp", "combined"),
     )
+    if prefix or scope != "combined"
 }
 
 _NOTE_SECTION = re.compile(
@@ -1793,7 +1807,10 @@ def _ground_financial_comparisons(plan: QueryPlan) -> QueryPlan:
         ):
             raise FinancialPlanCorrection(
                 f"{task.task_id}.parameters.operands must list the target and baseline in the "
-                "requested order, using the ISO date or the end of each source interval"
+                "requested order, using the ISO date or the end of each source interval. "
+                f"Available interval keys are {sorted(by_date)}. Choose each key exactly once "
+                "and preserve the subtraction order requested by the user. Date-only intervals "
+                "use date with start/end=null. Duration intervals use start/end with date=null."
             )
         if order is None:
             continue
@@ -2128,6 +2145,22 @@ def _schema_fields(schema: Mapping[str, Any]):
 
 
 _PLAN_FIELD_NAMES = frozenset(_schema_fields(QUERY_PLAN_RESPONSE_SCHEMA)) | {"request_relation"}
+_SAFE_TIME_SCHEMA_MESSAGES = frozenset({
+    "Use an exact date or a date interval, not both",
+    "A comparison interval needs both start and end",
+    "Interval start is after end",
+    "A comparison interval requires dates",
+    "Exact-date time scope needs date",
+    "Date range needs both boundaries",
+    "Rolling time cannot contain a start without an end",
+    "Rolling date conflicts with its interval boundaries",
+    "Time interval needs both boundaries",
+    "Time start is after end",
+    "Rolling time scope needs count and unit",
+    "Relative/calendar scope needs its requested expression",
+    "Comparison scope needs at least two intervals",
+    "Unspecified time cannot contain an inferred period",
+})
 
 
 def _schema_error_summary(error: ValidationError) -> str:
@@ -2137,7 +2170,9 @@ def _schema_error_summary(error: ValidationError) -> str:
             str(part) if isinstance(part, int) or part in _PLAN_FIELD_NAMES else "<unknown>"
             for part in item["loc"]
         )
-        issues.append(f"{path or '<plan>'} ({item['type']})")
+        message = item["msg"].removeprefix("Value error, ")
+        detail = f": {message}" if message in _SAFE_TIME_SCHEMA_MESSAGES else ""
+        issues.append(f"{path or '<plan>'} ({item['type']}){detail}")
     return ", ".join(issues)
 
 

@@ -50,14 +50,14 @@ _PERIOD_YEAR = r"\s*(?:[/.-]\s*|(?:nam\s+)?)\s*(?P<year>20\d\d)\b"
 PERIOD = re.compile(rf"\b(?:{_PERIOD_BASE}|(?P<year_only>nam)){_PERIOD_YEAR}")
 _EDITION_PERIOD = re.compile(
     rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien)|(?P<year_only>nam))"
-    r"(?:\s+(?:rieng|hop nhat|cong ty me))?"
+    r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
     rf"(?:\s+\(?{_ASSURANCE}\)?)?{_PERIOD_YEAR}"
 )
 EDITION_PREFIX = (
     r"\b(?:bctc|bao cao(?:\s+(?:tinh hinh )?tai chinh)?)"
-    r"(?:\s+(?:rieng|hop nhat|cong ty me))?"
+    r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
 )
-SCOPE = re.compile(r"\b(hop nhat|rieng|cong ty me)\b")
+SCOPE = re.compile(r"\b(hop nhat|rieng|cong ty me|tong hop)\b")
 ANY_EDITION = re.compile(r"(?:(?:ky|bao cao|ban) )?(?:nao cung duoc|moi nhat)|tuy ban")
 PERIOD_COMPARISON = re.compile(
     r"^(?:(?:so voi|va)\s+)?(?:"
@@ -185,6 +185,25 @@ def filter_requested_report_editions(documents: list[dict], question: str) -> li
     ]
 
 
+def current_report_documents(documents: list[dict], *, pinned_id: str | None = None) -> list[dict]:
+    """Remove proven predecessors from default search, retaining explicit source access."""
+    by_sha = {doc["sha256"]: doc for doc in documents if doc.get("sha256")}
+    superseded = set()
+    for doc in documents:
+        previous = by_sha.get(doc.get("replaces_sha256"))
+        if (
+            previous and doc["document_id"] != previous["document_id"]
+            and doc.get("provenance") == previous.get("provenance") == "cafef"
+            and doc.get("status") == previous.get("status") == "ready"
+            and all(doc.get(key) and doc[key] == previous.get(key)
+                    for key in ("ticker", "period", "period_end"))
+        ):
+            superseded.add(previous["document_id"])
+    return [doc for doc in documents if (
+        doc["document_id"] == pinned_id or doc["document_id"] not in superseded
+    )]
+
+
 def requested_edition_dates(document: dict, question: str) -> tuple[date, date] | None:
     """Calendar bounds of the edition explicitly named in the question."""
     edition = _explicit_report_edition([document], question)
@@ -207,13 +226,18 @@ def _scope_set(text: str, *, catalog: bool = False) -> set[str]:
     # "riêng quý 3" and "riêng cột USD" qualify a period/column. Only use
     # them as edition scope when "riêng" directly follows a report name.
     return {
-        "consolidated" if m[1] == "hop nhat" else "separate"
+        {"hop nhat": "consolidated", "tong hop": "combined"}.get(m[1], "separate")
         for m in SCOPE.finditer(text)
         if catalog
-        or not (
-            m[1] == "rieng"
-            and re.match(r"\s+(?:quy|thang|nam|ky|cot|dong|phan|muc)\b", text[m.end() :])
-            and not re.search(r"\b(?:bctc|bao cao(?: tai chinh)?)\s+$", text[: m.start()])
+        or (
+            (m[1] != "tong hop" or re.search(
+                r"\b(?:bctc|bao cao(?: (?:tinh hinh )?tai chinh)?|ban)\s+$", text[:m.start()],
+            ))
+            and not (
+                m[1] == "rieng"
+                and re.match(r"\s+(?:quy|thang|nam|ky|cot|dong|phan|muc)\b", text[m.end():])
+                and not re.search(r"\b(?:bctc|bao cao(?: tai chinh)?)\s+$", text[:m.start()])
+            )
         )
     }
 
@@ -306,6 +330,7 @@ def select_report(
         candidates = [d for d in documents if d["document_id"] == prior_document]
     else:
         return None, False, COMPANY_REQUIRED
+    candidates = current_report_documents(candidates)
 
     requested_scopes = _scope_set(affirm)
     excluded_scopes = _scope_set(excluded)
