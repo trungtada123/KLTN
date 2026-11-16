@@ -102,6 +102,46 @@ def test_news_library_exposes_metadata_and_versions_without_publisher_full_text(
     assert client.get("/api/v1/query/news/library?search=missing").json()["items"] == []
 
 
+def test_exact_ticker_library_applies_issuer_relevance_before_limit(news_client):
+    client, _, engine = news_client
+    with Session(engine) as db:
+        original = SqlAlchemyNewsRepository(db).load_documents()[0]
+        other = NewsDocument.model_validate({**original.model_dump(), **{
+            "id": "news_incidental", "title": "Hòa Phát công bố kết quả",
+            "text": "Hòa Phát công bố kết quả. FPT chỉ được nhắc để so sánh.",
+            "canonical_url": "https://cafef.vn/hpg-incidental.html", "content_hash": "",
+            "source_content_hash": "", "tickers": ["FPT", "HPG"],
+            "published_at": AS_OF,
+            "available_at": AS_OF,
+        }})
+        SqlAlchemyNewsRepository(db).save_documents([other])
+        db.commit()
+    data = client.get("/api/v1/query/news/library?ticker=fpt&limit=1").json()
+    assert data["filtered_articles"] == 1
+    assert [row["title"] for row in data["items"]] == ["FPT công bố kết quả"]
+    assert client.get("/api/v1/query/news/library?ticker=VCB").json()["items"] == []
+    assert client.get("/api/v1/query/news/library?ticker=FPT&search=missing").json()["items"] == []
+
+
+def test_exact_ticker_library_excludes_school_tournament(news_client):
+    client, _, engine = news_client
+    with Session(engine) as db:
+        repo = SqlAlchemyNewsRepository(db)
+        original = repo.load_documents()[0]
+        school = NewsDocument.model_validate({**original.model_dump(), **{
+            "id": "news_school_tournament", "title": "Tứ kết nam: FPT Tây Hà Nội",
+            "text": "Trường THPT FPT Tây Hà Nội thi đấu vòng tứ kết bóng rổ học sinh.",
+            "canonical_url": "https://cafef.vn/test-school-tournament.html",
+            "content_hash": "", "source_content_hash": "",
+            "published_at": AS_OF, "available_at": AS_OF,
+        }})
+        repo.save_documents([school])
+        db.commit()
+    data = client.get("/api/v1/query/news/library?ticker=FPT&limit=1").json()
+    assert data["filtered_articles"] == 1
+    assert [row["title"] for row in data["items"]] == ["FPT công bố kết quả"]
+
+
 def test_status_repair_appends_current_annotation_without_rewriting_historical_snapshot(
     news_client,
 ):

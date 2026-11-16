@@ -9,6 +9,7 @@ rejections, so those may be retried when Telegram supplied a bounded
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import threading
@@ -244,6 +245,7 @@ class TelegramTransport:
         payload: dict[str, Any],
         *,
         client: httpx.AsyncClient | None = None,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
     ) -> Any:
         """Call a Bot API method; only explicit, short 429 rejections retry."""
         if not _METHOD_RE.fullmatch(method):
@@ -258,17 +260,24 @@ class TelegramTransport:
             network_error: type[TelegramError] | None = None
             response: httpx.Response | None = None
             try:
-                response = await request_client.post(url, json=payload)
+                if files:
+                    data = {
+                        key: json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+                        for key, value in payload.items()
+                    }
+                    response = await request_client.post(url, data=data, files=files)
+                else:
+                    response = await request_client.post(url, json=payload)
             except httpx.TimeoutException:
                 network_error = (
                     TelegramDeliveryUnknown
-                    if method.lower() == "sendmessage"
+                    if method.lower() in {"sendmessage", "senddocument", "sendphoto"}
                     else TelegramNetworkError
                 )
             except httpx.RequestError:
                 network_error = (
                     TelegramDeliveryUnknown
-                    if method.lower() == "sendmessage"
+                    if method.lower() in {"sendmessage", "senddocument", "sendphoto"}
                     else TelegramNetworkError
                 )
             if network_error is not None:

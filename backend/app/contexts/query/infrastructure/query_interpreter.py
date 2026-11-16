@@ -2620,6 +2620,7 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     _normalize_financial_sources(plan, documents)
     plan = _bind_balance_column_followup(plan, context)
     plan = bind_explicit_catalog_metrics(plan, context)
+    plan = _bind_history_calendar_window(plan, context)
     plan = _require_complete_calendar_periods(plan)
     resolve_plan_news_source_modes(plan, context)
     plan = _apply_metric_ambiguities(plan, context)
@@ -2637,6 +2638,42 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
             if _dates([option.label, option.value]) - allowed_dates:
                 raise InterpretationError("Clarification date is not grounded in metadata/request")
     return _filter_financial_search_queries(_coalesce_financial_narratives(plan), set(by_ticker))
+
+
+def _bind_history_calendar_window(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
+    """Resolve counted history windows before the SQL layer needs fixed bounds."""
+    data = plan.model_dump(mode="json")
+    changed = False
+    for task in data["tasks"]:
+        scope = task["time_scope"]
+        if (
+            task["service"] != "market" or task["operation"] != "history"
+            or scope["kind"] != "rolling"
+            or scope["unit"] not in {"weeks", "months", "quarters", "years"}
+        ):
+            continue
+        anchor = scope["end"] or scope["date"] or _calendar_reference(context).get("today")
+        if anchor is None:
+            continue
+        end = date.fromisoformat(anchor)
+        start = scope["start"]
+        if start is None:
+            if scope["unit"] == "weeks":
+                start = end - timedelta(days=scope["count"] * 7 - 1)
+            else:
+                months = scope["count"] * {"months": 1, "quarters": 3, "years": 12}[scope["unit"]]
+                year, month = divmod(end.year * 12 + end.month - 1 - months, 12)
+                if year < 1:
+                    raise InterpretationError("History window exceeds supported calendar dates")
+                start = date(year, month + 1, min(end.day, monthrange(year, month + 1)[1]))
+                start += timedelta(days=1)
+            start = start.isoformat()
+        task["time_scope"] = {
+            "kind": "date_range", "start": start, "end": end.isoformat(),
+            "expression": scope["expression"],
+        }
+        changed = True
+    return QueryPlan.model_validate(data) if changed else plan
 
 
 def _require_complete_calendar_periods(plan: QueryPlan) -> QueryPlan:

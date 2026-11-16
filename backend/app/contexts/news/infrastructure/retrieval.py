@@ -398,16 +398,33 @@ def _ticker_match(
     ticker: str,
     question: str | None = None,
 ) -> bool:
-    resolved = set(resolve_tickers(primary_search_text(document)))
+    return article_matches_ticker(document.title, document.text, ticker, question)
+
+
+def article_matches_ticker(
+    title: str, text: str, ticker: str, question: str | None = None,
+) -> bool:
+    """Apply the same issuer relevance rule to stored rows and research documents."""
+    markers = list(_RELATED_DATE.finditer(text))
+    body = text[:markers[0].start()] if len(markers) >= 2 else text
+    resolved = set(resolve_tickers(f"{title} {body}"))
     normalized_ticker = ticker.upper()
     if normalized_ticker not in resolved:
+        return False
+    if (
+        question is None
+        and _SCHOOL.search(fold_text(body))
+        and (_SPORT.search(fold_text(f"{title} {body}"))
+             or re.search(r"\b(?:tu ket|ban ket|chung ket)\b", fold_text(title)))
+        and not _SPORT_COMPANY_EVENT.search(fold_text(title))
+    ):
         return False
 
     # A strongly identified headline issuer is the primary subject. A stray
     # historical mention in the body must not turn a subsidiary profile into
     # parent-company news. Permit secondary issuers only for an explicit
     # multi-issuer request and only when the retained article text names them.
-    headline_issuers = set(resolve_tickers(document.title))
+    headline_issuers = set(resolve_tickers(title))
     if headline_issuers and normalized_ticker not in headline_issuers:
         requested_issuers = set(resolve_tickers(question or "", user_query=True))
         if len(requested_issuers) < 2:

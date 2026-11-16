@@ -1,5 +1,6 @@
 """Channel contract tests: real HTTP/SSE framing with no Telegram/provider network."""
 
+import hashlib
 import json
 from uuid import UUID
 
@@ -8,6 +9,14 @@ import pytest
 from app.core.config import Settings
 from app.integrations.telegram.state import SQLiteTelegramState
 from app.integrations.telegram_bot import RequestLimiter, TelegramBot, format_query_response
+
+
+def callback(data, chat=42, update_id=500):
+    return {
+        "update_id": update_id,
+        "callback_query": {"id": "callback-test", "from": {"id": chat}, "data": data,
+                           "message": {"chat": {"id": chat, "type": "private"}}},
+    }
 
 
 def update(text, chat=42, *, update_id=1, kind="private"):
@@ -33,6 +42,24 @@ def bot(tmp_path):
         state=state,
         pace_outbound=False,
     )
+
+
+@pytest.mark.parametrize("pdf_available", [False, True])
+def test_reference_excerpt_only_offers_pdf_when_backend_registered_it(bot, pdf_available):
+    result = {
+        "conversation_id": "00000000-0000-0000-0000-000000000042",
+        "financial": {
+            "turn_id": "turn-related", "revision": 1, "citations": [],
+            "candidate_pdf_available": pdf_available,
+            "candidate_sources": [{"page": 47, "quote": "Đoạn liên quan", "source_id": "note"}],
+        },
+    }
+    rows = bot._pdf_buttons(42, result, "C" * 43)
+    assert bool(rows) is pdf_available
+    if rows:
+        source_key = rows[0][0]["callback_data"].removeprefix("astro:pdf:")
+        assert "Trang 47" in bot.state.pdf_source(42, source_key)["description"]
+        assert bot.state.pdf_source(99, source_key) is None
 
 
 class Channel:
@@ -205,6 +232,109 @@ async def test_watchlist_survives_restart_and_other_users_cannot_read_it(bot):
     texts = [call[2]["text"] for call in channel.calls if call[0].endswith("sendMessage")]
     assert "FPT" in texts[-2]
     assert "FPT" not in texts[-1]
+
+
+@pytest.mark.asyncio
+async def test_public_balance_reaches_backend_and_menu_preserves_conversation(bot):
+    channel = Channel()
+    question = "Số dư tiền và tương đương tiền của FPT cuối tháng 6/2026 là bao nhiêu?"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        safe = bot._safe_update(update(question, update_id=101))
+        assert safe["message"]["text"] == question
+        await bot.handle_update(client, safe)
+        binding = bot.state.get_backend_conversation("42")
+        sections = ("menu", "financial", "news", "market", "watch", "help", "ask")
+        for index, name in enumerate(sections):
+            safe = bot._safe_update(callback("astro:" + name, update_id=200 + index))
+            bot.state.enqueue_update(200 + index, safe)
+            record = bot.state.claim_update(200 + index)
+            await bot._dispatch(client, record)
+        assert bot.state.get_backend_conversation("42") == binding
+    assert channel.questions == [question]
+    texts = [call[2]["text"] for call in channel.calls if call[0].endswith("sendMessage")]
+    assert any("Báo cáo tài chính" in text for text in texts)
+    menu = next(call[2] for call in channel.calls if "Chọn chức năng" in call[2].get("text", ""))
+    assert [len(row) for row in menu["reply_markup"]["inline_keyboard"]] == [2, 2, 2, 1]
+
+
+@pytest.mark.asyncio
+async def test_chart_sends_web_link_with_validated_range_without_query(bot):
+    channel = Channel()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, update("/chart fpt 3m"))
+    assert channel.questions == []
+    buttons = channel.calls[-1][2]["reply_markup"]["inline_keyboard"]
+    assert buttons[0][0]["url"].endswith("/asset/FPT?range=3m")
+
+
+@pytest.mark.asyncio
+async def test_pdf_is_retrieved_with_owner_key_and_delivered_to_same_chat_after_restart(bot):
+    pdf = b"%PDF-1.7\nsource-pdf\n%%EOF"
+    channel = Channel()
+    channel.result.update({
+        "trace_id": "aq_test", "owner_scoped": True,
+        "answer": "PMS được cấp đăng ký doanh nghiệp lần đầu ngày 21/10/1999.",
+        "sections": [{"service": "financial", "financial": {
+            "turn_id": "report-turn", "document_id": "pms-q3", "revision": 1,
+            "document_sha256": hashlib.sha256(pdf).hexdigest(),
+            "citations": [{"page": 3, "source_id": "note-3", "quote": "21/10/1999"}],
+        }}],
+    })
+    calls = []
+
+    def handle(request):
+        if request.url.path.endswith("/pdf"):
+            calls.append(request)
+            assert request.headers["x-conversation-key"]
+            assert "capability" not in str(request.url)
+            return httpx.Response(200, content=pdf, headers={"Content-Type": "application/pdf"})
+        if request.url.path.endswith("/sendDocument"):
+            calls.append(request)
+            assert pdf in request.content
+            assert "21/10/1999" not in request.headers
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 25}})
+        return channel.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await bot.handle_update(client, update("Ngày đăng ký đầu tiên của PMS?", update_id=14))
+        final = next(
+            call[2] for call in reversed(channel.calls)
+            if call[0].endswith("editMessageText") and "21/10/1999" in call[2].get("text", "")
+        )
+        action = final["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        restarted = TelegramBot(
+            bot.settings, state=SQLiteTelegramState(bot.state.path), pace_outbound=False
+        )
+        await restarted.handle_update(client, restarted._safe_update(callback(action, chat=99)))
+        assert calls == []
+        await restarted.handle_update(client, restarted._safe_update(callback(action)))
+    assert [call.url.path.rsplit("/", 1)[-1] for call in calls] == ["pdf", "sendDocument"]
+    assert b'name="chat_id"\r\n\r\n42' in calls[-1].content
+
+
+@pytest.mark.asyncio
+async def test_saved_news_preserves_metadata_and_reports_store_failure(bot):
+    channel = Channel()
+    failing = False
+
+    def handle(request):
+        if request.url.path == "/api/v1/query/news/library":
+            assert request.url.params["ticker"] == "FPT"
+            if failing:
+                return httpx.Response(503, json={"detail": "store down"})
+            return httpx.Response(200, json={"items": [{
+                "title": "FPT công bố kết quả", "source": "Báo gốc", "url": "https://example.org/fpt",
+                "published_at": "2026-11-01T08:00:00+07:00", "tickers": ["FPT"],
+            }]})
+        return channel.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await bot.handle_update(client, update("/news saved FPT"))
+        failing = True
+        await bot.handle_update(client, update("/news saved FPT", update_id=2))
+    texts = [call[2]["text"] for call in channel.calls if call[0].endswith("sendMessage")]
+    assert all(part in texts[0] for part in ("Báo gốc", "2026-11-01", "https://example.org/fpt"))
+    assert "Chưa đọc được kho tin" in texts[1]
 
 
 @pytest.mark.asyncio

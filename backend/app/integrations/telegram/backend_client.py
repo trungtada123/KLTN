@@ -11,6 +11,7 @@ from uuid import UUID
 import httpx
 
 ProgressSink = Callable[[dict[str, Any]], Awaitable[None]]
+_MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 
 class BackendQueryError(RuntimeError):
@@ -176,7 +177,7 @@ async def query_backend(
             elif line.startswith("data:"):
                 value = line[5:].lstrip(" ")
                 frame_size += len(value.encode("utf-8"))
-                if frame_size > 512_000:
+                if frame_size > _MAX_FRAME_BYTES:
                     raise BackendQueryError("frame_too_large")
                 data.append(value)
         raise BackendQueryError("incomplete_stream")
@@ -196,3 +197,40 @@ async def cached_price_backend(
     )
     response.raise_for_status()
     return validate_result(response.json())
+
+
+async def saved_news_backend(
+    client: httpx.AsyncClient,
+    api_root: str,
+    *,
+    ticker: str,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Read public saved-news metadata by canonical ticker."""
+    ticker = ticker.upper()
+    response = await client.get(
+        api_root + "/api/v1/query/news/library",
+        params={"ticker": ticker, "limit": limit},
+        timeout=10,
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise BackendQueryError("invalid_saved_news") from exc
+    rows = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) > limit:
+        raise BackendQueryError("invalid_saved_news")
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not all(isinstance(row.get(field), str) for field in ("title", "source", "url"))
+            or not isinstance(row.get("tickers"), list)
+            or ticker not in row["tickers"]
+            or any(
+                row.get(field) is not None and not isinstance(row[field], str)
+                for field in ("published_at", "updated_at", "available_at")
+            )
+        ):
+            raise BackendQueryError("invalid_saved_news")
+    return rows

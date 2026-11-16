@@ -366,7 +366,7 @@ def _keyboard(trace_id: object, web_base_url: object) -> dict[str, Any] | None:
     if base:
         rows.append([{"text": "Astro Fi trên web", "url": base}])
     callbacks = [
-        {"text": "Hỏi câu khác", "callback_data": "astro:new_question"},
+        {"text": "Cuộc trò chuyện mới", "callback_data": "astro:new_question"},
         {"text": "Menu", "callback_data": "astro:menu"},
     ]
     if all(0 < len(button["callback_data"].encode("utf-8")) <= 64 for button in callbacks):
@@ -585,7 +585,55 @@ def _supplement(payload: Mapping[str, Any]) -> str:
     claim_lines = _claim_lines(payload.get("claims"))
     if claim_lines:
         lines.extend(["", *claim_lines])
+    financial = _financial_lines(payload)
+    if financial:
+        lines.extend(["", *financial])
+    clarification = payload.get("clarification")
+    if isinstance(clarification, Mapping):
+        question = clarification.get("question") or clarification.get("message")
+        if isinstance(question, str) and question.strip():
+            lines.extend(["", question.strip()])
     return "\n".join(lines).strip()
+
+
+def _financial_lines(payload: Mapping[str, Any]) -> list[str]:
+    from .financial_sources import financial_turns
+
+    turns = financial_turns(dict(payload))
+    sections = [payload, *(payload.get("sections") or [])]
+    lines = []
+    for turn in turns:
+        proof = next((section.get("verified_numeric") for section in sections
+                      if isinstance(section, Mapping)
+                      and (section.get("financial") or {}).get("turn_id") == turn["turn_id"]), None)
+        title = (proof or {}).get("report_title") or turn.get("report_title")
+        if title:
+            lines.append(_safe_markdown(str(title)))
+        for citation in turn.get("citations", []):
+            if not isinstance(citation, Mapping):
+                continue
+            page = citation.get("page")
+            text = citation.get("claim_text") or citation.get("quote")
+            location = f"Trang PDF {page}" if type(page) is int else "Nguồn PDF"
+            if citation.get("row") is not None and citation.get("col") is not None:
+                location += f" · Dòng {citation['row']} · Cột {citation['col']}"
+            lines.append(location)
+            if text:
+                lines.append(_safe_markdown(str(text)))
+        candidates = turn.get("candidate_sources") or []
+        if candidates:
+            lines.append("Đoạn tham khảo trong PDF · chưa xác nhận đáp án")
+            for candidate in candidates[:3]:
+                if not isinstance(candidate, Mapping):
+                    continue
+                if type(candidate.get("page")) is int:
+                    lines.append(f"Trang PDF {candidate['page']}")
+                if candidate.get("quote"):
+                    lines.append(_safe_markdown(str(candidate["quote"])))
+        fallback = turn.get("verified_numeric") or proof
+        if isinstance(fallback, Mapping) and not turn.get("answer"):
+            lines.append(_safe_markdown(str(fallback.get("quote") or fallback.get("value") or "")))
+    return lines
 
 
 def render_answer(
@@ -608,7 +656,10 @@ def render_answer(
     supplement = _supplement(payload)
     text = f"{answer}\n\n{supplement}" if supplement else answer
     split = split_telegram_text(text, limit=limit)
-    evidence_url = _evidence_url(payload.get("trace_id"), web_base_url)
+    trace_id = payload.get("trace_id")
+    if payload.get("owner_scoped") or str(trace_id).startswith("aq_"):
+        trace_id = None
+    evidence_url = _evidence_url(trace_id, web_base_url)
 
     # If the complete answer plus compact metadata stays in budget, keep it as
     # a single coherent sequence. For a long answer, reserve all parts for the
@@ -627,7 +678,7 @@ def render_answer(
         )
         parts = answer_chunks[: max_messages - 1] + split_telegram_text(notice, limit=limit)
         omitted = True
-    elif len(split) <= max_messages:
+    elif len(split) <= max_messages or not evidence_url:
         parts = split
         omitted = False
     elif len(answer_chunks) < max_messages:
@@ -646,7 +697,7 @@ def render_answer(
         parts.append("Bằng chứng chi tiết xem tại nút Mở bằng chứng.")
     return RenderedAnswer(
         parts=parts,
-        reply_markup=_keyboard(payload.get("trace_id"), web_base_url),
+        reply_markup=_keyboard(trace_id, web_base_url),
         evidence_url=evidence_url,
         omitted_supplementary_details=omitted,
     )

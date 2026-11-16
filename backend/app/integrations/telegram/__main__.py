@@ -38,9 +38,12 @@ def configuration_report(settings: Settings) -> dict[str, object]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Offline check; no Telegram requests")
+    parser.add_argument(
+        "--env-file", help="Explicit local environment file for a separate bot runtime"
+    )
     args = parser.parse_args()
     try:
-        settings = Settings()
+        settings = Settings(_env_file=args.env_file) if args.env_file else Settings()
         report = configuration_report(settings)
     except Exception as exc:
         print(json.dumps({"state": "invalid_configuration", "error_type": type(exc).__name__}))

@@ -44,6 +44,7 @@ from app.contexts.news.application.planner import (
 from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.infrastructure.models import (
     NewsDocumentRecord,
+    NewsInstrumentRecord,
     NewsSourceRecord,
     SourceDocumentRecord,
 )
@@ -82,7 +83,7 @@ from app.contexts.query.infrastructure.trace_repository import (
     persist_result,
 )
 from app.core.config import get_settings
-from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
+from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord, InstrumentRecord
 from app.db.session import get_db
 from app.integrations.financial_exact_lookup import exact_date_option
 from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
@@ -267,6 +268,7 @@ def gemini_status() -> dict[str, object]:
 def news_library(
     limit: int = Query(default=50, ge=1, le=100),
     search: str = Query(default="", max_length=100),
+    ticker: str | None = Query(default=None, pattern=r"^[A-Za-z0-9]{1,16}$"),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> dict[str, object]:
     """Browse canonical public-news metadata; full publisher text is not exposed."""
@@ -302,6 +304,17 @@ def news_library(
             .where(versions.c.ordinal == 1)
             .order_by(SourceDocumentRecord.published_at.desc().nulls_last())
         )
+        if ticker is not None:
+            ticker_link = (
+                select(NewsInstrumentRecord.document_id)
+                .join(InstrumentRecord, InstrumentRecord.id == NewsInstrumentRecord.instrument_id)
+                .where(
+                    NewsInstrumentRecord.document_id == NewsDocumentRecord.id,
+                    InstrumentRecord.ticker == ticker.upper(),
+                )
+                .exists()
+            )
+            statement = statement.where(ticker_link)
         if search.strip():
             escaped = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"
@@ -312,8 +325,18 @@ def news_library(
                     cast(NewsDocumentRecord.annotation_payload, String).ilike(pattern, escape="\\"),
                 )
             )
-        filtered_articles = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
-        rows = db.execute(statement.limit(limit)).all()
+        if ticker is None:
+            filtered_articles = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+            rows = db.execute(statement.limit(limit)).all()
+        else:
+            from app.contexts.news.infrastructure.retrieval import article_matches_ticker
+
+            rows, filtered_articles = [], 0
+            for row in db.execute(statement.execution_options(yield_per=100)):
+                if article_matches_ticker(row[0].title, row[0].text, ticker):
+                    filtered_articles += 1
+                    if len(rows) < limit:
+                        rows.append(row)
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="news storage unavailable") from exc
@@ -1310,10 +1333,10 @@ async def query(
 ) -> QueryResponse:
     """Run the ordinary query path and optionally persist its conversation turn."""
     financial_enabled = (
-        reports is not None and reports.unified_chat_enabled and request.channel == "web"
+        reports is not None and reports.unified_chat_enabled
     )
     settings = get_settings()
-    ai_enabled = request.channel == "web" and settings.query_router_mode == "ai"
+    ai_enabled = settings.query_router_mode == "ai"
     if http_response is not None and (ai_enabled or financial_enabled):
         http_response.headers.update(OWNED_TRACE_HEADERS)
     if ai_enabled and settings.market_query_engine != "text_to_sql":
@@ -1622,8 +1645,7 @@ async def query_stream(
     if request.conversation_id is not None and (
         reports is not None
         and reports.unified_chat_enabled
-        or request.channel == "web"
-        and get_settings().query_router_mode == "ai"
+        or get_settings().query_router_mode == "ai"
     ):
         cache_control = "private, no-store, no-transform"
     return StreamingResponse(

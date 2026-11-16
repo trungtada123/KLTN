@@ -32,8 +32,8 @@ def test_history_and_technical_map_to_shared_query_prompts() -> None:
     spaced_history = parse_command("/history F P T 1y")
     technical = parse_command("/technical F P T")
 
-    assert history.query == "Lịch sử giá của HPG trong 1y"
-    assert spaced_history.query == "Lịch sử giá của FPT trong 1y"
+    assert history.query == "Lịch sử giá đóng cửa của HPG trong 1y"
+    assert spaced_history.query == "Lịch sử giá đóng cửa của FPT trong 1y"
     assert technical.query == "Phân tích kỹ thuật của FPT"
     assert history.force_refresh is technical.force_refresh is False
 

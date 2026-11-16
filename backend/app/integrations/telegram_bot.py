@@ -11,6 +11,7 @@ import secrets
 import time
 import unicodedata
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,13 +27,21 @@ from app.integrations.telegram.backend_client import (
     delete_backend_conversation,
     list_backend_conversations,
     query_backend,
+    saved_news_backend,
 )
 from app.integrations.telegram.commands import parse_callback_data, parse_command
+from app.integrations.telegram.financial_sources import (
+    fetch_pdf,
+    financial_turns,
+    source_description,
+)
+from app.integrations.telegram.menu import COMMANDS, menu_content
 from app.integrations.telegram.presentation import (
     format_query_response as format_query_response,
 )
 from app.integrations.telegram.presentation import (
     render_answer,
+    safe_public_source_url,
     safe_web_base_url,
     split_telegram_text,
 )
@@ -58,23 +67,6 @@ from app.integrations.telegram.transport import (
 
 logger = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[3]
-_HELP_TEXT = (
-    "✦ Astro Fi · Trợ lý nghiên cứu tài chính\n\n"
-    "Hỏi bằng tiếng Việt, hoặc chọn một lệnh:\n"
-    "/ask Tin FPT tuần này ảnh hưởng thế nào?\n"
-    "/news FPT — tin và bằng chứng\n"
-    "/price FPT — giá gần nhất kèm thời điểm\n"
-    "/history FPT 1y — lịch sử giá\n"
-    "/technical FPT — chỉ báo có sẵn\n"
-    "/compare FPT VCB — so sánh dữ liệu\n"
-    "/watch FPT — lưu mã theo dõi; chưa gửi cảnh báo\n"
-    "/watch remove FPT · /watch clear\n"
-    "/cancel — hủy câu hỏi đang chạy\n"
-    "/new — xóa ngữ cảnh và bắt đầu phiên mới\n"
-    "/status · /source · /portfolio\n\n"
-    "Câu trả lời dùng cùng agent với web, giữ nguồn và giới hạn bằng chứng. "
-    "Không gửi khóa API, OTP hoặc thông tin tài khoản vào bot."
-)
 
 
 def format_ssc_filings(reports: list[dict[str, Any]], ticker: str) -> str:
@@ -134,11 +126,11 @@ class RequestLimiter:
 def _private_question(text: str) -> bool:
     folded = "".join(
         c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn"
-    )
+    ).replace("đ", "d")
     return bool(
         re.search(
-            r"\b(?:portfolio|danh muc (?:cua )?(?:toi|minh)|so du|"
-            r"tai khoan (?:cua )?(?:toi|minh)|otp|mat khau|my (?:balance|holdings))\b",
+            r"\b(?:portfolio|(?:danh muc|so du|tai khoan|vi the) (?:cua )?(?:toi|minh|tui)|"
+            r"tai khoan ssi|otp|mat khau|my (?:balance|holdings|portfolio|account))\b",
             folded,
         )
     )
@@ -267,20 +259,64 @@ class TelegramBot:
                 payload["reply_markup"] = markup
             await self._telegram_call(client, "sendMessage", payload)
 
-    async def _menu(self, client: httpx.AsyncClient, chat_id: int) -> None:
+    async def _menu(
+        self, client: httpx.AsyncClient, chat_id: int, section: str | None = None,
+    ) -> None:
+        text, markup = menu_content(self.web_url, section)
         await self._send(
             client,
             chat_id,
-            _HELP_TEXT,
-            markup={
-                "inline_keyboard": [
-                    [
-                        {"text": "Mở Astro Fi ↗", "url": self.web_url + "/chat"},
-                        {"text": "Kho tin ↗", "url": self.web_url + "/news"},
-                    ]
-                ]
-            },
+            text,
+            markup=markup,
         )
+
+    async def _send_pdf(self, client: httpx.AsyncClient, chat_id: int, key: str) -> None:
+        source = self.state.pdf_source(chat_id, key)
+        if source is None:
+            await self._send(
+                client, chat_id, "Nguồn này đã hết hạn hoặc thuộc cuộc trò chuyện khác."
+            )
+            return
+        try:
+            data = await fetch_pdf(client, self._api_root, source)
+            transport = self._transport or TelegramTransport(self.token, client=client)
+            await transport.call(
+                "sendDocument", {"chat_id": chat_id, "caption": source["description"][:1000]},
+                files={"document": ("bao-cao-tai-chinh.pdf", data, "application/pdf")},
+            )
+        except (httpx.HTTPError, BackendQueryError):
+            await self._send(
+                client, chat_id,
+                "Chưa mở được PDF của lượt hỏi này. Bạn có thể hỏi lại để lấy nguồn mới.",
+            )
+
+    def _pdf_buttons(self, chat_id: int, result: dict, capability: str) -> list[list[dict]]:
+        rows, seen = [], set()
+        for turn in financial_turns(result):
+            if not turn.get("citations") and not turn.get("candidate_pdf_available"):
+                continue
+            document = turn.get("document_id") or turn["turn_id"]
+            if document in seen:
+                continue
+            seen.add(document)
+            section = next(
+                (
+                    section for section in (result.get("sections") or [])
+                    if isinstance(section, dict)
+                    and (section.get("financial") or {}).get("turn_id") == turn["turn_id"]
+                ), {}
+            )
+            description = source_description(turn, section)
+            key = secrets.token_hex(6)
+            self.state.save_pdf_source(chat_id, key, {
+                "turn_id": turn["turn_id"], "revision": turn["revision"],
+                "conversation_id": result["conversation_id"], "capability": capability,
+                "document_sha256": turn.get("document_sha256"), "description": description,
+            })
+            rows.append([{
+                "text": "PDF nguồn · " + description[:44], "callback_data": "astro:pdf:" + key,
+            }])
+        return rows
 
     async def _backend_status(self, client: httpx.AsyncClient) -> str:
         try:
@@ -437,6 +473,10 @@ class TelegramBot:
                     client, "answerCallbackQuery", {"callback_query_id": callback_id}
                 )
             data = str(callback.get("data") or "")
+            if re.fullmatch(r"astro:pdf:[a-f0-9]{12}", data):
+                if self.limiter.allow(str(chat_id)):
+                    await self._send_pdf(client, chat_id, data.rsplit(":", 1)[1])
+                return
             if re.fullmatch(r"astro:cancel:[a-f0-9]{12}", data):
                 await self._cancel(client, chat_id, data.rsplit(":", 1)[1])
                 return
@@ -458,9 +498,9 @@ class TelegramBot:
                 )
                 await self._new_conversation(client, chat_id)
                 return
-            if action != "menu":
-                return
-            text = "/help"
+            if action:
+                await self._menu(client, chat_id, None if action == "menu" else action)
+            return
         else:
             text = message.get("text")
             if not isinstance(text, str) or not text.strip():
@@ -524,7 +564,30 @@ class TelegramBot:
                 )
             return
         if command.kind == "menu":
-            await self._menu(client, chat_id)
+            await self._menu(client, chat_id, command.menu_section)
+        elif command.kind == "chart":
+            await self._send(
+                client, chat_id, command.reply or "Mở biểu đồ trên Astro Fi.",
+                markup={"inline_keyboard": [[{
+                    "text": f"Mở biểu đồ {command.ticker}",
+                    "url": self.web_url + command.route,
+                }]]},
+            )
+        elif command.kind == "saved_news":
+            try:
+                rows = await saved_news_backend(client, self._api_root, ticker=command.ticker)
+            except (httpx.HTTPError, BackendQueryError):
+                await self._send(client, chat_id, "Chưa đọc được kho tin. Bạn có thể thử lại.")
+                return
+            lines = [f"Tin đã lưu về {command.ticker}"]
+            if not rows:
+                lines.append("Kho hiện chưa có bài phù hợp với mã này.")
+            for row in rows:
+                published = row.get("published_at") or "Chưa rõ ngày đăng"
+                lines.append(f"\n{row['title']}\n{row['source']} · {published}")
+                if url := safe_public_source_url(row["url"]):
+                    lines.append(url)
+            await self._send(client, chat_id, "\n".join(lines))
         elif command.kind in {"status", "source"}:
             status = await self._backend_status(client)
             if command.kind == "source":
@@ -573,7 +636,7 @@ class TelegramBot:
                     client,
                     chat_id,
                     "Danh mục, số dư và phiên SSI cá nhân chỉ xem trên web. "
-                    "Bot hỗ trợ nghiên cứu tin tức và dữ liệu thị trường công khai.",
+                    "Bot hỗ trợ BCTC, tin tức và dữ liệu thị trường công khai.",
                 )
                 return
             if chat_id in self._busy:
@@ -750,7 +813,14 @@ class TelegramBot:
                     ),
                     timeout=self.settings.telegram_query_timeout_seconds,
                 )
+                result["conversation_id"] = conversation_id
             rendered = render_answer(result, web_base_url=self.web_url, max_messages=4)
+            if not cached_price and financial_turns(result):
+                source_buttons = self._pdf_buttons(chat_id, result, conversation_capability)
+                if source_buttons:
+                    markup = rendered.reply_markup or {"inline_keyboard": []}
+                    markup["inline_keyboard"] = source_buttons + markup.get("inline_keyboard", [])
+                    rendered = replace(rendered, reply_markup=markup)
             for index, part in enumerate(rendered.parts):
                 markup = rendered.reply_markup if index == len(rendered.parts) - 1 else None
                 if index == 0 and isinstance(message_id, int):
@@ -768,7 +838,8 @@ class TelegramBot:
                 else:
                     await self._send(client, chat_id, part, markup=markup)
         except (TimeoutError, httpx.HTTPError, BackendQueryError) as exc:
-            logger.warning("Telegram backend query failed: %s", type(exc).__name__)
+            category = exc.category if isinstance(exc, BackendQueryError) else type(exc).__name__
+            logger.warning("Telegram backend query failed: %s", category)
             await self._finish_error(
                 client,
                 chat_id,
@@ -799,6 +870,11 @@ class TelegramBot:
                     "câu trả lời cuối. Thử lại sau."
                 )
         if isinstance(exc, BackendQueryError):
+            if exc.category == "frame_too_large":
+                return (
+                    "Kết quả vượt dung lượng nhận của bot. Bạn có thể rút ngắn khoảng thời gian "
+                    "hoặc dùng /chart cùng mã cổ phiếu để xem biểu đồ."
+                )
             if exc.category == "query_failed":
                 return "Backend chưa hoàn tất phân tích; lượt này không có câu trả lời cuối."
             if exc.category in {"incomplete_stream", "invalid_stream", "invalid_frame"}:
@@ -844,7 +920,7 @@ class TelegramBot:
         if isinstance(callback, dict):
             data = str(callback.get("data") or "")
             if parse_callback_data(data) is None and not re.fullmatch(
-                r"astro:cancel:[a-f0-9]{12}", data
+                r"astro:(?:cancel|pdf):[a-f0-9]{12}", data
             ):
                 data = ""
             return {
@@ -919,16 +995,7 @@ class TelegramBot:
                         {
                             "commands": [
                                 {"command": command, "description": description}
-                                for command, description in (
-                                    ("start", "Mở hướng dẫn Astro Fi"),
-                                    ("ask", "Đặt câu hỏi nghiên cứu"),
-                                    ("news", "Tin tức có nguồn và thời điểm"),
-                                    ("price", "Giá gần nhất"),
-                                    ("watch", "Danh sách mã theo dõi"),
-                                    ("cancel", "Hủy câu hỏi"),
-                                    ("reset", "Xóa ngữ cảnh mã"),
-                                    ("status", "Trạng thái nguồn dữ liệu"),
-                                )
+                                for command, description in COMMANDS
                             ]
                         },
                     )

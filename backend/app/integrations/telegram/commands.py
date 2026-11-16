@@ -9,9 +9,11 @@ from typing import Literal
 CommandKind = Literal[
     "query",
     "menu",
+    "saved_news",
     "status",
     "source",
     "portfolio",
+    "chart",
     "watch",
     "cancel",
     "new",
@@ -19,14 +21,28 @@ CommandKind = Literal[
     "error",
 ]
 WatchAction = Literal["list", "add", "remove", "clear"]
-CallbackAction = Literal["menu", "new_question"]
+MenuSection = Literal["ask", "financial", "market", "news", "watch", "help"]
+CallbackAction = Literal[
+    "menu", "new_question", "ask", "financial", "market", "news", "watch", "help",
+    "price", "chart", "compare",
+]
 
 _TICKER = re.compile(r"^[A-Za-z]{2,5}$")
 _PERIOD = re.compile(r"^(?:1d|5d|7d|1w|2w|1m|3m|6m|1y|2y|5y)$", re.IGNORECASE)
+_CHART_RANGES = {"1m", "3m", "1y", "all"}
 _MAX_QUERY_LENGTH = 4000
 _CALLBACKS: dict[str, CallbackAction] = {
     "astro:menu": "menu",
     "astro:new_question": "new_question",
+    "astro:ask": "ask",
+    "astro:financial": "financial",
+    "astro:market": "market",
+    "astro:news": "news",
+    "astro:watch": "watch",
+    "astro:help": "help",
+    "astro:price": "price",
+    "astro:chart": "chart",
+    "astro:compare": "compare",
 }
 
 
@@ -42,6 +58,7 @@ class CommandResult:
     route: str | None = None
     ticker: str | None = None
     watch_action: WatchAction | None = None
+    menu_section: MenuSection | None = None
 
 
 def _error(command: str, usage: str) -> CommandResult:
@@ -80,8 +97,14 @@ def parse_command(text: str) -> CommandResult:
     command = head.split("@", 1)[0].lower()
     argument = argument.strip()
 
-    if command in {"/start", "/help", "/menu"}:
+    if command in {"/start", "/menu"}:
         return CommandResult(kind="menu", command=command)
+    if command == "/help":
+        return CommandResult(kind="menu", command=command, menu_section="help")
+    if command == "/bctc":
+        if not argument:
+            return CommandResult(kind="menu", command=command, menu_section="financial")
+        return _query(command, f"Theo báo cáo tài chính, {argument}")
     if command in {"/status", "/source"}:
         if argument:
             return _error(command, f"{command} không nhận tham số.")
@@ -154,7 +177,33 @@ def parse_command(text: str) -> CommandResult:
         if not symbol or (len(tokens) > 1 and not has_period):
             return _error(command, "Dùng /history FPT hoặc /history FPT với kỳ như 1m, 6m, 1y.")
         suffix = f" trong {period}" if period else ""
-        return _query(command, f"Lịch sử giá của {symbol}{suffix}")
+        return _query(command, f"Lịch sử giá đóng cửa của {symbol}{suffix}")
+
+    if command == "/chart":
+        tokens = argument.lower().split()
+        chart_range = tokens.pop() if len(tokens) > 1 and tokens[-1] in _CHART_RANGES else None
+        symbol = (
+            _ticker(" ".join(tokens))
+            if len(tokens) == 1 or all(len(part) == 1 for part in tokens)
+            else None
+        )
+        if not symbol:
+            return _error(
+                command, "Dùng /chart FPT hoặc /chart FPT 1m. Các kỳ hỗ trợ gồm 1m, 3m, 1y và all."
+            )
+        route = f"/asset/{symbol}"
+        if chart_range:
+            route += f"?range={chart_range}"
+        return CommandResult(
+            kind="chart",
+            command=command,
+            route=route,
+            ticker=symbol,
+            reply=(
+                f"Mở biểu đồ giá và khối lượng của {symbol} trên Astro Fi. "
+                "Trang mã hiển thị nguồn và phiên dữ liệu."
+            ),
+        )
 
     if command == "/compare":
         if "," in argument:
@@ -173,6 +222,12 @@ def parse_command(text: str) -> CommandResult:
         return _query(command, "So sánh " + ", ".join(tokens))
 
     if command == "/news":
+        mode, _, value = argument.partition(" ")
+        if mode.casefold() == "saved":
+            symbol = _ticker(value)
+            if not symbol:
+                return _error(command, "Dùng /news saved FPT để xem tin đã lưu của một mã.")
+            return CommandResult(kind="saved_news", command=command, ticker=symbol)
         question = argument or "Tin tức thị trường chứng khoán Việt Nam mới nhất"
         if not re.search(r"\b(?:news|tin|tức|tuc|báo|bao)\b", question, re.IGNORECASE):
             question = f"Tin tức mới nhất về {question}"

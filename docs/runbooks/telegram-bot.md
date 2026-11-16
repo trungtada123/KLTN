@@ -33,7 +33,7 @@ TELEGRAM_REQUESTS_PER_MINUTE=30
 TELEGRAM_REQUESTS_PER_DAY=500
 ~~~
 
-Người dùng nhập token trực tiếp vào `.env` trên máy. `TELEGRAM_WEB_URL` là origin để tạo link `/chat`, `/portfolio` và `/evidence/<trace_id>`. Evidence route không có kiểm tra quyền; bất kỳ ai có URL đều đọc được kết quả. Chỉ gửi link trace của nghiên cứu thị trường/tin tức công khai.
+Người dùng nhập token trực tiếp vào `.env` trên máy. `TELEGRAM_WEB_URL` là origin để tạo link `/chat`, `/asset/<ticker>`, `/portfolio` và truy vết công khai. Truy vết `aq_` và kết quả thuộc hội thoại cần capability của đúng hội thoại. Bot giữ capability ở máy chủ và không gửi trong URL. Chỉ gửi link truy vết có thể mở công khai. Với BCTC, nút **PDF nguồn** tải bản PDF đã đăng ký qua API có kiểm quyền, rồi gửi tệp trực tiếp vào cùng chat. Nội dung tin nhắn và chú thích tệp ghi trang cần xem. Đây là PDF gốc, chưa có lớp khoanh ô của trình xem PDF trên web.
 
 ## Khởi động và restart
 
@@ -52,6 +52,14 @@ Settings được đọc khi process khởi động. Từ thư mục repository,
 & .\scripts\start-telegram.ps1 -Restart
 & .\scripts\start-telegram.ps1 -StopOnly
 ~~~
+
+Với worktree thử, có thể chọn Python và tệp cấu hình riêng. Ví dụ đường dẫn dưới đây là mẫu, cần thay bằng đường dẫn thực tế trên máy. Lệnh kiểm không gọi Telegram.
+
+~~~powershell
+& .\scripts\start-telegram.ps1 -CheckOnly -PythonPath 'C:\venvs\astrofi\Scripts\python.exe' -EnvFile 'D:\astrofi-local\telegram-test.env'
+~~~
+
+Tệp cấu hình thử cần có `API_PORT`, `TELEGRAM_STATE_PATH` và `TELEGRAM_WEB_URL` đúng môi trường thử. Một token chỉ chạy một poller, kể cả khi hai worktree dùng hai tệp trạng thái khác nhau. Trước khi chuyển worker, dừng worker đang giữ token.
 
 `-Restart` và `-StopOnly` chỉ dừng PID có executable và command line khớp worker Telegram của script; chúng giữ nguyên state. `-CheckOnly` dùng Python trong `backend\.venv`, báo trạng thái cấu hình dạng boolean và không gọi Telegram. Nếu dùng embedded mode, restart API để nạp cấu hình. State được namespace theo bot ID tại `.runtime/telegram/state-<bot_id>.sqlite3`, kèm `.runtime/telegram/state-<bot_id>.lock` và `.runtime/telegram/state-<bot_id>.status.json`; status file lưu trạng thái và thời điểm cập nhật để kiểm tra worker. Giữ SQLite qua restart để bảo toàn cursor, capability hội thoại, conversation ID, watchlist và các tombstone queue; xóa file sẽ reset các dữ liệu cục bộ đó. Payload câu hỏi bị scrub khỏi queue Telegram khi update terminal, nhưng backend giữ lịch sử câu hỏi/kết quả trong database hội thoại cho đến khi xóa conversation. Capability là quyền truy cập lịch sử đó: bảo vệ file state cục bộ như credential, không chia sẻ/copy file và không ghi nội dung của nó vào log. `/new` hoặc `/reset` xóa conversation ở backend rồi binding cục bộ; trace/evidence link công khai đã tạo trước đó có thể còn hoạt động. `TELEGRAM_CONTEXT_TTL_SECONDS` không giới hạn lịch sử API. Giới hạn lượt hỏi nằm trong RAM worker và reset khi restart.
 
@@ -87,10 +95,13 @@ Preflight cần xác nhận private-only/allowlist, identity `telegram:<chat_id>
 3. Khởi động duy nhất một worker bằng `scripts/start-telegram.ps1`. Nếu đã chạy worker và vừa đổi cấu hình, dùng `scripts/start-telegram.ps1 -Restart`; không khởi động embedded và worker riêng cùng token. Script nhận diện tiến trình bằng PID, executable và command line. Log chỉ cho biết trạng thái cấu hình, worker/poller, queue depth và loại lỗi; không in token, URL/path Telegram, nội dung tin nhắn hay HTTP exception đầy đủ.
 4. Trong chat riêng Telegram gửi `/start`, `/status` rồi `/price FPT`. Đối chiếu với `GET /api/v1/integrations/telegram/price/FPT`. Route này chỉ đọc SSI quote đã persist và trả thời điểm/channel. Nếu capture bật nhưng chưa có quote cho mã, bot báo thiếu bằng chứng; nếu SSI capture bị tắt hoặc kho quote lỗi, bot trả thông báo an toàn thay vì dữ liệu thay thế. Xác nhận `/price` không gọi query pipeline, crawl hay force refresh.
 5. Gửi `/new`, rồi hỏi một câu công khai có mã rõ, ví dụ “Tin FPT gần đây có ảnh hưởng gì?”. Xác nhận status, nguồn và cảnh báo đến từ cùng result SSE với web; progress phải là stage/event thật. Khởi động lại duy nhất worker Telegram, sau đó hỏi follow-up như “Còn VCB?” để xác nhận capability và conversation ID còn hợp lệ. Gửi `/new` lần nữa rồi hỏi “Còn mã đó?”; câu hỏi mới không được thừa hưởng mã từ phiên đã xóa, mà phải được coi là câu hỏi độc lập hoặc thiếu mã. `/new` xóa history conversation nhưng trace/evidence URL đã phát hành có thể vẫn mở được.
-6. Gửi câu hỏi cần câu trả lời dài. Bot chia nội dung thành tối đa bốn tin Telegram, giữ status/warnings và nút mở evidence; trang evidence giữ toàn bộ câu trả lời. Nếu SSE báo partial hoặc LLM fallback, phản hồi phải nói rõ trạng thái đó.
+6. Gửi câu hỏi cần câu trả lời dài. Với truy vết công khai, bot giữ tối đa bốn tin và dẫn phần còn lại qua nút bằng chứng. Với kết quả thuộc hội thoại chưa có link truy cập được trên điện thoại, bot chia tin và giữ phần nguồn trong chat. Nếu SSE báo partial hoặc LLM fallback, phản hồi phải nói rõ trạng thái đó.
 7. Khi một truy vấn đang chạy, gửi `/cancel`; xác nhận stream bị hủy và các câu hỏi cùng chat còn pending trước lệnh cancel được đánh dấu cancelled. Khi queue intake bão hòa, lệnh điều khiển vẫn có thể phải chờ update trước đó được lưu. Kiểm tra `/price FPT` vẫn đọc SSI cache-only; `/portfolio` chỉ mở web.
 8. Gửi `/watch FPT`, `/watch`, restart worker rồi `/watch` lại. Danh sách thuộc riêng chat và được giữ qua restart; watchlist không phát cảnh báo tự động. Không thử song song một lần polling khác hoặc dùng `getUpdates` ngoài worker đang sở hữu token.
 9. Nếu polling conflict hoặc phát hiện webhook, không tự xóa webhook hay pending update. Adapter hiện không triển khai webhook và sẽ không polling khi Telegram đang có webhook URL; xác định process/chế độ nhận update trước khi vận hành thủ công.
+10. Gửi câu BCTC PMS đã chấm trước. Kiểm ngày **21/10/1999**, tên báo cáo hợp nhất quý III/2026 và **trang 3**. Bấm **PDF nguồn**, tải và mở tệp trên điện thoại. Thử câu công khai có chữ “số dư” về FPT, rồi hỏi tiếp đổi kỳ. Nguồn của hai kỳ phải được giữ. Khởi động lại worker và kiểm nút nguồn cũ còn dùng được trong hạn lưu. Nút từ chat khác không được trả PDF.
+11. Gửi `/news saved FPT`, kiểm mã, nguồn, thời gian và link bài. Gửi mã chưa có tin rồi thử khi API kho tin gián đoạn. Thông báo thiếu bài và lỗi dịch vụ phải khác nhau. `/news FPT` vẫn dùng luồng hỏi đáp Tin tức chung.
+12. Gửi `/chart FPT 3m`. Nút mở `/asset/FPT?range=3m` phải hiển thị đúng mã, nến và khối lượng ở kỳ 3M. Thử `/history FPT 1y`, `/compare FPT VCB` rồi đối chiếu nguồn và phiên với web. `/start` và `/menu` phải có sáu nút chức năng thành hai cột, menu con có **Quay lại**, mở menu không xóa hội thoại. Kiểm danh sách lệnh khi gõ `/`.
 
 Không dùng SSI key/secret, OTP, tài khoản hay dữ liệu portfolio thật khi smoke test. Có thể kiểm tra bộ lọc bằng chuỗi giả rõ ràng như `apiSecret=TEST-ONLY-NOT-A-REAL-KEY`; phản hồi từ chối không được nhắc lại chuỗi đó. Câu hỏi giá bình thường có số vẫn phải được nhận. Bot chưa hỗ trợ group, webhook, voice/ảnh, `/fundamental`, truy vấn portfolio qua Telegram hoặc cảnh báo tự động; `/portfolio` chỉ mở trang web, `/watch` chỉ lưu danh sách.
 
@@ -105,6 +116,7 @@ Không dùng SSI key/secret, OTP, tài khoản hay dữ liệu portfolio thật 
 | /price chưa mới | Hiển thị đúng thời điểm/channel của capture SSI đã lưu. Nếu capture bật nhưng mã chưa có quote, endpoint trả insufficient evidence; nếu capture tắt hoặc kho lỗi, bot báo lỗi an toàn. Không xem `/api/v1/market/quotes` là cùng nguồn. `/price` không gọi query pipeline; dùng `/refresh` khi cần query pipeline. |
 | Lệnh `/cancel` chậm | Lệnh điều khiển được xử lý ưu tiên sau khi update vào queue, nhưng intake FIFO có thể bị chặn bởi QueueFull. Xác nhận worker/API tiến triển; poller chờ ngắn rồi thử lưu lại update chưa xác nhận. |
 | `/new` báo chưa xóa phiên | Giữ nguyên state và thử lại khi API/database hội thoại hoạt động. Bot chỉ quên capability sau khi API xác nhận xóa conversation; không xóa SQLite thủ công để vượt qua lỗi này. |
-| Link evidence không mở | Kiểm tra TELEGRAM_WEB_URL, frontend route /evidence/<trace_id> và trace storage. Ai có URL trace cũng có thể mở; không dùng cho dữ liệu riêng tư. |
+| Link bằng chứng không mở | Kiểm tra TELEGRAM_WEB_URL và quyền của trace. Bot không phát URL `aq_` cần capability. BCTC dùng nút PDF trực tiếp trong chat. |
+| Nút PDF hết hạn hoặc lỗi | Kiểm API BCTC, thời hạn lưu trạng thái, phiên bản lượt hỏi và SHA-256. Hỏi lại để tạo nguồn mới khi lượt cũ không còn hợp lệ. Tệp lớn hơn 45 MiB chưa được bot gửi. |
 
 Tham chiếu: [Telegram Bot API](https://core.telegram.org/bots/api), [FAQ](https://core.telegram.org/bots/faq), [hướng dẫn token](https://core.telegram.org/bots/tutorial#obtain-your-bot-token), [privacy mode](https://core.telegram.org/bots/features#privacy-mode), [SSE của Astro Fi](../chat-interface.md) và [runbook SSI Market](ssi-market-portfolio.md).

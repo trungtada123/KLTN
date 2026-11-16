@@ -509,6 +509,9 @@ class SqlAlchemyCredentialVault:
         item = self.get(user_id, ProviderService.FCDATA)
         if system_fingerprint is None and item is None:
             raise LookupError("FCData credentials are not configured")
+        # A first-time public-data client (including a Telegram chat) has not
+        # saved personal credentials, so its session owner may not exist yet.
+        self._ensure_user(user_id)
         record = ProviderAuthSessionRecord(
             id="fs_" + secrets.token_urlsafe(18),
             user_id=user_id,

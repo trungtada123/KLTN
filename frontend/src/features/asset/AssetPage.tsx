@@ -1,6 +1,5 @@
 import { useQuery, useQueries } from "@tanstack/react-query";
-import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   ArrowLeft,
   TrendingUp,
@@ -64,7 +63,14 @@ function rangeBars<T extends { timestamp: string }>(bars: T[], range: ChartRange
 export function AssetPage() {
   const { ticker = "FPT" } = useParams();
   const navigate = useNavigate();
-  const [chartRange, setChartRange] = useState<ChartRange>("1Y");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedRange = searchParams.get("range")?.toUpperCase();
+  const chartRange = CHART_RANGES.find(({ key }) => key === requestedRange)?.key ?? "1Y";
+  const setChartRange = (range: ChartRange) => {
+    const params = new URLSearchParams(searchParams);
+    params.set("range", range.toLowerCase());
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  };
   const askAboutTicker = () => navigate("/chat", {
     state: { question: `Phân tích ${ticker}: diễn biến giá, chỉ báo kỹ thuật và dữ liệu hiện có nói lên điều gì? Vui lòng nêu rõ nguồn và thời điểm dữ liệu.` },
   });

@@ -208,6 +208,13 @@ class SQLiteTelegramState:
                         capability TEXT NOT NULL,
                         updated_at REAL NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS telegram_pdf_sources (
+                        user_key TEXT NOT NULL,
+                        source_key TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (user_key, source_key)
+                    );
                     INSERT OR IGNORE INTO telegram_meta(key, value) VALUES ('last_update_id', '');
                     INSERT OR IGNORE INTO telegram_meta(key, value) VALUES ('last_update_at', '');
                     """
@@ -805,6 +812,33 @@ class SQLiteTelegramState:
                 "DELETE FROM telegram_conversations WHERE user_key = ?", (user_key,)
             )
         return cursor.rowcount > 0
+
+    def save_pdf_source(self, user_id: int | str, source_key: str, payload: dict) -> None:
+        """Keep source buttons chat-scoped and readable after a worker restart."""
+        with self._connection() as db, db:
+            db.execute(
+                "DELETE FROM telegram_pdf_sources WHERE created_at < ?",
+                (time.time() - self.update_retention_seconds,),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO telegram_pdf_sources VALUES (?, ?, ?, ?)",
+                (str(user_id), source_key, json.dumps(payload), time.time()),
+            )
+            db.execute(
+                "DELETE FROM telegram_pdf_sources WHERE user_key = ? AND source_key NOT IN "
+                "(SELECT source_key FROM telegram_pdf_sources WHERE user_key = ? "
+                "ORDER BY created_at DESC LIMIT 30)",
+                (str(user_id), str(user_id)),
+            )
+
+    def pdf_source(self, user_id: int | str, source_key: str) -> dict | None:
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT payload FROM telegram_pdf_sources WHERE user_key = ? "
+                "AND source_key = ? AND created_at >= ?",
+                (str(user_id), source_key, time.time() - self.update_retention_seconds),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def list_watchlist(self, user_id: int | str) -> tuple[str, ...]:
         user_key = self._owner_key(user_id)

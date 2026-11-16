@@ -13,6 +13,58 @@ from app.integrations.telegram.presentation import (
 WEB = "https://app.trungai.io.vn"
 
 
+def test_financial_sources_remain_complete_without_inaccessible_owner_trace():
+    payload = {
+        "trace_id": "aq_owned", "owner_scoped": True, "status": "success",
+        "answer": "PMS được cấp đăng ký lần đầu 21/10/1999.",
+        "sections": [{"financial": {
+            "turn_id": "turn-pms", "revision": 1,
+            "citations": [{"page": 3, "source_id": "pms-3", "quote": "21/10/1999"}],
+        }}],
+    }
+    result = render_answer(payload, web_base_url=WEB, limit=80, max_messages=1)
+    assert result.evidence_url is None
+    assert "Trang PDF 3" in "\n".join(result.parts)
+    assert "21/10/1999" in "\n".join(result.parts)
+    assert "Mở bằng chứng" not in str(result.reply_markup)
+    assert "Cuộc trò chuyện mới" in str(result.reply_markup)
+
+
+def test_two_financial_columns_and_negative_value_keep_both_citations():
+    result = render_answer({
+        "status": "success", "answer": "Thay đổi −605.485.511 đồng.",
+        "sections": [{"financial": {
+            "turn_id": "source-shs", "revision": 1, "citations": [
+                {"page": 9, "row": 23, "col": 4, "quote": "−507.593.932.411"},
+                {"page": 9, "row": 23, "col": 5, "quote": "−506.988.446.900"},
+            ],
+        }, "verified_numeric": {"report_title": "SHS · Báo cáo 6 tháng 2025"}}],
+    })
+    text = "\n".join(result.parts)
+    expected = ("Cột 4", "Cột 5", "−507.593.932.411", "−506.988.446.900", "SHS")
+    assert all(value in text for value in expected)
+
+
+def test_related_pdf_excerpt_is_preserved_without_treating_it_as_confirmed_answer():
+    result = render_answer({
+        "trace_id": "aq_owned", "status": "insufficient_evidence",
+        "answer": "Chưa tìm thấy lời giải thích nguyên nhân tăng.",
+        "financial": {
+            "turn_id": "turn-related", "revision": 1, "report_title": "TCB hợp nhất 2025",
+            "citations": [], "candidate_sources": [{
+                "page": 47, "quote": "Đoạn mô tả quy định về dự trữ bắt buộc.",
+                "source_id": "related-note",
+            }],
+        },
+    }, web_base_url=WEB)
+    text = "\n".join(result.parts)
+    assert "TCB hợp nhất 2025" in text
+    assert "Trang PDF 47" in text
+    assert "Đoạn mô tả quy định" in text
+    assert "chưa xác nhận đáp án" in text
+    assert "Có bằng chứng hỗ trợ" not in text
+
+
 def utf16_length(value: str) -> int:
     return len(value.encode("utf-16-le")) // 2
 
