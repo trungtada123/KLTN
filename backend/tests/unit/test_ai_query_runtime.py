@@ -340,6 +340,99 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         }
 
 
+def test_complete_calculation_reuses_verified_operand_answers_without_composition(
+    client, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    browser, _market, _calls = client
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=True, _exact=None,
+        catalog=lambda: {"documents": [{
+            "document_id": "report-a", "ticker": "AAA", "title": "Báo cáo AAA",
+        }]},
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    question = "Tổng tài sản AAA tại 30/06/2025 giảm bao nhiêu so với đầu năm?"
+    lookup_ids = ("closing", "opening")
+    dates = ("2025-06-30", "2025-01-01")
+    entities = [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}]
+
+    async def interpret(text, *_args):
+        tasks = [{
+            "task_id": identity, "service": "financial", "operation": "lookup",
+            "interpreted_question": f"Tra tổng tài sản AAA ngày {day}.",
+            "entities": entities, "metrics": ["Tổng tài sản"],
+            "time_scope": {"kind": "date", "date": day},
+        } for identity, day in zip(lookup_ids, dates, strict=True)]
+        tasks.append({
+            "task_id": "delta", "service": "financial", "operation": "calculate",
+            "interpreted_question": text, "entities": entities,
+            "parameters": {"formula": "subtract", "operands": lookup_ids},
+            "depends_on": lookup_ids,
+        })
+        return QueryPlan.model_validate({
+            "original_question": text, "action": "execute", "tasks": tasks,
+        })
+
+    def financial_executor(*_args, defer_scalar_composition, **_kwargs):
+        assert defer_scalar_composition
+
+        async def execute(task, dependencies):
+            if task.operation == "calculate":
+                inputs = [dependencies[identity] for identity in lookup_ids]
+                return {
+                    "status": "complete", "answer": "Chênh lệch là -60 đồng.",
+                    "calculation": {
+                        "formula": "subtract", "value": "-60", "unit": "vnd",
+                        "operand_order": lookup_ids,
+                        "operand_proofs": [section["verified_numeric"] for section in inputs],
+                    },
+                    "source_turns": [section["financial"] for section in inputs],
+                }
+            amount = "40" if task.task_id == "closing" else "100"
+            day = task.time_scope.date.isoformat()
+            source_id = f"cell-{task.task_id}"
+            answer = f"Tổng tài sản AAA ngày {day} là {amount} đồng."
+            return {
+                "status": "complete", "answer": answer,
+                "task": task.model_dump(mode="json"),
+                "financial": {
+                    "document_id": "report-a", "turn_id": task.task_id, "revision": 1,
+                    "status": "draft", "answer": answer,
+                    "citations": [{"source_id": source_id, "quote": amount, "page": 9}],
+                },
+                "verified_numeric": {
+                    "kind": "pinned_exact_cell", "document_id": "report-a", "source_id": source_id,
+                    "ticker": "AAA", "label": "Tổng tài sản", "value": amount, "unit": "vnd",
+                    "day": day, "page": 9,
+                },
+            }
+
+        return execute
+
+    async def unexpected_composition(*_args, **_kwargs):
+        pytest.fail("The completed calculation already uses these verified operands")
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
+    monkeypatch.setattr(runtime, "_write_financial_lookup", unexpected_composition)
+    response = ask(browser, new_conversation(browser), question)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "success"
+    assert "Chênh lệch là -60 đồng." in body["answer"]
+    *lookups, calculated = body["sections"]
+    assert all(section["status"] == "complete" for section in body["sections"])
+    assert [section["verified_numeric"]["value"] for section in lookups] == ["40", "100"]
+    assert [section["financial"]["citations"][0]["source_id"] for section in lookups] == [
+        "cell-closing", "cell-opening",
+    ]
+    assert calculated["calculation"]["operand_proofs"] == [
+        section["verified_numeric"] for section in lookups
+    ]
+
+
 @pytest.mark.parametrize("client", [True], indirect=True)
 def test_synthesis_result_is_in_stream_and_owner_history(client, monkeypatch):
     browser, market, _ = client

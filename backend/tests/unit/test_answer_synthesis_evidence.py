@@ -2,6 +2,7 @@ import json
 from datetime import date
 from decimal import Decimal
 
+import pytest
 from app.contexts.query.application.answer_synthesis_evidence import synthesis_evidence
 
 
@@ -98,6 +99,31 @@ def test_financial_uses_validated_cells_and_reuses_ordered_operand_refs():
     assert result["value"] == "67197741489"
     assert result["operand_refs"] == [current["ref"], previous["ref"]]
     assert "private-" not in json.dumps(evidence)
+
+
+@pytest.mark.parametrize(("formula", "count", "factor", "eligible"), [
+    ("multiply", 1, "1.5", True), ("multiply", 1, None, False),
+    ("multiply", 2, "1.5", False), ("multiply", 1, "1e5", False),
+    ("mean", 3, None, True), ("add", 4, None, True),
+    ("mean", 5, None, False), ("loss_margin", 2, None, True),
+])
+def test_synthesis_keeps_new_financial_formula_arity_and_operand_evidence(
+    formula, count, factor, eligible,
+):
+    inputs = [_cell(f"source-{i}", "1200", "2025-09-30") for i in range(count)]
+    calculation = {"formula": formula, "value": "1200", "unit": "vnd", "operand_proofs": inputs}
+    if factor is not None:
+        calculation["factor"] = factor
+    section = _section("financial", "result", operation="calculate", calculation=calculation)
+
+    rows = synthesis_evidence([section])
+
+    if eligible:
+        assert len(rows) == count + 1
+        assert rows[-1]["operand_refs"] == [row["ref"] for row in rows[:-1]]
+        assert rows[-1].get("factor") == factor
+    else:
+        assert not rows
 
 
 def test_financial_excerpts_only_use_accepted_citations_and_deduplicate_sources():

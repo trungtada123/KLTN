@@ -33,6 +33,22 @@ def narrative(ticker="AAA", **changes):
     )
 
 
+def test_note_context_includes_continuation_until_next_heading_and_page(monkeypatch):
+    service = FinancialReports(Settings(financial_reports_enabled=False))
+    chunks = [
+        {"chunk_id": "p9-heading", "page": 9, "content": "4.1 Cơ sở lập báo cáo\nCơ sở dồn tích."},
+        {"chunk_id": "p9-scope", "page": 9, "content": "Báo cáo tổng hợp các đơn vị trực thuộc."},
+        {"chunk_id": "p9-currency", "page": 9, "content": "4.2 Đơn vị tiền tệ\nVND."},
+        {"chunk_id": "p10-unrelated", "page": 10, "content": "Một đoạn ở trang sau."},
+    ]
+    monkeypatch.setattr(service, "_evidence_catalog", lambda _document: (None, {}, chunks))
+    excerpts = {"p9-heading": {"source_id": "p9-heading"}}
+    result = service._note_excerpts("sample", "4.1", excerpts)
+    assert list(result) == ["p9-heading", "p9-scope"]
+    assert result["p9-scope"]["quote"] == chunks[1]["content"]
+    assert all(item["section_ref"] == "4.1" for item in result.values())
+
+
 class PlannedWorker:
     def __init__(self, document, pdf, digest):
         self.document, self.pdf, self.digest = document, pdf, digest

@@ -150,7 +150,7 @@ def build(bundle: Path) -> dict:
             cells = table["cells"]
             code_columns = {
                 cell["col"] for cell in cells if cell["row"] < 3
-                and " ".join(fold(cell["markdown"]).replace("<br>", " ").split()) == "ma so"
+                and " ".join(fold(cell["markdown"]).replace("<br>", " ").split()) in {"ma so", "ms"}
             }
             if len(code_columns) > 1:
                 continue

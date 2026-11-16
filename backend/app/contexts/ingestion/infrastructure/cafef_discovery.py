@@ -198,16 +198,22 @@ class CafeFDiscovery:
             raise DiscoveryError(f"Malformed CafeF page at {url}") from error
 
     def aggregate(
-        self, start: date, end: date, *, ticker: str | None = None
+        self, start: date, end: date, *, ticker: str | None = None,
+        tickers: frozenset[str] | None = None,
     ) -> list[DiscoveryRecord]:
         if start > end or (ticker is not None and not _TICKER.fullmatch(ticker)):
             raise ValueError("Invalid CafeF aggregate issuer or date range")
-        return self._aggregate_window(start, end, ticker)
+        if tickers is not None and (ticker is not None or not tickers
+                                    or not all(_TICKER.fullmatch(code) for code in tickers)):
+            raise ValueError("Invalid CafeF aggregate issuer scope")
+        rows = self._aggregate_window(start, end, ticker, tickers)
+        return [record for record in rows.values() if record is not None]
 
     def _aggregate_window(
-        self, start: date, end: date, ticker: str | None, *, board: int | None = None,
-    ) -> list[DiscoveryRecord]:
-        records: dict[str, DiscoveryRecord] = {}
+        self, start: date, end: date, ticker: str | None, tickers: frozenset[str] | None,
+        *, board: int | None = None,
+    ) -> dict[str, DiscoveryRecord | None]:
+        records: dict[str, tuple[datetime, DiscoveryRecord | None]] = {}
         expected_count = None
         for page in range(1, self.max_pages + 1):
             url = (
@@ -238,25 +244,25 @@ class CafeFDiscovery:
                         )
                     partitioned = {}
                     for code in _AGGREGATE_BOARDS:
-                        for record in self._aggregate_window(start, end, ticker, board=code):
-                            if record.source_identity in partitioned:
+                        for key, record in self._aggregate_window(
+                            start, end, ticker, tickers, board=code,
+                        ).items():
+                            if key in partitioned:
                                 raise DiscoveryError("CafeF repeated a disclosure across boards")
-                            partitioned[record.source_identity] = record
+                            partitioned[key] = record
                     if len(partitioned) < count:
                         raise DiscoveryError(
                             f"CafeF board partitions do not cover the reported count on {start}"
                         )
-                    return list(partitioned.values())
+                    return partitioned
                 midpoint = start + (end - start) // 2
-                earlier = self._aggregate_window(start, midpoint, ticker, board=board)
+                earlier = self._aggregate_window(start, midpoint, ticker, tickers, board=board)
                 later = self._aggregate_window(
-                    midpoint + timedelta(days=1), end, ticker, board=board,
+                    midpoint + timedelta(days=1), end, ticker, tickers, board=board,
                 )
-                if {record.source_identity for record in earlier} & {
-                    record.source_identity for record in later
-                }:
+                if earlier.keys() & later.keys():
                     raise DiscoveryError("CafeF repeated disclosures across split date windows")
-                return later + earlier
+                return {**later, **earlier}
             if page == 1:
                 expected_count = count
             if count != expected_count:
@@ -264,50 +270,43 @@ class CafeFDiscovery:
             if len(rows) > self.page_size or len(records) + len(rows) > count:
                 raise DiscoveryError("CafeF aggregate exceeded its reported count")
             for row in rows:
-                record = self._aggregate_record(row, url, page)
-                if record.source_identity in records or (
-                    ticker is not None and record.ticker != ticker
-                ):
+                code, key, seen_at = self._aggregate_identity(row)
+                identity = f"cafef:aggregate:{code}:{key}"
+                if identity in records or (ticker is not None and code != ticker):
                     raise DiscoveryError("CafeF aggregate changed issuer or repeated a row")
-                if board is not None and record.metadata["exchange_id"] != board:
+                exchange = row.get("TradeCenterId")
+                if board is not None and (type(exchange) is not int or exchange != board):
                     raise DiscoveryError(f"CafeF returned a report outside board {board}")
-                records[record.source_identity] = record
+                record = None
+                if start <= seen_at.date() <= end and (tickers is None or code in tickers):
+                    record = self._aggregate_record(row, url, page, code, key, seen_at)
+                records[identity] = seen_at, record
             if len(records) == count:
                 # The filtered endpoint can still return out-of-window rows.
                 # Validate source pagination before narrowing to the accepted dates.
-                return [
-                    record
-                    for record in records.values()
-                    if start <= record.observed_at.date() <= end
-                ]
+                return {
+                    key: record for key, (seen_at, record) in records.items()
+                    if start <= seen_at.date() <= end
+                }
             if len(rows) < self.page_size:
                 break
         raise DiscoveryError(f"CafeF aggregate did not finish the scan for {start} to {end}")
 
     @staticmethod
-    def _aggregate_record(row: object, url: str, page: int) -> DiscoveryRecord:
+    def _aggregate_identity(row: object) -> tuple[str, str, datetime]:
         if not isinstance(row, dict):
             raise DiscoveryError("CafeF aggregate contains a malformed entry")
-        ticker, key, link, title, filename = (
-            row.get(field)
-            for field in (
-                "Symbol",
-                "Id",
-                "LinkFile",
-                "Content",
-                "FileName",
-            )
-        )
-        if not all(
-            isinstance(value, str) and value.strip()
-            for value in (ticker, key, link, title, filename)
-        ):
-            raise DiscoveryError(
-                "CafeF aggregate entry is missing its issuer, disclosure or attachment"
-            )
-        ticker = ticker.upper()
-        if not _TICKER.fullmatch(ticker) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key):
+        ticker, key = row.get("Symbol"), row.get("Id")
+        if (not isinstance(ticker, str) or not _TICKER.fullmatch(ticker.upper())
+                or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key)):
             raise DiscoveryError("Invalid issuer or identity in CafeF aggregate record")
+        return ticker.upper(), key, _timestamp(row.get("CreateDate"))
+
+    @staticmethod
+    def _aggregate_record(row, url, page, ticker, key, seen_at) -> DiscoveryRecord:
+        link, title, filename = (row.get(field) for field in ("LinkFile", "Content", "FileName"))
+        if not all(isinstance(value, str) and value.strip() for value in (link, title, filename)):
+            raise DiscoveryError("CafeF aggregate entry is missing its disclosure attachment")
         report_type = row.get("ReportType") if isinstance(row.get("ReportType"), str) else None
         year = (
             row.get("Year")
@@ -322,7 +321,7 @@ class CafeFDiscovery:
             attachment_url=checked_pdf_url(urljoin(CAFEF_CDN, link)),
             original_filename=filename,
             title=title,
-            observed_at=_timestamp(row.get("CreateDate")),
+            observed_at=seen_at,
             company_name=row.get("CompanyName")
             if isinstance(row.get("CompanyName"), str)
             else None,

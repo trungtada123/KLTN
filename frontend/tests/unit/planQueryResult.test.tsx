@@ -194,6 +194,29 @@ describe("plan results", () => {
     expect(html).toContain("Chênh lệch là 20 đồng.");
     expect(html.match(/Mở nguồn PDF/g)).toHaveLength(sources.length);
     expect(html.includes("Chưa xác nhận kết quả tính")).toBe(!verified);
+    expect(html.includes("Đã đối chiếu nguồn PDF")).toBe(verified);
+  });
+
+  it.each([
+    { formula: "mean", count: 3, factor: undefined, verified: true },
+    { formula: "add", count: 4, factor: undefined, verified: true },
+    { formula: "mean", count: 5, factor: undefined, verified: false },
+    { formula: "multiply", count: 1, factor: "1.5", verified: true },
+    { formula: "multiply", count: 1, factor: undefined, verified: false },
+  ])("keeps formula-specific evidence for $formula with $count cells", ({ formula, count, factor, verified }) => {
+    const sources = Array.from({ length: count }, (_, index) => ({ ...worker, turn_id: `worker-${index}` }));
+    const html = renderResult({ ...base, sections: [{
+      task_id: "financial-a", service: "financial", status: "complete", answer: "Kết quả là 180 đồng.",
+      claims: [], warnings: [], source_turns: sources,
+      calculation: {
+        formula, value: "180", factor,
+        operand_proofs: sources.map((source) => ({ kind: "pinned_exact_cell", source_id: source.turn_id })),
+      },
+    }] });
+    expect(html).toContain("Kết quả là 180 đồng.");
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(count);
+    expect(html.includes("Chưa xác nhận kết quả tính")).toBe(!verified);
+    expect(html.includes("Đã đối chiếu nguồn PDF")).toBe(verified);
   });
 
   it("groups same-report lookups and their calculation without repeating the operands", () => {
@@ -213,7 +236,7 @@ describe("plan results", () => {
         calculation: { formula: "subtract", operand_proofs: [{ kind: "registered_source_cell" }, { kind: "registered_source_cell" }] } },
     ] });
     expect(html.match(/Báo cáo đã chọn:/g)).toHaveLength(1);
-    expect(html.match(/Bản nháp · Cần người kiểm tra/g)).toHaveLength(1);
+    expect(html.match(/Đã đối chiếu nguồn PDF/g)).toHaveLength(1);
     expect(html.match(/Số nguồn gốc: 120/g)).toHaveLength(1);
     expect(html.match(/Số kỳ trước là 100/g)).toHaveLength(1);
     expect(html.match(/Mở nguồn PDF/g)).toHaveLength(2);

@@ -741,6 +741,7 @@ async def execute_owned_ai_query(
             source_mode=request.options.news_mode or "auto",
             as_of=request.context.as_of,
             snapshot_id=request.dataset_snapshot_id,
+            pinned_document_id=request.context.document_id,
         )
         try:
             context = build_public_query_context(db, reports=reports, **arguments)
@@ -1026,9 +1027,20 @@ async def execute_owned_ai_query(
             clarification["supported_option_indices"] = supported_choice_indices(plan, context)
         composed_financial = False
         if compose_scalar and not clarification:
+            calculated_inputs = {
+                dependency
+                for task, section in zip(plan.tasks, sections, strict=True)
+                if (task.service, task.operation) == ("financial", "calculate")
+                and section["status"] == "complete"
+                and (section.get("calculation") or section.get("verified_numerics"))
+                for dependency in task.depends_on
+            }
             for task, section in zip(plan.tasks, sections, strict=True):
+                proof = section.get("verified_numeric") or {}
                 if (task.service, task.operation) != ("financial", "lookup") or (
-                    section["status"] != "complete" or not section.get("verified_numeric", {}).get("unit")
+                    section["status"] != "complete" or not proof.get("unit")
+                    or task.task_id in calculated_inputs
+                    or proof.get("parent_source_id")
                 ):
                     continue
                 text = plan.original_question if len(sections) == 1 else task.interpreted_question

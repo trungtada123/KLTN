@@ -81,6 +81,8 @@ def _question_text(question: str) -> str:
 
 def _amount(quote: str) -> Decimal:
     text = quote.replace(".", "").replace("−", "-")
+    if _COMMA_GROUPED_NUMBER.fullmatch(quote):
+        text = text.replace(",", "")
     return Decimal(f"-{text[1:-1]}" if text.startswith("(") else text)
 
 
@@ -271,9 +273,7 @@ class ExactLookup:
     def _valid_cell(row: dict) -> bool:
         literal = row["quote"]
         # Multiple comma groups prove grouping. A single comma can denote a decimal.
-        numeric = _NUMBER.fullmatch(literal) or (
-            row.get("section_source_id") and _COMMA_GROUPED_NUMBER.fullmatch(literal)
-        )
+        numeric = _NUMBER.fullmatch(literal) or _COMMA_GROUPED_NUMBER.fullmatch(literal)
         return bool(numeric and _box(row["box"]) and _box(row["table_box"]))
 
     def pair(self, question: str, document: dict) -> tuple[str, list[dict]] | None:
@@ -379,13 +379,9 @@ class ExactLookup:
                 "path": self.bundle / entry["pdf"], "sha256": entry["sha256"], "context": context}
 
     def pdf(self, row: dict) -> bytes:
-        path = row["path"].resolve()
-        if not self._registered() or not path.is_relative_to(self.pdf_root):
+        if not self._registered():
             raise ValueError("PDF registration changed")
-        pdf = path.read_bytes()
-        if not pdf.startswith(b"%PDF-") or hashlib.sha256(pdf).hexdigest() != row["sha256"]:
-            raise ValueError("PDF does not match its source pin")
-        return pdf
+        return pinned_pdf(self.pdf_root, row["path"], row["sha256"])
 
     def registered_pdf(self, document: dict) -> dict:
         entry = self.documents.get(document["document_id"])
@@ -427,17 +423,30 @@ class ExactLookup:
                    for row in rows)
 
     def source(self, row: dict) -> dict:
-        import pymupdf
+        return source_preview(self.pdf(row), row)
 
-        data = self.pdf(row)
-        with _PDF_RENDER_LOCK, pymupdf.open(stream=data, filetype="pdf") as pdf:
-            if not 1 <= row["page"] <= len(pdf):
-                raise ValueError("Invalid PDF page")
-            page = pdf[row["page"] - 1]
-            if page.rect.width * page.rect.height * 2.25 > 6_000_000:
-                raise ValueError("PDF page exceeds preview size")
-            png = page.get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5)).tobytes("png")
-        box, context = _box(row.get("box")), _box(row.get("table_box"))
-        return {"page": row["page"], "boxes": [box] if box else [],
-                "context_boxes": [context] if context else [],
-                "png_base64": base64.b64encode(png).decode("ascii")}
+
+def pinned_pdf(root: Path, path: Path, sha256: str) -> bytes:
+    path = path.resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("PDF registration changed")
+    pdf = path.read_bytes()
+    if not pdf.startswith(b"%PDF-") or hashlib.sha256(pdf).hexdigest() != sha256:
+        raise ValueError("PDF does not match its source pin")
+    return pdf
+
+
+def source_preview(data: bytes, row: dict) -> dict:
+    import pymupdf
+
+    with _PDF_RENDER_LOCK, pymupdf.open(stream=data, filetype="pdf") as pdf:
+        if not 1 <= row["page"] <= len(pdf):
+            raise ValueError("Invalid PDF page")
+        page = pdf[row["page"] - 1]
+        if page.rect.width * page.rect.height * 2.25 > 6_000_000:
+            raise ValueError("PDF page exceeds preview size")
+        png = page.get_pixmap(matrix=pymupdf.Matrix(1.5, 1.5)).tobytes("png")
+    box, context = _box(row.get("box")), _box(row.get("table_box"))
+    return {"page": row["page"], "boxes": [box] if box else [],
+            "context_boxes": [context] if context else [],
+            "png_base64": base64.b64encode(png).decode("ascii")}

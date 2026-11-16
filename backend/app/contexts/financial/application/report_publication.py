@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
@@ -24,6 +25,26 @@ from app.contexts.ingestion.infrastructure.filesystem_store import FilesystemRaw
 SOURCE_MANIFEST = Path("workspace/finagent_v1_1/configs/pilot_source_manifest.json")
 BUNDLE_MANIFEST = Path("BUNDLE_MANIFEST.json")
 RELEASE_RECEIPT = Path("REPORT_RELEASE.json")
+DEFAULT_CATALOG_LIMIT = 16
+_EDITION_FIELDS = ("ticker", "fiscal_year", "report_frequency", "fiscal_quarter", "report_scope",
+                   "period_end")
+
+
+class CatalogCapacityError(ValueError):
+    def __init__(self, count: int, limit: int) -> None:
+        self.count = count
+        self.limit = limit
+        super().__init__(
+            f"financial report catalog has {count} documents (configured limit {limit})"
+        )
+
+
+def check_catalog_capacity(manifest: dict, limit: int) -> None:
+    if type(limit) is not int or limit < 1:
+        raise ValueError("catalog limit must be a positive integer")
+    count = len(manifest["documents"])
+    if count >= limit:
+        raise CatalogCapacityError(count, limit)
 
 
 def file_hash(path: Path) -> str:
@@ -58,7 +79,7 @@ def _metadata(record: dict, *, source: str) -> dict:
         raise ValueError("verified ticker required for financial report publication")
     if type(year) is not int or not 1900 <= year <= 2100:
         raise ValueError("verified fiscal year required for financial report publication")
-    if scope not in {"consolidated", "parent", "separate", "unknown"}:
+    if scope not in {"combined", "consolidated", "parent", "separate", "unknown"}:
         raise ValueError("invalid report scope")
     if frequency == "annual":
         period = f"năm {year}"
@@ -68,7 +89,10 @@ def _metadata(record: dict, *, source: str) -> dict:
         period = f"quý {quarter} {year}"
     else:
         raise ValueError("verified report period required for financial report publication")
-    scope_label = {"parent": " công ty mẹ", "separate": " riêng", "consolidated": " hợp nhất"}
+    scope_label = {
+        "parent": " công ty mẹ", "separate": " riêng", "consolidated": " hợp nhất",
+        "combined": " tổng hợp",
+    }
     return {
         "display_name": f"{ticker} · Báo cáo{scope_label.get(scope, '')} {period}",
         "source": source,
@@ -90,13 +114,42 @@ def _metadata(record: dict, *, source: str) -> dict:
                 "verification_method": record.get("verification_method"),
                 "verification_page": record.get("verification_page"),
                 "evidence_urls": record.get("evidence_urls"),
+                **({"reviewed_at": record.get("reviewed_at"), "review_note": record["review_note"]}
+                   if record.get("review_note") else {}),
+                **({"replaces_sha256": record["replaces_sha256"]}
+                   if record.get("replaces_sha256") else {}),
             }
             if source == "cafef" else {}
         ),
     }
 
 
-def _select_cafef_record(records: list[dict]) -> dict:
+def _verified_replacement(candidate: dict, manifest: list[dict]) -> str | None:
+    previous_sha = candidate.get("replaces_sha256")
+    if (
+        not isinstance(previous_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", previous_sha)
+        or previous_sha == candidate["sha256"] or not candidate.get("period_end")
+    ):
+        return None
+    for previous in manifest:
+        if (
+            previous.get("sha256") != previous_sha or previous.get("current") is not False
+            or previous.get("status") != "verified" or previous.get("verification") != "verified"
+            or any(previous.get(field) != candidate.get(field) for field in
+                   ("source_identity", "attachment_url", *_EDITION_FIELDS))
+        ):
+            continue
+        try:
+            older = datetime.fromisoformat(previous["downloaded_at"])
+            newer = datetime.fromisoformat(candidate["downloaded_at"])
+            if older.tzinfo is not None and newer.tzinfo is not None and older < newer:
+                return previous_sha
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def _select_cafef_record(records: list[dict], manifest: list[dict]) -> dict:
     current = [row for row in records if row.get("current") is True]
     verified = [
         cafef_publication_record(row)
@@ -105,13 +158,15 @@ def _select_cafef_record(records: list[dict]) -> dict:
     ]
     if not verified:
         raise ValueError("CafeF publication requires a current verified PDF")
-    fields = (
-        "ticker", "fiscal_year", "report_frequency", "fiscal_quarter", "report_scope", "period_end",
-    )
-    identity = tuple(verified[0].get(key) for key in fields)
-    if any(tuple(row.get(key) for key in fields) != identity for row in verified[1:]):
+    identity = tuple(verified[0].get(key) for key in _EDITION_FIELDS)
+    if any(tuple(row.get(key) for key in _EDITION_FIELDS) != identity for row in verified[1:]):
         raise ValueError("CafeF disclosures disagree on verified report metadata")
-    return verified[0]
+    replacements = {
+        digest for row in current if row.get("status") == row.get("verification") == "verified"
+        if (digest := _verified_replacement(row, manifest))
+    }
+    predecessor = next(iter(replacements)) if len(replacements) == 1 else None
+    return {**verified[0], "replaces_sha256": predecessor}
 
 
 def _copy_bundle(base: Path, staging: Path, manifest: dict) -> None:
@@ -148,18 +203,19 @@ def publish_report_version(
     releases_root: Path,
     pdf_sha256: str,
     build: Callable[[Path, Path, str, dict], dict],
+    catalog_limit: int = DEFAULT_CATALOG_LIMIT,
 ) -> dict:
     """Verify bytes, deduplicate by SHA, then publish after the isolated build succeeds."""
     if not re.fullmatch(r"[a-f0-9]{64}", pdf_sha256):
         raise ValueError("expected lowercase PDF SHA-256")
-    records = [
+    manifest = [
         json.loads(line)
         for line in verified_manifest.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    records = [record for record in records if record.get("sha256") == pdf_sha256]
+    records = [record for record in manifest if record.get("sha256") == pdf_sha256]
     if source == "cafef":
-        record = _select_cafef_record(records)
+        record = _select_cafef_record(records, manifest)
     else:
         if not records or any(record.get("download_status") != "success" for record in records):
             raise ValueError("PDF requires a successful verified download manifest entry")
@@ -178,7 +234,9 @@ def publish_report_version(
     base_manifest = read_json(base / BUNDLE_MANIFEST)
     if base_manifest.get("worker_input_accounting"):
         raise ValueError("Publish reports from the underlying catalog before staging worker usage")
-    current = read_json(base / SOURCE_MANIFEST)
+    source_manifest_path = base / SOURCE_MANIFEST
+    current = read_json(source_manifest_path)
+    base_source_hash = file_hash(source_manifest_path)
     release_root = releases_root.resolve()
     release_root.mkdir(parents=True, exist_ok=True)
     staging = Path(mkdtemp(prefix=".financial-report-", dir=release_root))
@@ -206,6 +264,7 @@ def publish_report_version(
             receipt = _validate_existing(target, base_hash, pdf_sha256)
             return {**receipt, "status": "REUSED", "bundle": str(target)}
 
+        check_catalog_capacity(current, catalog_limit)
         _copy_bundle(base, staging, base_manifest)
         evidence = build(staging, store.resolve(artifact.storage_key), pdf_sha256, metadata)
         if evidence.get("status") != "INDEX_READY":
@@ -225,6 +284,7 @@ def publish_report_version(
             "document_id": added,
             "pdf_sha256": pdf_sha256,
             "base_bundle_manifest_sha256": base_hash,
+            "base_source_manifest_sha256": base_source_hash,
             "source_manifest_sha256": file_hash(staging / SOURCE_MANIFEST),
             "bundle_manifest_sha256": file_hash(staging / BUNDLE_MANIFEST),
             "disclosure": metadata,

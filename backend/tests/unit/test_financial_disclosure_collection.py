@@ -1,6 +1,8 @@
 import hashlib
 import json
+import sqlite3
 import sys
+from dataclasses import replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -19,11 +21,13 @@ PDF_URL = "https://cafef1.mediacdn.vn/download/report.pdf"
 ISSUERS = {"AAA": {"ticker": "AAA", "company_name": "Cong ty co phan Sao Mai", "exchange": "HOSE"}}
 
 
-def _pdf():
+def _pdf(*, explicit_period=False):
     with pymupdf.open() as document:
         p = document.new_page()
         p.insert_text((36, 55), "Cong ty co phan Sao Mai")
         p.insert_text((36, 75), "Bao cao tai chinh hop nhat quy III nam 2026")
+        if explicit_period:
+            p.insert_text((36, 91), "Ket thuc ngay 30 thang 09 nam 2026")
         return document.tobytes()
 
 
@@ -47,11 +51,11 @@ class Discovery:
         return []
 
 
-def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, recheck=False):
+def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3, **settings):
     return run_collection(
         client, directory, ISSUERS, start=start, end=end, mode="incremental",
-        max_documents=10, max_bytes=1024 * 1024, ocr=None, overlap=3, discovery=discovery,
-        retry_delay=0, recheck=recheck,
+        max_bytes=1024 * 1024, ocr=None, overlap=overlap, discovery=discovery,
+        **{"max_documents": 10, "retry_delay": 0, **settings},
     )
 
 
@@ -261,6 +265,34 @@ def test_reviewed_quarter_two_can_be_verified_as_half_year_only_with_pdf_period(
     assert _read_identity([(1, cover)], company, hints)["verification"] == "review"
 
 
+@pytest.mark.parametrize(("scope_label", "hints"), [
+    ("riêng", {"report_frequency": "semiannual", "report_scope": "separate"}),
+    ("hợp nhất", {"report_frequency": "quarterly", "quarter": 2,
+                  "reviewed": True, "report_scope": "consolidated"}),
+])
+def test_interim_heading_with_june_close_verifies_as_half_year(scope_label, hints):
+    company = "Công ty Cổ phần Cơ khí Xăng dầu"
+    title = f"{company} Báo cáo tài chính {scope_label} giữa niên độ đã được soát xét"
+    pages = [(2, f"{title} cho kỳ kế toán kết thúc ngày 30/6/2026")]
+
+    assert _read_identity(pages, company, {**hints, "year": 2026}) == {
+        "verification": "verified",
+        "report_scope": hints["report_scope"],
+        "report_frequency": "semiannual",
+        "fiscal_year": 2026,
+        "fiscal_quarter": None,
+        "period_end": "2026-06-30",
+        "verification_page": 2,
+    }
+    for ending in (
+        "cho kỳ kế toán kết thúc ngày 30/9/2026",
+        "9 tháng năm 2026, kỳ trước kết thúc ngày 30/6/2026",
+        "năm 2026",
+    ):
+        result = _read_identity([(2, f"{title} {ending}")], company, hints)
+        assert result["verification"] == "review"
+
+
 def test_recheck_keeps_previous_bytes_when_the_same_source_url_changes(tmp_path):
     old = _pdf()
     with pymupdf.open(stream=old) as pdf:
@@ -285,6 +317,7 @@ def test_recheck_keeps_previous_bytes_when_the_same_source_url_changes(tmp_path)
     assert {row["current"]: row["sha256"] for row in rows} == {
         True: hashlib.sha256(corrected).hexdigest(), False: hashlib.sha256(old).hexdigest(),
     }
+    assert all("replaces_sha256" not in row for row in rows)
 
 
 def test_corrupt_local_copy_is_quarantined_and_fetched_again(tmp_path):
@@ -349,3 +382,232 @@ def test_later_issuer_batch_starts_at_its_original_enrollment_day(tmp_path):
                 max_issuer_scans=1,
             )
     assert visited == [("AAA", DAY_ONE, DAY_ONE), ("BBB", DAY_ONE, later)]
+
+
+def test_collection_uses_december_listing_date_for_third_quarter_report(tmp_path):
+    listed = datetime(2026, 12, 14, 16, 30, tzinfo=VIETNAM)
+    record = replace(Discovery().aggregate(DAY_ONE, DAY_ONE)[0], observed_at=listed)
+    body = _pdf(explicit_period=True)
+
+    class DecemberDiscovery(Discovery):
+        def aggregate(self, first, through):
+            return [record] if first <= listed.date() <= through else []
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, content=body, headers={"Content-Type": "application/pdf"},
+    ))
+    with httpx.Client(transport=transport) as client:
+        result = _run(client, tmp_path, DecemberDiscovery(), listed.date(), start=listed.date())
+
+    assert result["discovery"]["complete"] is True
+    assert result["counts"]["downloads_attempted"] == 1
+    assert result["inventory"] == {"verified": 1}
+    row = json.loads((tmp_path / "manifest.jsonl").read_text())
+    assert datetime.fromisoformat(row["observed_at"]) == listed
+    assert (row["fiscal_year"], row["fiscal_quarter"], row["period_end"]) == (2026, 3, "2026-09-30")
+
+
+def test_healthy_daily_scan_finds_new_listing_inside_seven_day_overlap(tmp_path):
+    beginning = date(2026, 10, 1)
+    listed = datetime(2026, 10, 14, 16, 30, tzinfo=VIETNAM)
+    record = replace(Discovery().aggregate(DAY_ONE, DAY_ONE)[0], observed_at=listed)
+    body = _pdf(explicit_period=True)
+
+    class LateDiscovery(Discovery):
+        visible = False
+
+        def aggregate(self, first, through):
+            return [record] if self.visible and first <= listed.date() <= through else []
+
+    discovery = LateDiscovery()
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, content=body, headers={"Content-Type": "application/pdf"},
+    ))
+    with httpx.Client(transport=transport) as client:
+        initial = _run(client, tmp_path, discovery, start=beginning, overlap=7)
+        discovery.visible = True
+        daily = _run(client, tmp_path, discovery, DAY_TWO, start=beginning, overlap=7)
+
+    assert initial["discovery"]["complete"] is True
+    assert initial["inventory"] == {}
+    assert daily["discovery"]["complete"] is True
+    assert daily["discovery"]["audit_complete"] is None
+    aggregate = next(key for key in daily["state"] if key.startswith("aggregate:"))
+    channel = daily["discovery"]["channels"][aggregate]
+    assert channel["cursor_before"] == DAY_ONE.isoformat()
+    assert channel["cursor_after"] == DAY_TWO.isoformat()
+    assert channel["start"] == "2026-10-13"
+    assert channel["end"] == DAY_TWO.isoformat()
+    assert daily["counts"]["downloads_attempted"] == 1
+    assert daily["inventory"] == {"verified": 1}
+    row = json.loads((tmp_path / "manifest.jsonl").read_text())
+    assert datetime.fromisoformat(row["observed_at"]) == listed
+
+
+def test_combined_audit_finds_old_late_item_and_preserves_daily_cursor_on_failure(tmp_path):
+    beginning = date(2026, 10, 1)
+    listed_date = date(2026, 10, 8)
+    record = Discovery().aggregate(DAY_ONE, DAY_ONE)[0]
+    body = _pdf()
+
+    class LateDiscovery(Discovery):
+        ready = False
+        audit_broken = False
+
+        def aggregate(self, first, through):
+            if self.audit_broken and first == beginning:
+                raise DiscoveryError("audit page 2 failed")
+            if self.ready and first <= listed_date <= through:
+                return [replace(record, observed_at=datetime.combine(listed_date, datetime.min.time(), VIETNAM))]
+            return []
+
+    discovery = LateDiscovery()
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, content=body, headers={"Content-Type": "application/pdf"},
+    ))
+    with httpx.Client(transport=transport) as client:
+        _run(client, tmp_path, discovery, start=beginning)
+        discovery.ready = discovery.audit_broken = True
+        failed = _run(client, tmp_path, discovery, DAY_TWO, start=beginning, audit_start=beginning)
+        discovery.audit_broken = False
+        repaired = _run(client, tmp_path, discovery, DAY_TWO, start=beginning, audit_start=beginning)
+
+    aggregate = next(key for key in failed["state"] if key.startswith("aggregate:"))
+    assert failed["discovery"]["complete"] is True
+    assert failed["discovery"]["audit_complete"] is False
+    assert "audit page 2 failed" in failed["problems"][f"audit:{aggregate}"]
+    assert failed["state"][aggregate] == repaired["state"][aggregate] == DAY_TWO.isoformat()
+    assert repaired["discovery"]["audit_complete"] is True
+    assert repaired["discovery"]["channels"][aggregate]["audit_backfill_start"] == beginning.isoformat()
+    assert repaired["inventory"] == {"verified": 1}
+
+
+def test_recheck_budgets_are_independent_and_failed_url_yields_to_others(tmp_path):
+    record = Discovery().aggregate(DAY_ONE, DAY_ONE)[0]
+    body = _pdf()
+    first, second, third = [
+        replace(record, source_identity=f"cafe:{label}", attachment_url=PDF_URL.replace("report", label))
+        for label in ("first", "second", "third")
+    ]
+    calls = []
+    failing = set()
+
+    class MultipleReports(Discovery):
+        records = [first, second]
+
+        def aggregate(self, start, end):
+            return self.records
+
+    def transport(request):
+        url = str(request.url)
+        calls.append(url)
+        return httpx.Response(
+            200, content=b"not a PDF" if url in failing else body,
+            headers={"Content-Type": "application/pdf"},
+        )
+
+    discovery = MultipleReports()
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        _run(client, tmp_path, discovery)
+        calls.clear()
+        discovery.records.append(third)
+        failing.add(first.attachment_url)
+        settings = {"max_documents": 1, "recheck_budget": 1, "recheck_interval_days": 0, "retry_delay": 60}
+        attempted = _run(client, tmp_path, discovery, **settings)
+        assert calls == [third.attachment_url, first.attachment_url]
+        calls.clear()
+        continued = _run(client, tmp_path, discovery, **settings)
+
+    assert attempted["inventory"] == {"verified": 3}
+    assert attempted["counts"]["downloads_attempted"] == 1
+    assert attempted["counts"]["recheck_failures"] == 1
+    assert attempted["recheck"]["deferred"] == 1
+    assert continued["counts"]["rechecked_unchanged"] == 1
+    assert continued["recheck"]["waiting"] == 1
+    assert calls == [second.attachment_url]
+
+
+def test_recheck_one_url_updates_both_sources_and_keeps_previous_bytes_and_metadata(tmp_path):
+    record = Discovery().aggregate(DAY_ONE, DAY_ONE)[0]
+    old_pdf = _pdf(explicit_period=True)
+    with pymupdf.open(stream=old_pdf) as pdf:
+        pdf[0].insert_text((40, 110), "Da dinh chinh")
+        corrected_pdf = pdf.tobytes()
+    calls = []
+    body = old_pdf
+
+    class SharedURL(Discovery):
+        title = "BCTC"
+
+        def aggregate(self, start, end):
+            return [replace(record, title=self.title)]
+
+        def issuer(self, ticker, start, end):
+            return [replace(record, source_identity="issuer:one", title=self.title)]
+
+    def transport(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/pdf"})
+
+    discovery = SharedURL()
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        _run(client, tmp_path, discovery)
+        calls.clear()
+        discovery.title = "BCTC sua doi"
+        unchanged = _run(client, tmp_path, discovery, recheck_budget=1, recheck_interval_days=0)
+        rows = [json.loads(line) for line in (tmp_path / "manifest.jsonl").read_text().splitlines()]
+        assert all(row["title"] == "BCTC" for row in rows)
+        assert all(row["latest_source_observation"]["provenance"]["title"] == "BCTC sua doi" for row in rows)
+        body = corrected_pdf
+        replaced = _run(client, tmp_path, discovery, recheck_budget=1, recheck_interval_days=0)
+
+    assert calls == [PDF_URL, PDF_URL]
+    assert unchanged["counts"]["rechecked_unchanged"] == replaced["counts"]["rechecked_changed"] == 1
+    history = [json.loads(line) for line in (tmp_path / "manifest.jsonl").read_text().splitlines()]
+    assert {(row["current"], row["title"], row["sha256"]) for row in history} == {
+        (False, "BCTC", hashlib.sha256(old_pdf).hexdigest()),
+        (True, "BCTC sua doi", hashlib.sha256(corrected_pdf).hexdigest()),
+    }
+    assert len(history) == 4
+    assert all(
+        row.get("replaces_sha256") == (hashlib.sha256(old_pdf).hexdigest() if row["current"] else None)
+        for row in history
+    )
+    with sqlite3.connect(tmp_path / "state.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM source_observation").fetchone() == (4,)
+
+
+def test_legacy_archive_preserves_sources_without_treating_pagination_as_a_revision(tmp_path):
+    record = Discovery().aggregate(DAY_ONE, DAY_ONE)[0]
+    body = _pdf()
+
+    class Listing(Discovery):
+        title = "BCTC"
+        page = 1
+
+        def aggregate(self, first, through):
+            return [replace(
+                record, source_page_url=f"https://cafef.vn/source?page={self.page}",
+                title=self.title, metadata={**record.metadata, "channel": "aggregate", "discovery_page": self.page},
+            )]
+
+    listing = Listing()
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, content=body, headers={"Content-Type": "application/pdf"},
+    ))
+    with httpx.Client(transport=transport) as client:
+        _run(client, tmp_path, listing)
+        with sqlite3.connect(tmp_path / "state.sqlite3") as db:
+            db.execute("DROP TABLE source_observation")
+            db.execute("DROP TABLE recheck_attempt")
+        listing.page = 2
+        _run(client, tmp_path, listing)
+        with sqlite3.connect(tmp_path / "state.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM source_observation").fetchone() == (0,)
+        listing.title = "BCTC sua doi"
+        _run(client, tmp_path, listing, recheck_budget=1, recheck_interval_days=0)
+
+    with sqlite3.connect(tmp_path / "state.sqlite3") as db:
+        observations = db.execute("SELECT observed_at, provenance FROM source_observation ORDER BY id").fetchall()
+    assert [json.loads(provenance)["title"] for _, provenance in observations] == ["BCTC", "BCTC sua doi"]
+    assert observations[0][0] is None and observations[1][0]

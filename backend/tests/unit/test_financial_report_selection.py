@@ -3,6 +3,7 @@ from datetime import date
 import pytest
 from app.integrations.financial_report_selection import (
     filter_requested_report_editions,
+    requested_edition_dates,
     select_report,
 )
 
@@ -110,6 +111,28 @@ def test_balance_sheet_title_can_select_an_explicit_report_edition():
     assert select_report(docs, question.replace("quý II năm", "năm"), None) == (
         "annual", False, None,
     )
+
+
+def test_nine_month_question_can_find_q3_filing_with_proven_september_close():
+    quarter = dict(
+        document_id="quarter", ticker="AAA", period="Báo cáo tổng hợp quý III 2026",
+        period_end="2026-09-30", status="ready",
+    )
+    question = "Bản báo cáo 9 tháng 2026 của AAA có tính bên dạy lái xe không?"
+    assert filter_requested_report_editions([quarter], question) == [quarter]
+    assert select_report([quarter], question, None) == ("quarter", False, None)
+    assert requested_edition_dates(quarter, question) == (date(2026, 1, 1), date(2026, 9, 30))
+    assert requested_edition_dates(quarter, "Theo BCTC quý III 2026 của AAA?") == (
+        date(2026, 7, 1), date(2026, 9, 30),
+    )
+    edition = {**quarter, "document_id": "cumulative", "period": "Báo cáo tổng hợp 9 tháng 2026"}
+    assert filter_requested_report_editions([quarter, edition], question) == [edition]
+    assert select_report([quarter, edition], question, None) == ("cumulative", False, None)
+    assert not filter_requested_report_editions(
+        [{**quarter, "period_end": "2026-06-30"}], question,
+    )
+    assert not filter_requested_report_editions([quarter], question.replace("9 tháng", "9 tháng đã soát xét"))
+    assert not filter_requested_report_editions([quarter], question.replace("9 tháng", "hợp nhất 9 tháng"))
 
 
 def test_confirmed_end_limits_latest_choice_to_matching_period_and_scope():

@@ -49,15 +49,15 @@ _PERIOD_BASE = (
 _PERIOD_YEAR = r"\s*(?:[/.-]\s*|(?:nam\s+)?)\s*(?P<year>20\d\d)\b"
 PERIOD = re.compile(rf"\b(?:{_PERIOD_BASE}|(?P<year_only>nam)){_PERIOD_YEAR}")
 _EDITION_PERIOD = re.compile(
-    rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien)|(?P<year_only>nam))"
-    r"(?:\s+(?:rieng|hop nhat|cong ty me))?"
+    rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien|nua dau(?: nam)?)|(?P<year_only>nam))"
+    r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
     rf"(?:\s+\(?{_ASSURANCE}\)?)?{_PERIOD_YEAR}"
 )
 EDITION_PREFIX = (
-    r"\b(?:bctc|bao cao(?:\s+(?:tinh hinh )?tai chinh)?)"
-    r"(?:\s+(?:rieng|hop nhat|cong ty me))?"
+    r"\b(?:ban|bctc|bao cao(?:\s+(?:tinh hinh )?tai chinh)?)"
+    r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
 )
-SCOPE = re.compile(r"\b(hop nhat|rieng|cong ty me)\b")
+SCOPE = re.compile(r"\b(hop nhat|rieng|cong ty me|tong hop)\b")
 ANY_EDITION = re.compile(r"(?:(?:ky|bao cao|ban) )?(?:nao cung duoc|moi nhat)|tuy ban")
 PERIOD_COMPARISON = re.compile(
     r"^(?:(?:so voi|va)\s+)?(?:"
@@ -127,6 +127,20 @@ def _matches_edition(document, versions, assurance) -> bool:
     return versions <= periods and assurance <= _assurance_terms(label)
 
 
+def _nine_month_equivalent(document, versions, assurance) -> bool:
+    """Accept a verified September close across the two names of the same filing."""
+    if len(versions) != 1 or assurance:
+        return False
+    year, kind, length = next(iter(versions))
+    alternative = {("months", 9): ("quarter", 3), ("quarter", 3): ("months", 9)}.get(
+        (kind, length),
+    )
+    return bool(
+        alternative and _closing_date(document) == date(year, 9, 30)
+        and _matches_edition(document, {(year, *alternative)}, set())
+    )
+
+
 def _explicit_report_edition(documents, question):
     clauses = CLAUSES.split(question)
     positive = [NEGATIVE.split(fold(clause), maxsplit=1)[0].strip() for clause in clauses]
@@ -178,11 +192,32 @@ def filter_requested_report_editions(documents: list[dict], question: str) -> li
     if edition is None:
         return None
     versions, assurance, scopes = edition
-    return [
-        doc for doc in documents
-        if _matches_edition(doc, versions, assurance)
-        and (not scopes or _scope_set(fold(doc.get("period") or ""), catalog=True) == scopes)
+    candidates = [
+        doc for doc in documents if not scopes
+        or _scope_set(fold(doc.get("period") or ""), catalog=True) == scopes
     ]
+    return [doc for doc in candidates if _matches_edition(doc, versions, assurance)] or [
+        doc for doc in candidates if _nine_month_equivalent(doc, versions, assurance)
+    ]
+
+
+def current_report_documents(documents: list[dict], *, pinned_id: str | None = None) -> list[dict]:
+    """Remove proven predecessors from default search, retaining explicit source access."""
+    by_sha = {doc["sha256"]: doc for doc in documents if doc.get("sha256")}
+    superseded = set()
+    for doc in documents:
+        previous = by_sha.get(doc.get("replaces_sha256"))
+        if (
+            previous and doc["document_id"] != previous["document_id"]
+            and doc.get("provenance") == previous.get("provenance") == "cafef"
+            and doc.get("status") == previous.get("status") == "ready"
+            and all(doc.get(key) and doc[key] == previous.get(key)
+                    for key in ("ticker", "period", "period_end"))
+        ):
+            superseded.add(previous["document_id"])
+    return [doc for doc in documents if (
+        doc["document_id"] == pinned_id or doc["document_id"] not in superseded
+    )]
 
 
 def requested_edition_dates(document: dict, question: str) -> tuple[date, date] | None:
@@ -192,7 +227,10 @@ def requested_edition_dates(document: dict, question: str) -> tuple[date, date] 
         return None
     versions, assurance, scopes = edition
     label = fold(document.get("period") or "")
-    if not _matches_edition(document, versions, assurance) or (
+    if not (
+        _matches_edition(document, versions, assurance)
+        or _nine_month_equivalent(document, versions, assurance)
+    ) or (
         scopes and _scope_set(label, catalog=True) != scopes
     ):
         return None
@@ -207,13 +245,18 @@ def _scope_set(text: str, *, catalog: bool = False) -> set[str]:
     # "riêng quý 3" and "riêng cột USD" qualify a period/column. Only use
     # them as edition scope when "riêng" directly follows a report name.
     return {
-        "consolidated" if m[1] == "hop nhat" else "separate"
+        {"hop nhat": "consolidated", "tong hop": "combined"}.get(m[1], "separate")
         for m in SCOPE.finditer(text)
         if catalog
-        or not (
-            m[1] == "rieng"
-            and re.match(r"\s+(?:quy|thang|nam|ky|cot|dong|phan|muc)\b", text[m.end() :])
-            and not re.search(r"\b(?:bctc|bao cao(?: tai chinh)?)\s+$", text[: m.start()])
+        or (
+            (m[1] != "tong hop" or re.search(
+                r"\b(?:bctc|bao cao(?: (?:tinh hinh )?tai chinh)?|ban)\s+$", text[:m.start()],
+            ))
+            and not (
+                m[1] == "rieng"
+                and re.match(r"\s+(?:quy|thang|nam|ky|cot|dong|phan|muc)\b", text[m.end():])
+                and not re.search(r"\b(?:bctc|bao cao(?: tai chinh)?)\s+$", text[:m.start()])
+            )
         )
     }
 
@@ -306,6 +349,7 @@ def select_report(
         candidates = [d for d in documents if d["document_id"] == prior_document]
     else:
         return None, False, COMPANY_REQUIRED
+    candidates = current_report_documents(candidates)
 
     requested_scopes = _scope_set(affirm)
     excluded_scopes = _scope_set(excluded)
@@ -318,17 +362,20 @@ def select_report(
     )
     if len(versions) > 1 or len(assurance) > 1:
         return None, False, MULTI_EDITION
-    eligible = []
+    scoped = []
     for doc in candidates:
         period_text = fold(doc.get("period") or "")
         doc_scopes = _scope_set(period_text, catalog=True)
         if requested_scopes and doc_scopes != requested_scopes:
             continue
-        if doc_scopes & excluded_scopes or not _matches_edition(doc, versions, assurance):
+        if doc_scopes & excluded_scopes:
             continue
-        eligible.append(doc)
+        scoped.append(doc)
     if report_end is not None:
-        eligible = [doc for doc in eligible if _closing_date(doc) == report_end]
+        scoped = [doc for doc in scoped if _closing_date(doc) == report_end]
+    eligible = [doc for doc in scoped if _matches_edition(doc, versions, assurance)] or [
+        doc for doc in scoped if _nine_month_equivalent(doc, versions, assurance)
+    ]
     if not eligible:
         return None, False, EDITION_NOT_AVAILABLE
     if prefer_latest and len(eligible) > 1:

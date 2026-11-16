@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from _thread import LockType
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -45,9 +46,13 @@ from app.integrations.financial_explicit_intent import (
 )
 from app.integrations.financial_narrative_source import (
     find_registered_disclosure,
+    find_registered_stock_dividend,
     registered_quote_box,
 )
-from app.integrations.financial_publication_validator import has_numeric_claim, note_section_reference
+from app.integrations.financial_publication_validator import (
+    has_numeric_claim,
+    note_section_reference,
+)
 from app.integrations.financial_report_selection import (
     ANY_EDITION,
     COMPANY_NOT_REGISTERED,
@@ -61,6 +66,7 @@ from app.integrations.financial_report_selection import (
     requested_edition_dates,
     select_report,
 )
+from app.integrations.financial_source_history import FinancialSourceHistory
 
 IDENTITY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -481,6 +487,10 @@ class FinancialReports:
         self._turns: dict[str, ReportTurn] = {}
         self._startup_state = "cold"
         self._exact = None
+        self._legacy_exact = None
+        self._source_history = None
+        if self.enabled and settings.financial_reports_source_history is not None:
+            self._source_history = FinancialSourceHistory(settings.financial_reports_source_history)
         if self.enabled and self._bundle and settings.financial_reports_exact_index:
             try:
                 self._exact = ExactLookup(
@@ -489,6 +499,19 @@ class FinancialReports:
                 )
             except (OSError, ValueError, KeyError, TypeError):
                 logger.warning("Financial lookup index unavailable; using report worker")
+        legacy_bundle = settings.financial_reports_legacy_bundle
+        legacy_index = settings.financial_reports_legacy_exact_index
+        legacy_sha = settings.financial_reports_legacy_exact_index_sha256
+        if self.enabled and legacy_bundle and legacy_index:
+            try:
+                if (legacy_bundle == self._bundle
+                        and legacy_index == settings.financial_reports_exact_index
+                        and legacy_sha == settings.financial_reports_exact_index_sha256):
+                    self._legacy_exact = self._exact
+                else:
+                    self._legacy_exact = ExactLookup(legacy_bundle.resolve(), legacy_index, legacy_sha)
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.warning("Baseline financial lookup unavailable for older conversation sources")
 
     @property
     def enabled(self) -> bool:
@@ -517,7 +540,8 @@ class FinancialReports:
         try:
             root = self._root()
             path = root / "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
-            entries = json.loads(path.read_text(encoding="utf-8"))["documents"]
+            raw = path.read_bytes()
+            entries = json.loads(raw)["documents"]
             documents = []
             for doc_id, entry in entries.items():
                 _identifier(doc_id)
@@ -546,9 +570,21 @@ class FinancialReports:
                     documents[-1]["company_name"] = company_name.strip()
                 if isinstance(period_end := disclosure.get("period_end"), str):
                     documents[-1]["period_end"] = period_end
+                if provenance == "cafef" and disclosure.get("report_scope") == "combined":
+                    documents[-1]["report_scope"] = "combined"
+                previous = disclosure.get("replaces_sha256")
+                if provenance == "cafef" and isinstance(previous, str) and SHA256.fullmatch(previous):
+                    documents[-1]["replaces_sha256"] = previous
             with self._state:
                 startup_state = self._startup_state
-            return dict(enabled=True, documents=documents, worker_startup=startup_state)
+            result = dict(enabled=True, documents=documents, worker_startup=startup_state)
+            if (isinstance(self._exact, ExactLookup)
+                    and hashlib.sha256(raw).hexdigest() == self._exact.manifest_hash):
+                result["catalog_release"] = {
+                    "source_manifest_sha256": self._exact.manifest_hash,
+                    "exact_index_sha256": self.settings.financial_reports_exact_index_sha256,
+                }
+            return result
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise unavailable() from None
 
@@ -575,6 +611,13 @@ class FinancialReports:
             runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._pool_deadline_path = runtime / "pool-deadline.json"
             pool_environment["FINAGENT_GEMINI_POOL_DEADLINE_FILE"] = str(self._pool_deadline_path)
+        cpu_environment = {}
+        if threads := self.settings.financial_reports_worker_cpu_threads:
+            cpu_environment = {
+                "OMP_NUM_THREADS": str(threads),
+                "MKL_NUM_THREADS": str(threads),
+                "CUDA_VISIBLE_DEVICES": "-1",
+            }
         return client_class(
             python,
             root,
@@ -582,6 +625,7 @@ class FinancialReports:
             env={
                 "GEMINI_API_KEY": key,
                 **pool_environment,
+                **cpu_environment,
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -714,7 +758,78 @@ class FinancialReports:
                 del self._turns[next(iter(self._turns))]
             turn.expires = now + TURN_TTL
             self._turns[turn_id] = turn
+        if self._source_history is not None and turn.owner.startswith("conversation:"):
+            self._remember_sources(turn_id, turn)
         return turn.public
+
+    def _remember_sources(self, turn_id: str, turn: ReportTurn) -> None:
+        exact, history = self._exact, self._source_history
+        citations = [*turn.public.get("candidate_sources", ()), *turn.public.get("citations", ())]
+        if (history is None or not isinstance(exact, ExactLookup) or not citations
+                or not isinstance(turn, (Turn, ExactTurn, RelatedTurn))):
+            return
+        try:
+            document = self._document(turn.document)
+            pdf = exact.registered_pdf(document)
+            sources = {}
+            for citation in citations:
+                identity = citation["source_id"]
+                row = turn.sources.get(identity) if isinstance(turn, ExactTurn) else None
+                if row is None:
+                    row = self._history_row(exact, document, citation)
+                sources[identity] = {key: row[key] for key in ("page", "box", "table_box") if key in row}
+            turn.public["document_sha256"] = pdf["sha256"]
+            history.save(turn.owner, turn_id, turn.public["revision"], turn.document,
+                         exact.pdf_root, pdf, sources)
+        except (ReportError, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+            logger.warning("Could not persist financial source history")
+
+    @staticmethod
+    def _history_row(exact: ExactLookup, document: dict, citation: dict) -> dict:
+        identity, page, quote = citation["source_id"], citation["page"], citation["quote"]
+        entry = exact.documents.get(document["document_id"], {})
+        for row_kind in ("rows", "duration_rows"):
+            for indexed in entry.get(row_kind, ()):
+                anchor = indexed.get("source_id"), indexed.get("page"), indexed.get("quote")
+                if anchor == (identity, page, quote):
+                    return indexed
+        try:
+            box = registered_quote_box(exact, document, page, quote)
+        except (OSError, ValueError, KeyError, TypeError):
+            box = None
+        return {"page": page, "box": box}
+
+    def _archived_source(self, owner: str, turn_id: str, revision: int | None,
+                         source_id: str | None = None):
+        if self._source_history is None or revision is None or not owner.startswith("conversation:"):
+            return None
+        try:
+            return self._source_history.get(owner, turn_id, revision, source_id)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError, KeyError, TypeError):
+            raise unavailable() from None
+
+    def legacy_source(self, public: dict, source_id: str | None = None):
+        """Use an already-authorized conversation response and the immutable baseline only."""
+        self._enabled()
+        exact = self._legacy_exact
+        if exact is None:
+            raise ReportError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND")
+        document_id = public.get("document_id")
+        entry = exact.documents.get(document_id)
+        if not entry or public.get("document_sha256", entry["sha256"]) != entry["sha256"]:
+            raise ReportError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND")
+        document = {"document_id": document_id, "sha256": entry["sha256"]}
+        citations = [*public.get("citations", ()), *public.get("candidate_sources", ())]
+        try:
+            pdf = exact.registered_pdf(document)
+            if source_id is None and citations:
+                return exact.pdf(pdf)
+            citation = next((item for item in citations if item.get("source_id") == source_id), None)
+            if citation is not None:
+                return exact.source({**pdf, **self._history_row(exact, document, citation)})
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            raise unavailable() from None
+        raise ReportError(404, "FINANCIAL_REPORT_SOURCE_NOT_FOUND")
 
     def get_turn(self, owner: str, turn_id: str) -> dict:
         return self._read(owner, turn_id).public
@@ -866,7 +981,8 @@ class FinancialReports:
             )
             if document and intent.scope != "unspecified":
                 description = fold(document.get("period") or "")
-                if ("hop nhat" in description and intent.scope == "separate"
+                if (document.get("report_scope") == "combined"
+                        or "hop nhat" in description and intent.scope == "separate"
                         or ("rieng" in description or "cong ty me" in description)
                         and intent.scope == "consolidated"):
                     document = None
@@ -1215,6 +1331,9 @@ class FinancialReports:
         requested = task.constraints.scope
         if requested == "unspecified":
             return True
+        registered_scope = self._document(document).get("report_scope")
+        if registered_scope == "combined" or requested == "combined":
+            return registered_scope == requested
         rows = [row for kind in ("rows", "duration_rows") for row in entry.get(kind, [])]
         scopes = {row["scope"] for row in rows if row.get("scope")}
         if scopes:
@@ -1358,6 +1477,12 @@ class FinancialReports:
         scopes = {row.get("scope") for row in rows if row.get("scope")}
         requested_scope = task.constraints.scope
         scope_requires_read = task.operation == "narrative" and not scopes
+        if selected.get("report_scope") == "combined" and requested_scope not in {
+            "combined", "unspecified",
+        }:
+            raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
+        if task.operation == "narrative" and selected.get("report_scope") == "combined":
+            scopes = {"combined"}
         if (
             requested_scope != "unspecified" and scopes != {requested_scope}
             and not scope_requires_read
@@ -1429,6 +1554,12 @@ class FinancialReports:
         # Recheck the registered PDF, not merely its model-visible title.
         pdf_source = exact.registered_pdf(selected)
         exact.pdf(pdf_source)
+        if task.operation == "narrative" and not task.constraints.section_ref:
+            dividend = find_registered_stock_dividend(
+                exact, selected, task.interpreted_question, original_question=original_question,
+            )
+            if dividend:
+                return self._publish_stock_dividend(owner, selected, dividend, pdf_source)
         question = financial_question_from_task(task)
         # This is report-selection context, not a new user choice or numeric
         # operand interval. Explicit typed dates remain exactly as supplied.
@@ -1488,6 +1619,28 @@ class FinancialReports:
             },
         }
         return public
+
+    def _publish_stock_dividend(self, owner, document, fact, pdf_source) -> dict:
+        """Publish a share calculation with the ratio and record date in the cited note."""
+        numeric = {key: f"{fact[key]:,d}".replace(",", ".") for key in ("held", "base", "issued", "received")}
+        answer = (
+            f"Nếu có {numeric['held']} cổ phiếu đủ điều kiện, bạn nhận thêm {numeric['received']} cổ phiếu "
+            f"theo mức {numeric['base']} cổ phiếu đang sở hữu nhận {numeric['issued']} cổ phiếu mới."
+        )
+        if record := fact["record_date"]:
+            answer += f" Ngày chốt danh sách là {record:%d/%m/%Y}."
+        identity, page, quote = fact["source_id"], fact["page"], fact["quote"]
+        turn_id, document_id = uuid4().hex, document["document_id"]
+        public = dict(
+            turn_id=turn_id, document_id=document_id, revision=1, status="draft",
+            report_title=document.get("title"), report_period=document.get("period"),
+            answer=answer, options=[], citations=[dict(source_id=identity, page=page, quote=quote)],
+        )
+        source = {**pdf_source, "page": page, "box": fact["box"]}
+        return self._save(turn_id, NarrativeTurn(
+            owner, document_id, {identity: source}, public,
+            verified_answer=answer, verified_citations=((identity, page, quote),),
+        ))
 
     def _narrative_lexical_passages(self, document_id: str, task: QueryTask) -> list[dict]:
         """Find matching text in the pinned OCR when search ranks tables first."""
@@ -1659,16 +1812,15 @@ class FinancialReports:
                     text = unescape(re.sub(r"<[^>]*>", " ", first_cell[1]))
                     active = note_section_reference(text) or active
                 continue
-            lines, witnessed, ended = [], False, False
+            lines, ended = [], False
             for line in raw.splitlines(keepends=True):
                 if heading := note_section_reference(line):
                     active = heading
-                    witnessed = witnessed or heading == section_ref
                 if active == section_ref and not ended:
                     lines.append(line)
                 elif lines:
                     ended = True
-            if lines and (witnessed or identity in excerpts):
+            if lines:
                 scoped[identity] = {
                     "source_id": identity, "document_id": document_id, "page": page,
                     "quote": "".join(lines).strip()[:_TEXT_CHAR_LIMIT], "section_ref": section_ref,
@@ -2275,8 +2427,17 @@ class FinancialReports:
                 turn.public["candidate_pdf_available"] = True
 
     def source(self, owner: str, turn_id: str, source_id: str, revision: int | None = None) -> dict:
-        turn = self._read(owner, turn_id)
+        try:
+            turn = self._read(owner, turn_id)
+        except ReportError as error:
+            if error.status == 404:
+                archived = self._archived_source(owner, turn_id, revision, source_id)
+                if archived is not None:
+                    return archived
+            raise
         if revision is not None and revision != turn.public["revision"]:
+            if (archived := self._archived_source(owner, turn_id, revision, source_id)) is not None:
+                return archived
             raise ReportError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND")
         candidate = next(
             (item for item in turn.public.get("candidate_sources", [])
@@ -2355,8 +2516,17 @@ class FinancialReports:
             return dict(page=page, boxes=boxes, context_boxes=context, png_base64=png)
 
     def pdf(self, owner: str, turn_id: str, revision: int | None = None) -> bytes:
-        turn = self._read(owner, turn_id)
+        try:
+            turn = self._read(owner, turn_id)
+        except ReportError as error:
+            if error.status == 404:
+                archived = self._archived_source(owner, turn_id, revision)
+                if archived is not None:
+                    return archived
+            raise
         if revision is not None and revision != turn.public["revision"]:
+            if (archived := self._archived_source(owner, turn_id, revision)) is not None:
+                return archived
             raise ReportError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND")
         if isinstance(turn, ExactTurn) and self._exact is not None:
             try:

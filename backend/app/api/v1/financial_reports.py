@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.contexts.query.application.conversation_history import (
@@ -10,6 +11,7 @@ from app.contexts.query.application.conversation_history import (
     ensure_owned_conversation,
     owner_hash,
 )
+from app.db.models import ConversationTurnRecord
 from app.db.session import get_db
 from app.integrations.financial_reports import FinancialReports, ReportError
 
@@ -94,6 +96,32 @@ def _source_owner(
     return conversation_report_owner(owner, str(conversation_id))
 
 
+def _owned_old_source(service: FinancialReports, method, scoped_owner: str, db: Session,
+                      conversation_id: UUID | None, turn_id: str, revision: int | None,
+                      source_id: str | None = None):
+    """Older chats stored citations but relied on process-local report turns."""
+    try:
+        arguments = (source_id,) if source_id is not None else ()
+        return method(scoped_owner, turn_id, *arguments, revision)
+    except ReportError as error:
+        if error.code != "FINANCIAL_REPORT_TURN_NOT_FOUND" or conversation_id is None:
+            raise
+    general = ConversationTurnRecord.response
+    responses = db.scalars(select(general).where(
+        ConversationTurnRecord.conversation_id == str(conversation_id),
+        general.is_not(None),
+    ))
+    for response in responses:
+        if not isinstance(response, dict):
+            continue
+        for public in (response.get("financial"), *(section.get("financial")
+                        for section in response.get("sections", ()) if isinstance(section, dict))):
+            if (isinstance(public, dict) and public.get("turn_id") == turn_id
+                    and public.get("revision") == revision):
+                return service.legacy_source(public, source_id)
+    raise ReportError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND")
+
+
 @router.get("")
 def catalog(service: Service, _capability: Owner) -> dict:
     result = _perform(service.catalog)
@@ -124,7 +152,8 @@ def source(
     conversation_id: UUID | None = None, revision: int | None = None,
 ) -> dict:
     scoped_owner = _source_owner(owner, db, conversation_id, revision)
-    return _perform(service.source, scoped_owner, turn_id, source_id, revision)
+    return _perform(_owned_old_source, service, service.source, scoped_owner, db,
+                    conversation_id, turn_id, revision, source_id)
 
 
 @router.get("/questions/{turn_id}/pdf", response_class=Response)
@@ -133,7 +162,8 @@ def pdf(
     conversation_id: UUID | None = None, revision: int | None = None,
 ) -> Response:
     scoped_owner = _source_owner(owner, db, conversation_id, revision)
-    data = _perform(service.pdf, scoped_owner, turn_id, revision)
+    data = _perform(_owned_old_source, service, service.pdf, scoped_owner, db,
+                    conversation_id, turn_id, revision)
     return Response(
         data,
         media_type="application/pdf",

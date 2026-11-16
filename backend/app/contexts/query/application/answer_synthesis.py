@@ -49,8 +49,9 @@ _MARKET_LABELS = {
 }
 _AGGREGATE_LABELS = {"mean": "bình quân", "min": "thấp nhất", "max": "cao nhất", "sum": "tổng"}
 _FORMULA_LABELS = {
-    "subtract": "Chênh lệch", "add": "Tổng hai khoản", "ratio": "Tỷ số",
-    "percent_change": "Tỷ lệ thay đổi", "percent_of_total": "Tỷ trọng",
+    "subtract": "Chênh lệch", "add": "Tổng", "multiply": "Tích", "mean": "Bình quân",
+    "ratio": "Tỷ số", "percent_change": "Tỷ lệ thay đổi", "percent_of_total": "Tỷ trọng",
+    "loss_margin": "Tỷ lệ lỗ",
 }
 
 
@@ -74,7 +75,9 @@ def _display_amount(value: str | Decimal, unit: str) -> str:
 
 
 def _display_unit(value: str) -> str:
-    return {"vnd": "đồng", "million_vnd": "triệu đồng", "percent": "%"}.get(value, value)
+    return {"vnd": "đồng", "million_vnd": "triệu đồng", "percent": "%", "ratio": "lần"}.get(
+        value, value,
+    )
 
 
 def _day(value: str) -> str:
@@ -106,6 +109,8 @@ def _number(fact: dict) -> str:
             label = "giá khớp giao dịch"
     if formula := _FORMULA_LABELS.get(fact.get("formula")):
         label = formula
+        if fact.get("formula") == "multiply" and (factor := fact.get("factor")) is not None:
+            label += f" với hệ số {_display_amount(factor, '')}"
     issuer = f" của {fact['ticker']}" if fact.get("ticker") else ""
     amount = _display_amount(fact["value"], _display_unit(fact["unit"]))
     when = _period(fact)

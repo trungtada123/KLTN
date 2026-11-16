@@ -3,6 +3,8 @@
 import hashlib
 import json
 import re
+from datetime import date
+from fractions import Fraction
 from pathlib import Path
 
 from app.integrations.financial_report_selection import fold
@@ -19,6 +21,25 @@ _LAND_HEADING = re.compile(r"quyen su dung dat")
 _NUMBERED_HEADING = re.compile(r"^\s*\d+(?:\.\d+)+\.?\s+")
 _MARKDOWN_HEADING = re.compile(r"^\s*(?:\*\*[^*]+\*\*|#{1,6}\s+.+)\s*$")
 _MAX_REGISTRY_BYTES = 8 * 1024 * 1024
+_SHARE_INTEGER = r"[1-9]\d{0,2}(?:(?:[.]\d{3})+|(?:,\d{3})+)|[1-9]\d*"
+_SHARES_HELD = re.compile(
+    rf"\b(?:co|giu|nam giu|so huu)\s+({_SHARE_INTEGER})\s+co(?: phieu)?\b"
+)
+_SHARES_RECEIVED = re.compile(r"\bnhan (?:(?:duoc|them) )?(?:bao nhieu|may) co(?: phieu)?\b")
+_DIVIDEND_YEAR = re.compile(r"\bco tuc (?:cua )?nam (20\d{2})\b")
+_STOCK_DIVIDEND = re.compile(
+    r"\bco\s+tuc\s+(?:cua\s+)?nam\s+(20\d{2})\s+bang\s+co\s+phieu\b"
+)
+_SHARE_ENTITLEMENT = re.compile(
+    rf"\b(?:so\s+huu|nam\s+giu)\s+({_SHARE_INTEGER})\s+co\s+phieu(?:\s+thuong)?"
+    rf"\s+(?:se\s+|duoc\s+)?nhan\s+(?:them\s+)?({_SHARE_INTEGER})\s+co\s+phieu\b"
+)
+_DIVIDEND_RATE = re.compile(r"\bty\s+le\s+(\d+(?:[.,]\d+)?)\s*%")
+_RECORD_DATE = re.compile(
+    r"\bngay\s+(\d{1,2})(?:\s+thang\s+|/)(\d{1,2})(?:\s+nam\s+|/)"
+    r"(20\d{2}),?\s+(?:cong\s+ty\s+)?(?:da\s+)?chot\s+danh\s+sach\s+"
+    r"co\s+dong\s+de\s+tra\s+co\s+tuc\s+bang\s+viec\s+phat\s+hanh\s+co\s+phieu\b"
+)
 
 
 def _heading(line):
@@ -97,7 +118,7 @@ def _registry(exact, document):
 
 
 def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
-    """Locate a unique verbatim citation in the pinned text for this PDF page."""
+    """Locate a quote across adjacent registered text units on the same page."""
     quote = quote.strip()
     if not 24 <= len(quote) <= 4096:
         return None
@@ -105,7 +126,7 @@ def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
     if registered is None:
         return None
     document_id, rows = registered
-    match = None
+    segments, units = [], []
     for raw in rows:
         unit = json.loads(raw)
         text = unit.get("text")
@@ -114,17 +135,131 @@ def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
             or unit.get("page") != page or unit.get("source_type") != "text"
             or unit.get("table") is not None or not isinstance(text, str)
         ):
+            if units:
+                segments.append(units)
+                units = []
             continue
-        start = text.find(quote)
+        units.append(unit)
+    if units:
+        segments.append(units)
+
+    wanted = "".join(quote.split())
+    matches = []
+    for segment in segments:
+        positions = [
+            (index, offset, character)
+            for index, unit in enumerate(segment)
+            for offset, character in enumerate(unit["text"])
+            if not character.isspace()
+        ]
+        text = "".join(character for _, _, character in positions)
+        start = text.find(wanted)
         if start < 0:
             continue
-        if match is not None or text.find(quote, start + 1) >= 0:
+        if matches or text.find(wanted, start + 1) >= 0:
             return None
-        match = unit, start
-    if match is None:
+        first, first_offset, _ = positions[start]
+        last, last_offset, _ = positions[start + len(wanted) - 1]
+        boxes = []
+        for index in range(first, last + 1):
+            unit = segment[index]
+            left = first_offset if index == first else 0
+            right = last_offset + 1 if index == last else len(unit["text"])
+            box = _passage_box(unit, left, right)
+            if box is None:
+                return None
+            boxes.append(box)
+        matches = boxes
+    if not matches:
         return None
-    unit, start = match
-    return _passage_box(unit, start, start + len(quote))
+    return {
+        name: aggregate(box[name] for box in matches)
+        for name, aggregate in (("xmin", min), ("ymin", min), ("xmax", max), ("ymax", max))
+    }
+
+
+def _share_integer(value):
+    return int(value.replace(".", "").replace(",", ""))
+
+
+def find_registered_stock_dividend(exact, document, question: str, *, original_question: str | None = None):
+    """Compute a stock dividend from a user quantity and one pinned disclosure."""
+    requested = " ".join(fold(question).split())
+    if "co tuc" not in requested or not re.search(r"\bnhan\b", requested):
+        return None
+    text = " ".join(fold(original_question or question).split())
+    amounts = _SHARES_HELD.findall(text)
+    years = set(_DIVIDEND_YEAR.findall(text))
+    if len(amounts) != 1 or len(years) != 1 or not _SHARES_RECEIVED.search(text):
+        return None
+    amount = _share_integer(amounts[0])
+    if amount > 10**12:
+        return None
+    date_requested = bool(re.search(
+        r"\b(?:chot\s+(?:quyen|danh sach)|ngay dang ky cuoi cung)\b"
+        r".{0,55}\b(?:hom nao|ngay nao|khi nao|may)\b", text,
+    ))
+    if re.search(r"\b(?:tien mat|gia co phieu|thue|khi nao nhan|ngay thanh toan|vi sao)\b", text):
+        return None
+    registered = _registry(exact, document)
+    if registered is None:
+        return None
+    document_id, rows = registered
+    matches = []
+    for raw in rows:
+        unit = json.loads(raw)
+        page, quote = unit.get("page"), unit.get("text")
+        if (
+            unit.get("source_document_id") != document_id or unit.get("source_type") != "text"
+            or unit.get("table") is not None or type(page) is not int or page < 1 or not isinstance(quote, str)
+            or not _STOCK_DIVIDEND.search(fold(quote))
+        ):
+            continue
+        # Map normalized offsets back to the original OCR substring for citing.
+        letters = [(i, item) for i, char in enumerate(quote) for item in fold(char)]
+        normalized = "".join(item for _, item in letters)
+        events = list(_STOCK_DIVIDEND.finditer(normalized))
+        for index, event in enumerate(events):
+            if event[1] not in years:
+                continue
+            right = events[index + 1].start() if index + 1 < len(events) else len(normalized)
+            segment = normalized[event.start():right]
+            ratios = list(_SHARE_ENTITLEMENT.finditer(segment))
+            if len(ratios) != 1:
+                return None
+            [ratio] = ratios
+            held, issued = map(_share_integer, ratio.groups())
+            rate = Fraction(issued, held)
+            prefix = segment[:ratio.end()]
+            if any(Fraction(value.replace(",", ".")) / 100 != rate for value in _DIVIDEND_RATE.findall(prefix)):
+                return None
+            total = amount * rate
+            if total.denominator != 1:
+                return None
+            dates = list(_RECORD_DATE.finditer(segment, ratio.end()))
+            if len(dates) > 1 or date_requested and not dates:
+                return None
+            record = None
+            finish = ratio.end()
+            if dates:
+                day, month, year = map(int, dates[0].groups())
+                try:
+                    record = date(year, month, day)
+                except ValueError:
+                    return None
+                finish = dates[0].end()
+            start = letters[event.start()][0]
+            end = letters[event.start() + finish - 1][0] + 1
+            excerpt = quote[start:end]
+            box = _passage_box(unit, start, end)
+            if not box:
+                return None
+            matches.append({
+                "source_id": unit["source_unit_id"], "page": page, "quote": excerpt, "box": box,
+                "held": amount, "base": held, "issued": issued, "received": total.numerator,
+                "record_date": record,
+            })
+    return matches[0] if len(matches) == 1 else None
 
 
 def find_registered_disclosure(exact, document, question):

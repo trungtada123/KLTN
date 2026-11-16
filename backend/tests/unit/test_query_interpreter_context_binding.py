@@ -6,6 +6,7 @@ import pytest
 from app.contexts.query.application.query_plan import QueryTask, TimeScope
 from app.contexts.query.infrastructure.query_interpreter import (
     InterpretationError,
+    _schema_error_summary,
     interpret_question,
     interpreter_context,
 )
@@ -448,6 +449,279 @@ async def test_financial_difference_keeps_explicit_operand_dates_and_order(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duration", [False, True])
+@pytest.mark.parametrize("comparison_scope", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_dependency_period_keys_bind_to_lookup_ids_without_inferring_order(
+    duration, comparison_scope, reverse,
+):
+    question = "Trong BCTC riêng AAA, nợ dài hạn cuối tháng 6 thay đổi thế nào so với đầu năm?"
+    periods = (
+        [{"start": "2025-01-01", "end": "2025-06-30"},
+         {"start": "2024-01-01", "end": "2024-06-30"}]
+        if duration else [{"date": "2025-06-30"}, {"date": "2025-01-01"}]
+    )
+    identities = ["current", "prior"]
+    sources = [
+        disclosure_task(
+            identity, "Nợ dài hạn", question, operation="lookup",
+            time_scope={"kind": "date_range" if duration else "date", **period},
+        )
+        for identity, period in zip(identities, periods, strict=True)
+    ]
+    order = [period.get("date") or period["end"] for period in periods]
+    if reverse:
+        order.reverse()
+    calculation = disclosure_task(
+        "change", "Nợ dài hạn", question, operation="calculate", depends_on=identities,
+        time_scope=(
+            {"kind": "comparison", "intervals": periods}
+            if comparison_scope else {"kind": "unspecified"}
+        ),
+        parameters={"formula": "subtract", "comparison": "difference", "operands": order},
+    )
+
+    plan = await interpret_question(
+        question, DISCLOSURE_CATALOG, "owner", Gateway(*sources, calculation),
+    )
+
+    assert plan.tasks[-1].parameters.operands == (identities[::-1] if reverse else identities)
+    assert plan.tasks[-1].depends_on == identities
+    assert [task.time_scope.model_dump(exclude_none=True) for task in plan.tasks[:2]] == [
+        QueryTask.model_validate(source).time_scope.model_dump(exclude_none=True) for source in sources
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operands", [[], ["prior", "current"]])
+async def test_dependency_binding_preserves_task_ids_and_legacy_missing_order(operands):
+    question = "Trong BCTC AAA, tính nợ dài hạn thay đổi giữa hai kỳ."
+    sources = [
+        disclosure_task(
+            identity, "Nợ dài hạn", question, operation="lookup",
+            time_scope={"kind": "date", "date": day},
+        )
+        for identity, day in (("current", "2025-06-30"), ("prior", "2025-01-01"))
+    ]
+    calculation = disclosure_task(
+        "change", "Nợ dài hạn", question, operation="calculate", depends_on=["current", "prior"],
+        time_scope={"kind": "unspecified"},
+        parameters={"formula": "subtract", "operands": operands},
+    )
+    plan = await interpret_question(
+        question, DISCLOSURE_CATALOG, "owner", Gateway(*sources, calculation),
+    )
+    assert plan.tasks[-1].parameters.operands == operands
+
+
+@pytest.mark.asyncio
+async def test_dependency_binding_leaves_ambiguous_period_keys_for_contract_rejection():
+    question = "Trong BCTC AAA, đối chiếu nợ dài hạn và nợ ngắn hạn cuối tháng 6."
+    sources = [
+        disclosure_task(
+            identity, metric, question, operation="lookup",
+            time_scope={"kind": "date", "date": "2025-06-30"},
+        )
+        for identity, metric in (("long", "Nợ dài hạn"), ("short", "Nợ ngắn hạn"))
+    ]
+    order = ["2025-06-30", "2025-01-01"]
+    calculation = disclosure_task(
+        "change", "Nợ dài hạn", question, operation="calculate", depends_on=["long", "short"],
+        time_scope={"kind": "unspecified"},
+        parameters={"formula": "subtract", "operands": order},
+    )
+    plan = await interpret_question(
+        question, DISCLOSURE_CATALOG, "owner", Gateway(*sources, calculation),
+    )
+    assert plan.tasks[-1].parameters.operands == order
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_metric", [False, True])
+async def test_dependency_binding_resolves_only_unique_metric_operands(duplicate_metric):
+    question = "Nợ ngắn hạn chia nợ dài hạn theo BCTC AAA ngày 30/06/2025 là bao nhiêu lần?"
+    source_ids = ["long", "short"]
+    labels = ["Nợ dài hạn", "Nợ dài hạn" if duplicate_metric else "Nợ ngắn hạn"]
+    sources = [
+        disclosure_task(identity, label, question, operation="lookup",
+                        time_scope={"kind": "date", "date": "2025-06-30"})
+        for identity, label in zip(source_ids, labels, strict=True)
+    ]
+    order = ["NO NGAN HAN", "Nợ dài hạn"]
+    calculation = disclosure_task(
+        "ratio", labels[0], question, operation="calculate", depends_on=source_ids,
+        parameters={"formula": "ratio", "operands": order},
+    )
+
+    plan = await interpret_question(
+        question, DISCLOSURE_CATALOG, "owner", Gateway(*sources, calculation),
+    )
+
+    assert plan.tasks[-1].parameters.operands == (order if duplicate_metric else source_ids[::-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [
+    "same_source", "monetary_units", "converted_monetary_units", "conflicting_unit",
+    "conflicting_period", "conflicting_report", "shared",
+])
+async def test_grouped_financial_lookup_becomes_a_bound_calculation_when_private(variant):
+    question = "Đến 30/09/2025 nợ ngắn hạn của riêng AAA thay đổi thế nào so với đầu năm?"
+    intervals = [{"date": "2025-09-30"}, {"date": "2025-01-01"}]
+    source = disclosure_task(
+        "lookups", "Nợ ngắn hạn", question, operation="lookup",
+        time_scope={"kind": "comparison", "intervals": intervals},
+        constraints={"scope": "separate", "document_id": "aaa-report", "row_code": "310"},
+    )
+    calculation = disclosure_task(
+        "calculation", "Nợ ngắn hạn", question, operation="calculate", metrics=[],
+        depends_on=["lookups"], time_scope={"kind": "unspecified"},
+        parameters={"formula": "subtract", "comparison": "difference", "operands": ["lookups"]},
+        constraints={},
+    )
+    extra = []
+    context = DISCLOSURE_CATALOG
+    output_unit = None
+    if variant in {"monetary_units", "converted_monetary_units", "conflicting_unit"}:
+        source["constraints"]["unit"] = "VND"
+        output_unit = {
+            "monetary_units": "đồng", "converted_monetary_units": "triệu đồng", "conflicting_unit": "USD",
+        }[variant]
+        calculation["constraints"]["unit"] = output_unit
+    elif variant == "conflicting_period":
+        calculation["time_scope"] = {"kind": "date", "date": "2025-03-31"}
+    elif variant == "conflicting_report":
+        calculation["constraints"] = {"document_id": "aaa-other"}
+        context = {**context, "documents": [*context["documents"], {
+            "id": "aaa-other", "ticker": "AAA", "scope": "separate",
+        }]}
+    elif variant == "shared":
+        extra = [{**calculation, "task_id": "other_calculation"}]
+
+    plan = await interpret_question(question, context, "owner", Gateway(source, calculation, *extra))
+
+    if variant in {"same_source", "monetary_units", "converted_monetary_units"}:
+        [result] = plan.tasks
+        assert result.metrics == ["Nợ ngắn hạn"]
+        assert result.task_id == "calculation" and not result.depends_on
+        assert result.parameters.operands == ["2025-09-30", "2025-01-01"]
+        assert result.constraints.document_id == "aaa-report"
+        assert result.constraints.scope == "separate" and result.constraints.row_code == "310"
+        assert result.constraints.unit == output_unit
+    else:
+        assert plan.tasks[0].task_id == "lookups"
+        assert plan.tasks[1].depends_on == ["lookups"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation_text", "formula", "operands", "expected"), [
+    ("Nợ ngắn hạn chia cho nợ dài hạn", "ratio", [], ["Nợ ngắn hạn", "Nợ dài hạn"]),
+    ("Nợ dài hạn gấp bao nhiêu lần nợ ngắn hạn", "ratio", ["Nợ ngắn hạn", "Nợ dài hạn"],
+     ["Nợ dài hạn", "Nợ ngắn hạn"]),
+    ("Nợ ngắn hạn chiếm bao nhiêu phần trăm của nợ dài hạn", "percent_of_total", [],
+     ["Nợ ngắn hạn", "Nợ dài hạn"]),
+    ("So sánh nợ ngắn hạn và nợ dài hạn", "ratio", [], []),
+    ("Tính trung bình nợ ngắn hạn và nợ dài hạn", "mean", [], ["Nợ dài hạn", "Nợ ngắn hạn"]),
+])
+async def test_financial_same_period_operands_respect_the_explicit_operator(
+    operation_text, formula, operands, expected,
+):
+    question = f"{operation_text} theo BCTC AAA ngày 30/09/2025?"
+    calculation = disclosure_task(
+        "calculation", "Nợ dài hạn", question, operation="calculate",
+        metrics=["Nợ dài hạn", "Nợ ngắn hạn"],
+        time_scope={"kind": "date", "date": "2025-09-30"},
+        parameters={"formula": formula, "operands": operands},
+    )
+
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(calculation))
+
+    assert plan.tasks[0].parameters.operands == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("numerator_variant", ["amount", "explicit_rate", "shared"])
+async def test_rate_output_unit_is_not_a_monetary_dependency_constraint(numerator_variant):
+    question = "Nợ ngắn hạn chiếm bao nhiêu phần trăm tổng nợ AAA theo BCTC ngày 30/06/2025?"
+    numeral = "Tỷ lệ nợ ngắn hạn" if numerator_variant == "explicit_rate" else "Nợ ngắn hạn"
+    numerator = disclosure_task(
+        "numerator", numeral, numeral, operation="lookup",
+        time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "separate", "unit": "phần trăm"},
+    )
+    denominator = disclosure_task(
+        "denominator", "Tổng nợ", "Tổng nợ", operation="lookup",
+        time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "separate", "unit": "đồng"},
+    )
+    calculation = disclosure_task(
+        "calculation", "Tổng nợ", question, operation="calculate",
+        depends_on=["numerator", "denominator"], constraints={"unit": "%"},
+        parameters={"formula": "percent_of_total", "operands": ["numerator", "denominator"]},
+    )
+    extra = [{**calculation, "task_id": "other_calculation"}] if numerator_variant == "shared" else []
+
+    plan = await interpret_question(
+        question, DISCLOSURE_CATALOG, "owner", Gateway(numerator, denominator, calculation, *extra),
+    )
+
+    assert plan.tasks[0].constraints.unit == (None if numerator_variant == "amount" else "phần trăm")
+    assert plan.tasks[1].constraints.unit == "đồng"
+    assert plan.tasks[2].constraints.unit == "%"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("qualifier", "other_calculation", "target_repeats_qualifier", "expected"),
+    [
+        ("Tính độ lớn khoản lỗ", False, False, "loss_margin"),
+        ("Dùng giá trị tuyệt đối của khoản lỗ", False, False, "loss_margin"),
+        ("Giữ nguyên dấu của tỷ lệ", False, False, "percent_of_total"),
+        ("Không lấy giá trị tuyệt đối của khoản lỗ", False, False, "percent_of_total"),
+        ("Tính độ lớn khoản lỗ. Tỷ lệ phải có dấu", False, False, "percent_of_total"),
+        ("Tính độ lớn khoản lỗ", True, False, "percent_of_total"),
+        ("Tính độ lớn khoản lỗ", True, True, "loss_margin"),
+    ],
+)
+async def test_loss_magnitude_requires_explicit_user_qualification(
+    qualifier, other_calculation, target_repeats_qualifier, expected,
+):
+    report = "Theo BCTC AAA ngày 30/06/2025"
+    loss_share = "Khoản lỗ khác chiếm bao nhiêu phần trăm doanh thu thuần?"
+    debt_share = "Nợ ngắn hạn chiếm bao nhiêu phần trăm tổng nợ?"
+    question = f"{report}, {loss_share} {qualifier}."
+    if other_calculation:
+        question += f" {debt_share}"
+    sources = [
+        disclosure_task(
+            source_id, metric, metric, operation="lookup",
+            time_scope={"kind": "date", "date": "2025-06-30"},
+        )
+        for source_id, metric in [("loss", "Lỗ khác"), ("revenue", "Doanh thu thuần")]
+    ]
+    calculation = disclosure_task(
+        "loss_share", "Lỗ khác",
+        f"{loss_share} {qualifier}" if target_repeats_qualifier else loss_share,
+        operation="calculate", depends_on=["loss", "revenue"],
+        parameters={"formula": "percent_of_total", "operands": ["loss", "revenue"]},
+    )
+    extra = [
+        disclosure_task(
+            "debt_share", "Nợ ngắn hạn", debt_share, operation="calculate",
+            metrics=["Nợ ngắn hạn", "Tổng nợ"],
+            parameters={"formula": "percent_of_total", "operands": ["Nợ ngắn hạn", "Tổng nợ"]},
+        ),
+    ] if other_calculation else []
+
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(*sources, calculation, *extra))
+
+    assert plan.tasks[2].parameters.formula == expected
+    assert plan.tasks[2].parameters.operands == ["loss", "revenue"]
+    if other_calculation:
+        assert plan.tasks[3].parameters.formula == "percent_of_total"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("duration", "years", "expected"),
     [
@@ -625,10 +899,63 @@ async def test_financial_subtraction_comparison_repairs_missing_operand_order(op
 
     assert len(gateway.inputs) == 2
     assert "parameters.operands" in gateway.inputs[1]["plan_correction"]
+    assert "Available interval keys are ['2025-01-01', '2025-09-30']" in (
+        gateway.inputs[1]["plan_correction"]
+    )
     calculation = plan.tasks[0]
     assert calculation.operation == "calculate"
     assert calculation.parameters.operands == expected
     assert [interval.date.isoformat() for interval in calculation.time_scope.intervals] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duration", [False, True])
+async def test_financial_interval_schema_correction_explains_conflict_before_retry(duration):
+    question = (
+        "Theo BCTC riêng AAA, lợi nhuận lũy kế chín tháng 2026 tăng bao nhiêu so với cùng kỳ 2025?"
+        if duration else
+        "Theo BCTC riêng AAA, nợ dài hạn cuối tháng 9/2025 tăng bao nhiêu so với đầu năm?"
+    )
+    intervals = (
+        [{"start": "2026-01-01", "end": "2026-09-30"},
+         {"start": "2025-01-01", "end": "2025-09-30"}]
+        if duration else
+        [{"date": "2025-09-30"}, {"date": "2025-01-01"}]
+    )
+    expected = [item.get("date") or item["end"] for item in intervals]
+    corrected = disclosure_task(
+        "difference", "Lợi nhuận" if duration else "Nợ dài hạn", question,
+        operation="calculate", time_scope={"kind": "comparison", "intervals": intervals},
+        parameters={"formula": "subtract", "comparison": "difference", "operands": expected},
+    )
+    conflicting = {"date": expected[0], "start": intervals[0].get("start", "2025-01-01"),
+                   "end": expected[0]}
+    invalid = {**corrected, "time_scope": {
+        "kind": "comparison",
+        "intervals": [conflicting, intervals[1]],
+    }}
+    gateway = CorrectionGateway(invalid, corrected)
+
+    result = await interpret_question(question, DISCLOSURE_CATALOG, "owner", gateway)
+
+    correction = gateway.inputs[1]["plan_correction"]
+    assert "tasks.0.time_scope.intervals.0 (value_error)" in correction
+    assert "Use an exact date or a date interval, not both" in correction
+    assert result.tasks[0].parameters.operands == expected
+    assert all((item.date is None) == duration for item in result.tasks[0].time_scope.intervals)
+    assert gateway.debits == [("owner", 1), ("owner", 1)]
+
+
+def test_unrecognized_schema_validator_message_is_not_exposed_to_plan_correction():
+    from pydantic import ValidationError
+
+    error = ValidationError.from_exception_data("QueryPlan", [{
+        "type": "value_error", "loc": ("tasks", 0, "time_scope"),
+        "input": {"date": "SENSITIVE_INPUT"},
+        "ctx": {"error": ValueError("SENSITIVE_VALIDATOR_MESSAGE")},
+    }])
+
+    assert _schema_error_summary(error) == "tasks.0.time_scope (value_error)"
 
 
 @pytest.mark.asyncio
@@ -712,6 +1039,7 @@ async def test_financial_subtraction_repairs_percent_flag_only_for_absolute_requ
     parameters = plan.tasks[-1].parameters
     if relative_question:
         assert parameters.comparison == "percent_change"
+        assert parameters.formula == "percent_change"
         assert parameters.operands == operands
     else:
         assert parameters.comparison == "difference"
@@ -813,3 +1141,144 @@ async def test_financial_difference_routes_cause_to_the_requested_source(cause, 
     else:
         assert explanation.operation == "verify"
         assert explanation.constraints.source_mode == "saved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("explicit_news", "anchor_operation"), [
+    (False, "narrative"), (False, "lookup"), (True, "narrative"),
+])
+async def test_trailing_edition_selects_disclosure_source_without_losing_content(explicit_news, anchor_operation):
+    content = "Giả sử tui có 1.000 cổ AAA, đợt cổ tức năm 2024 nhận thêm mấy cổ? Chốt hôm nào?"
+    source = "Xem giúp tui bản công ty mẹ nửa đầu 2025."
+    question = f"{content} {source}"
+    if explicit_news:
+        question = f"{content} Tìm tin trên web để kiểm lại. {source}"
+    tasks = [
+        disclosure_task("news1", "cổ tức", "Tìm đợt trả cổ tức năm 2024 của AAA",
+                        service="news", operation="impact", constraints={}),
+        disclosure_task("news2", "chốt danh sách", "AAA chốt danh sách ngày nào",
+                        service="news", operation="latest", constraints={}),
+        disclosure_task("report", "Báo cáo", "Xem bản báo cáo công ty mẹ nửa đầu 2025 của AAA",
+                        operation=anchor_operation, **({"metrics": []} if anchor_operation == "lookup" else {}),
+                        time_scope={"kind": "calendar_period", "start": "2025-01-01",
+                                    "end": "2025-06-30", "expression": "nửa đầu 2025"}),
+    ]
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(*tasks))
+
+    if explicit_news:
+        assert [task.service for task in plan.tasks] == ["news", "news", "financial"]
+        return
+    task, = plan.tasks
+    assert (task.service, task.operation) == ("financial", "narrative")
+    assert task.interpreted_question == question and "1.000 cổ" in task.financial_search_query
+    assert task.constraints.document_id == "aaa-report" and task.constraints.scope == "separate"
+    assert task.time_scope.end.isoformat() == "2025-06-30"
+
+
+@pytest.mark.asyncio
+async def test_report_directive_distinguishes_disclosure_year_from_book_period():
+    question = "Cổ tức năm 2024 của AAA chốt khi nào? Xem báo cáo riêng nửa đầu 2025."
+    lookup = disclosure_task("report", "cổ tức", "Cổ tức năm 2024 của AAA chốt khi nào?",
+                             time_scope={"kind": "date", "date": "2024-01-01"})
+    doc = {
+        **DISCLOSURE_CATALOG["documents"][0], "title": "Báo cáo công ty mẹ 6 tháng 2025",
+        "report_period": {"kind": "duration", "start": "2025-01-01", "end": "2025-06-30"},
+    }
+    context = {**DISCLOSURE_CATALOG, "documents": [doc]}
+    plan = await interpret_question(question, context, "owner", Gateway(lookup))
+    assert plan.tasks[0].time_scope.kind == "date_range"
+    assert plan.tasks[0].time_scope.end.isoformat() == "2025-06-30"
+    assert plan.tasks[0].interpreted_question == question
+
+
+@pytest.mark.asyncio
+async def test_explicit_edition_does_not_require_model_to_create_separate_source_task():
+    question = "Cổ tức năm 2024 của AAA chốt khi nào? Xem báo cáo riêng nửa đầu 2025."
+    news = disclosure_task("date", "cổ tức", "Cổ tức năm 2024 của AAA chốt khi nào?",
+                           service="news", operation="latest", constraints={}, metrics=[])
+    doc = {
+        **DISCLOSURE_CATALOG["documents"][0], "title": "Báo cáo công ty mẹ 6 tháng 2025",
+        "report_period": {"kind": "duration", "start": "2025-01-01", "end": "2025-06-30"},
+    }
+    context = {**DISCLOSURE_CATALOG, "documents": [doc]}
+    plan = await interpret_question(question, context, "owner", Gateway(news))
+    assert (plan.tasks[0].service, plan.tasks[0].operation) == ("financial", "narrative")
+    assert plan.tasks[0].constraints.document_id == "aaa-report"
+    assert plan.tasks[0].interpreted_question == question
+
+
+@pytest.mark.asyncio
+async def test_group_comparison_uses_pinned_consolidated_scope_for_casual_group_term():
+    question = "Tiền và tương đương tiền nếu tính cả nhóm AAA tại 30/06/2025 là bao nhiêu?"
+    source = disclosure_task("cash", "Tiền và tương đương tiền", question, operation="lookup",
+                             constraints={"scope": "combined", "document_id": "aaa-group"},
+                             time_scope={"kind": "date", "date": "2025-06-30"})
+    doc = {"id": "aaa-group", "ticker": "AAA", "scope": "consolidated"}
+    context = {**DISCLOSURE_CATALOG, "documents": [doc]}
+    plan = await interpret_question(question, context, "owner", Gateway(source))
+    assert plan.tasks[0].constraints.scope == "consolidated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retention", "expected_count"), [("none", 2), ("asked", 3), ("other_period", 3)])
+async def test_asset_breakdown_followup_binds_prior_asset_and_only_does_requested_math(retention, expected_count):
+    asset = "Tài sản cố định hữu hình"
+    previous = f"AAA cuối tháng 6/2025, {asset} sau khi trừ hao mòn còn bao nhiêu?"
+    time = {"kind": "date", "date": "2025-06-30"}
+    prior = disclosure_task("net", asset, previous, operation="lookup", time_scope=time)
+    context = {**DISCLOSURE_CATALOG, "history": [{
+        "original_question": previous, "financial_report_id": "aaa-report", "plan": {
+            "original_question": previous, "action": "execute", "tasks": [prior],
+        },
+    }]}
+    question = "Vậy trước khi trừ thì bao nhiêu? Tới lúc đó đã trừ bao nhiêu rồi?"
+    if retention == "asked":
+        question += " Tính lại giá trị còn lại luôn."
+    past = {"kind": "date", "date": "2024-12-31"} if retention == "other_period" else time
+    tasks = [
+        disclosure_task("cost", "Nguyên giá", f"Nguyên giá {asset}", operation="lookup", time_scope=time),
+        disclosure_task("wear", "Hao mòn lũy kế", f"Hao mòn lũy kế {asset}", operation="lookup", time_scope=past),
+        disclosure_task("net", asset, f"Tính giá trị còn lại {asset}", operation="calculate",
+                        time_scope=time, parameters={"formula": "subtract", "operands": ["cost", "wear"]},
+                        depends_on=["cost", "wear"]),
+    ]
+    plan = await interpret_question(question, context, "owner", Gateway(*tasks))
+
+    assert len(plan.tasks) == expected_count
+    labels = [task.metrics[0] for task in plan.tasks[:2]]
+    assert labels == (["Nguyên giá", "Hao mòn lũy kế"] if retention == "other_period" else
+                      [f"Nguyên giá {asset}", f"Hao mòn lũy kế {asset}"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variation", ["parallel", "no_comparison", "wrong_period", "different_document"])
+async def test_parallel_trend_requests_turn_four_same_edition_lookups_into_two_changes(variation):
+    question = "Cuối tháng 9/2025 AAA vay ngắn hạn ít đi so với đầu năm. Tổng nợ cũng giảm theo đúng không?"
+    if variation == "no_comparison":
+        question = "Cho tui số nợ ngắn hạn và tổng nợ của AAA ở cuối tháng 9 và đầu năm 2025."
+    metrics = ["Vay và nợ thuê tài chính ngắn hạn", "Nợ phải trả"]
+    days = ("2025-01-01", "2025-09-30")
+    tasks = [
+        disclosure_task(f"lookup-{index}-{day}", metric, f"Tra {metric} của AAA {day}",
+                        operation="lookup", time_scope={"kind": "date", "date": day})
+        for index, metric in enumerate(metrics) for day in days
+    ]
+    context = DISCLOSURE_CATALOG
+    if variation == "wrong_period":
+        tasks[-1]["time_scope"]["date"] = "2025-06-30"
+    if variation == "different_document":
+        tasks[-1]["constraints"] = {"document_id": "other-edition", "scope": "separate"}
+        context = {**DISCLOSURE_CATALOG, "documents": [*DISCLOSURE_CATALOG["documents"], {
+            "id": "other-edition", "ticker": "AAA", "scope": "separate",
+        }]}
+    plan = await interpret_question(question, context, "owner", Gateway(*tasks))
+
+    if variation != "parallel":
+        assert [task.operation for task in plan.tasks] == ["lookup"] * 4
+        return
+    assert [task.metrics[0] for task in plan.tasks] == metrics
+    for task in plan.tasks:
+        assert task.operation == "calculate" and task.parameters.formula == "subtract"
+        assert task.parameters.operands == list(reversed(days))
+        assert task.constraints.document_id == "aaa-report"
+        assert task.time_scope.kind == "comparison"

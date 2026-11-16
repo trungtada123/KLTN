@@ -25,12 +25,9 @@ import pymupdf
 from app.contexts.ingestion.infrastructure.cafef_discovery import CafeFDiscovery, checked_pdf_url
 from app.contexts.ingestion.infrastructure.cafef_http import RequestPacing, retry_after, retry_get
 from app.contexts.ingestion.infrastructure.cafef_pdf import inspect_report
+from scripts.financial_etl_scope import COLLECTION_PROFILES, load_issuers
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
-COLLECTION_PROFILES = {
-    "demo": ("PMS",),
-    "pilot": ("PMS", "FPT", "PTX"),
-}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursor (
     channel TEXT PRIMARY KEY, through TEXT NOT NULL
@@ -53,29 +50,20 @@ CREATE TABLE IF NOT EXISTS revision (
     identity TEXT NOT NULL, sha256 TEXT NOT NULL, snapshot TEXT NOT NULL,
     PRIMARY KEY(identity, sha256)
 );
+CREATE TABLE IF NOT EXISTS source_observation (
+    id INTEGER PRIMARY KEY, identity TEXT NOT NULL REFERENCES candidate(identity),
+    observed_at TEXT, provenance TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS source_observation_identity_id
+    ON source_observation(identity, id DESC);
+CREATE TABLE IF NOT EXISTS recheck_attempt (
+    url TEXT PRIMARY KEY, attempted_at TEXT NOT NULL
+);
 """
 
 
 def _encoded(value):
     return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
-
-
-def load_issuers(path: Path, tickers: list[str]) -> dict[str, dict]:
-    records = json.loads(path.read_text(encoding="utf-8-sig"))["issuers"]
-    issuers = {}
-    seen = set()
-    for record in records:
-        ticker = record["ticker"].upper()
-        if not re.fullmatch(r"[A-Z0-9]{2,12}", ticker) or not record["company_name"].strip():
-            raise ValueError("Issuer catalog has an invalid ticker or company name")
-        if ticker in seen:
-            raise ValueError(f"Duplicate issuer in catalog: {ticker}")
-        seen.add(ticker)
-        if not tickers or ticker in tickers:
-            issuers[ticker] = record
-    if not issuers or set(tickers) - issuers.keys():
-        raise ValueError("The requested scope is empty or missing from the issuer catalog")
-    return issuers
 
 
 def _discover(db, channel, start, end, fetch, issuers, advance):
@@ -86,11 +74,26 @@ def _discover(db, channel, start, end, fetch, issuers, advance):
         identity = hashlib.sha256(_encoded(
             [result.source_identity, result.attachment_url]
         ).encode()).hexdigest()
-        db.execute(
+        provenance = _encoded(record)
+        inserted = db.execute(
             """INSERT OR IGNORE INTO candidate(identity,ticker,provenance)
                VALUES (?,?,?)""",
-            (identity, result.ticker, _encoded(record)),
-        )
+            (identity, result.ticker, provenance),
+        ).rowcount
+        if inserted:
+            _record_observation(db, identity, datetime.now(VIETNAM).isoformat(), provenance)
+        else:
+            original = db.execute(
+                "SELECT ticker, provenance FROM candidate WHERE identity=?", (identity,),
+            ).fetchone()
+            if original["ticker"] != result.ticker:
+                continue
+            latest = _latest_observation(db, identity)
+            previous = latest["provenance"] if latest else original["provenance"]
+            if provenance != previous and _source_facts(provenance) != _source_facts(previous):
+                if not latest:
+                    _record_observation(db, identity, None, previous)
+                _record_observation(db, identity, datetime.now(VIETNAM).isoformat(), provenance)
     if advance:
         db.execute(
             """INSERT INTO cursor VALUES (?,?)
@@ -116,6 +119,47 @@ def _interval(db, channel, batch_start, batch_end, mode, overlap):
         replay = previous - timedelta(days=overlap)
         first = min(batch_start, replay) if batch_start > previous else max(batch_start, replay)
     return first, batch_end
+
+
+def _latest_observation(db, identity):
+    return db.execute(
+        """SELECT observed_at,provenance FROM source_observation
+           WHERE identity=? ORDER BY id DESC LIMIT 1""",
+        (identity,),
+    ).fetchone()
+
+
+def _source_facts(provenance):
+    # Moving to another search window or listing page is not a change to a disclosure.
+    record = json.loads(provenance)
+    metadata = {key: value for key, value in record["metadata"].items()
+                if key not in {"discovery_page", "discovery_url"}}
+    facts = {**record, "metadata": metadata}
+    if metadata.get("channel") == "aggregate":
+        facts.pop("source_page_url", None)
+    return facts
+
+
+def _record_observation(db, identity, observed_at, provenance):
+    db.execute(
+        "INSERT INTO source_observation(identity,observed_at,provenance) VALUES (?,?,?)",
+        (identity, observed_at, provenance),
+    )
+
+
+def _scan_windows(db, channel, start, end, fetch, issuers, advance, delay):
+    windows = 0
+    while start <= end:
+        through = min(start + timedelta(days=6), end)
+        try:
+            with db:
+                _discover(db, channel, start, through, fetch, issuers, advance)
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            return windows, _failure(exc)
+        windows += 1
+        start = through + timedelta(days=1)
+        time.sleep(delay)
+    return windows, None
 
 
 @contextmanager
@@ -200,20 +244,34 @@ def _save_pdf(root, digest, temporary):
 
 
 def _fetch_candidate(db, client, root, row, issuer, max_bytes, ocr):
-    record = json.loads(row["provenance"])
-    with _download(client, record["attachment_url"], max_bytes, root / ".staging") as artifact:
-        temporary, digest, size, download_url = artifact
-        if digest == row["sha256"] and row["status"] in {"verified", "review"}:
-            _check_file(_raw_path(root, digest), digest)
-            return "rechecked_unchanged"
-        facts = inspect_report(temporary, issuer["company_name"], record["metadata"], ocr=ocr)
-        _save_pdf(root, digest, temporary)
+    url = json.loads(row["provenance"])["attachment_url"]
+    with _download(client, url, max_bytes, root / ".staging") as artifact:
+        return _store_candidate_pdf(db, root, row, issuer, artifact, ocr)
+
+
+def _store_candidate_pdf(db, root, row, issuer, artifact, ocr):
+    latest = _latest_observation(db, row["identity"])
+    provenance = latest["provenance"] if latest else row["provenance"]
+    temporary, digest, size, download_url = artifact
+    if digest == row["sha256"] and row["status"] in {"verified", "review"}:
+        _check_file(_raw_path(root, digest), digest)
+        with db:
+            db.execute("DELETE FROM retry WHERE identity=?", (row["identity"],))
+        return "rechecked_unchanged"
+    pdf = temporary if temporary.is_file() else _raw_path(root, digest)
+    facts = inspect_report(pdf, issuer["company_name"], json.loads(provenance)["metadata"], ocr=ocr)
+    _save_pdf(root, digest, temporary)
     status = facts["verification"]
     facts.update(
         downloaded_at=datetime.now(VIETNAM).isoformat(), download_url=download_url,
         local_path=_raw_path(root, digest).relative_to(root).as_posix(), file_size=size,
         issuer_name=issuer["company_name"], exchange=issuer.get("exchange"),
     )
+    previous = row["sha256"]
+    if previous == digest:
+        previous = json.loads(row["facts"] or "{}").get("_previous_sha256")
+    if previous:
+        facts["_previous_sha256"] = previous
     with db:
         if row["sha256"] and row["sha256"] != digest:
             snapshot = dict(row)
@@ -224,11 +282,33 @@ def _fetch_candidate(db, client, root, row, issuer, max_bytes, ocr):
                 (row["identity"], row["sha256"], _encoded(snapshot)),
             )
         db.execute(
-            "UPDATE candidate SET status=?,sha256=?,facts=?,error=NULL WHERE identity=?",
-            (status, digest, _encoded(facts), row["identity"]),
+            "UPDATE candidate SET status=?,sha256=?,facts=?,provenance=?,error=NULL WHERE identity=?",
+            (status, digest, _encoded(facts), provenance, row["identity"]),
         )
         db.execute("DELETE FROM retry WHERE identity=?", (row["identity"],))
     return status
+
+
+def _verified_predecessor(db, row, provenance, facts, digest):
+    if not digest or row["status"] != "verified" or facts.get("verification") != "verified":
+        return None
+    prior = db.execute(
+        "SELECT snapshot FROM revision WHERE identity=? AND sha256=?", (row["identity"], digest),
+    ).fetchone()
+    if not prior:
+        return None
+    previous = json.loads(prior["snapshot"])
+    previous_source = json.loads(previous["provenance"])
+    previous_facts = json.loads(previous["facts"] or "{}")
+    if (
+        previous["ticker"] == row["ticker"]
+        and previous_source["attachment_url"] == provenance["attachment_url"]
+        and previous["status"] == previous_facts.get("verification") == "verified"
+        and all(facts.get(field) and facts[field] == previous_facts.get(field)
+                for field in ("report_scope", "report_frequency", "period_end"))
+    ):
+        return digest
+    return None
 
 
 def _write_manifest(db, root):
@@ -238,7 +318,19 @@ def _write_manifest(db, root):
         def write_row(row, current):
             provenance = json.loads(row.pop("provenance"))
             facts = json.loads(row.pop("facts") or "{}")
-            stream.write(_encoded({**provenance, **row, **facts, "current": current}) + "\n")
+            predecessor = facts.pop("_previous_sha256", None)
+            item = {**provenance, **row, **facts, "current": current}
+            if current:
+                replaces = _verified_predecessor(db, row, provenance, facts, predecessor)
+                if replaces:
+                    item["replaces_sha256"] = replaces
+                latest = _latest_observation(db, row["identity"])
+                if latest and latest["provenance"] != _encoded(provenance):
+                    item["latest_source_observation"] = {
+                        "observed_at": latest["observed_at"],
+                        "provenance": json.loads(latest["provenance"]),
+                    }
+            stream.write(_encoded(item) + "\n")
 
         for item in db.execute("SELECT * FROM candidate ORDER BY ticker, identity"):
             write_row(dict(item), True)
@@ -282,11 +374,95 @@ def _defer_retry(db, identity, attempts, delay_seconds, source_wait=0.0):
     )
 
 
+PDF_ERRORS = (httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError,
+              RuntimeError, pymupdf.FileDataError)
+
+
+def _record_recheck_failure(db, row, problems, error, retry_delay):
+    problems[row["identity"]] = _failure(error)
+    with db:
+        _defer_retry(db, row["identity"], row["attempts"] or 0, retry_delay, retry_after(error))
+
+
+def _recheck_urls(
+    db, client, root, issuers, groups, max_bytes, ocr, budget, interval_days,
+    retry_delay, delay, problems, counts,
+):
+    now = datetime.now(UTC)
+    attempts = {
+        url: datetime.fromisoformat(attempted_at)
+        for url, attempted_at in db.execute("SELECT url, attempted_at FROM recheck_attempt")
+    }
+    last_checked = {}
+    for url, rows in groups.items():
+        # Archives created before URL rotation can use the last successful download as a baseline.
+        saved_dates = [json.loads(row["facts"] or "{}").get("downloaded_at") for row in rows]
+        last_download = max(
+            (datetime.fromisoformat(saved) for saved in saved_dates if saved),
+            default=datetime.min.replace(tzinfo=UTC),
+        )
+        last_checked[url] = max(attempts.get(url, last_download), last_download)
+
+    def status(url):
+        retry_dates = [datetime.fromisoformat(row["after"]) for row in groups[url] if row["after"]]
+        if retry_dates:
+            return "waiting" if max(retry_dates) > now else "due"
+        return "due" if last_checked[url] <= now - timedelta(days=interval_days) else "recent"
+
+    ordered = sorted(groups, key=lambda url: (last_checked[url], url))
+    statuses = {url: status(url) for url in ordered}
+    due = [url for url, state in statuses.items() if state == "due"]
+    counts["rechecks_waiting"] = sum(state == "waiting" for state in statuses.values())
+    counts["rechecks_deferred"] = max(0, len(due) - budget)
+    for url in due[:budget]:
+        counts["rechecks_attempted"] += 1
+        attempted_at = datetime.now(UTC)
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO recheck_attempt VALUES (?,?)", (url, attempted_at.isoformat()),
+            )
+        last_checked[url] = attempted_at
+        outcomes = []
+        failed = False
+        try:
+            with _download(client, url, max_bytes, root / ".staging") as artifact:
+                for row in groups[url]:
+                    try:
+                        outcomes.append(_store_candidate_pdf(
+                            db, root, row, issuers[row["ticker"]], artifact, ocr,
+                        ))
+                    except PDF_ERRORS as error:
+                        failed = True
+                        _record_recheck_failure(db, row, problems, error, retry_delay)
+        except PDF_ERRORS as error:
+            failed = True
+            for row in groups[url]:
+                _record_recheck_failure(db, row, problems, error, retry_delay)
+        if failed:
+            counts["recheck_failures"] += 1
+        if any(outcome in {"verified", "review"} for outcome in outcomes):
+            counts["rechecked_changed"] += 1
+        elif not failed:
+            counts["rechecked_unchanged"] += 1
+        time.sleep(delay)
+
+    last_check = min(last_checked.values(), default=None)
+    oldest = None if last_check == datetime.min.replace(tzinfo=UTC) else last_check
+    return {
+        "budget": budget, "interval_days": interval_days, "urls": len(groups), "due": len(due),
+        "waiting": counts["rechecks_waiting"], "deferred": counts["rechecks_deferred"],
+        "attempted": counts["rechecks_attempted"],
+        "oldest_check_at": oldest.isoformat() if oldest else None,
+        "oldest_check_age_seconds": max(0, int((now - oldest).total_seconds())) if oldest else None,
+    }
+
+
 def run_collection(
     client, root: Path, issuers: dict[str, dict], *, start: date, end: date,
     mode: str, ocr: str | None, max_documents: int, max_bytes: int, overlap: int,
     discovery=None, delay: float = 0.0, max_issuer_scans: int = 100,
     retry_delay: int = 60, recheck: bool = False, reverify_local: bool = False,
+    audit_start: date | None = None, recheck_budget: int = 0, recheck_interval_days: int = 7,
 ):
     import fcntl
 
@@ -294,6 +470,9 @@ def run_collection(
     root.mkdir(parents=True, exist_ok=True)
     counts = Counter()
     problems = {}
+    channel_results = {}
+    url_groups = {}
+    recheck_summary = None
     scope = hashlib.sha256(_encoded(sorted(issuers)).encode()).hexdigest()[:16]
     with (root / "run.lock").open("a") as lock:
         try:
@@ -310,11 +489,12 @@ def run_collection(
                         ((ticker, start.isoformat()) for ticker in issuers),
                     )
             aggregate = discovery.aggregate
-            if len(issuers) == 1 and isinstance(discovery, CafeFDiscovery):
-                ticker = next(iter(issuers))
+            if isinstance(discovery, CafeFDiscovery):
+                codes = frozenset(issuers)
+                selection = {"ticker": next(iter(codes))} if len(codes) == 1 else {"tickers": codes}
 
-                def aggregate(a, b, ticker=ticker):
-                    return discovery.aggregate(a, b, ticker=ticker)
+                def aggregate(a, b):
+                    return discovery.aggregate(a, b, **selection)
 
             channels: list[tuple[str, Callable]] = [(f"aggregate:{scope}", aggregate)]
             attempts = dict(db.execute("SELECT ticker, attempted_at FROM issuer_attempt"))
@@ -334,21 +514,32 @@ def run_collection(
                             "INSERT OR REPLACE INTO issuer_attempt VALUES (?,?)",
                             (channel.removeprefix("issuer:"), datetime.now(UTC).isoformat()),
                         )
+                before = db.execute("SELECT through FROM cursor WHERE channel=?", (channel,)).fetchone()
                 first, last = _interval(db, channel, start, end, mode, overlap)
-                # Keep each request and committed cursor window bounded.
-                while first <= last:
-                    through = min(first + timedelta(days=6), last)
-                    try:
-                        with db:
-                            _discover(
-                                db, channel, first, through, fetch, issuers, mode == "incremental",
-                            )
-                    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-                        problems[channel] = _failure(exc)
-                        break
-                    counts["windows_completed"] += 1
-                    first = through + timedelta(days=1)
-                    time.sleep(delay)
+                windows, problem = _scan_windows(
+                    db, channel, first, last, fetch, issuers, mode == "incremental", delay,
+                )
+                counts["windows_completed"] += windows
+                if problem:
+                    problems[channel] = problem
+                after = db.execute("SELECT through FROM cursor WHERE channel=?", (channel,)).fetchone()
+                result = channel_results[channel] = {
+                    "start": first.isoformat(), "end": last.isoformat(), "complete": problem is None,
+                    "cursor_before": before[0] if before else None,
+                    "cursor_after": after[0] if after else None,
+                    "windows_completed": windows,
+                }
+                if audit_start is not None:
+                    audit_end = min(last, first - timedelta(days=1))
+                    windows, audit_problem = _scan_windows(
+                        db, channel, audit_start, audit_end, fetch, issuers, False, delay,
+                    )
+                    counts["audit_windows_completed"] += windows
+                    if audit_problem:
+                        problems[f"audit:{channel}"] = audit_problem
+                    result["audit_complete"] = audit_problem is None and (audit_end == last or problem is None)
+                    result["audit_backfill_start"] = audit_start.isoformat() if audit_start <= audit_end else None
+                    result["audit_backfill_end"] = audit_end.isoformat() if audit_start <= audit_end else None
 
             rows = db.execute(
                 """SELECT candidate.*, retry.attempts, retry.after
@@ -405,6 +596,9 @@ def run_collection(
                                     problems[row["identity"]] = _failure(exc)
                                 else:
                                     counts[f"reverified_{status}"] += 1
+                            if recheck_budget:
+                                url = json.loads(row["provenance"])["attachment_url"]
+                                url_groups.setdefault(url, []).append(row)
                             counts["reused"] += 1
                             continue
                 if row["status"] == "invalid_local":
@@ -423,8 +617,7 @@ def run_collection(
                         db, client, root, row, issuers[row["ticker"]], max_bytes, ocr,
                     )
                     counts[status] += 1
-                except (httpx.HTTPError, OSError, subprocess.SubprocessError, ValueError,
-                        RuntimeError, pymupdf.FileDataError) as exc:
+                except PDF_ERRORS as exc:
                     problems[row["identity"]] = _failure(exc)
                     if preserve_current:
                         continue
@@ -438,6 +631,11 @@ def run_collection(
                             retry_after(exc),
                         )
                 time.sleep(delay)
+            if recheck_budget:
+                recheck_summary = _recheck_urls(
+                    db, client, root, issuers, url_groups, max_bytes, ocr, recheck_budget,
+                    recheck_interval_days, retry_delay, delay, problems, counts,
+                )
             _write_manifest(db, root)
             inventory = Counter(
                 status for ticker, status in db.execute("SELECT ticker,status FROM candidate")
@@ -448,6 +646,18 @@ def run_collection(
                 "start": start.isoformat(), "end": end.isoformat(), "issuers": len(issuers),
                 "counts": dict(counts), "inventory": dict(inventory), "problems": problems,
                 "state": dict(db.execute("SELECT channel, through FROM cursor")),
+                "discovery": {
+                    "complete": not counts["issuer_scans_deferred"] and all(
+                        result["complete"] for result in channel_results.values()
+                    ),
+                    "audit_complete": None if audit_start is None else (
+                        not counts["issuer_scans_deferred"] and all(
+                            result["audit_complete"] for result in channel_results.values()
+                        )
+                    ),
+                    "channels": channel_results,
+                },
+                "recheck": recheck_summary,
             }
             with (root / "runs.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(_encoded(summary) + "\n")
@@ -467,6 +677,7 @@ def apply_review(root: Path, approval_file: Path) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(sqlite3.connect(root / "state.sqlite3")) as db:
             db.row_factory = sqlite3.Row
+            db.executescript(SCHEMA)
             applied = 0
             with db:
                 for assessment in accepted:
@@ -545,6 +756,9 @@ def main():
     parser.add_argument("--delay", type=float, default=0.3)
     parser.add_argument("--apply-review", type=Path)
     parser.add_argument("--recheck", action="store_true")
+    parser.add_argument("--recheck-budget", type=int, default=0)
+    parser.add_argument("--recheck-interval-days", type=int, default=7)
+    parser.add_argument("--audit-start", type=date.fromisoformat)
     parser.add_argument("--reverify-local", action="store_true")
     args = parser.parse_args()
     if args.apply_review:
@@ -554,12 +768,14 @@ def main():
         return 0
     if not args.issuers or not args.start:
         parser.error("Collection requires --issuers and --start")
-    if args.recheck and args.reverify_local:
-        parser.error("Choose either --recheck or --reverify-local")
+    if sum(bool(option) for option in (args.recheck, args.recheck_budget, args.reverify_local)) > 1:
+        parser.error("Choose one of --recheck, --recheck-budget and --reverify-local")
+    if args.audit_start and (args.mode != "incremental" or args.audit_start > args.end):
+        parser.error("--audit-start requires incremental collection and a start no later than --end")
     if (
         args.start > args.end
         or min(args.max_documents, args.max_issuer_scans) < 1
-        or args.delay < 0
+        or min(args.delay, args.recheck_budget, args.recheck_interval_days) < 0
     ):
         parser.error("Invalid date range, document budget or request delay")
     tickers = COLLECTION_PROFILES[args.profile] if args.profile else args.ticker
@@ -573,7 +789,8 @@ def main():
             mode=args.mode, ocr=args.ocr, max_documents=args.max_documents,
             max_bytes=32 * 1024 * 1024, overlap=7,
             max_issuer_scans=args.max_issuer_scans, recheck=args.recheck,
-            reverify_local=args.reverify_local,
+            reverify_local=args.reverify_local, audit_start=args.audit_start,
+            recheck_budget=args.recheck_budget, recheck_interval_days=args.recheck_interval_days,
         )
     print(_encoded(result))
     return int(

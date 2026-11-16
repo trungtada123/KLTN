@@ -12,22 +12,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.contexts.financial.application.report_publication import (  # noqa: E402
     BUNDLE_MANIFEST,
+    DEFAULT_CATALOG_LIMIT,
     SOURCE_MANIFEST,
+    check_catalog_capacity,
     file_hash,
     read_json,
     write_json,
 )
+from scripts.financial_source_preparation import (  # noqa: E402
+    PREPARED,
+    PreparationError,
+    checked_preparation_receipt,
+    resume_preparation,
+)
 
 
-def build(request: dict) -> dict:
+class EmbeddingMemoryError(RuntimeError):
+    """The pinned encoder ran out of memory while constructing the index."""
+
+
+def build(request: dict, progress: dict | None = None) -> dict:
+    if progress is None:
+        progress = {"parser_calls_this_run": 0}
     staging = Path(request["staging"])
+    manifest_path = staging / SOURCE_MANIFEST
+    manifest = read_json(manifest_path)
+    check_catalog_capacity(manifest, request.get("catalog_limit", DEFAULT_CATALOG_LIMIT))
     sys.path.insert(0, str(staging))
     if request.get("parser_packages"):
         sys.path.append(request["parser_packages"])
     from integration.portability import activate_bundle
 
     root = activate_bundle(staging)
-    from finagent_onboarding.bundle import NAMES, onboard_bundle
+    from finagent_onboarding.bundle import NAMES, inspect_pdf, onboard_bundle
     from finagent_onboarding.prepare import prepare_sources
     from finagent_pilot.retrieval import (
         MODEL_NAME,
@@ -51,10 +68,21 @@ def build(request: dict) -> dict:
                 "LANDINGAI_API_KEY"
             )
     prepared_receipt = request.get("prepared_receipt")
+    if prepared_receipt or request.get("resume_preparation"):
+        from finagent_v11.frozen_reference_r5 import verify_frozen_package
+
+        frozen, _ = verify_frozen_package(root.parent)
+        frozen_hash = file_hash(frozen / "FINAL_PIPELINE_MANIFEST.json")
     if prepared_receipt:
-        parsed = read_json(Path(prepared_receipt))
-        if parsed.get("pdf_sha256") != request["pdf_sha256"]:
-            raise ValueError("prepared source receipt belongs to a different PDF")
+        parsed = checked_preparation_receipt(
+            Path(prepared_receipt), request["pdf_sha256"], frozen_hash,
+        )
+    elif request.get("resume_preparation"):
+        parsed = resume_preparation(
+            request, root.parent, progress, secret=secret,
+            prepare_sources=prepare_sources, inspect_pdf=inspect_pdf,
+            frozen_manifest_sha256=frozen_hash,
+        )
     else:
         parsed = prepare_sources(
             Path(request["pdf"]),
@@ -64,8 +92,12 @@ def build(request: dict) -> dict:
             run_parser=request["run_parser"],
             secret=secret,
         )
-    if parsed["status"] != "SOURCES_PREPARED_FOR_STRUCTURAL_VALIDATION":
-        raise ValueError(parsed.get("error_code") or parsed["status"])
+        progress["parser_calls_this_run"] = parsed["parser_calls"]
+    if parsed["status"] != PREPARED:
+        raise PreparationError("PREPARATION_REVIEW", parsed.get("error_code") or parsed["status"])
+    progress["source_preparation_receipt"] = str(
+        Path(parsed["attempt"]) / "preparation_receipt.json"
+    )
     source_paths = parsed["paths"]
     metadata = request["metadata"]
     imported = onboard_bundle(
@@ -102,16 +134,15 @@ def build(request: dict) -> dict:
         entry[f"{role}_path"] = relative
         entry["input_pins"][relative] = imported["input_hashes"][role]
 
-    manifest_path = staging / SOURCE_MANIFEST
-    manifest = read_json(manifest_path)
-    if len(manifest["documents"]) >= 16 or document_id in manifest["documents"]:
-        raise ValueError("financial report catalog limit or identity conflict")
+    if document_id in manifest["documents"]:
+        raise ValueError("financial report catalog identity conflict")
     manifest["documents"][document_id] = entry
     manifest_path.unlink()
     write_json(manifest_path, manifest)
 
     # Use the bundle's existing single-passage adapter for ingestion so long
     # tables do not have to share an eight-passage attention allocation.
+    import torch
     from corpus_microbatch1_adapter import CorpusMicrobatch1Adapter
 
     class PublicationModelOwner(FrozenModelOwner):
@@ -126,7 +157,13 @@ def build(request: dict) -> dict:
         model_owner=owner,
         output_directory=root / ".runtime_cache/etl/inference",
     )
-    engine.retrieval.prepare_index()
+    progress["embedding_device"] = "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        engine.retrieval.prepare_index()
+    except torch.OutOfMemoryError as error:
+        cuda_allocation = progress["embedding_device"] == "cuda" and "cuda" in str(error).lower()
+        code = "EMBEDDING_CUDA_OUT_OF_MEMORY" if cuda_allocation else "EMBEDDING_OUT_OF_MEMORY"
+        raise EmbeddingMemoryError(code) from None
     model = owner.model()
     if {str(parameter.dtype) for parameter in model.parameters()} != {"torch.float32"}:
         raise ValueError("BGE index requires the pinned FP32 model")
@@ -196,15 +233,24 @@ def build(request: dict) -> dict:
         "corpus_batch_size": entry["corpus_cache"]["corpus_batch_size"],
         "vector_sha256": entry["corpus_cache"]["sha256"],
         "parser_basis": parsed["association_basis"],
-        "parser_calls": 0 if prepared_receipt else parsed["parser_calls"],
-        "source_preparation_receipt": str(Path(parsed["attempt"]) / "preparation_receipt.json"),
+        "parser_calls": progress["parser_calls_this_run"],
+        **progress,
     }
 
 
 if __name__ == "__main__":
     request = read_json(Path(sys.argv[1]))
+    progress = {"parser_calls_this_run": 0}
     try:
-        write_json(Path(sys.argv[2]), build(request))
+        write_json(Path(sys.argv[2]), build(request, progress))
+    except PreparationError as exc:
+        write_json(Path(sys.argv[2]), {"status": exc.status, "code": exc.code, **progress})
+        raise SystemExit(1) from None
+    except EmbeddingMemoryError as exc:
+        write_json(Path(sys.argv[2]), {"status": "BUILD_FAILED", "code": str(exc), **progress})
+        raise SystemExit(1) from None
     except Exception as exc:
-        write_json(Path(sys.argv[2]), {"status": "BUILD_FAILED", "type": type(exc).__name__})
+        write_json(
+            Path(sys.argv[2]), {"status": "BUILD_FAILED", "type": type(exc).__name__, **progress}
+        )
         raise SystemExit(1) from None
