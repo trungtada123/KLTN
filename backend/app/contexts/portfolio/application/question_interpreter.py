@@ -90,7 +90,7 @@ which source or operation is needed. Answer in the schema, never financial text.
 _PERCENT_PATTERN = re.compile(r"(?P<sign>[+-]?)(?P<number>\d+(?:[.,]\d+)?)\s*(?:%|phan tram)")
 _PUBLIC_TIME_PATTERN = re.compile(
     r"\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})\b"
-    r"|\b\d{1,4}\s*(?:gio|hours?|ngay|days?|tuan|weeks?|thang|months?)\b"
+    r"|\b\d{1,4}\s*(?:gio|hours?|h|ngay|days?|tuan|weeks?|thang|months?)\b"
     r"|\b(?:nam|year)\s+\d{4}\b"
 )
 _FOLLOWUP_PATTERN = re.compile(r"\b(?:con|vay|the|them|ma do|ma nay|no|tuong tu)\b")

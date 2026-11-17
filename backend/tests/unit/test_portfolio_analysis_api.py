@@ -309,6 +309,28 @@ def test_holding_news_removes_superseded_issuer_links(api):
     assert result["items"] == []
 
 
+def test_explicit_news_day_excludes_midnight_of_the_following_day(api):
+    now = datetime(2026, 11, 17, 10, tzinfo=UTC)
+    start, end = holding_news_window("Xem tin ngày 13/11/2026", days=30, now=now)
+    with Session(api.engine) as db:
+        SqlAlchemyNewsRepository(db).save_documents(
+            [
+                _article("last-instant", "HPG", end - timedelta(seconds=1)),
+                _article("next-midnight", "HPG", end),
+            ]
+        )
+        db.commit()
+        result = read_holding_news(
+            db,
+            sample_overview()["snapshot"],
+            now=now,
+            window_start=start,
+            window_end=end,
+        )
+    assert len(result["items"]) == 1
+    assert result["items"][0]["url"].endswith("last-instant.html")
+
+
 def test_negative_stock_quantity_requires_source_reconciliation():
     source = sample_overview()
     source["snapshot"]["holdings"][0]["quantity"] = Decimal("-100")

@@ -108,7 +108,7 @@ def read_holding_news(
         .where(
             InstrumentRecord.ticker.in_(tickers),
             SourceDocumentRecord.published_at >= start,
-            SourceDocumentRecord.published_at <= end,
+            SourceDocumentRecord.published_at < end,
         )
         .subquery()
     )
