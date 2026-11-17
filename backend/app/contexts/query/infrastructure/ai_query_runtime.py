@@ -47,6 +47,7 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
     GeminiUnavailable,
 )
+from app.contexts.query.infrastructure.general_task_service import execute_general_task
 from app.contexts.query.infrastructure.public_query_context import build_public_query_context
 from app.contexts.query.infrastructure.query_interpreter import (
     InterpretationError,
@@ -66,13 +67,16 @@ _MONEY_UNITS = {"instrument.currency", "instrument.currency per share"}
 _PLANNER_ERRORS = {
     TimeoutError: ("ai_query_planner_timeout", "Bước phân tích câu hỏi đã hết thời gian."),
     GeminiRateLimitError: (
-        "ai_query_planner_rate_limited", "Dịch vụ phân tích đã chạm hạn mức tạm thời.",
+        "ai_query_planner_rate_limited",
+        "Dịch vụ phân tích đã chạm hạn mức tạm thời.",
     ),
     GeminiUnavailable: (
-        "ai_query_planner_unavailable", "Dịch vụ phân tích câu hỏi đang gián đoạn.",
+        "ai_query_planner_unavailable",
+        "Dịch vụ phân tích câu hỏi đang gián đoạn.",
     ),
     InterpretationError: (
-        "ai_query_plan_invalid", "Chưa xác định được cách xử lý câu hỏi một cách đáng tin cậy.",
+        "ai_query_plan_invalid",
+        "Chưa xác định được cách xử lý câu hỏi một cách đáng tin cậy.",
     ),
 }
 _SECTION_FAILURES = {
@@ -82,13 +86,16 @@ _SECTION_FAILURES = {
         "Chưa có kết quả nguồn cần thiết để hoàn tất phần này.",
     ),
     "service_not_enabled": (
-        "query_section_unavailable", "Chức năng này đang tắt trong cấu hình hiện tại.",
+        "query_section_unavailable",
+        "Chức năng này đang tắt trong cấu hình hiện tại.",
     ),
     "domain_execution_error": (
-        "query_section_unavailable", "Dịch vụ xử lý phần này đang gián đoạn.",
+        "query_section_unavailable",
+        "Dịch vụ xử lý phần này đang gián đoạn.",
     ),
     "invalid_domain_response": (
-        "query_section_unavailable", "Dịch vụ trả kết quả ở định dạng chưa xử lý được.",
+        "query_section_unavailable",
+        "Dịch vụ trả kết quả ở định dạng chưa xử lý được.",
     ),
 }
 
@@ -166,7 +173,25 @@ def _requested_tickers(task) -> list[str]:
     return list(dict.fromkeys(entity.ticker for entity in task.entities if entity.ticker))
 
 
-def _compare_daily_prices(task, entities, currencies):
+def _price_unit(ticker, currencies, asset_types=None):
+    kind = (asset_types or {}).get(ticker)
+    currency = (currencies or {}).get(ticker) or "đơn vị tiền tệ"
+    if kind == "Index":
+        return "điểm"
+    if kind == "Future":
+        return "đơn vị giá hợp đồng từ nguồn"
+    if kind == "UNKNOWN":
+        return "đơn vị giá nguồn chưa xác định"
+    suffix = {
+        "Bond": "trái phiếu",
+        "CW Product": "chứng quyền",
+        "ETF Product": "chứng chỉ quỹ",
+        "Investment Fund": "chứng chỉ quỹ",
+    }.get(kind, "cổ phiếu")
+    return currency + "/" + suffix
+
+
+def _compare_daily_prices(task, entities, currencies, asset_types=None):
     """Summarize a verified comparison of daily prices on the same session."""
     tickers = _requested_tickers(task)
     if len(tickers) < 2:
@@ -183,7 +208,12 @@ def _compare_daily_prices(task, entities, currencies):
         dates.add(date.fromisoformat(str(inputs[0]["date"])))
     if len(dates) != 1:
         return "Các giá đang thuộc những phiên khác nhau, nên chưa thể so sánh trực tiếp.", False
-    units = {currencies.get(ticker) for ticker in tickers}
+    units = {
+        _price_unit(ticker, currencies, asset_types)
+        if currencies.get(ticker) and (asset_types or {}).get(ticker) not in {"UNKNOWN", "Future"}
+        else None
+        for ticker in tickers
+    }
     if None in units or "" in units or len(units) != 1:
         return "Chưa xác nhận được các giá dùng cùng đơn vị tiền tệ để tính chênh lệch.", False
 
@@ -197,7 +227,7 @@ def _compare_daily_prices(task, entities, currencies):
     lower = ", ".join(ticker for ticker, price in prices.items() if price == low)
     gap = _format_market_money(high - low)
     return (
-        f"**So sánh phiên {session}:** {higher} cao hơn {lower} **{gap} {currency}/cổ phiếu**.",
+        f"**So sánh phiên {session}:** {higher} cao hơn {lower} **{gap} {currency}**.",
         True,
     )
 
@@ -214,8 +244,11 @@ def _format_market_average(value: Decimal | str) -> str:
 
 
 def _extreme_sessions(aggregation, inputs) -> list[str]:
-    values = [(str(row["date"]), Decimal(row["value"])) for row in inputs
-              if row.get("date") and row.get("value") is not None]
+    values = [
+        (str(row["date"]), Decimal(row["value"]))
+        for row in inputs
+        if row.get("date") and row.get("value") is not None
+    ]
     if not values or len(values) != len(inputs):
         return []
     extreme = (min if aggregation == "min" else max)(value for _, value in values)
@@ -264,7 +297,8 @@ def _compare_market_aggregates(task, entities, shown_units, unit, currencies):
         gap = high - low
     if unit in {"%", "percent"}:
         gap_text = (
-            "dưới 0,01 điểm phần trăm" if gap < Decimal("0.01")
+            "dưới 0,01 điểm phần trăm"
+            if gap < Decimal("0.01")
             else f"{gap:.2f} điểm phần trăm".replace(".", ",", 1)
         )
     else:
@@ -306,7 +340,8 @@ def _opening_gap_summary(task, entities):
     lower = ", ".join(ticker for ticker, value in values.items() if value == low)
     gap = high - low
     difference = (
-        "dưới 0,01 điểm phần trăm" if gap < Decimal("0.01")
+        "dưới 0,01 điểm phần trăm"
+        if gap < Decimal("0.01")
         else f"{gap:.2f} điểm phần trăm".replace(".", ",", 1)
     )
     conclusion = (
@@ -318,7 +353,36 @@ def _opening_gap_summary(task, entities):
     return conclusion, True
 
 
-def render_market_section(task, section: dict, currencies: dict | None = None) -> dict:
+def question_led_market_plan(plan: QueryPlan) -> QueryPlan:
+    """Dispatch every executable Market task to model SQL, including recovery plans."""
+    if plan.action != "execute":
+        return plan
+    markets = [task for task in plan.tasks if task.service == "market"]
+    if not markets:
+        return plan
+    only_market = len(markets) == len(plan.tasks)
+    coalesce = only_market and not any(task.depends_on or task.missing_fields for task in markets)
+    selected = markets[:1] if coalesce else plan.tasks
+    tasks = []
+    for task in selected:
+        if task.service != "market" or task.missing_fields:
+            tasks.append(task)
+            continue
+        assigned = "\n".join(dict.fromkeys(item.interpreted_question for item in markets)) if coalesce else task.interpreted_question
+        question = (plan.original_question + "\n\nNgữ cảnh yêu cầu Market: " + assigned)[:8000] if only_market else assigned
+        tasks.append(task.model_copy(update={"operation": "query", "aggregation": "none",
+                                            "interpreted_question": question}))
+    return plan.model_copy(update={"tasks": tasks})
+
+
+def render_market_section(
+    task, section: dict, currencies: dict | None = None, asset_types: dict | None = None
+) -> dict:
+    if "market_query" in section:
+        table = section["market_query"]
+        answer = ("Truy vấn SQL đã trả về " + str(table.get("row_count", 0)) + " dòng kết quả."
+                  if table.get("row_count") else "Truy vấn SQL không tìm thấy dòng dữ liệu phù hợp.")
+        return {**section, "answer": answer, "claims": []}
     result = section.get("market", {})
     entities = result.get("entities", {})
     metrics = build_data_catalog()["metrics"]
@@ -367,8 +431,10 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
     lines, claims = [], []
     shown_units = {}
     if opening_gap and entities:
-        lines.append("So sánh theo tỷ lệ thay đổi từ giá đóng cửa phiên liền trước có dữ liệu SSI "
-                     "đến giá mở cửa phiên được hỏi.")
+        lines.append(
+            "So sánh theo tỷ lệ thay đổi từ giá đóng cửa phiên liền trước có dữ liệu SSI "
+            "đến giá mở cửa phiên được hỏi."
+        )
     if not entities:
         # Source/refresh notices supplement an execution failure; they must not
         # replace its explanation when SQL never produced an entity result.
@@ -387,9 +453,7 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
                 span = "phiên" if scope.unit == "trading_sessions" else "ngày"
                 requested = f" trong {scope.count} {span} được yêu cầu"
             if task.quote_kind == "matched_trade":
-                lines.append(
-                    f"**{ticker}:** Chưa có bản ghi khớp lệnh SSI đã xác minh{requested}."
-                )
+                lines.append(f"**{ticker}:** Chưa có bản ghi khớp lệnh SSI đã xác minh{requested}.")
             elif task.quote_kind == "minute_close":
                 lines.append(f"**{ticker}:** Chưa có nguồn giá nến phút đã xác minh{requested}.")
             else:
@@ -406,8 +470,9 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
             continue
         inputs = output.get("inputs", [])
         currency = (currencies or {}).get(ticker) or "đơn vị tiền tệ"
+        price_unit = _price_unit(ticker, currencies, asset_types)
         shown_unit = {
-            "instrument.currency per share": currency + "/cổ phiếu",
+            "instrument.currency per share": price_unit,
             "instrument.currency": currency,
             "shares per bar": "cổ phiếu/phiên" if task.aggregation == "mean" else "cổ phiếu",
             "shares, cumulative within trading day": "cổ phiếu (lũy kế trong ngày)",
@@ -415,6 +480,11 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
             "index 0..100": "điểm",
             "ratio": "lần",
         }.get(unit, unit)
+        if (asset_types or {}).get(ticker) not in {None, "Stock"} and unit in {
+            "shares per bar",
+            "shares, cumulative within trading day",
+        }:
+            shown_unit = "đơn vị khối lượng nguồn"
         shown_units[ticker] = shown_unit
         suffix = "" if shown_unit == "%" or not shown_unit else f" {shown_unit}"
         if opening_gap:
@@ -424,8 +494,8 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
             percent = _format_gap_percent(output["value"])
             lines.append(
                 f"**{ticker}: {percent}**. Mở cửa {_session_label(current['date'])} "
-                f"ở {current_price} {currency}/cổ phiếu, so với đóng cửa "
-                f"{_session_label(previous['date'])} ở {previous_price} {currency}/cổ phiếu."
+                f"ở {current_price} {price_unit}, so với đóng cửa "
+                f"{_session_label(previous['date'])} ở {previous_price} {price_unit}."
             )
         elif task.operation == "calculate" and len(inputs) == 2:
             first, second = inputs
@@ -437,11 +507,26 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
             )
             earlier, later = sorted(inputs, key=lambda row: row["date"])
             direction = (
-                "tăng" if later["value"] > earlier["value"]
-                else "giảm" if later["value"] < earlier["value"] else "không đổi"
+                "tăng"
+                if later["value"] > earlier["value"]
+                else "giảm"
+                if later["value"] < earlier["value"]
+                else "không đổi"
             )
             measure = label.removeprefix("Chênh lệch ")
             lines.append(f"Từ phiên trước đến phiên sau, {measure} {direction}.")
+        elif task.operation == "return" and len(inputs) == 2:
+            first, last = inputs
+            lines.append(
+                f"**{ticker} — {label}: {format_value(output['value'])}**. "
+                f"Giá đóng cửa phiên {_session_label(first['date'])}: "
+                f"{_format_market_money(first['value'])} {price_unit}; "
+                f"phiên {_session_label(last['date'])}: "
+                f"{_format_market_money(last['value'])} {price_unit}."
+            )
+            if task.time_scope.kind == "calendar_period" and task.parameters.baseline == "interval_start":
+                lines.append("Mốc đầu kỳ là giá đóng cửa phiên đầu có dữ liệu trong kỳ, "
+                             "không phải giá đóng cửa cuối kỳ trước.")
         elif task.operation == "history":
             values = "; ".join(
                 f"{row['date']}: {format_value(row['value'])}{suffix}" for row in inputs
@@ -488,7 +573,7 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
                         section = {**section, "status": "source_limited"}
             if task.operation == "return":
                 prices = "; ".join(
-                    f"{row['date']}: {_format_market_money(row['value'])} {currency}/cổ phiếu"
+                    f"{row['date']}: {_format_market_money(row['value'])} {price_unit}"
                     for row in inputs
                 )
                 lines.append(f"Hai giá dùng tính: {prices}.")
@@ -521,7 +606,11 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
                 section = {**section, "status": "source_limited"}
     elif task.operation == "compare" and task.aggregation != "none" and entities:
         comparison, comparable = _compare_market_aggregates(
-            task, entities, shown_units, unit, currencies or {},
+            task,
+            entities,
+            shown_units,
+            unit,
+            currencies or {},
         )
         lines.append(comparison)
         if not comparable and section.get("status") == "complete":
@@ -532,7 +621,9 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
         and metric in {"price_bars.open", "price_bars.high", "price_bars.low", "price_bars.close"}
         and task.parameters.comparison in {"none", "side_by_side"}
     ):
-        comparison, comparable = _compare_daily_prices(task, entities, currencies or {})
+        comparison, comparable = _compare_daily_prices(
+            task, entities, currencies or {}, asset_types
+        )
         if comparison:
             lines.append(comparison)
             if not comparable and section.get("status") == "complete":
@@ -543,6 +634,17 @@ def render_market_section(task, section: dict, currencies: dict | None = None) -
                     "thay đổi của từng mã so với giá đóng cửa phiên trước."
                 )
     update = section.get("source_update", {})
+    if (
+        update.get("mode") == "collector_cache"
+        and update.get("collector_phase") not in {None, "ready"}
+        and task.metrics
+        and task.metrics[0].split(".")[0] in {"price_bars", "market_features"}
+    ):
+        lines.append(
+            "Collector đang cập nhật lịch sử; kết quả sử dụng snapshot đã công bố, "
+            "theo đúng ngày nguồn ghi trên từng số, không phải báo giá trực tiếp."
+        )
+        section.setdefault("warnings", []).append("market_collector_update_pending")
     if update.get("mode") == "refresh_failed":
         lines.append(
             "Chưa cập nhật được SSI trong lượt này; các số trên là dữ liệu đã lưu, "
@@ -582,7 +684,8 @@ def _news_baseline(db, task, conversation_id, current_turn_id, as_of):
     ):
         for section in (turn.response or {}).get("sections", []):
             if section.get("service") != "news" or section.get("status") not in {
-                "complete", "partial",
+                "complete",
+                "partial",
             }:
                 continue
             try:
@@ -703,33 +806,43 @@ async def execute_owned_ai_query(
                 recovery = recover_company_reply(request.question, pending, context)
             else:
                 recovery, recovery_partial = recover_explicit_plan(request.question, context)
-            # Leave time for source queries when the literal requests can be recovered.
-            limit = 10 if recovery is not None else 18
+            # Use the configured model-request budget; a regex recovery should
+            # not cut genuine orchestration off earlier than another question.
+            limit = settings.gemini_pool_request_timeout_seconds
             try:
                 async with asyncio.timeout(min(limit, max(0, deadline - time.monotonic()))):
                     plan = await interpret_question(request.question, context, user_id, gateway)
             except tuple(_PLANNER_ERRORS) as exc:
-                code, message = next(value for kind, value in _PLANNER_ERRORS.items()
-                                     if isinstance(exc, kind))
+                code, message = next(
+                    value for kind, value in _PLANNER_ERRORS.items() if isinstance(exc, kind)
+                )
                 # InterpretationError messages are fixed validation reasons, without model text.
                 logger.warning(
-                    "Query planner failed: trace=%s code=%s reason=%s",
-                    base["trace_id"], code,
+                    "Query planner failed: trace=%s code=%s reason=%s provider_statuses=%s transport=%s",
+                    base["trace_id"],
+                    code,
                     str(exc) if isinstance(exc, InterpretationError) else type(exc).__name__,
+                    getattr(exc, "provider_status_codes", ()),
+                    getattr(exc, "provider_transport_errors", ()),
                 )
                 base["warnings"].append(code)
                 if recovery is None or time.monotonic() >= deadline:
                     report_progress("routing", "warning", message)
                     return {
-                        **base, "status": "partial",
+                        **base,
+                        "status": "partial",
                         "answer": message + " Chưa truy vấn nguồn cho lượt này. "
                         "Bạn có thể thử lại hoặc tách câu hỏi.",
                     }
                 plan, fallback_partial = recovery, recovery_partial
                 recovered_planner = True
                 base["warnings"].append("ai_query_planner_fallback")
-                report_progress("routing", "warning", "Đang xử lý phần yêu cầu đã xác định rõ",
-                                agents=plan.services)
+                report_progress(
+                    "routing",
+                    "warning",
+                    "Đang xử lý phần yêu cầu đã xác định rõ",
+                    agents=plan.services,
+                )
             if recovery and recovery.action == plan.action == "execute":
                 # Preserve exact literal arithmetic even if the planner described it as a compare.
                 exact = [task for task in recovery.tasks if task.operation == "calculate"]
@@ -744,6 +857,7 @@ async def execute_owned_ai_query(
         restore_missing_lookup_metrics(plan, recovery)
         literal_news_tasks = bind_literal_news_categories(plan, recovery)
         resolve_plan_news_source_modes(plan, context)
+        plan = question_led_market_plan(plan)
         base["query_plan"] = plan.model_dump(mode="json")
         report_progress("routing", "completed", "Đã xác định yêu cầu", agents=plan.services)
         if (
@@ -758,13 +872,26 @@ async def execute_owned_ai_query(
                 "warnings": [*base["warnings"], "mixed_financial_disabled"],
             }
 
+        # Keep a bounded part of the shared turn for the final AI. A slow
+        # unrelated branch must not consume all time after another has evidence.
+        available = max(0.0, deadline-time.monotonic())
+        reserve = min(settings.gemini_pool_request_timeout_seconds, available*0.3) if (
+            settings.query_synthesis_enabled or "financial" in plan.services
+        ) else 0.0
+        execution_deadline = deadline-reserve
+        market_traces = {}
+
         async def market(task, dependencies):
             report_progress("market", "running", "Đang cập nhật nguồn và truy vấn SQL")
+            audit = {}
+            market_traces[task.task_id] = audit
             response = await market_service.execute(
                 task,
                 user_id=user_id,
+                deadline=execution_deadline,
                 as_of=request.context.as_of,
                 snapshot_id=request.dataset_snapshot_id,
+                audit_sink=audit,
                 **({"prefer_scoped_sql": True} if recovered_planner else {}),
             )
             response = render_market_section(
@@ -775,11 +902,17 @@ async def execute_owned_ai_query(
                     for entity in context["entities"]
                     if entity.get("ticker")
                 },
+                {
+                    entity["ticker"]: entity.get("asset_type")
+                    for entity in context["entities"]
+                    if entity.get("ticker")
+                },
             )
             report_progress(
                 "market",
                 "completed" if response["status"] == "complete" else "warning",
-                "Đã kiểm kết quả SQL và nguồn",
+                "Đã kiểm kết quả SQL và nguồn" if response["status"] == "complete"
+                else "Chưa hoàn tất xác minh dữ liệu hoặc truy vấn thị trường",
             )
             return {**response, "task": task.model_dump(mode="json")}
 
@@ -797,8 +930,11 @@ async def execute_owned_ai_query(
                 top_k=request.options.top_k,
                 require_literal_event=(
                     task.task_id in literal_news_tasks
-                    or (recovered_planner and task.operation == "verify"
-                        and bool(task.constraints.event))
+                    or (
+                        recovered_planner
+                        and task.operation == "verify"
+                        and bool(task.constraints.event)
+                    )
                 ),
                 literal_question=(
                     task.interpreted_question
@@ -833,11 +969,15 @@ async def execute_owned_ai_query(
                     domain_request, news_db, user_id, planned_query=query
                 )
                 if task.constraints.compare_previous and isinstance(
-                    research := result.get("_news_research"), dict,
+                    research := result.get("_news_research"),
+                    dict,
                 ):
                     effective_as_of = (result.get("_news_query_context") or {}).get("as_of")
                     baseline = _news_baseline(
-                        news_db, task, conversation_id, current_turn_id,
+                        news_db,
+                        task,
+                        conversation_id,
+                        current_turn_id,
                         datetime.fromisoformat(effective_as_of) if effective_as_of else query.as_of,
                     )
                     if baseline:
@@ -849,7 +989,8 @@ async def execute_owned_ai_query(
                             changed.update(research["updated_annotation_ids"])
                             # The prior answer keeps the original source links.
                             result["claims"] = [
-                                claim for claim in result.get("claims", [])
+                                claim
+                                for claim in result.get("claims", [])
                                 if any(
                                     evidence.get("source_document_id") in changed
                                     for evidence in claim.get("evidence", [])
@@ -869,7 +1010,8 @@ async def execute_owned_ai_query(
                     user_id=user_id,
                     cache_root=None,
                     allow_model=(
-                        not task.constraints.compare_previous and not recovered_planner
+                        not task.constraints.compare_previous
+                        and not recovered_planner
                         and task.task_id not in literal_news_tasks
                         and not (literal_news_plan and task.operation == "evolution")
                         and task.task_id != "literal_saved_news"
@@ -899,7 +1041,8 @@ async def execute_owned_ai_query(
                 warnings = list(dict.fromkeys([*warnings, "news_discovery_unavailable"]))
             unavailable = (
                 bool({"news_storage_unavailable", "news_snapshot_integrity_failed"} & set(warnings))
-                or source_status == "failed" and not result.get("claims")
+                or source_status == "failed"
+                and not result.get("claims")
             )
             if source_status == "failed" and not result.get("claims") and not compared_previous:
                 result["answer"] = (
@@ -920,33 +1063,52 @@ async def execute_owned_ai_query(
             }
 
         async def general(task, dependencies):
-            return {
-                "status": "complete",
-                "answer": "Mình có thể hỗ trợ tra cứu giá, tin tức và báo cáo tài chính. "
-                "Bạn muốn tìm thông tin gì?",
-                "claims": [],
-                "warnings": [],
-            }
+            report_progress("general", "running", "Đang giải thích yêu cầu", agents=["general"])
+            result = await execute_general_task(
+                task, gateway, user_id=user_id, deadline=execution_deadline
+            )
+            report_progress(
+                "general", "completed" if result["status"] == "complete" else "warning",
+                "Đã xử lý phần giải thích", agents=["general"],
+            )
+            return result
 
         executors = {"market": market, "news": news, "general": general}
         if reports is not None and reports.unified_chat_enabled:
-            financial_as_of = min(clock, request.context.as_of or clock).astimezone(
-                ZoneInfo("Asia/Ho_Chi_Minh"),
-            ).date()
-            executors["financial"] = FinancialTaskExecutor(
-                reports, owner, deadline, as_of=financial_as_of,
+            financial_as_of = (
+                min(clock, request.context.as_of or clock)
+                .astimezone(
+                    ZoneInfo("Asia/Ho_Chi_Minh"),
+                )
+                .date()
             )
-        outcome = await execute_query_plan(plan, executors, deadline=deadline)
+            executors["financial"] = FinancialTaskExecutor(
+                reports,
+                owner,
+                execution_deadline,
+                as_of=financial_as_of,
+            )
+        outcome = await execute_query_plan(plan, executors, deadline=execution_deadline)
         sections = outcome["sections"]
+        for section in sections:
+            if section.get("service") == "market" and not section.get("sql_trace"):
+                interrupted = market_traces.get(section.get("task_id"))
+                if interrupted:
+                    section["sql_trace"] = {**interrupted, "status": "INTERRUPTED"}
         financial_context = {}
         synthesis_sections = []
         for section in sections:
             lookup = section.pop("_financial_lookup_context", None)
             if lookup:
                 financial_context[section["task_id"]] = lookup["passages"]
-                section = {**section, "verified_numeric": {
-                    **section["verified_numeric"], "value": lookup["value"], "unit": lookup["unit"],
-                }}
+                section = {
+                    **section,
+                    "verified_numeric": {
+                        **section["verified_numeric"],
+                        "value": lookup["value"],
+                        "unit": lookup["unit"],
+                    },
+                }
             synthesis_sections.append(section)
         for section in sections:
             if failure := _SECTION_FAILURES.get(section.get("reason")):
@@ -1013,9 +1175,23 @@ async def execute_owned_ai_query(
             standalone_lookup = len(sections) == 1 and bool(financial_context)
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
+            report_progress(
+                "synthesis", "running", "Đang tổng hợp câu trả lời", agents=["synthesis"]
+            )
             synthesis, warning = await synthesize_answer(
-                synthesis_question, synthesis_sections, gateway, user_id=user_id, deadline=deadline,
+                synthesis_question,
+                synthesis_sections,
+                gateway,
+                user_id=user_id,
+                deadline=deadline,
+                request_timeout_seconds=settings.gemini_pool_request_timeout_seconds,
                 **({"financial_context": financial_context} if financial_context else {}),
+            )
+            report_progress(
+                "synthesis", "completed" if synthesis is not None else "warning",
+                "Đã tổng hợp câu trả lời" if synthesis is not None
+                else "Giữ kết quả nguồn; chưa có bản tổng hợp đã kiểm",
+                agents=["synthesis"],
             )
             if synthesis is not None:
                 if standalone_lookup:
@@ -1029,6 +1205,8 @@ async def execute_owned_ai_query(
                     base["synthesis"] = synthesis
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
+                if synthesis is None:
+                    base["status"] = "partial"
         return json_values(base)
     except HTTPException:
         raise

@@ -41,6 +41,7 @@ def configure(repo: Path, runtime: Path, financial: bool) -> dict:
     os.environ.update(
         QUERY_ROUTER_MODE="ai",
         MARKET_QUERY_ENGINE="text_to_sql",
+        QUERY_SYNTHESIS_ENABLED="true",
         QUERY_MIXED_FINANCIAL_ENABLED=str(financial).lower(),
         TELEGRAM_ENABLED="false",
         NEWS_ARTIFACT_DIR=linux_artifacts(base.news_artifact_dir, cfg["distro"]),
@@ -84,14 +85,17 @@ def configure(repo: Path, runtime: Path, financial: bool) -> dict:
     return {
         "repo": str(repo), "financial_reports_enabled": financial,
         "query_router_mode": effective.query_router_mode,
+        "query_synthesis_enabled": effective.query_synthesis_enabled,
         "market_query_engine": effective.market_query_engine,
         "query_mixed_financial_enabled": effective.query_mixed_financial_enabled,
         "financial_reports_prewarm": effective.financial_reports_prewarm,
         "market_data_mode": effective.market_data_mode, "news_mode": effective.news_mode,
         "news_retrieval": effective.news_retrieval, "news_use_qdrant": effective.news_use_qdrant,
         "llm_enabled": effective.llm_enabled, "gemini_model": effective.gemini_model,
+        "gemini_turn_timeout_seconds": effective.gemini_pool_turn_timeout_seconds,
         "telegram_enabled": False, "public_tunnel_started": False,
         "periodic_workers_started": False, "env_file_written": False,
+        "market_collector_autostart": effective.market_auto_enabled and effective.market_data_mode in {'live','database'},
     }
 
 

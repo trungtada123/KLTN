@@ -15,6 +15,7 @@ htmlcov/
 # Node / frontend
 node_modules/
 frontend/dist/
+admin-frontend/dist/
 frontend/.vite/
 *.tsbuildinfo
 pnpm-debug.log

@@ -1,5 +1,46 @@
 import type { FinancialReportTurn } from "../api/financialReportsApi";
 
+export type MarketSnapshot = {
+  asset_scope?:'stocks_only'|'mixed_assets';
+  scope?: string; expected_count?: number; no_data_symbols?: string[];
+  rejected_count?:number; quality_warning_symbols?:string[];
+  id: string; label: string; data_kind: string; providers: string[]; tickers: string[];
+  content_hash: string | null; as_of: string; row_count: number | null;
+  coverage: Array<{ticker: string; rows: number; start: string; end: string}>;
+  replay_policy?: string; replay_notice?: string;
+};
+
+export type FullMarketStatus = {
+  enabled: boolean; phase: string; worker_running: boolean; leader_lock_held: boolean;
+  expected_count?: number; ready_count?: number; no_data_count?: number; failed_count?: number;
+  pending_count?: number; cycle_pending?: number; cycle_finished?: number; history_rows?: number;
+  stream_state?: string;
+  last_trade_at?: string; snapshot_id?: string; reason?: string;
+  error_code?: string; boards?: Record<string,number>; heartbeat_at?: string;
+  quote_sampling?: string; stream_gaps?: number; rest?: Record<string,number>;
+  last_trade_age_seconds?:number|null;quote_queue_to_db_max_ms?:number;quote_flush_duration_ms?:number;
+};
+export type FullMarketItem = {
+  ticker: string; exchange: string; company_name: string; sector: string; asset_type: string;
+  history_status: string; history_rows: number; history_end: string | null; error_code: string | null;
+  rejected_count?:number;
+  price: number | null; volume: number | null; event_time: string | null;
+  available_at: string | null; channel: string | null; change_pct: number | null;
+};
+export type FullMarketList = {items: FullMarketItem[]; total: number; offset:number;limit:number;universe_id:string|null};
+export type FullMarketHistory = {ticker:string;company_name:string;exchange:string;asset_type:string;
+  history_status:string;error_code:string|null;last_success_at:string|null;revision_id:string|null;
+  quality?:{rejected_count?:number;status?:string;reason?:string};
+  quote:Pick<FullMarketItem,'price'|'volume'|'event_time'|'available_at'|'channel'|'change_pct'>;
+  bars:MarketBar[];technicals:Record<string,number|null>|null;technical_as_of:string|null;note:string};
+export type MarketEtlRun = {
+  id: string; provider: string; status: string; started_at: string; finished_at: string | null;
+  requested_start: string; requested_end: string; requested_tickers: string[];
+  received_count: number; accepted_count: number; rejected_count: number; duplicate_count: number;
+  bars_inserted: number; snapshot_id: string | null; revision_id: string | null; error_code: string | null;
+  quality: Record<string, {status: string; reason: string | null; received_count: number; accepted_count: number; rejected_count: number}>;
+};
+
 export type QueryResponse = {
   trace_id: string;
   status: "success" | "partial" | "insufficient_evidence" | "error" | string;
@@ -38,6 +79,15 @@ export type QuerySection = {
   source_turns?: FinancialReportTurn[];
   calculation?: Record<string, unknown>;
   sql_trace?: Record<string, unknown>;
+  market_query?: {
+    columns: Array<{ name: string; description: string; unit: string; kind: "number" | "date" | "text" | "boolean" }>;
+    rows: Array<Record<string, unknown>>;
+    row_count: number;
+    interpretation: string;
+    assumptions: string[];
+    verification: string;
+    source_context?: { history_snapshot_id?: string; history_as_of: string; observation_as_of: string; observations_immutable: boolean };
+  };
 };
 
 export type ConversationSummary = {
@@ -85,7 +135,7 @@ export type NewsEvidence = {
 
 export type QueryProgressEvent = {
   sequence: number;
-  stage: "routing" | "news_storage" | "news_discovery" | "news_verification" | "market" | "financial" | "synthesis" | "trace";
+  stage: "routing" | "general" | "news_storage" | "news_discovery" | "news_verification" | "market" | "financial" | "synthesis" | "trace";
   state: "running" | "completed" | "warning";
   label: string;
   detail?: string;
@@ -340,4 +390,4 @@ export type SsiIndexResponse = {
 };
 
 export type BacktestTrade = { timestamp: string; ticker: string; side: "buy" | "sell"; quantity: number; price: number; notional: number; fee: number; tax: number };
-export type BacktestResult = { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; config_hash: string; dataset_snapshot_id: string; start_at: string; end_at: string; initial_cash: number; final_equity: number; total_return: number; max_drawdown: number; benchmark?: { strategy_id: "BKT-0"; total_return: number; final_equity: number; excess_return: number } | null; trades: BacktestTrade[]; equity_curve: Array<{ timestamp: string; cash: number; market_value: number; equity: number; return_since_start: number }> };
+export type BacktestResult = { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; config_hash: string; dataset_snapshot_id: string; dataset_snapshot?: MarketSnapshot; calendar_alignment?: {policy: string; input_sessions: Record<string,number>; common_sessions: number}; start_at: string; end_at: string; initial_cash: number; final_equity: number; total_return: number; max_drawdown: number; benchmark?: { strategy_id: "BKT-0"; total_return: number; final_equity: number; excess_return: number } | null; trades: BacktestTrade[]; equity_curve: Array<{ timestamp: string; cash: number; market_value: number; equity: number; return_since_start: number }> };

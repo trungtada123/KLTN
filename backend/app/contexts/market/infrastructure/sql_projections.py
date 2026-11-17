@@ -75,8 +75,11 @@ def _projection_selects(
     end: datetime | None = None,
     timeframe: str = DAILY_TIMEFRAME,
     matched_trades_only: bool = False,
+    latest_observations: bool = False,
 ) -> tuple[dict[str, Select], Select]:
     cutoff, requested, lower, upper, canonical = _inputs(scope, tickers, start, end, timeframe)
+    if latest_observations and scope.snapshot_id is not None:
+        raise ValueError("Latest observations cannot override an explicit immutable snapshot")
     instruments = InstrumentRecord.__table__
     memberships = UniverseMembershipRecord.__table__
     universes = UniverseVersionRecord.__table__
@@ -158,10 +161,23 @@ def _projection_selects(
     )
 
     def observation_revision_condition(table: Any) -> Any:
-        allowed = table.c.revision_id.in_(select(selected_revisions.c.id))
+        observation_revisions = select(selected_revisions.c.id)
+        if latest_observations:
+            observation_revisions = select(revisions.c.id).where(
+                revisions.c.provider == scope.providers[0], revisions.c.status == "published",
+                revisions.c.retrieved_at <= cutoff,
+            )
+        allowed = table.c.revision_id.in_(observation_revisions)
         if scope.include_unrevisioned_observations:
             return or_(allowed, table.c.revision_id.is_(None))
         return allowed
+
+    public_revision_select = revision_select
+    if latest_observations:
+        public_revision_select = select(revisions).where(
+            revisions.c.provider == scope.providers[0], revisions.c.status == "published",
+            revisions.c.retrieved_at <= cutoff,
+        )
 
     quote_channel = SSI_TRADE_CHANNELS.get(scope.providers[0])
     trade_conditions = (
@@ -294,7 +310,7 @@ def _projection_selects(
         "quote_events": quote_select,
         "market_fundamentals": fundamental_select,
         "market_features": feature_select,
-        "market_data_revisions": revision_select,
+        "market_data_revisions": public_revision_select,
     }, build_lineage
 
 
@@ -306,11 +322,13 @@ def build_market_projection_selects(
     end: datetime | None = None,
     timeframe: str = DAILY_TIMEFRAME,
     matched_trades_only: bool = False,
+    latest_observations: bool = False,
 ) -> Mapping[str, Select]:
     """Return schema-neutral trusted SELECT objects; do not execute model SQL."""
     return _projection_selects(
         scope, tickers=tickers, start=start, end=end, timeframe=timeframe,
         matched_trades_only=matched_trades_only,
+        latest_observations=latest_observations,
     )[0]
 
 
@@ -338,6 +356,7 @@ def build_market_projection_sql(
     end: datetime | None = None,
     timeframe: str = DAILY_TIMEFRAME,
     matched_trades_only: bool = False,
+    latest_observations: bool = False,
 ) -> Mapping[str, str]:
     """Compile scoped PostgreSQL SQL with server-owned literals and schema.
 
@@ -347,6 +366,7 @@ def build_market_projection_sql(
     statements = build_market_projection_selects(
         scope, tickers=tickers, start=start, end=end, timeframe=timeframe,
         matched_trades_only=matched_trades_only,
+        latest_observations=latest_observations,
     )
     return {name: _compile_postgresql(statement, schema) for name, statement in statements.items()}
 

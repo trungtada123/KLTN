@@ -130,3 +130,43 @@ async def test_cancellation_is_propagated_instead_of_returning_success():
         await execute_query_plan(
             plan([task("m")]), {"market": execute}, deadline=time.monotonic() + 1
         )
+
+
+async def test_ready_dependency_runs_without_waiting_for_unrelated_slow_branch():
+    release_news = asyncio.Event()
+    calls = []
+
+    async def execute(requested, dependencies):
+        calls.append(requested.task_id)
+        if requested.task_id == "slow_news":
+            await release_news.wait()
+        if requested.task_id == "calculation":
+            assert dependencies["operand"]["value"] == "verified"
+            assert dependencies["operand"]["task_id"] == "operand"
+            assert dependencies["operand"]["service"] == "market"
+            release_news.set()
+        return {"status": "complete", "value": "verified"}
+
+    requested = plan([
+        task("operand"), task("slow_news", "news"),
+        task("calculation", operation="calculate", depends_on=["operand"]),
+    ])
+    result = await execute_query_plan(
+        requested, {"market": execute, "news": execute}, deadline=time.monotonic()+.5,
+    )
+    assert result["status"] == "complete"
+    assert set(calls) == {"operand", "calculation", "slow_news"}
+    assert [section["task_id"] for section in result["sections"]] == [
+        "operand", "slow_news", "calculation",
+    ]
+
+
+async def test_executor_cannot_relabel_its_task_or_domain():
+    async def execute(requested, dependencies):
+        return {"status": "complete", "task_id": "other_private_task", "service": "financial"}
+
+    result = await execute_query_plan(
+        plan([task("market_task")]), {"market": execute}, deadline=time.monotonic()+1,
+    )
+    assert result["sections"][0]["task_id"] == "market_task"
+    assert result["sections"][0]["service"] == "market"

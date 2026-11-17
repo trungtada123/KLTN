@@ -146,6 +146,7 @@ class QueryTask(PlanModel):
     task_id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
     service: Service
     operation: Literal[
+        "query",
         "quote",
         "lookup",
         "history",
@@ -164,7 +165,7 @@ class QueryTask(PlanModel):
         "explain",
         "general",
     ]
-    interpreted_question: str = Field(min_length=1, max_length=2000)
+    interpreted_question: str = Field(min_length=1, max_length=8000)
     entities: list[EntityReference] = Field(default_factory=list, max_length=8)
     metrics: list[str] = Field(default_factory=list, max_length=12)
     aggregation: Literal["none", "mean", "sum", "min", "max", "count"] = "none"
@@ -197,6 +198,16 @@ class QueryTask(PlanModel):
             return value
         data = deepcopy(value)
         service = data.get("service")
+        if service == "market" and data.get("operation") == "query":
+            # These legacy slots are not the query contract. The assigned
+            # natural question is authoritative; stale/partial classifier hints
+            # must not prevent SQL from expressing filters or computed measures.
+            # Identity/data eligibility is enforced by public SQL projections,
+            # not by a preselected ticker or one-metric DSL.
+            data.update(entities=[], metrics=[], aggregation="none", parameters={},
+                        time_scope={}, quote_kind="unspecified", constraints={},
+                        field_provenance=[], unverified_hints=[])
+            return data
         metrics = data.get("metrics") or []
         constraints = data.setdefault("constraints", {})
         if not isinstance(constraints, dict):
@@ -324,7 +335,7 @@ class QueryTask(PlanModel):
             raise ValueError("General conversation cannot execute a data operation")
         if self.service != "market" and self.quote_kind != "unspecified":
             raise ValueError("Only a Market task may request a quote kind")
-        if self.service == "market" and len(self.metrics) > 1:
+        if self.service == "market" and self.operation != "query" and len(self.metrics) > 1:
             raise ValueError("A Market task requires one metric and aggregation per result")
         if self.aggregation != "none" and self.operation not in {"aggregate", "compare"}:
             raise ValueError("An aggregation must remain aggregate or compare")

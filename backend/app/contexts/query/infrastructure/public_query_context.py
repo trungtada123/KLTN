@@ -16,6 +16,7 @@ from app.contexts.news.application.planner import _COMPANY_ALIASES
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
 from app.db.models import InstrumentRecord
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 
 def _fold(text: str) -> str:
@@ -44,7 +45,13 @@ def build_public_query_context(
     if now.tzinfo is None:
         raise ValueError("Interpreter calendar clock must include timezone")
     entities = []
-    for instrument in db.scalars(select(InstrumentRecord)):
+    for instrument in db.scalars(
+        select(InstrumentRecord)
+        .where(InstrumentRecord.active.is_(True))
+        .options(selectinload(InstrumentRecord.market_sync))
+    ):
+        sync = getattr(instrument, "market_sync", None)
+        asset_type = sync.quality.get("asset_type", "UNKNOWN") if sync else None
         aliases = [
             alias for alias, ticker in _COMPANY_ALIASES.items() if ticker == instrument.ticker
         ]
@@ -55,6 +62,7 @@ def build_public_query_context(
                 name=instrument.company_name,
                 exchange=instrument.exchange,
                 currency=getattr(instrument, "currency", None),
+                asset_type=asset_type,
                 aliases=list(dict.fromkeys([instrument.ticker, instrument.company_name, *aliases])),
                 services=["market", "news"],
             )

@@ -49,7 +49,7 @@ async def test_archive_does_not_fetch_for_an_unknown_index_or_generic_query():
     b"<urlset>",
     b"<sitemapindex/>",
     b"x" * (2 * 1024 * 1024 + 1),
-])
+], ids=["doctype", "truncated-xml", "empty-index", "oversized-index"])
 @pytest.mark.asyncio
 async def test_archive_rejects_unusable_or_oversized_indexes(payload):
     with pytest.raises(ValueError):

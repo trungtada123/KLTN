@@ -24,14 +24,11 @@ async def execute_query_plan(
     monotonic deadline. This function grants no document, DB or credential
     rights and retries no task. It never calls legacy question classifiers.
     """
-    outcomes: dict[str, dict] = {}
-    waiting = {task.task_id: task for task in plan.tasks}
+    owned: dict[str, asyncio.Task] = {}
 
     async def run(task: QueryTask) -> dict:
         if task.missing_fields:
             return {"status": "clarify", "missing_fields": list(task.missing_fields)}
-        if any(outcomes[key]["status"] not in {"complete", "partial"} for key in task.depends_on):
-            return {"status": "source_limited", "reason": "dependency_not_complete"}
         executor = executors.get(task.service)
         if executor is None:
             return {"status": "unavailable", "reason": "service_not_enabled"}
@@ -40,7 +37,13 @@ async def execute_query_plan(
             if remaining <= 0:
                 return {"status": "unavailable", "reason": "request_deadline"}
             async with asyncio.timeout(remaining):
-                response = await executor(task, {key: outcomes[key] for key in task.depends_on})
+                dependencies = {
+                    key: await asyncio.shield(owned[key]) for key in task.depends_on
+                }
+                if any(value["status"] not in {"complete", "partial"}
+                       for value in dependencies.values()):
+                    return {"status": "source_limited", "reason": "dependency_not_complete"}
+                response = await executor(task, dependencies)
             if not isinstance(response, dict) or response.get("status") not in {
                 "complete",
                 "partial",
@@ -64,17 +67,25 @@ async def execute_query_plan(
                 "error_type": type(exc).__name__,
             }
 
-    while waiting:
-        ready = [
-            task for task in waiting.values() if all(key in outcomes for key in task.depends_on)
-        ]
-        if not ready:
-            raise ValueError("Unresolvable task dependency graph")
-        responses = await asyncio.gather(*(run(task) for task in ready))
-        for task, response in zip(ready, responses, strict=True):
-            outcomes[task.task_id] = {"task_id": task.task_id, "service": task.service, **response}
-            waiting.pop(task.task_id)
-    sections = [outcomes[task.task_id] for task in plan.tasks]
+    # Schedule the entire validated DAG. Each task waits only for its own
+    # dependencies, not for unrelated tasks in the same execution wave.
+    async def execute_owned(task):
+        response = await run(task)
+        return {**response, "task_id": task.task_id, "service": task.service}
+
+    owned = {task.task_id: asyncio.create_task(execute_owned(task)) for task in plan.tasks}
+    try:
+        responses = await asyncio.gather(*(owned[task.task_id] for task in plan.tasks))
+    except BaseException:
+        for child in owned.values():
+            if not child.done() and not child.cancelling():
+                child.cancel()
+        await asyncio.gather(*owned.values(), return_exceptions=True)
+        raise
+    sections = [
+        {**response, "task_id": task.task_id, "service": task.service}
+        for task, response in zip(plan.tasks, responses, strict=True)
+    ]
     status = (
         "complete" if all(section["status"] == "complete" for section in sections) else "partial"
     )

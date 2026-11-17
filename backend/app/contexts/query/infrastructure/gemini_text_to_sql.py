@@ -528,7 +528,12 @@ class GeminiTextToSql:
                 )
             except PoolRateLimited:
                 raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời") from None
-            except (PoolProviderUnavailable, OSError, ValueError, sqlite3.Error):
+            except PoolProviderUnavailable as exc:
+                error = GeminiUnavailable("Gemini provider unavailable")
+                error.provider_status_codes = exc.status_codes
+                error.provider_transport_errors = exc.transport_errors
+                raise error from None
+            except (OSError, ValueError, sqlite3.Error):
                 raise GeminiUnavailable("Gemini provider unavailable") from None
         else:
             payload = await self._generate_legacy(url, body, settings)

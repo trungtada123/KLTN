@@ -32,16 +32,19 @@ class PriceBar:
     value: Decimal | None = None
 
     def __post_init__(self) -> None:
+        if any(
+            not isinstance(v, Decimal) or not v.is_finite()
+            for v in (self.open, self.high, self.low, self.close)
+        ):
+            raise ValueError("OHLC prices must be finite Decimals")
         if min(self.open, self.high, self.low, self.close) <= 0:
             raise ValueError("OHLC prices must be positive")
         if self.low > min(self.open, self.close) or self.high < max(self.open, self.close):
             raise ValueError("invalid OHLC range")
-        if self.volume < 0:
-            raise ValueError("volume must be non-negative")
+        if isinstance(self.volume, bool) or not isinstance(self.volume, int) or self.volume < 0:
+            raise ValueError("volume must be a finite non-negative integer")
         if self.value is not None and (
-            not isinstance(self.value, Decimal)
-            or not self.value.is_finite()
-            or self.value < 0
+            not isinstance(self.value, Decimal) or not self.value.is_finite() or self.value < 0
         ):
             raise ValueError("traded value must be a finite, non-negative Decimal or None")
 
@@ -56,7 +59,14 @@ class QuoteEvent:
     channel: str = "realtime"
 
     def __post_init__(self) -> None:
-        if self.price <= 0 or self.volume < 0:
+        if not isinstance(self.price, Decimal) or not self.price.is_finite():
+            raise ValueError("quote price must be a finite Decimal")
+        if (
+            self.price <= 0
+            or isinstance(self.volume, bool)
+            or not isinstance(self.volume, int)
+            or self.volume < 0
+        ):
             raise ValueError("quote price must be positive and volume non-negative")
 
 

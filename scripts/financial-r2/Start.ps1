@@ -65,4 +65,4 @@ try {
 }
 Write-Host 'Main chat ready: http://127.0.0.1:5173/chat'
 if ($taskFinancial) { Write-Host 'BCTC R2 enabled. The first question may load the worker.' } else { Write-Host 'BCTC disabled; market and news retain their .env source configuration.' }
-Write-Host 'No Telegram, tunnel, periodic collector or database migration was started.'
+Write-Host 'Market collector follows MARKET_AUTO_ENABLED and MARKET_DATA_MODE; inspect /api/v1/market/full/status.'

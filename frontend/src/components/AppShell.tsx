@@ -38,9 +38,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [reducedMotion, setReducedMotion] = useState(() => preference("astrofi_motion") === "reduced");
   const [moreOpen, setMoreOpen] = useState(false);
   const [tickerSearch, setTickerSearch] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
   const [searchError, setSearchError] = useState("");
-  const session = useQuery({ queryKey: ["ssi-fcdata-session"], queryFn: marketApi.startFcdataSession, staleTime: 8 * 60_000 });
-  const securities = useQuery({ queryKey: ["ssi-securities", session.data?.session_id], queryFn: () => marketApi.ssiSecurities(session.data!.session_id), enabled: !!session.data, staleTime: 60_000 });
+  useEffect(() => { const timer = window.setTimeout(() => setSearchQuery(tickerSearch.trim()), 250); return () => window.clearTimeout(timer); }, [tickerSearch]);
+  const securities = useQuery({ queryKey: ["market-shell-search",searchQuery], queryFn: () => marketApi.fullInstruments({search:searchQuery,limit:12}), staleTime: 30_000, enabled: searchQuery.length > 0 });
   const status = useQuery({ queryKey: ["ssi-shell-status"], queryFn: readLiveStatus, staleTime: 30_000, retry: false });
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -59,11 +60,12 @@ export function AppShell({ children }: { children: ReactNode }) {
   const toggleMotion = () => setReducedMotion(value => !value);
   const pageTitle = [...researchLinks, ...toolLinks].find(item => location.pathname === item.to)?.label
     ?? (location.pathname.startsWith("/asset/") ? `Cổ phiếu ${decodePathSegment(location.pathname.split("/").at(-1) ?? "")}` : location.pathname.startsWith("/evidence/") ? "Bằng chứng phân tích" : "Hỏi đáp");
+  useEffect(() => { document.title = `${pageTitle} · Astro Fi`; }, [pageTitle]);
   const suggestions = (securities.data?.items ?? []).filter(item => !tickerSearch.trim() || `${item.ticker} ${item.company_name ?? ""}`.toLocaleLowerCase("vi").includes(tickerSearch.trim().toLocaleLowerCase("vi"))).slice(0, 12);
   function openTicker(event: FormEvent) {
     event.preventDefault();
-    const ticker = tickerSearch.trim().split(/\s+/)[0]?.toUpperCase() ?? "";
-    if (!/^[A-Z0-9]{3,8}$/.test(ticker)) { setSearchError("Nhập mã cổ phiếu, ví dụ FPT."); return; }
+    const ticker = tickerSearch.trim().toUpperCase();
+    if (!/^[A-Z0-9_ .-]{1,16}$/.test(ticker)) { setSearchError("Nhập mã do SSI trả về, ví dụ FPT."); return; }
     setSearchError(""); setTickerSearch(""); navigate(`/asset/${encodeURIComponent(ticker)}`);
   }
   function navLinks(items: typeof researchLinks, className = "rail-nav") {

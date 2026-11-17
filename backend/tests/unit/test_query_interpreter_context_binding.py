@@ -17,6 +17,16 @@ CATALOG = {
 }
 
 
+def test_prompt_finds_symbols_beyond_old_500_limit_without_sending_full_market():
+    entities=[{'id':f'X{i:04}','ticker':f'X{i:04}','name':f'Company {i}',
+        'aliases':[f'X{i:04}'],'services':['market']} for i in range(2200)]
+    context={'entities':entities,'history':[]}
+    projected=interpreter_context(context,'So sánh giá X2199 và X1500')
+    assert {e['id'] for e in projected['entities']}=={'X2199','X1500'}
+    assert projected['entity_catalog_count']==2200
+    assert len(json.dumps(projected))<2000
+
+
 class Gateway:
     def __init__(self, *tasks):
         self.tasks = tasks
@@ -28,6 +38,65 @@ class Gateway:
         return json.dumps(
             {"version": "finagent-query-plan-v1", "action": "execute", "tasks": self.tasks}
         )
+
+
+async def test_market_query_does_not_need_ticker_or_fixed_metric_slots():
+    task = {"task_id": "screen", "service": "market", "operation": "query",
+            "interpreted_question": "Lọc 10 mã có khối lượng tăng mạnh và biên độ lớn", "entities": [],
+            "metrics": ["volume_growth", "high_minus_low"]}
+    result = await interpret_question("Lọc 10 mã có khối lượng tăng mạnh và biên độ lớn", CATALOG,
+                                       "owner", Gateway(task))
+    assert result.action == "execute"
+    assert result.tasks[0].operation == "query"
+    assert result.tasks[0].missing_fields == []
+
+
+async def test_orchestrator_provider_contract_does_not_force_market_dsl_fields():
+    proposal = {"task_id": "screen", "service": "market", "operation": "query",
+                "interpreted_question": "Xếp hạng cổ phiếu theo công thức mới", "missing_fields": [], "depends_on": []}
+
+    class MinimalGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            required = kwargs["response_schema"]["properties"]["tasks"]["items"]["required"]
+            assert "metrics" not in required and "time_scope" not in required
+            assert "Mỗi task Market chỉ có một metric" not in prompt
+            return await super()._generate(prompt, **kwargs)
+
+    result = await interpret_question("Xếp hạng cổ phiếu theo công thức mới", CATALOG,
+                                       "owner", MinimalGateway(proposal))
+    assert result.tasks[0].operation == "query"
+
+
+async def test_market_query_ignores_legacy_slot_gates_but_keeps_full_natural_request():
+    question = "Lọc tất cả mã có tỷ lệ tăng khối lượng, biên độ và các phép tính theo yêu cầu"
+    proposal = {"task_id": "screen", "service": "market", "operation": "query",
+        "interpreted_question": question,
+        "entities": [{"mention": "model hint", "entity_id": "UNKNOWN_MODEL_ID"}]*20,
+        "metrics": ["computed_measure_"+str(i) for i in range(20)],
+        "time_scope": {"kind": "date_range", "start": "2026-11-01"},
+        "field_provenance": [{"field": "metric", "source": "proposal"}],
+        "constraints": {"document_id": "UNRELATED_PRIVATE_DOCUMENT"}}
+    result = await interpret_question(question, CATALOG, "owner", Gateway(proposal))
+    assert result.action == "execute"
+    assert result.tasks[0].interpreted_question == question
+    assert result.tasks[0].time_scope.kind == "unspecified"
+    assert result.tasks[0].constraints.document_id is None
+
+
+async def test_month_start_return_resolves_calendar_boundary_not_nontrading_exact_date():
+    proposal = dict(task_id="m", service="market", operation="return",
+                    interpreted_question="Biến động giá AAA",
+                    entities=[dict(mention="AAA", ticker="AAA")], metrics=["price_bars.close"],
+                    time_scope={"kind": "comparison", "intervals": [
+                        {"date": "2026-11-01"}, {"date": "2026-11-17"}]})
+    result = await interpret_question(
+        "Giá của AAA hôm nay so với đầu tháng đã biến động bao nhiêu rồi",
+        {**CATALOG, "calendar_anchor": "2026-11-17T19:00:00+07:00"}, "owner", Gateway(proposal))
+    actual = result.tasks[0]
+    assert actual.time_scope.kind == "calendar_period"
+    assert str(actual.time_scope.start) == "2026-11-01"
+    assert str(actual.time_scope.end) == "2026-11-17"
+    assert actual.parameters.baseline == "interval_start"
 
 
 def financial_task(entities):

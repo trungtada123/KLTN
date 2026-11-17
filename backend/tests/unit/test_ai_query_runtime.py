@@ -177,6 +177,29 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     assert query.service.trace(body["trace_id"]) is None
 
 
+def test_main_market_dispatch_keeps_original_question_and_coalesces_metric_tasks():
+    original = "So sánh giá, biên độ và khối lượng AAA trong 5 phiên"
+    first = market_task()
+    second = {**market_task(), "task_id": "volume", "metrics": ["price_bars.volume"]}
+    source = QueryPlan.model_validate({"original_question": original, "action": "execute",
+                                      "tasks": [first, second]})
+    result = runtime.question_led_market_plan(source)
+    assert len(result.tasks) == 1
+    assert result.tasks[0].operation == "query"
+    assert original in result.tasks[0].interpreted_question
+
+
+def test_mixed_plan_does_not_send_private_financial_question_to_market_sql():
+    source = QueryPlan.model_validate({"original_question": "Giá AAA và đọc PRIVATE_PDF_SENTINEL",
+        "action": "execute", "tasks": [market_task(), {
+            "task_id": "financial", "service": "financial", "operation": "lookup",
+            "interpreted_question": "Đọc PRIVATE_PDF_SENTINEL", "metrics": ["revenue"],
+        }]})
+    result = runtime.question_led_market_plan(source)
+    assert result.tasks[0].operation == "query"
+    assert "PRIVATE_PDF_SENTINEL" not in result.tasks[0].interpreted_question
+
+
 def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one_card(
     client, monkeypatch,
 ):
@@ -291,7 +314,7 @@ def test_synthesis_failure_keeps_the_verified_sections_and_pending_choice(client
     assert first["clarification"]["question"] == "Bạn muốn xem công ty nào?"
     assert not calls and not market.calls
     body = ask(browser, conversation, "Giá Alpha").json()
-    assert body["status"] == "success"
+    assert body["status"] == "partial"
     assert body["sections"][0]["market"]["entities"]["AAA"]["value"] == "12345.67"
     assert "synthesis" not in body
     assert "query_synthesis_timeout" in body["warnings"]
@@ -451,6 +474,38 @@ def test_no_session_cannot_create_a_public_ai_trace(client):
     response = browser.post("/api/v1/query", json={"question": "Giá Alpha"})
     assert response.status_code == 422
     assert calls == market.calls == []
+
+
+def test_market_renderer_labels_collector_backfill_as_published_history():
+    task = QueryPlan.model_validate({
+        "original_question": "giá đóng cửa", "action": "execute", "tasks": [market_task()],
+    }).tasks[0]
+    result = runtime.render_market_section(task, {
+        "status": "complete",
+        "market": {"entities": {}},
+        "source_update": {"mode": "collector_cache", "collector_phase": "backfilling"},
+    })
+    assert "đang cập nhật" in result["answer"]
+    assert "snapshot đã công bố" in result["answer"]
+    assert "market_collector_update_pending" in result["warnings"]
+
+
+def test_return_renderer_shows_both_close_prices_and_one_percent_sign():
+    task = QueryPlan.model_validate({
+        "original_question": "biến động", "action": "execute",
+        "tasks": [{**market_task(), "operation": "return"}],
+    }).tasks[0]
+    result = runtime.render_market_section(task, {
+        "status": "complete", "market": {"entities": {"AAA": {
+            "status": "ANSWERABLE", "value": Decimal("2.9411764705882353"),
+            "inputs": [{"date": "2026-11-02", "value": Decimal(20400)},
+                       {"date": "2026-11-17", "value": Decimal(21000)}],
+        }}},
+    }, {"AAA": "VND"}, {"AAA": "Stock"})
+    assert "+2,94%" in result["answer"]
+    assert "%%" not in result["answer"]
+    assert "20.400 VND/cổ phiếu" in result["answer"]
+    assert "21.000 VND/cổ phiếu" in result["answer"]
 
 
 def test_market_renderer_keeps_history_rows_and_missing_scope_separate():
@@ -631,3 +686,111 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
     assert queries[-1].question == recent_topic
     assert queries[-1].request_operation == "compare_previous_read"
     assert queries[-1].mode == "snapshot"
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("stream", [False, True])
+def test_general_question_runs_assigned_agent_then_final_ai_without_market_access(
+    client, monkeypatch, stream
+):
+    browser, market, _calls = client
+    answer = "SMA là trung bình cộng của giá đóng cửa trong số phiên được chọn."
+
+    async def interpret(question, context, user_id, gateway):
+        return QueryPlan.model_validate(dict(
+            action="general", original_question=question,
+            tasks=[dict(task_id="concept", service="general", operation="explain",
+                        interpreted_question=question)],
+        ))
+
+    prompts = []
+
+    async def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if "requires_data" in kwargs["response_schema"]["properties"]:
+            return json.dumps({"answer": answer, "requires_data": False})
+        return json.dumps({"paragraphs": [{"kind": "explanation", "refs": ["E1"],
+                                           "excerpt": answer}]})
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_allow", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
+    cid = new_conversation(browser)
+    response = browser.post("/api/v1/query/stream" if stream else "/api/v1/query",
+                            headers={"X-Conversation-Key": OWNER},
+                            json={"question": "SMA là gì?", "conversation_id": cid})
+    assert response.status_code == 200
+    if stream:
+        packets = [packet for packet in response.text.split("\n\n") if "data: " in packet]
+        body = next(json.loads(packet.split("data: ", 1)[1])
+                    for packet in packets if "event: result" in packet)
+        progress = [json.loads(packet.split("data: ", 1)[1])
+                    for packet in packets if "event: progress" in packet]
+        assert [(event["stage"], event["state"]) for event in progress
+                if event["stage"] in {"general", "synthesis"}] == [
+            ("general", "running"), ("general", "completed"),
+            ("synthesis", "running"), ("synthesis", "completed"),
+        ]
+    else:
+        body = response.json()
+    assert body["status"] == "success"
+    assert body["synthesis"]["answer"] == "Giải thích chung: "+answer
+    assert body["claims"] == [] and not market.calls
+    assert len(prompts) == 2 and all(OWNER not in prompt for prompt in prompts)
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+def test_slow_branch_leaves_final_ai_time_to_summarize_verified_market_result(
+    client, monkeypatch
+):
+    import asyncio
+
+    browser, _market, _calls = client
+    query.get_settings().gemini_pool_turn_timeout_seconds = 1
+
+    async def interpret(question, context, user_id, gateway):
+        parsed = plan(question)
+        data = parsed.model_dump()
+        data["tasks"].append(dict(task_id="concept", service="general", operation="explain",
+                                  interpreted_question="Giải thích SMA"))
+        return QueryPlan.model_validate(data)
+
+    async def slow_general(*args, **kwargs):
+        await asyncio.sleep(2)
+        raise AssertionError("unrelated slow branch was not cancelled")
+
+    async def generate(prompt, **kwargs):
+        return json.dumps({"paragraphs": [{"kind": "number", "refs": ["E1"]}]})
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "execute_general_task", slow_general)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_allow", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
+    response = browser.post("/api/v1/query", headers={"X-Conversation-Key": OWNER},
+                            json={"question": "Giá Alpha và giải thích SMA",
+                                  "conversation_id": new_conversation(browser)})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "partial"
+    assert body.get("synthesis"), "source execution consumed the whole final-AI budget"
+    assert "12.345,67" in body["synthesis"]["answer"]
+
+
+def test_market_timeout_keeps_public_sql_phase_in_owned_response(client, monkeypatch):
+    import asyncio
+
+    browser, market, _calls = client
+    query.get_settings().gemini_pool_turn_timeout_seconds = 1
+
+    async def blocked(task, **kwargs):
+        kwargs["audit_sink"].update(phase="reviewing_sql", sql_origin="model",
+                                    initial_sql="SELECT close FROM price_bars")
+        await asyncio.sleep(3)
+
+    monkeypatch.setattr(market, "execute", blocked)
+    response = ask(browser, new_conversation(browser), "Giá Alpha")
+    assert response.status_code == 200
+    section = response.json()["sections"][0]
+    assert section["reason"] == "request_deadline"
+    assert section["sql_trace"]["phase"] == "reviewing_sql"
+    assert section["sql_trace"]["status"] == "INTERRUPTED"

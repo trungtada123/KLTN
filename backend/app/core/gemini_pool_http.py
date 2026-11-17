@@ -17,7 +17,10 @@ class PoolRateLimited(RuntimeError):
 
 
 class PoolProviderUnavailable(RuntimeError):
-    pass
+    def __init__(self, message, *, status_codes=(), transport_errors=()):
+        super().__init__(message)
+        self.status_codes = tuple(status_codes)
+        self.transport_errors = tuple(transport_errors)
 
 
 async def generate_with_pool(pool, *, model: str, body: dict, timeout_seconds: float) -> dict:
@@ -25,6 +28,7 @@ async def generate_with_pool(pool, *, model: str, body: dict, timeout_seconds: f
     # Conservative admission estimate, not a claim about provider token usage.
     estimate = max(1, len(json.dumps(body, ensure_ascii=False).encode("utf-8")) // 3)
     attempts = pool.attempts()
+    status_codes, transport_errors = [], []
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     while True:
         remaining = deadline - time.monotonic()
@@ -47,7 +51,7 @@ async def generate_with_pool(pool, *, model: str, body: dict, timeout_seconds: f
             if remaining <= 0:
                 raise TimeoutError
             async with asyncio.timeout(remaining):
-                async with httpx.AsyncClient(timeout=min(12, remaining)) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(remaining, connect=min(5, remaining))) as client:
                     response = await client.post(
                         url, headers={"x-goog-api-key": lease.key}, json=body
                     )
@@ -55,7 +59,9 @@ async def generate_with_pool(pool, *, model: str, body: dict, timeout_seconds: f
             outcome = pool.finish(lease, status_code=None)
             if not isinstance(exc, (httpx.HTTPError, TimeoutError)):
                 raise
+            transport_errors.append(type(exc).__name__)
         else:
+            status_codes.append(response.status_code)
             try:
                 payload = response.json()
             except (ValueError, TypeError):
@@ -75,4 +81,5 @@ async def generate_with_pool(pool, *, model: str, body: dict, timeout_seconds: f
             await asyncio.sleep(delay)
     if attempts.quota_rejected:
         raise PoolRateLimited("Gemini credentials temporarily unavailable")
-    raise PoolProviderUnavailable("Gemini provider unavailable")
+    raise PoolProviderUnavailable("Gemini provider unavailable", status_codes=status_codes,
+                                  transport_errors=transport_errors)

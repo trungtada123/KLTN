@@ -14,6 +14,9 @@ import {
 } from "lucide-react";
 
 import { marketApi } from "../../api/marketApi";
+import { useQuery } from "@tanstack/react-query";
+import { Link, useSearchParams } from "react-router";
+import { preferredMarketSnapshot } from "../market/snapshotSelection";
 import type { BacktestResult } from "../../types/api";
 
 const money = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 0 });
@@ -59,18 +62,30 @@ const CAPITAL_PRESETS = [
 ];
 
 export function BacktestPage() {
+  const [params] = useSearchParams();
   const [strategy, setStrategy] = useState<"BKT-0" | "BKT-1" | "BKT-2">("BKT-0");
   const [cash, setCash] = useState("100000000");
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const snapshots = useQuery({queryKey:["market-snapshots"], queryFn:marketApi.snapshots});
+  const [snapshotId, setSnapshotId] = useState(params.get("snapshot")||"");
+  const [tickerInput,setTickerInput] = useState<string|null>(params.get("tickers"));
+  const selectedId = snapshotId || preferredMarketSnapshot(snapshots.data?.snapshots)?.id || "";
+  const selected = snapshots.data?.snapshots.find(s => s.id === selectedId);
+  const pilot=["HPG","FPT","TCB","ACB","VCB"].filter(t=>selected?.tickers.includes(t));
+  const defaultTickers=(pilot.length?pilot:selected?.tickers.slice(0,5)??[]).join(", ");
+  const previewTicker=(tickerInput??defaultTickers).split(",").map(t=>t.trim().toUpperCase()).find(t=>selected?.tickers.includes(t));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setPending(true);
     setError(null);
     try {
-      setResult(await marketApi.backtest({ strategy_id: strategy, initial_cash: Number(cash) }));
+      if (!selectedId) throw new Error("Chưa có snapshot để chạy backtest. Hãy hoàn tất ETL thị trường.");
+      const tickers=(tickerInput??defaultTickers).split(",").map(t=>t.trim().toUpperCase()).filter(Boolean);
+      if(!tickers.length||tickers.length>50) throw new Error("Chọn từ 1 đến 50 mã, ngăn cách bằng dấu phẩy.");
+      setResult(await marketApi.backtest({ strategy_id: strategy, initial_cash: Number(cash), dataset_snapshot_id: selectedId,tickers }));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Không thể chạy backtest");
     } finally {
@@ -88,12 +103,25 @@ export function BacktestPage() {
         <div>
           <p className="concept-eyebrow">Nghiên cứu định lượng</p>
           <h1>Kiểm thử chiến lược</h1>
-          <p className="concept-page-subtitle">Mô phỏng theo dữ liệu lịch sử khả dụng tại từng thời điểm; lệnh được tính tại giá mở cửa phiên kế tiếp.</p>
+          <p className="concept-page-subtitle">Mô phỏng hồi cứu trên snapshot lịch sử đã chọn; tín hiệu dùng các phiên trước, lệnh được tính tại giá mở cửa phiên kế tiếp.</p>
         </div>
         <span className="concept-evidence-status"><Activity size={15} /> Kết quả từ API backtest</span>
       </header>
 
       <form className="panel backtest-form concept-backtest-form" onSubmit={submit}>
+        <label>Snapshot dữ liệu đầu vào
+          <select aria-label="Snapshot dữ liệu đầu vào" value={selectedId} onChange={e=>{setSnapshotId(e.target.value);setTickerInput(null);setResult(null);}}>
+            {!selectedId && <option value="">Chưa có snapshot — cần chạy ETL</option>}
+            {snapshots.data?.snapshots.map(s=><option key={s.id} value={s.id}>{s.label} · {s.id}</option>)}
+          </select>
+          {snapshots.isError && <span role="alert">Không tải được danh sách snapshot. Hãy kiểm tra API/PostgreSQL.</span>}
+          {selected && <span>{selected.data_kind === "fixture" ? "Dữ liệu mẫu — không phải giá SSI thật." : `${selected.tickers.length>10?`${selected.tickers.length} mã có lịch sử`:selected.tickers.join(", ")} · ${selected.row_count} dòng · ghi nhận ${new Date(selected.as_of).toLocaleString("vi-VN")}`}</span>}
+          {selected && previewTicker && selected.data_kind !== "fixture" && <Link to={`/asset/${encodeURIComponent(previewTicker)}?snapshot=${encodeURIComponent(selectedId)}`}>Xem đúng lịch sử đầu vào trên biểu đồ</Link>}
+        </label>
+        <label>Mã dùng trong phép thử (1–50 mã)
+          <input aria-label="Mã dùng trong backtest" value={tickerInput??defaultTickers} onChange={e=>{setTickerInput(e.target.value);setResult(null);}} placeholder="HPG, FPT, TCB, ACB, VCB"/>
+          <span>Chọn rõ phạm vi; dữ liệu toàn thị trường không có nghĩa mọi mã đều có cùng lịch giao dịch.</span>
+        </label>
         <label>
           Chiến lược định lượng
           <select
@@ -132,7 +160,7 @@ export function BacktestPage() {
           </div>
         </label>
 
-        <button type="submit" disabled={pending} className="concept-backtest-submit" aria-live="polite">
+        <button type="submit" disabled={pending || !selectedId || snapshots.isError} className="concept-backtest-submit" aria-live="polite">
           {pending ? (
             "Đang tính toán..."
           ) : (
@@ -158,6 +186,10 @@ export function BacktestPage() {
 
       {result && (
         <>
+          <p className="notice" role="status">{result.dataset_snapshot?.data_kind === "fixture" ? "Dữ liệu mẫu — không dùng để kết luận hiệu quả trên thị trường thật." : result.dataset_snapshot?.label} · Snapshot: {result.dataset_snapshot_id}</p>
+            {result.dataset_snapshot?.replay_notice && <p className="notice">{result.dataset_snapshot.replay_notice}</p>}
+            {!!result.dataset_snapshot?.rejected_count&&<p className="notice" role="alert">Snapshot có {result.dataset_snapshot.rejected_count} dòng nguồn bị cách ly. Kiểm tra coverage của các mã đã chọn trước khi kết luận.</p>}
+          {result.calendar_alignment && <p>Chỉ dùng {result.calendar_alignment.common_sessions} phiên chung đúng timestamp; không ghép các phiên khác ngày.</p>}
           <dl className="concept-backtest-summary" aria-label="Kết quả kiểm thử">
             <div><dt>Vốn ban đầu</dt><dd>{money.format(result.initial_cash)} đ</dd></div>
             <div><dt>Giá trị cuối kỳ</dt><dd>{money.format(result.final_equity)} đ</dd></div>

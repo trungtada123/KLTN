@@ -65,6 +65,25 @@ def test_build_trade_subscription_rejects_empty_or_injected_symbols() -> None:
         build_trade_subscription(["SSI,order.*"])
 
 
+async def test_stock_group_topics_use_data_token_and_report_ack_without_trade():
+    socket = FakeWebSocket([])
+    states = []
+    stream = SsiV3MarketStream(lambda: "data-token", websocket_connect=lambda *a, **k: socket)
+
+    async def connected(state):
+        states.append(state)
+        await stream.stop()
+
+    await stream.run_topics(
+        ["trade.AAA-BBB", "market.AAA-BBB"],
+        lambda event: None,
+        on_state=connected,
+    )
+    assert states == ["connected_idle"]
+    assert socket.sent[0]["topics"] == ["trade.AAA-BBB", "market.AAA-BBB"]
+    assert socket.sent[0]["channel"] == "DATA"
+
+
 @pytest.mark.asyncio
 async def test_stream_sends_bearer_and_delivers_raw_provider_trade_event() -> None:
     trade_frame = {

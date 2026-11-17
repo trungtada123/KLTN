@@ -152,6 +152,7 @@ def test_normalizes_slash_separated_trading_date() -> None:
                     "highPrice": "110",
                     "lowPrice": "95",
                     "closePrice": "105",
+                    "volume": "1000",
                 }
             ]
         },

@@ -80,7 +80,8 @@ def test_return_shows_both_verified_prices_and_dates_in_main_answer(
         {"AAA": currency},
     )
     for row, shown in zip(inputs, (shown_first, shown_last), strict=True):
-        assert f"{row['date']}: {shown} {currency}/cổ phiếu" in result["answer"]
+        year, month, day = row["date"].split("-")
+        assert f"{day}/{month}/{year}: {shown} {currency}/cổ phiếu" in result["answer"]
     assert result["claims"][0]["value"]["inputs"] == inputs
 
 
@@ -96,6 +97,20 @@ def test_price_answer_uses_vietnamese_format_and_preserves_exact_claim(raw, show
     assert f"giá đóng cửa: {shown} VND/cổ phiếu" in result["answer"]
     assert result["claims"][0]["value"]["value"].as_tuple() == amount.as_tuple()
     assert result["claims"][0]["value"]["inputs"] == inputs
+
+
+@pytest.mark.parametrize('asset_type,expected',[
+    ('Index','điểm'),('Future','đơn vị giá hợp đồng từ nguồn'),
+    ('ETF Product','VND/chứng chỉ quỹ'),('UNKNOWN','đơn vị giá nguồn chưa xác định'),
+])
+def test_whole_market_asset_prices_do_not_all_claim_vnd_per_share(asset_type,expected):
+    amount=Decimal('1928.81')
+    section={'market':{'entities':{'AAA':{'status':'ANSWERABLE','value':amount,
+        'inputs':[{'date':'2026-11-13','value':amount}]}}}}
+    result=render_market_section(task(),section,{'AAA':'VND'},{'AAA':asset_type})
+    assert expected in result['answer']
+    assert 'VND/cổ phiếu' not in result['answer']
+    assert result['claims'][0]['value']['unit']==expected
 
 
 @pytest.mark.parametrize("kind,channel,expected", [

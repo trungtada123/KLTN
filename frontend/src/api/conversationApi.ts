@@ -63,7 +63,14 @@ export function conversationKeyHeader() {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("X-Conversation-Key", conversationKeyHeader()["X-Conversation-Key"]);
-  const response = await fetch(`${apiBase}/conversations${path}`, { ...init, headers });
+  const timeout = AbortSignal.timeout(15000);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  const response = await fetch(`${apiBase}/conversations${path}`, { ...init, headers, signal }).catch((error: unknown) => {
+    if (signal.reason === timeout.reason && timeout.aborted) {
+      throw new Error("Máy chủ phản hồi quá chậm. Hãy kiểm tra kết nối rồi thử lại.");
+    }
+    throw error;
+  });
   if (!response.ok) {
     const body = await response.text().catch(() => "");
     let message = `Không thể tải lịch sử trò chuyện (mã ${response.status}).`;

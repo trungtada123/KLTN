@@ -33,6 +33,23 @@ function renderResult(result: QueryResponse, current = true, retry = false) {
 }
 
 describe("plan results", () => {
+  it("renders arbitrary Market SQL columns, source context and missing values", () => {
+    const html = renderResult({ ...base, status: "success", sections: [{
+      task_id: "market", service: "market", status: "complete", answer: "2 dòng kết quả", claims: [], warnings: [],
+      market_query: { columns: [
+        { name: "ticker", description: "Mã cổ phiếu", kind: "text", unit: "" },
+        { name: "custom_spread", description: "Biên độ tùy chọn", kind: "number", unit: "VND" },
+      ], rows: [{ ticker: "HPG", custom_spread: "300" }, { ticker: "FPT", custom_spread: null }],
+        row_count: 2, interpretation: "Biên độ từ SQL", assumptions: ["Giá chưa điều chỉnh"],
+        verification: "read_only_sql_execution" },
+    }] });
+    expect(html).toContain("Biên độ tùy chọn");
+    expect(html).toContain("<small>VND</small>");
+    expect(html).toContain(">300</td>");
+    expect(html).toContain(">—</td>");
+    expect(html).toContain("Giá chưa điều chỉnh");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+  });
   it("keeps market, news and original PDF sources visible in one answer", () => {
     const html = renderResult({ ...base, sections: [
       { task_id: "market-a", service: "market", status: "complete", answer: "Giá thị trường: 40 đồng.", claims: [], warnings: [] },
@@ -334,5 +351,29 @@ describe("evidence access notice", () => {
       { task_id: "market-a", service: "market", status: "unavailable", reason: "request_deadline", answer: "", claims: [], warnings: [] },
     ] });
     expect(html).toContain("chưa xử lý xong trong thời gian chờ");
+  });
+});
+
+
+describe("conceptual branch rendering", () => {
+  it("describes a failed Market task without news publication evidence", () => {
+    const html = renderResult({ ...base, status: "partial", sections: [
+      { task_id: "market", service: "market", status: "review_required",
+        answer: "Chưa xác minh được truy vấn.", claims: [], warnings: [] },
+    ] });
+    expect(html).toContain("Chưa có kết quả thị trường đã xác minh");
+    expect(html).not.toContain("Bằng chứng giữ ngày công bố");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+  });
+  it("does not describe a general explanation as missing news evidence", () => {
+    const html = renderResult({ ...base, status: "success",
+      synthesis: { answer: "Giải thích chung: SMA là trung bình giá.", source_refs: ["E1"] },
+      sections: [{ task_id: "concept", service: "general", status: "complete",
+        answer: "SMA là trung bình giá đóng cửa trong số phiên đã chọn.", claims: [], warnings: [] }],
+    });
+    expect(html).toContain("Nội dung từ tác nhân giải thích");
+    expect(html).toContain("không phải số liệu thị trường đã truy vấn");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+    expect(html).not.toContain("Bằng chứng giữ ngày công bố");
   });
 });

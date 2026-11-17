@@ -153,6 +153,27 @@ async def test_completed_refresh_reuse_keeps_actual_receipt_and_force_refresh_by
     assert not service.refresh_coordinator.slots
 
 
+async def test_autonomous_mode_reads_shared_cache_without_per_question_upstream(
+    harness, monkeypatch
+):
+    service=harness.build()
+    service.settings.market_auto_enabled=True
+    runtime=SimpleNamespace(data={'phase':'ready'},heartbeat_at=NOW)
+    monkeypatch.setattr(Session,'get',lambda self,*args:runtime,raising=False)
+    response=await service._refresh(task())
+    assert response['mode']=='collector_cache' and response['attempted'] is False
+    assert harness.clients==0 and harness.fetches==[]
+
+
+async def test_autonomous_cold_start_does_not_launch_ad_hoc_ingestion(harness,monkeypatch):
+    service=harness.build()
+    service.settings.market_auto_enabled=True
+    monkeypatch.setattr(Session,'get',lambda self,*args:None,raising=False)
+    response=await service._refresh(task())
+    assert response['mode']=='collector_waiting'
+    assert harness.clients==0 and harness.fetches==[]
+
+
 @pytest.mark.asyncio
 async def test_deeper_later_history_and_indicator_window_cannot_reuse_shorter_fetch(harness):
     service = harness.build()
@@ -411,3 +432,101 @@ async def test_unsupported_refresh_never_claims_live_or_spends_provider_calls(ha
     receipt = await harness.build()._refresh(requested)
     assert receipt["mode"] == "stored" and receipt["attempted"] is False
     assert not harness.fetches and harness.clients == 0
+
+
+@pytest.mark.parametrize("metric,pinned", [("price_bars.close", True),
+                                         ("market_features.rsi14", True),
+                                         ("quote_events.price", False)])
+async def test_autonomous_history_reuses_published_snapshot_but_live_quotes_do_not(
+    harness, monkeypatch, metric, pinned
+):
+    service = harness.build()
+    service.settings.market_auto_enabled = True
+    sid = "market-full-v3-current"
+    runtime = SimpleNamespace(data={"phase": "ready", "snapshot_id": sid}, heartbeat_at=NOW)
+    monkeypatch.setattr(Session, "get", lambda self, model, identity:
+                        runtime if model is module.MarketRuntimeRecord else object(), raising=False)
+
+    monkeypatch.setattr(Session, "scalar", lambda self, statement: sid, raising=False)
+
+    def resolve(_db, **kwargs):
+        harness.providers.append(kwargs)
+        return SimpleNamespace(snapshot_id=kwargs.get("snapshot_id"), as_of=NOW)
+
+    monkeypatch.setattr(module, "resolve_market_scope", resolve)
+    response = await service.execute(task(metrics=[metric]), user_id="owner")
+    assert response["status"] == "complete"
+    assert harness.providers[-1].get("snapshot_id") == (sid if pinned else None)
+    assert response["dataset_snapshot_id"] == (sid if pinned else "ssi-live-observation")
+    assert not harness.fetches and not harness.writes
+
+
+async def test_fundamentals_do_not_copy_unrelated_historical_price_revisions(harness, monkeypatch):
+    def forbidden_snapshot(*args, **kwargs):
+        raise ValueError("unrelated price revision hash exceeded row budget")
+
+    monkeypatch.setattr(module, "publish_market_query_scope", forbidden_snapshot)
+    result = await harness.build().execute(
+        task(operation="fundamental", metrics=["market_fundamentals.pe"]), user_id="owner",
+    )
+    assert result["status"] == "complete"
+    assert result["dataset_snapshot_id"] == "ssi-live-observation"
+    assert result["source_update"]["reason"] == "fundamental_refresh_not_supported"
+
+
+async def test_question_result_limit_is_reported_as_a_limit_without_fabricated_rows(harness, monkeypatch):
+    service = harness.build()
+
+    async def oversized(*args, **kwargs):
+        raise module.MarketQueryResultLimit("result too large")
+
+    monkeypatch.setattr(service, "_execute_question", oversized)
+    result = await service.execute(task(operation="query"), user_id="owner")
+    assert result["status"] == "source_limited"
+    assert result["reason"] == "market_result_display_limit"
+    assert "market_query" not in result and not result.get("claims")
+
+
+@pytest.mark.parametrize("exception,reason", [
+    (module.GeminiUnavailable, "market_ai_unavailable"),
+    (module.GeminiRateLimitError, "market_ai_rate_limited"),
+])
+async def test_model_failure_is_distinguished_from_missing_market_source(harness, monkeypatch, exception, reason):
+    service = harness.build()
+
+    async def unavailable(*args, **kwargs):
+        raise exception("PRIVATE_PROVIDER_BODY_SENTINEL")
+
+    monkeypatch.setattr(service, "_execute_question", unavailable)
+    result = await service.execute(task(operation="query"), user_id="owner")
+    assert result["status"] == "unavailable"
+    assert result["reason"] == reason
+    assert "Dịch vụ AI" in result["answer"]
+    assert "PRIVATE_PROVIDER_BODY_SENTINEL" not in str(result)
+    assert "market_query" not in result and not result.get("claims")
+
+
+@pytest.mark.parametrize("published", ["market-full-v3-previous", None])
+async def test_backfilling_uses_last_published_history_or_reports_waiting_not_row_budget(
+    harness, monkeypatch, published
+):
+    service = harness.build()
+    service.settings.market_auto_enabled = True
+    runtime = SimpleNamespace(data={"phase": "backfilling", "snapshot_id": None}, heartbeat_at=NOW)
+    monkeypatch.setattr(Session, "get", lambda self, model, key: runtime, raising=False)
+    monkeypatch.setattr(Session, "scalar", lambda self, statement: published, raising=False)
+
+    def resolve(_db, **kwargs):
+        harness.providers.append(kwargs)
+        return SimpleNamespace(snapshot_id=kwargs.get("snapshot_id"), as_of=NOW)
+
+    monkeypatch.setattr(module, "resolve_market_scope", resolve)
+    result = await service.execute(task(), user_id="owner")
+    if published:
+        assert result["status"] == "complete"
+        assert result["dataset_snapshot_id"] == published
+        assert harness.providers[-1]["snapshot_id"] == published
+    else:
+        assert result["status"] == "source_limited"
+        assert result["reason"] == "collector_snapshot_not_published"
+        assert not harness.sql

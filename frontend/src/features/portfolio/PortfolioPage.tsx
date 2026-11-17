@@ -21,6 +21,9 @@ import { accountQueryKey, numericValue, portfolioSummary, quoteDateLabel, quoteS
 
 const money = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 6 });
 const quantity = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 });
+function PortfolioHeading() {
+  return <header className="concept-page-heading"><div><p className="concept-eyebrow">Tài sản của bạn</p><h1>Danh mục đầu tư</h1><p className="concept-page-subtitle">Xem vị thế và giá trị tài sản của đúng tiểu khoản SSI đã chọn.</p></div><span className="concept-source-state"><ShieldCheck size={15}/> SSI Trading · chỉ xem</span></header>;
+}
 const rawValueTitle = (value: PortfolioValue | undefined) =>
   value == null || value === "" ? undefined : String(value);
 const formattedMoney = (value: PortfolioValue | undefined) => {
@@ -308,6 +311,7 @@ export function PortfolioPage() {
   if (!hasSsiSelection && query.isLoading) {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <p className="muted portfolio-loading-note" aria-live="polite">
           Đang tải danh mục đầu tư...
         </p>
@@ -318,6 +322,7 @@ export function PortfolioPage() {
   if (!hasSsiSelection && query.data?.provider === "fixture") {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <section className="state-panel state-loading" aria-labelledby="portfolio-empty-title">
           <div className="state-mark"><ShieldCheck size={22} /></div>
           <div>
@@ -405,6 +410,7 @@ export function PortfolioPage() {
   if (!hasSsiSelection && query.isError) {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <section className="state-panel state-loading" aria-labelledby="portfolio-account-required-title">
           <div className="state-mark"><AlertCircle size={22} /></div>
           <div>
@@ -425,6 +431,7 @@ export function PortfolioPage() {
   if (!snapshot || !overview) {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <p className="muted portfolio-loading-note" aria-live="polite">Đang tải dữ liệu danh mục…</p>
       </main>
     );

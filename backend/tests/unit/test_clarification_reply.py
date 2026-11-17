@@ -386,3 +386,15 @@ def test_literal_evidence_normalizes_tokens_without_deciding_intent(question, da
     # A negated table remains only a lexical candidate; no accepted plan or
     # enforced source restriction is produced by this normalization helper.
     assert set(evidence) == {"dates", "source_terms"}
+def test_market_query_clarification_uses_actual_reply_without_fixed_entity_slots():
+    pending = QueryPlan.model_validate({"original_question": "Tính công thức trong 7 phiên",
+        "action": "clarify", "tasks": [{"task_id": "market", "service": "market", "operation": "query",
+            "interpreted_question": "Tính (high-low)/open bình quân trong 7 phiên", "missing_fields": ["entity"]}],
+        "clarification": {"fields": ["entity"], "task_ids": ["market"], "question": "Mã nào?", "options": []}})
+    proposed = {"tasks": [{"task_id": "market", "service": "market", "operation": "query",
+        "interpreted_question": "Một diễn giải khác trong 13 phiên", "missing_fields": []}]}
+    result = merge_clarification_reply(pending, proposed, "HPG")
+    assert result.action == "execute"
+    assert "7 phiên" in result.tasks[0].interpreted_question
+    assert "HPG" in result.tasks[0].interpreted_question
+    assert "13 phiên" not in result.tasks[0].interpreted_question

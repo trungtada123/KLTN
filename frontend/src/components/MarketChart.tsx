@@ -36,7 +36,7 @@ export function MarketChart({ bars }: { bars: MarketBar[] }) {
           const bar = validBars[index];
           if (!bar) return "";
           const date = new Date(bar.timestamp).toLocaleDateString("vi-VN", {
-            day: "2-digit", month: "2-digit", year: "numeric",
+            day: "2-digit", month: "2-digit", year: "numeric", timeZone: "Asia/Ho_Chi_Minh",
           });
           const number = (value: number) => value.toLocaleString("vi-VN", { maximumFractionDigits: 2 });
           return [

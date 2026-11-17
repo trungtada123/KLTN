@@ -61,6 +61,12 @@ def _requested_date_bounds(
     elif requested_time.kind in {"date_range", "calendar_period"}:
         lower = datetime.combine(requested_time.start, day_time.min, VN)
         upper = datetime.combine(requested_time.end, day_time.max, VN)
+    elif requested_time.kind == "comparison" and task.operation == "return":
+        days = [interval.date for interval in requested_time.intervals]
+        if len(days) != 2 or any(day is None for day in days) or days[0] >= days[1]:
+            raise MarketSqlResultError("Return comparison needs two chronological exact dates")
+        lower = datetime.combine(days[0], day_time.min, VN)
+        upper = datetime.combine(days[1], day_time.max, VN)
     elif requested_time.kind == "rolling":
         anchor = requested_time.end or requested_time.date
         if requested_time.unit == "calendar_days":
@@ -306,10 +312,11 @@ async def execute_market_sql_task(
                     for ticker, reference in references.items():
                         if counts.get(ticker, 0) > 1:
                             reference.update(status="AMBIGUOUS_SESSION", inputs=[])
-                    return _scoped_market_result(
-                        task, source, source_sql, references, audit,
-                        "NOT_REQUIRED_TYPED_DAILY_CLOSE",
-                    )
+                    if prefer_scoped_sql:
+                        return _scoped_market_result(
+                            task, source, source_sql, references, audit,
+                            "NOT_REQUIRED_TYPED_DAILY_CLOSE",
+                        )
                 audit["input_rows"] = references
                 if all(reference["status"] != "ANSWERABLE" for reference in references.values()):
                     # Source capability is checked by real scoped DB reads,

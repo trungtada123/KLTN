@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+import re
 
 import sqlglot
 from app.contexts.market.application.data_catalog import PUBLIC_MODELS
@@ -35,7 +36,11 @@ SAFE_FUNCTIONS = frozenset(
         "CAST",
         "CEIL",
         "COALESCE",
+        "CONCAT",
         "COUNT",
+        "CORR",
+        "COVAR_POP",
+        "COVAR_SAMP",
         "DATE",
         "DATE_ADD",
         "DATE_DIFF",
@@ -46,12 +51,16 @@ SAFE_FUNCTIONS = frozenset(
         "FIRST_VALUE",
         "FLOOR",
         "GREATEST",
+        "GROUP_CONCAT",
         "LAG",
         "LAST_VALUE",
         "LEAD",
         "LEAST",
+        "LENGTH",
         "LN",
         "LOG",
+        "LOGICAL_AND",
+        "LOGICAL_OR",
         "LOWER",
         "MAX",
         "MIN",
@@ -59,7 +68,13 @@ SAFE_FUNCTIONS = frozenset(
         "NTILE",
         "NULLIF",
         "POWER",
+        "PERCENTILE_CONT",
+        "PERCENTILE_DISC",
         "RANK",
+        "REGR_SLOPE",
+        "REGR_INTERCEPT",
+        "REGR_R2",
+        "REGR_COUNT",
         "ROUND",
         "ROW_NUMBER",
         "SQRT",
@@ -67,6 +82,8 @@ SAFE_FUNCTIONS = frozenset(
         "STDDEV_POP",
         "STDDEV_SAMP",
         "SUM",
+        "SUBSTRING",
+        "TIME_TO_STR",
         "TIMESTAMP_TRUNC",
         "TRIM",
         "TS_OR_DS_TO_DATE",
@@ -108,7 +125,7 @@ def _parse_one(sql: str) -> exp.Expr:
     return statements[0]
 
 
-def _validate_tree(query: exp.Expr) -> None:
+def _validate_tree(query: exp.Expr, *, allow_cross_join: bool = False, allow_lateral: bool = False) -> None:
     counts = {"nodes": 0, "joins": 0, "ctes": 0, "subqueries": 0}
     stack = [(query, 0)]
     forbidden = tuple(
@@ -176,7 +193,7 @@ def _validate_tree(query: exp.Expr) -> None:
             raise ValueError("Market SQL exceeds its AST budget")
         if node.comments:
             raise ValueError("Model SQL comments are not allowed")
-        if isinstance(node, forbidden):
+        if isinstance(node, forbidden) and not (allow_lateral and isinstance(node, exp.Lateral)):
             raise ValueError("Market SQL contains a forbidden operation")
         if isinstance(node, exp.Identifier) and node.name.casefold().startswith("_scope_"):
             raise ValueError("Model SQL cannot reference the reserved scope namespace")
@@ -190,9 +207,10 @@ def _validate_tree(query: exp.Expr) -> None:
             counts["subqueries"] += 1
         if isinstance(node, exp.Join):
             counts["joins"] += 1
-            if node.args.get("method") == "NATURAL" or node.args.get("kind") == "CROSS":
+            cross = node.args.get("kind") == "CROSS"
+            if node.args.get("method") == "NATURAL" or (cross and not allow_cross_join):
                 raise ValueError("Natural and Cartesian joins are not supported")
-            if not node.args.get("on") and not node.args.get("using"):
+            if not cross and not node.args.get("on") and not node.args.get("using"):
                 raise ValueError("Model joins need an explicit join condition")
         if isinstance(node, exp.Select) and any(
             node.args.get(key) for key in unsupported_select_args
@@ -278,6 +296,8 @@ def prepare_market_sql(
     *,
     max_rows: int = 100,
     schema: Mapping[str, Any] | None = None,
+    allow_cross_join: bool = False,
+    allow_lateral: bool = False,
 ) -> PreparedMarketSql:
     """Validate actual model SQL and substitute trusted scoped relation queries.
 
@@ -294,7 +314,7 @@ def prepare_market_sql(
     if not allowed or not allowed <= PUBLIC_TABLES:
         raise ValueError("Only public Market projection names are allowed")
     query = normalize_identifiers(_parse_one(sql), dialect="postgres")
-    _validate_tree(query)
+    _validate_tree(query, allow_cross_join=allow_cross_join, allow_lateral=allow_lateral)
     referenced = _relations(query, allowed)
     physical_schema = dict(schema) if schema is not None else _default_schema()
     try:
@@ -309,7 +329,18 @@ def prepare_market_sql(
         )
         output_columns, column_lineage = _output_lineage(qualified, physical_schema, referenced)
     except (SqlglotError, RecursionError) as exc:
-        raise ValueError("Market SQL has invalid or ambiguous columns") from exc
+        message = "Market SQL has invalid or ambiguous columns"
+        # Qualification runs on the model tree and public dictionary BEFORE
+        # trusted physical projections are inserted. Give repair the relevant
+        # public/model identifier, never database driver text or expanded SQL.
+        diagnostic = str(exc)
+        if re.fullmatch(r"(?:Unknown|Ambiguous) column: [\w.\"]{1,128}", diagnostic):
+            message += ": " + diagnostic
+        elif missing := re.fullmatch(
+            r"Column '([\w.\"]{1,128})' could not be resolved(?:\. Line: \d+, Col: \d+)?", diagnostic
+        ):
+            message += ": Unknown column: " + missing.group(1)
+        raise ValueError(message) from exc
     qualified_sql = qualified.sql(dialect="postgres")
     trusted = {}
     for name in referenced:

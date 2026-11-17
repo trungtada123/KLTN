@@ -93,6 +93,16 @@ def merge_clarification_reply(
             update[part] = {**task[part], **update[part]}
         if update["service"] != task["service"]:
             raise ValueError("A clarification reply cannot silently switch service")
+        if task["service"] == "market" and task["operation"] == "query":
+            # Preserve the actual request and actual reply. Query SQL does not
+            # require an entity/metric/time DSL slot to accept a clarification.
+            # A proposed rewrite must not replace previously confirmed prose.
+            clarified = task["interpreted_question"] + "\nNgười dùng bổ sung: " + question
+            if len(clarified) > 8000:
+                raise ValueError("Clarified Market question exceeds its size budget")
+            task["interpreted_question"] = clarified
+            task["missing_fields"] = update["missing_fields"]
+            continue
         unresolved, changed = [], []
         for field in task["missing_fields"]:
             replacement = _replacement(field, task, update)

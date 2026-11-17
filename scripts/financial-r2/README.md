@@ -29,7 +29,10 @@ Các script chạy mã nguồn từ thư mục Git đang mở. Chat dùng cổng
 
 ## Nạp dữ liệu cho database mới
 
-Trong WSL ở thư mục `backend`, với cấu hình riêng của bản clone, chạy một lượt đồng bộ SSI để tạo tập mã và dữ liệu giá cho Text-to-SQL:
+Luồng market hiện tại tự khám phá toàn danh mục và nạp lịch sử khi API chạy ở
+live/database với `MARKET_AUTO_ENABLED=true`. Dùng `Setup.ps1` và `Start.ps1`
+ở gốc repository; xem [runbook toàn thị trường](../../docs/runbooks/full-market.md).
+Lệnh pilot dưới đây chỉ dành cho kiểm tra phạm vi 5 mã riêng biệt:
 
 ```bash
 .venv/bin/python -m app.workers --market --once --history-days 400 --tickers HPG FPT TCB ACB VCB
@@ -82,7 +85,7 @@ Lệnh dừng chỉ dừng frontend/backend do chính launcher ghi nhận, gồm
   lược chữ “của”, phân biệt hỏi cách xác định giá trị hợp lý với hỏi số tiền.
   Không thay model, Top5 hoặc số liệu trong nguồn. Runtime lưu phiên bản/hash
   adapter riêng ở `service-adapters.json`; các assets R2 đã đo không bị sửa.
-- Database cần chạy sẵn và khớp đầu Alembic của bản clone. Đầu migration hiện tại là `0016_market_query_scopes`. Preflight chỉ kiểm kết nối và schema.
+- Database cần chạy sẵn và khớp đầu Alembic của bản clone. Đầu migration hiện tại là `0017_market_etl_runs`. Preflight chỉ kiểm kết nối và schema.
 - Các virtualenv, model cache, assets đã staged, log riêng và credentials không được đóng vào commit. Máy khác cần dựng Python 3.12/3.11, dependencies backend/worker, Node và cache BGE theo gói bàn giao rồi đổi `machine.json`.
 
 Worker dùng stdin/stdout nội bộ, không có cổng HTTP riêng để mọi ứng dụng cùng gọi. Mỗi backend giữ worker và phiên làm rõ riêng; không chia sẻ worker giữa bản gốc và bản chụp.

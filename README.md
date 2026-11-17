@@ -4,17 +4,58 @@ FinAgent is a greenfield graduation project for evidence-grounded Vietnamese sto
 
 The canonical implementation plan is [docs/planning/ke_hoach_hien_thuc_hoa_finagent.md](docs/planning/ke_hoach_hien_thuc_hoa_finagent.md). The repository is organized so two developers can work in parallel without sharing mutable infrastructure code.
 
+## Run the whole-market system (Windows + WSL Ubuntu)
+
+The operator console is a separate website at `http://127.0.0.1:5174`, built from
+`admin-frontend/`, with its own API on 8001. Use `Start-Admin.ps1` / `Stop-Admin.ps1`;
+the user website stays on 5173/8000 without admin menus or routes. Initialize your
+own password with `Admin.ps1 -Local`; there is no default password. See the
+[admin runbook](docs/runbooks/admin-console.md) for separate HTTPS hosting,
+permissions and the existing demo-user identity limitation.
+
+Install WSL Ubuntu, Node.js >=24 and pnpm 11. From the repository root:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup.ps1
+# Configure SSI_FCDATA_API_KEY and SSI_FCDATA_API_SECRET in .env.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start.ps1
+# Open http://127.0.0.1:5173/market
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Stop.ps1
+```
+
+Setup installs locked backend/frontend dependencies and preserves existing
+configuration. For a new checkout without `.env`, it provisions a dedicated local
+PostgreSQL database and creates a live configuration. With an existing `.env`,
+set `MARKET_DATA_MODE=live`, `SSI_LIVE_ENABLED=true`, `SSI_FCDATA_PROTOCOL=v3` and
+`MARKET_AUTO_ENABLED=true`; keep a working PostgreSQL `DATABASE_URL`.
+
+Start migrates the configured database, starts API/web and supervises one market
+collector per database. Discovery loads every `Stock` equity returned by SSI
+for HOSE/HNX/UPCOM, excluding other asset classes, and backfills
+400 calendar days in the background and resumes saved checkpoints after restart.
+The status API exposes coverage and stream state; operational diagnostics and ETL receipts
+are available in the [separate admin website](docs/runbooks/admin-console.md). An acknowledged
+connection during a closed session is not evidence of receiving live trades.
+Read [the whole-market runbook](docs/runbooks/full-market.md) for operation and limits.
+
+Financial R2 assets are optional and separately provisioned. On a prepared R2
+machine use `.\Start.ps1 -EnableFinancialReports` to include the financial feature.
+
 ## Main chat with financial report R2
 
 Financial report R2 is integrated into the same chat as market data and news. On the prepared Windows/WSL machine, run `scripts/financial-r2/Start.ps1` and open `http://127.0.0.1:5173/chat`. Enter a company in the question; missing details are clarified inside the answer card. Citations open the source PDF with conversation-scoped access.
 
-Read [the R2 main runtime guide](scripts/financial-r2/README.md) for dependencies, machine-local paths, startup, stop and disabling the feature. This launcher uses this repository's source, preserves the existing market/news configuration, and does not start Telegram, tunnels or periodic collectors. Worker data and secrets are provisioned separately; ordinary backend startup keeps the financial feature disabled unless configured.
+Read [the R2 main runtime guide](scripts/financial-r2/README.md) for dependencies, machine-local paths, startup, stop and disabling the feature. This launcher uses this repository's source and preserves the existing market/news configuration. Market collection follows the API's automatic collector settings. Worker data and secrets are provisioned separately; ordinary backend startup keeps the financial feature disabled unless configured.
 
 For current web news discovery, start the separate [local search helper](scripts/news-search/README.md) as well. Saved-only news questions do not use it. Read [the bounded reliability update](docs/r2-reliability-update.md) for the verified changes, test scope and remaining limitations.
 
 News chat now distinguishes brief updates, source-linked event history and conditional business interpretation. See [the research-news handoff](docs/news-research-update-20261108.md) for the frozen acceptance scope, previous-read comparison and known limits.
 
 ## Repository map
+
+Daily SSI history now has durable ETL receipts and explicit snapshot selection
+for chart/backtest replay. See [the market ETL runbook](docs/runbooks/market-etl.md)
+for the five-symbol pilot, migration, one-shot collector and reproducibility checks.
 
 ```text
 backend/       FastAPI modular monolith, domain contexts, migrations, workers
@@ -34,10 +75,13 @@ scripts/       Cross-platform bootstrap and structure checks
 
 ## Start here
 
-1. Copy `.env.example` to `.env` and review every value.
-2. Read [docs/architecture/repository-structure.md](docs/architecture/repository-structure.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
-3. Run `./scripts/check_structure.ps1`.
-4. Start implementation from a vertical slice: market fixture -> API -> `/chat` UI -> trace.
+1. Follow [the stock-market runbook](docs/runbooks/full-market.md): run `Setup.ps1` before creating an `.env` on a new checkout so setup can provision its dedicated database.
+2. Enter your SSI API Key and API Secret in the generated `.env`; keep them private. Existing `.env` files are preserved, so an existing configuration must already point to a working PostgreSQL database.
+3. Run `Start.ps1`, open `/market`, and follow progress until a snapshot is published. The API starts while the history loads in the background.
+4. Use `Stop.ps1` when finished. Restart resumes saved checkpoints. Financial R2 is optional and needs its separately provisioned assets.
+
+For contributors, architecture and fixture-only development are documented in
+[repository structure](docs/architecture/repository-structure.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Chat data and text-to-SQL
 
@@ -60,13 +104,22 @@ LLM_ENABLED=true
 GEMINI_API_KEY=<server-side-secret>
 ```
 
-`fixture` and SSI `live` modes do not run generated SQL; they keep their
-deterministic/source-backed query path. Gemini credentials must remain in the
-backend environment and must never use a `VITE_*` variable. Do not switch to
-database mode until the database contains the canonical market tables and
-current data revisions.
+The current main runtime supports persisted Market SQL in live/database mode
+with `MARKET_QUERY_ENGINE=text_to_sql`. Gemini credentials remain optional for
+the ETL, dashboard, charts and backtests; configure them only for AI chat features
+and never put them in a `VITE_*` variable. `Start.ps1` migrates the database and
+the collector fills it in the background; missing coverage is reported explicitly.
+
+Chat architecture, public SQL schema, privacy boundaries and verification commands:
+[Chat orchestrator runbook](docs/runbooks/chat-orchestrator.md).
+The current question-led Market SQL path is documented in
+[Market Text-to-SQL](docs/runbooks/market-text-to-sql.md).
 
 ## Truy cập công khai qua domain
+
+Phần này dành cho cấu hình domain/tunnel riêng của máy triển khai cũ, không
+phải điều kiện cài hoặc chạy ETL. Người mới dùng `Setup.ps1` / `Start.ps1` ở trên;
+không cần cloudflared, tài khoản domain hay đường dẫn của máy tác giả.
 
 Môi trường hiện tại dùng Cloudflare Tunnel để đưa frontend lên domain cố định
 `https://app.trungai.io.vn`. Frontend vẫn proxy các request `/api/v1` về backend
@@ -75,7 +128,7 @@ chạy tunnel.
 
 ### Khởi động hằng ngày
 
-Luồng khuyến nghị là chạy một lệnh duy nhất. Script sẽ kiểm tra Python, Node.js,
+Launcher domain cũ dưới đây kiểm tra Python, Node.js,
 pnpm và cloudflared, tự kiểm tra cổng trước khi khởi động, chờ health check của
 backend/frontend rồi in URL local và domain công khai:
 
