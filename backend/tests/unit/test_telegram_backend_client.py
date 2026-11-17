@@ -183,6 +183,30 @@ async def test_broken_stream_abstains_without_retry(body):
     assert len(calls) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trace_bytes,accepted", [(1_750_000, True), (4_200_000, False)])
+async def test_bounded_stream_accepts_realistic_year_history_trace(trace_bytes, accepted):
+    payload = {"answer": "Lịch sử FPT có nguồn", "claims": [], "sql_trace": "x" * trace_bytes}
+
+    def handle(request):
+        return httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"},
+            text="event: result\ndata: " + json.dumps(payload) + "\n\n",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        if accepted:
+            result = await query_backend(
+                client, "http://backend", question="Lịch sử FPT 1 năm", user_id="telegram:42"
+            )
+            assert result["answer"] == payload["answer"]
+        else:
+            with pytest.raises(BackendQueryError, match="frame_too_large"):
+                await query_backend(
+                    client, "http://backend", question="Lịch sử FPT 1 năm", user_id="telegram:42"
+                )
+
+
 @pytest.mark.parametrize(
     "text",
     [

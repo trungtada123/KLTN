@@ -213,8 +213,15 @@ def test_broad_company_news_excludes_school_match_without_excluding_sponsorship(
         "sponsorship", "FPT ký hợp đồng tài trợ giải bóng rổ học sinh.",
         "FPT ký hợp đồng tài trợ giải bóng rổ học sinh",
     ).model_copy(update={"country": "VN"})
+    round_only = document(
+        "school-round", "Tại Hà NộiTHPT FPT Tây Hà Nội thi đấu bán kết giải bóng rổ trẻ.",
+        "Bán kết nam: FPT Tây Hà Nội gặp Cầu Giấy",
+    ).model_copy(update={"country": "VN"})
     query = plan_news_query("Trong kho tin đã lưu, FPT có tin gì mới?", context_as_of=NOW)
-    assert [d.id for d in retrieve_news(query, [match, sponsor]).documents] == ["sponsorship"]
+    general = retrieve_news(query, [match, round_only, sponsor])
+    assert [d.id for d in general.documents] == ["sponsorship"]
+    sports = plan_news_query("Tin bóng rổ học sinh của FPT", context_as_of=NOW)
+    assert "school-round" in {d.id for d in retrieve_news(sports, [round_only, sponsor]).documents}
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
+from app.contexts.news.application.disclosure_intent import corporate_disclosure_requested
 from app.contexts.query.application.answer_synthesis import synthesize_answer
 from app.contexts.query.application.clarification_reply import pending_clarification
 from app.contexts.query.application.domain_requests import news_request_from_task
@@ -23,6 +24,7 @@ from app.contexts.query.application.market_sql_results import (
     value_of_market_inputs,
 )
 from app.contexts.query.application.news_continuation import news_topic, previous_read_plan
+from app.contexts.query.application.news_routing import bounded_news_plan, ground_disclosure_plan
 from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.application.plan_continuation import (
     InvalidPlanChoice,
@@ -773,7 +775,15 @@ async def execute_owned_ai_query(
         )
         interpreted_by_ai = False
         continued_news = False
+        recovered_news = False
         pending = pending_clarification(context) if plan is None else None
+        if (
+            plan is None and pending is None and settings.news_enabled
+            and not context.get("selected_report")
+        ):
+            if continuation := previous_read_plan(request.question, context):
+                plan = continuation
+                continued_news = True
         if plan is None:
             report_progress("routing", "running", "AI đang phân tích câu hỏi và chọn chức năng")
             try:
@@ -791,19 +801,49 @@ async def execute_owned_ai_query(
                     ),
                     getattr(exc, "status_code", None),
                 )
-                report_progress("routing", "warning", message)
-                return {
-                    **base, "status": "partial", "warnings": [*base["warnings"], code],
-                    "answer": message + " Lượt này chưa truy vấn nguồn. Bạn có thể thử lại.",
-                }
-        if plan.services == ["news"] and plan.action == "execute" and pending is None:
-            # The AI must first establish that the current turn is a News request.
-            # A bare reference may then bind to the preceding owned read.
-            if continuation := previous_read_plan(request.question, context):
-                plan = continuation
-                continued_news = True
+                if pending is None and settings.news_enabled:
+                    plan = bounded_news_plan(
+                        request.question, context, as_of=request.context.as_of or clock,
+                        default_mode=settings.news_mode, ticker=request.context.ticker,
+                    )
+                if plan is None:
+                    report_progress("routing", "warning", message)
+                    return {
+                        **base, "status": "partial", "warnings": [*base["warnings"], code],
+                        "answer": message + " Lượt này chưa truy vấn nguồn. Bạn có thể thử lại.",
+                    }
+                recovered_news = True
+                base["warnings"].append("news_planner_fallback")
+                report_progress(
+                    "routing", "warning", message,
+                    "Dùng chủ đề, mã và thời gian có thể xác định từ câu gốc để tìm tin.",
+                )
+            if interpreted_by_ai and pending is None and settings.news_enabled and (
+                corporate_disclosure_requested(request.question)
+            ):
+                literal = bounded_news_plan(
+                    request.question, context, as_of=request.context.as_of or clock,
+                    default_mode=settings.news_mode, ticker=request.context.ticker,
+                )
+                if literal:
+                    if len(plan.tasks) == 1 and plan.services in (["market"], ["general"]):
+                        plan = literal
+                        base["warnings"].append("news_route_corrected_from_literal")
+                    else:
+                        plan = ground_disclosure_plan(plan, literal)
         recover_financial_equality(plan)
         resolve_plan_news_source_modes(plan, context)
+        # The channel's explicit refresh control must not depend on whether
+        # the planner repeated that request in its natural-language rewrite.
+        # Fixed-source replay and saved-only requests retain their boundaries.
+        if (
+            request.options.force_refresh
+            and request.context.as_of is None and request.dataset_snapshot_id is None
+            and getattr(market_service, "pinned_scope", None) is None
+        ):
+            for task in plan.tasks:
+                if task.service == "market" and task.constraints.source_mode in {"auto", "live"}:
+                    task.constraints.refresh = True
         base["query_plan"] = plan.model_dump(mode="json")
         compose_scalar = financial_ai and any(
             task.service == "financial" and task.operation == "lookup" for task in plan.tasks
@@ -852,33 +892,40 @@ async def execute_owned_ai_query(
             source_boundary = request.context.as_of or (
                 news_replay["as_of"] if news_replay and not request.dataset_snapshot_id else clock
             )
-            query = news_request_from_task(
-                task,
-                as_of=source_boundary,
-                snapshot_id=request.dataset_snapshot_id,
-                top_k=request.options.top_k,
-                literal_question=(
-                    task.interpreted_question
-                    if continued_news or len(plan.tasks) != 1
-                    else plan.original_question
-                ),
-            )
             replay = news_replay if news_replay and not request.dataset_snapshot_id else None
-            if replay:
-                if request.context.as_of and request.context.as_of < replay["as_of"]:
-                    raise ValueError(
-                        "Replay snapshot is later than the requested knowledge boundary"
-                    )
-                query = type(query).model_validate(
-                    {
-                        **query.model_dump(),
-                        "mode": "snapshot",
-                        "snapshot_id": replay["snapshot_id"],
-                    }
-                )
             # Independent DB session: News commits cannot interfere with the
             # conversation or parallel Market read-only transaction.
             with Session(db.get_bind(), autoflush=False, expire_on_commit=False) as news_db:
+                if request.dataset_snapshot_id:
+                    snapshot = news_db.get(DatasetSnapshotRecord, request.dataset_snapshot_id)
+                    if snapshot and snapshot.slug == "news" and snapshot.status == "published":
+                        pinned_as_of = snapshot.as_of
+                        if pinned_as_of.utcoffset() is None:
+                            pinned_as_of = pinned_as_of.replace(tzinfo=UTC)
+                        source_boundary = min(source_boundary, pinned_as_of)
+                query = news_request_from_task(
+                    task,
+                    as_of=source_boundary,
+                    snapshot_id=request.dataset_snapshot_id,
+                    top_k=request.options.top_k,
+                    literal_question=(
+                        task.interpreted_question
+                        if continued_news or len(plan.tasks) != 1
+                        else plan.original_question
+                    ),
+                )
+                if replay:
+                    if request.context.as_of and request.context.as_of < replay["as_of"]:
+                        raise ValueError(
+                            "Replay snapshot is later than the requested knowledge boundary"
+                        )
+                    query = type(query).model_validate(
+                        {
+                            **query.model_dump(),
+                            "mode": "snapshot",
+                            "snapshot_id": replay["snapshot_id"],
+                        }
+                    )
                 domain_request = request.model_copy(update={"question": task.interpreted_question})
                 if replay:
                     domain_request = domain_request.model_copy(
@@ -925,7 +972,7 @@ async def execute_owned_ai_query(
                     gateway,
                     user_id=user_id,
                     cache_root=None,
-                    allow_model=not task.constraints.compare_previous,
+                    allow_model=not (task.constraints.compare_previous or recovered_news),
                     interpretation_context={
                         "news_mode": query.mode,
                         "resolved_news_window": result.get("_news_query_context"),
@@ -1091,7 +1138,7 @@ async def execute_owned_ai_query(
             base["dataset_snapshot_id"] = (
                 next(iter(snapshots)) if len(snapshots) == 1 else "owned-multi-source"
             )
-        if ((settings.query_synthesis_enabled or financial_context)
+        if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
                 and not clarification and not (composed_financial and len(sections) == 1)):
             synthesis_question = plan.original_question
             if plan.request_relation == "clarification_reply":

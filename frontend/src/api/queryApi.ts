@@ -10,6 +10,7 @@ type QueryStreamOptions = ConversationQueryOptions & {
   signal?: AbortSignal;
   financialFollowup?: FinancialFollowup;
   financialNewQuestion?: true;
+  financialDocumentId?: string;
   planFollowup?: PlanFollowup;
 };
 
@@ -64,7 +65,7 @@ export const queryApi = {
       body: JSON.stringify({
         question,
         channel: "web",
-        context: { as_of: selection?.asOf },
+        context: { as_of: selection?.asOf, document_id: options.financialDocumentId },
         dataset_snapshot_id: selection?.snapshotId,
         options: {
           include_trace: true,
@@ -152,10 +153,12 @@ export const queryApi = {
       reader.releaseLock();
     }
   },
-  async newsLibrary(limit = 50, search = ""): Promise<NewsLibraryResponse> {
+  async newsLibrary(limit = 50, search = "", ticker = "", includeTickers = false): Promise<NewsLibraryResponse> {
     const params = new URLSearchParams({ limit: String(limit) });
     const normalizedSearch = search.trim();
     if (normalizedSearch) params.set("search", normalizedSearch);
+    if (ticker) params.set("ticker", ticker);
+    if (includeTickers) params.set("include_tickers", "true");
     const response = await fetch(`${apiBase}/query/news/library?${params.toString()}`);
     if (!response.ok) throw new Error(`News library failed with status ${response.status}`);
     return (await response.json()) as NewsLibraryResponse;

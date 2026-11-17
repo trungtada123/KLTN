@@ -270,6 +270,15 @@ def has_requested_scope(question: str, *, scope: str | None = None) -> bool:
     return bool(scopes) if scope is None else scopes == {scope}
 
 
+def catalog_report_scope(label: str, registered_scope: str | None = None) -> str | None:
+    """Use the registered scope or an unambiguous edition label for display."""
+    scopes = _scope_set(fold(label), catalog=True)
+    if isinstance(registered_scope, str) and registered_scope in {"separate", "consolidated", "combined"}:
+        # Mixed or conflicting metadata should not look like a confirmed edition.
+        return registered_scope if not scopes or scopes == {registered_scope} else None
+    return next(iter(scopes)) if len(scopes) == 1 else None
+
+
 def _closing_date(document: dict) -> date | None:
     value = document.get("period_end")
     try:

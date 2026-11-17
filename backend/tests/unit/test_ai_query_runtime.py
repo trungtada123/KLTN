@@ -6,7 +6,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from app.api.v1 import conversations, query, traces
+from app.api.v1 import conversations, news_query, query, traces
 from app.api.v1.credentials import request_vault
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan
@@ -175,6 +175,54 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     ).json()
     assert history["turns"][0]["response"]["query_plan"] == body["query_plan"]
     assert query.service.trace(body["trace_id"]) is None
+
+
+@pytest.mark.parametrize("channel", ["web", "telegram"])
+@pytest.mark.parametrize("force_refresh", [False, True])
+def test_channel_refresh_option_reaches_executed_market_task(client, channel, force_refresh):
+    browser, market, _ = client
+    response = browser.post(
+        "/api/v1/query", headers={"X-Conversation-Key": OWNER}, json={
+            "question": "Giá đóng cửa Alpha", "channel": channel,
+            "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+            "options": {"force_refresh": force_refresh},
+        },
+    )
+    assert response.status_code == 200
+    executed = market.calls[0]
+    assert executed.constraints.refresh is force_refresh
+    assert executed.metrics == ["price_bars.close"] and executed.quote_kind == "daily_close"
+    recorded = response.json()["query_plan"]["tasks"][0]
+    assert recorded["constraints"]["refresh"] is force_refresh
+
+
+@pytest.mark.parametrize("restriction", ["as_of", "snapshot", "pinned", "saved", "task_snapshot"])
+def test_channel_refresh_cannot_override_fixed_or_saved_source(client, monkeypatch, restriction):
+    browser, market, _ = client
+    data = {
+        "question": "Giá đóng cửa Alpha", "channel": "telegram",
+        "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+        "options": {"force_refresh": True},
+    }
+    if restriction == "as_of":
+        data["context"] = {"as_of": "2026-11-06T10:00:00+00:00"}
+    elif restriction == "snapshot":
+        data["dataset_snapshot_id"] = "market-sql-fixed-source"
+    elif restriction == "pinned":
+        market.pinned_scope = object()
+    else:
+        async def interpret(question, context, user_id, gateway):
+            result = plan(question)
+            result.tasks[0].constraints.source_mode = (
+                "saved" if restriction == "saved" else "snapshot"
+            )
+            return result
+
+        monkeypatch.setattr(runtime, "interpret_question", interpret)
+    response = browser.post("/api/v1/query", headers={"X-Conversation-Key": OWNER}, json=data)
+    assert response.status_code == 200
+    assert market.calls[0].constraints.refresh is False
+    assert response.json()["query_plan"]["tasks"][0]["constraints"]["refresh"] is False
 
 
 def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one_card(
@@ -545,6 +593,117 @@ def test_mixed_question_timeout_does_not_guess_a_price_task(
     assert not market.calls
 
 
+@pytest.mark.parametrize(
+    "question, ticker, source, unit",
+    [
+        (
+            "Chỉ xem kho. Sau khi mua xong, Kokuyo nắm gián tiếp bao nhiêu phần trăm ở Thiên Long?",
+            "TLG", "snapshot", None,
+        ),
+        (
+            "Đợt Vinamilk hẹn trả cổ tức cuối tháng 11/2026, mỗi cổ được mấy đồng?",
+            "VNM", "snapshot", None,
+        ),
+        ("Tìm trên web xem tin FPT trong 48 giờ qua", "FPT", "live", "hours"),
+    ],
+)
+def test_planner_outage_dispatches_only_literal_news_scope(
+    client, monkeypatch, question, ticker, source, unit,
+):
+    browser, market, _ = client
+    seen = []
+
+    async def unavailable(*args, **kwargs):
+        raise runtime.GeminiUnavailable
+
+    async def answer(request, db, user_id, *, planned_query):
+        seen.append(planned_query)
+        return {
+            "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
+            "dataset_snapshot_id": "checked-news",
+        }
+
+    monkeypatch.setattr(runtime, "interpret_question", unavailable)
+    monkeypatch.setattr(news_query, "answer_news_request", answer)
+    body = ask(
+        browser, new_conversation(browser), question,
+        options={"news_mode": source} if ticker == "VNM" else {},
+    ).json()
+    assert body["query_plan"]["tasks"][0]["time_scope"]["unit"] == unit
+    assert body["dataset_snapshot_id"] == "checked-news"
+    assert "news_planner_fallback" in body["warnings"]
+    assert len(seen) == 1 and seen[0].tickers == [ticker] and seen[0].mode == source
+    if unit == "hours":
+        assert seen[0].window_end - seen[0].window_start == timedelta(hours=48)
+    assert not market.calls
+
+
+def test_disclosure_misroute_does_not_execute_market(client, monkeypatch):
+    browser, market, _ = client
+    seen = []
+
+    async def answer(request, db, user_id, *, planned_query):
+        seen.append(planned_query)
+        return {
+            "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
+            "dataset_snapshot_id": "checked-news",
+        }
+
+    monkeypatch.setattr(news_query, "answer_news_request", answer)
+    question = "Thiên Long và Kokuyo giao dịch xong rồi, Kokuyo nắm gián tiếp bao nhiêu phần trăm?"
+    result = ask(
+        browser, new_conversation(browser), question, options={"news_mode": "snapshot"},
+    ).json()
+    assert result["query_plan"]["tasks"][0]["service"] == "news"
+    assert "news_route_corrected_from_literal" in result["warnings"]
+    assert not market.calls
+    assert len(seen) == 1 and seen[0].tickers == ["TLG"] and seen[0].mode == "snapshot"
+
+
+def test_pinned_news_fallback_resolves_rolling_cutoff_from_snapshot(client, monkeypatch):
+    browser, _, _ = client
+    seen = []
+    pinned = datetime(2026, 11, 5, 13, tzinfo=UTC)
+    session_factory = browser.app.dependency_overrides[get_db]
+    sessions = session_factory()
+    try:
+        db = next(sessions)
+        db.add(DatasetSnapshotRecord(
+            id="news-pin", slug="news", version=1, status="published",
+            as_of=pinned, content_hash="4" * 64, created_at=pinned,
+        ))
+        db.commit()
+    finally:
+        sessions.close()
+
+    async def unavailable(*args, **kwargs):
+        raise runtime.GeminiUnavailable
+
+    async def answer(request, db, user_id, *, planned_query):
+        seen.append(planned_query)
+        return {
+            "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
+            "dataset_snapshot_id": planned_query.snapshot_id,
+        }
+
+    monkeypatch.setattr(runtime, "interpret_question", unavailable)
+    monkeypatch.setattr(news_query, "answer_news_request", answer)
+    response = browser.post(
+        "/api/v1/query",
+        headers={"X-Conversation-Key": OWNER},
+        json={
+            "question": "Tìm trên web xem tin FPT trong 48 giờ qua",
+            "conversation_id": new_conversation(browser),
+            "dataset_snapshot_id": "news-pin",
+        },
+    )
+    assert response.status_code == 200
+    [planned] = seen
+    assert planned.snapshot_id == "news-pin"
+    assert planned.mode == "snapshot" and planned.as_of == planned.window_end == pinned
+    assert planned.window_end - planned.window_start == timedelta(hours=48)
+
+
 def test_plain_price_still_goes_through_planning(client):
     browser, market, calls = client
     conversation = new_conversation(browser)
@@ -775,7 +934,7 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
 
     async def interpret(question, context, user_id, gateway):
         calls.append(question)
-        assert question in {first_topic, recent_topic, followup}
+        assert question in {first_topic, recent_topic}
         return QueryPlan.model_validate({
             "original_question": question,
             "action": "execute",
@@ -832,7 +991,7 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
         response = ask(browser, conversation, question)
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "success", response.json()
-    assert calls == [first_topic, recent_topic, followup]
+    assert calls == [first_topic, recent_topic]
     task = response.json()["query_plan"]["tasks"][0]
     assert response.json()["query_plan"]["original_question"] == followup
     assert task["constraints"]["event"] == recent_topic

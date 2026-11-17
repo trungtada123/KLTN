@@ -8,9 +8,15 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from app.contexts.news.application.event_scope import (
+    asks_dividend_revision,
+    dividend_fiscal_years,
+    named_news_scope,
+)
+from app.contexts.news.application.evidence_coverage import matching_news_answer_targets
 from app.contexts.news.application.focus_matching import (
     article_sentence_breaks,
     focus_match,
@@ -23,21 +29,32 @@ from app.contexts.news.application.planner import (
     _TOPIC_ALIASES,
     _keywords,
     _search_intent_text,
+    is_catalog_ticker,
     query_news_focus,
     resolve_tickers,
 )
 from app.contexts.news.application.ports import NewsRanker
 from app.contexts.news.application.research_intent import query_news_intent
-from app.contexts.news.application.search_focus import fold_text
+from app.contexts.news.application.search_focus import _STAKE_SALE_TERMS, fold_text
 from app.contexts.news.domain.models import NewsDocument, NewsQuery
 from app.contexts.news.infrastructure.sources import is_article_url
 
 _MAX_EVENT_DOCUMENTS = 2
 _EXPANDED_DAYS = 30
 _RELATED_DATE = re.compile(r"(?:^|\s)-\s*\d{2}-\d{2}-\d{4}")
+_ARTICLE_BODY_RESTART = re.compile(
+    r"(?:(?:Ngày|Ngay)\s+\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{4})?,\s*)?"
+    r"(?:Công ty|Cong ty|CTCP|Ngân hàng|Ngan hang|Tổng Công ty|Tong Cong ty)\b"
+    r"[^.!?\n]{0,180}?\(\s*(?:mã(?:\s+chứng khoán|\s+cổ phiếu)?|"
+    r"ma(?:\s+chung khoan|\s+co phieu)?|HoSE|HNX|UPCoM)\s*[:\-]?\s*"
+    r"[A-Z][A-Z0-9]{2,5}\s*\)",
+    re.IGNORECASE,
+)
 _SCHOOL = re.compile(r"\b(?:thpt|thcs|truong hoc|truong pho thong|hoc sinh|schools?|under \d+)\b")
+_SCHOOL_ABBREVIATION = re.compile(r"(?:THPT|THCS)(?!\w)")
 _EDUCATION_HEADLINE = re.compile(r"\b(?:dai hoc|sinh vien|universit(?:y|ies)|students?)\b")
 _SPORT = re.compile(r"\b(?:bong ro|bong da|the thao|basketball|football|soccer|sports)\b")
+_SPORT_ROUND = re.compile(r"\b(?:tu ket|ban ket|chung ket|quarterfinals?|semifinals?|finals?)\b")
 _SPORT_COMPANY_EVENT = re.compile(
     r"\b(?:tai tro|doi tac|hop dong|dau tu|doanh thu|loi nhuan|co dong|"
     r"sponsor(?:ship)?|partnership|contract|investment|revenue|profit)\b"
@@ -48,6 +65,73 @@ _CORPORATE_HEADLINE = re.compile(
     r"mo rong thi truong|ra mat (?:san pham|dich vu)|"
     r"earnings|revenue|profit|shareholders?|dividends?|invest(?:ment|s)|"
     r"contracts?|acquisitions?|mergers?)\b"
+)
+_DIVIDEND_TOPIC = re.compile(r"\b(?:co tuc|dividends?)\b")
+_CASH_DIVIDEND = re.compile(
+    r"\b(?:co tuc (?:tien mat|bang tien)|bang tien mat|cash dividends?)\b"
+    r"|\bco tuc\b.{0,90}\bbang tien\b"
+)
+_DIVIDEND_INSTALLMENT = re.compile(r"\b(?:dot|installment|tranche) ([1-9]\d?)\b")
+_HISTORY_CODE = r"[a-z][a-z0-9]*(?:[-/][a-z0-9]+)+"
+_NAMED_HISTORY_CODE = re.compile(
+    rf"\b(?:chuong trinh|du an|hop dong|goi thau|dot giao dich)\s+"
+    rf"(?:(?:so|ma|mang ten|ten)\s+)?({_HISTORY_CODE})\b"
+)
+_HISTORY_CHANGE = re.compile(
+    r"\b(?:(?:doi|doi lai|thay doi|dieu chinh|lui|day lui|hoan|gia han|chuyen)"
+    r".{0,30}\b(?:lich|moc|tien do|thoi han|thoi diem|ke hoach|phuong an|ngay)|"
+    r"(?:lich|moc|tien do|thoi han|thoi diem|ke hoach|phuong an).{0,30}"
+    r"\b(?:doi sang|duoc lui|da lui|thay doi|dieu chinh|gia han|hoan lai)|"
+    r"(?:rescheduled|postponed|extended the deadline|revised the schedule))\b"
+)
+_HISTORY_CHANGE_QUESTION = re.compile(
+    r"\b(?:doi ra sao|thay doi (?:the nao|ra sao|gi)|co gi thay doi|what changed)\b"
+)
+_HISTORY_IDENTITY_NEGATION = re.compile(
+    r"\b(?:khong phai(?: la)?|khong lien quan(?: den| toi)?|khac voi|not(?: the| this)?|"
+    r"unrelated to)\s+(?:(?:du an|project|chuong trinh|program|hop dong|contract|goi thau)"
+    r"\s+(?:(?:so|ma|mang ten|ten)\s+)?)?[\"'“‘]?$"
+)
+_PLAN_METRIC_CONTEXT = re.compile(r"\b(?:ke hoach|muc tieu|chi tieu|du kien|plans?|targets?)\b")
+_PLAN_METRIC_COMPARISON = re.compile(
+    r"\b(?:so voi (?:thuc te|ket qua)|thuc te|hoan thanh (?:bao nhieu|ke hoach)|"
+    r"ket qua (?:thuc hien|so voi)|plan (?:versus|vs)|actual(?:ly)?)\b"
+)
+_PLAN_METRICS = tuple(re.compile(pattern) for pattern in (
+    r"\b(?:loi nhuan sau thue|lai sau thue|lnst|net (?:profit|income)|after.tax profit)\b",
+    r"\b(?:loi nhuan truoc thue|lai truoc thue|lntt|pre.tax profit)\b",
+    r"\b(?:doanh thu|revenues?)\b",
+    r"\b(?:san luong|production volume|output)\b",
+    r"\b(?:von dau tu|investment capital)\b",
+))
+_EQUITY_SCOPE = re.compile(
+    r"\b(?:von|co phan|co phieu|cong ty con|equity|shares?|stake|subsidiary)\b"
+)
+_STAKE_SALE = re.compile(
+    r"\b(?:" + "|".join(re.escape(fold_text(term)) for term in _STAKE_SALE_TERMS)
+    + r"|phan phoi)\b"
+)
+_STAKE_SALE_REQUEST = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(term.casefold()) for term in _STAKE_SALE_TERMS) + r")(?!\w)"
+    r"|\b(?:ban (?:co phieu|co phan|von)|chuyen nhuong|thoai von)\b"
+)
+_DISBURSEMENT_REQUEST = re.compile(
+    r"\b(?:giai ngan|su dung von|su dung (?:tien|so tien)|thu rong|"
+    r"net proceeds|disbursement|use of proceeds)\b|"
+    r"\b(?:tien|von)\b[^.;?!]{0,50}\b(?:ipo|phat hanh|chao ban)\b"
+)
+_DISBURSEMENT_SOURCE = re.compile(
+    r"\b(?:giai ngan|thu rong|su dung (?:het |toan bo )?(?:tien|so tien|von)|"
+    r"net proceeds|disburse(?:ment|d)?|use of proceeds)\b"
+)
+_NAME_CHANGE = re.compile(
+    r"\b(?:doi (?:sang )?ten|doi sang|renam(?:e|ed|ing)|rebrand(?:ed|ing)?|"
+    r"thay doi[^.;?!]{0,70}\bten|change[ds]? (?:its |the )?name)\b"
+)
+_NAME_CHANGE_SUBJECT = re.compile(
+    r"(?P<name>[A-ZÀ-Ỹ][\w&.-]*(?:\s+[A-ZÀ-Ỹ][\w&.-]*){0,5})\s+"
+    r"(?i:đổi(?: sang)? tên|đổi sang|doi(?: sang)? ten|doi sang|"
+    r"renam(?:e|ed|ing)|rebrand(?:ed|ing)?|change[ds]? (?:its |the )?name)\b"
 )
 _BROAD_NEWS_WORDS = {"ban", "cap", "cho", "di", "minh", "nao", "nhat", "nhe", "oi", "toi", "tui"}
 _GENERIC_QUERY_TERMS = {
@@ -315,8 +399,27 @@ def primary_search_text(document: NewsDocument) -> str:
     text stays untouched; this view is only used to decide retrieval eligibility.
     """
     markers = list(_RELATED_DATE.finditer(document.text))
-    body = document.text[: markers[0].start()] if len(markers) >= 2 else document.text
+    ranges = retained_article_ranges(document.text)
+    if len(ranges) > 1:
+        body = " ".join(document.text[start:end] for start, end in ranges)
+    else:
+        body = document.text[:markers[0].start()] if len(markers) >= 2 else document.text
     return f"{document.title} {body}".strip()
+
+
+def retained_article_ranges(text: str) -> tuple[tuple[int, int], ...]:
+    """Recover a declared company body following embedded recommendation cards.
+
+    Ranges address immutable retained text so citations keep their original
+    offsets. A recognizable issuer declaration is required before separating
+    a body that the publisher concatenated onto its final recommendation.
+    """
+    markers = list(_RELATED_DATE.finditer(text))
+    if len(markers) >= 2 and (
+        restart := _ARTICLE_BODY_RESTART.search(text, markers[-1].end())
+    ):
+        return ((0, markers[0].start()), (restart.start(), len(text)))
+    return ((0, len(text)),)
 
 
 def is_related_story_span(text: str) -> bool:
@@ -354,14 +457,17 @@ def _event_group(document: NewsDocument) -> str:
     return f"headline:{_title_key(document.title)}"
 
 
-def _window_anchor(document: NewsDocument):
-    if (
-        document.updated_at
-        and document.published_at
-        and document.updated_at > document.published_at
-    ):
-        return document.updated_at
-    return document.published_at or document.updated_at
+def _window_anchor(document: NewsDocument, query: NewsQuery | None = None):
+    return _window_timestamp(document.published_at, document.updated_at, query)
+
+
+def _window_timestamp(published, updated, query: NewsQuery | None):
+    if query and query.window_basis == "publication":
+        return published
+    is_revision = updated is not None and (published is None or updated > published)
+    if query and query.window_basis == "update":
+        return updated if is_revision else None
+    return updated if is_revision else published
 
 
 def _knowledge_time(document: NewsDocument):
@@ -398,18 +504,60 @@ def _ticker_match(
     ticker: str,
     question: str | None = None,
 ) -> bool:
-    resolved = set(resolve_tickers(primary_search_text(document)))
+    return article_matches_ticker(document.title, document.text, ticker, question)
+
+
+def article_matches_ticker(
+    title: str, text: str, ticker: str, question: str | None = None,
+) -> bool:
+    """Apply the same issuer relevance rule to stored rows and research documents."""
+    markers = list(_RELATED_DATE.finditer(text))
+    body = text[:markers[0].start()] if len(markers) >= 2 else text
+    article_text = f"{title} {body}"
+    resolved = set(resolve_tickers(article_text))
     normalized_ticker = ticker.upper()
+    literal_ticker = None
+    if not is_catalog_ticker(normalized_ticker) and re.fullmatch(
+        r"[A-Z][A-Z0-9]{2,5}", normalized_ticker,
+    ):
+        literal_ticker = re.compile(rf"(?<!\w){normalized_ticker}(?!\w)")
+        body_declaration = re.compile(
+            rf"(?i:\b(?:m[aã](?: ch[uứ]ng kho[aá]n| (?:c[oổ] phi[eế]u|ck))?|"
+            rf"ticker|hose|hnx|upcom|nyse|nasdaq)(?:\s*[:\-]\s*|\s+))"
+            rf"{literal_ticker.pattern}|\(\s*{literal_ticker.pattern}\s*\)"
+        )
+        if literal_ticker.search(title) or any(
+            body_declaration.search(span) for span in _retained_sentence_spans(text)
+        ):
+            resolved.add(normalized_ticker)
     if normalized_ticker not in resolved:
+        return False
+    folded_title = fold_text(title)
+    folded_body = fold_text(body)
+    folded_question = fold_text(question or "")
+    school_subject = _SCHOOL.search(f"{folded_title} {folded_body}") or (
+        _SCHOOL_ABBREVIATION.search(article_text)
+    )
+    if (
+        school_subject
+        and not (_SPORT.search(folded_question) or _SPORT_ROUND.search(folded_question))
+        and (_SPORT.search(folded_title) or _SPORT_ROUND.search(folded_title)
+             or question is None and _SPORT.search(folded_body))
+        and not _SPORT_COMPANY_EVENT.search(folded_title)
+    ):
         return False
 
     # A strongly identified headline issuer is the primary subject. A stray
     # historical mention in the body must not turn a subsidiary profile into
     # parent-company news. Permit secondary issuers only for an explicit
     # multi-issuer request and only when the retained article text names them.
-    headline_issuers = set(resolve_tickers(document.title))
+    headline_issuers = set(resolve_tickers(title))
+    if literal_ticker and literal_ticker.search(title):
+        headline_issuers.add(normalized_ticker)
     if headline_issuers and normalized_ticker not in headline_issuers:
         requested_issuers = set(resolve_tickers(question or "", user_query=True))
+        if literal_ticker and literal_ticker.search(question or ""):
+            requested_issuers.add(normalized_ticker)
         if len(requested_issuers) < 2:
             return False
     return True
@@ -482,7 +630,12 @@ def _country_is_linked(document: NewsDocument, query: NewsQuery) -> bool:
     ):
         return True
     resolved = set(resolve_tickers(text))
-    return bool(resolved & set(query.tickers))
+    if resolved & set(query.tickers):
+        return True
+    return bool(
+        re.search(r"\b(?:ma chung khoan|hose|hnx|upcom)\b", fold_text(text))
+        and any(_ticker_match(document, ticker, query.question) for ticker in query.tickers)
+    )
 
 
 def _has_explicit_macro_context_link(document: NewsDocument, query: NewsQuery) -> bool:
@@ -518,7 +671,53 @@ def _has_explicit_macro_context_link(document: NewsDocument, query: NewsQuery) -
     return vietnam_source or bool(tokens & _MACRO_LINK_TERMS)
 
 
+def requested_event_clause_matches(question: str, passage: str) -> bool | None:
+    """Recognize an explicitly requested corporate event in one source clause."""
+    rename_subject = _NAME_CHANGE_SUBJECT.search(question)
+    literal = unicodedata.normalize("NFC", question.casefold())
+    question = fold_text(question)
+    sale = _STAKE_SALE_REQUEST.search(literal) and _EQUITY_SCOPE.search(question)
+    disbursement = bool(_DISBURSEMENT_REQUEST.search(question))
+    rename = bool(_NAME_CHANGE.search(question))
+    metrics = [pattern for pattern in _PLAN_METRICS if pattern.search(question)] if (
+        _PLAN_METRIC_CONTEXT.search(question)
+    ) else []
+    if not metrics and _PLAN_METRIC_CONTEXT.search(question) and re.search(
+        r"\b(?:loi nhuan|lai)\b", question,
+    ):
+        metrics = [re.compile(r"\b(?:loi nhuan|lai)\b")]
+    if not sale and not metrics and not disbursement and not rename:
+        return None
+    passage = fold_text(passage)
+    sale_match = bool(sale and _STAKE_SALE.search(passage) and _EQUITY_SCOPE.search(passage))
+    metric_match = bool(
+        metrics
+        and (_PLAN_METRIC_COMPARISON.search(question) or _PLAN_METRIC_CONTEXT.search(passage))
+        and any(pattern.search(passage) for pattern in metrics)
+    )
+    rename_match = bool(rename and _NAME_CHANGE.search(passage))
+    if rename_match and rename_subject:
+        subject = rename_subject["name"]
+        if len(subject.split()) > 1 or subject.isupper():
+            rename_match = phrase_in(passage, subject)
+    return (
+        sale_match or metric_match or rename_match
+        or bool(disbursement and _DISBURSEMENT_SOURCE.search(passage))
+    )
+
+
+def _requested_event_kind_matches(document: NewsDocument, query: NewsQuery) -> bool | None:
+    matches = [requested_event_clause_matches(query.question, passage)
+               for passage in _retained_sentence_spans(document.text)]
+    if any(matches):
+        return True
+    return False if False in matches else None
+
+
 def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
+    requested_kind = _requested_event_kind_matches(document, query)
+    if requested_kind is False:
+        return False
     focus = query_news_focus(query)
     if focus.required_phrases:
         return (not query.tickers or _country_is_linked(document, query)) and any(
@@ -574,13 +773,6 @@ def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
     ticker_linked = any(_ticker_match(document, ticker, query.question) for ticker in query.tickers)
     if query.tickers and not ticker_linked and not macro_context and not focused_body:
         return False
-    if (
-        ticker_linked and not _SPORT.search(fold_text(query.question))
-        and _SPORT.search(fold_text(document.title))
-        and _SCHOOL.search(fold_text(primary_search_text(document)))
-        and not _SPORT_COMPANY_EVENT.search(fold_text(document.title))
-    ):
-        return False
     document_terms = set(_tokens(f"{primary_search_text(document)} {' '.join(document.topics)}"))
     matches_keyword = _keyword_match(keyword_terms, document_terms)
     matches_topic = _topic_terms_match(document, set(query.topics))
@@ -589,7 +781,7 @@ def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
     if keyword_terms:
         if focus.verification and focus.subject_groups and focus.event_groups:
             return True  # passed the stronger entity/event contract above
-        return matches_keyword
+        return matches_keyword or requested_kind is True
     # Broad questions such as "what happened today?" intentionally use the
     # date lane as their topic. Entity-specific requests remain hard-filtered.
     return bool(query.tickers) or not query.topics
@@ -627,7 +819,7 @@ def _bm25_scores(query: NewsQuery, documents: Sequence[NewsDocument]) -> dict[st
             )
         if query.topics and _topic_terms_match(document, set(query.topics)):
             score += 1.5
-        anchor = _window_anchor(document)
+        anchor = _window_anchor(document, query)
         age_days = max((query.as_of - anchor).total_seconds() / 86400, 0) if anchor else 3650
         score += 0.15 / (1 + age_days / 7)
         scores[document.id] = score
@@ -643,7 +835,7 @@ class BM25Retriever:
             documents,
             key=lambda document: (
                 scores.get(document.id, 0.0),
-                _window_anchor(document),
+                _window_anchor(document, query) or datetime.min.replace(tzinfo=UTC),
                 document.id,
             ),
             reverse=True,
@@ -910,6 +1102,8 @@ def _event_status_resolution(
 
 
 def _window_contains(query: NewsQuery, anchor, start, end) -> bool:
+    if anchor is None:
+        return False
     if query.explicit_window:
         return start <= anchor < end
     return start <= anchor <= end
@@ -934,7 +1128,7 @@ def _linked_recent_followups(
     )
     output: list[NewsDocument] = []
     for document in as_of_docs:
-        anchor = _window_anchor(document)
+        anchor = _window_anchor(document, query)
         if (
             anchor is None
             or not _window_contains(query, anchor, start, end)
@@ -975,7 +1169,14 @@ def eligible_documents(
         for document in documents
     ):
         warnings.append("event_annotation_not_known_as_of_ignored")
+    start = window_start or query.window_start
+    end = window_end or query.window_end
     as_of_docs = _as_of_documents(query, documents)
+    if query.window_basis != "activity" and not _is_historical_current_status_query(query):
+        as_of_docs = [
+            document for document in as_of_docs
+            if _window_contains(query, _window_anchor(document, query), start, end)
+        ]
     latest = _deduplicate_versions(as_of_docs)
     unsuperseded = _apply_supersession(latest)
     obsolete_assertions, conflicted_assertions, terminal_assertions = _event_status_resolution(
@@ -998,8 +1199,6 @@ def eligible_documents(
         )
     ]
 
-    start = window_start or query.window_start
-    end = window_end or query.window_end
     if _is_historical_current_status_query(query):
         historical, saw_anchor, saw_terminal = _historical_status_documents(
             query,
@@ -1017,7 +1216,7 @@ def eligible_documents(
 
     recent: list[NewsDocument] = []
     for document in survivors:
-        anchor = _window_anchor(document)
+        anchor = _window_anchor(document, query)
         if anchor is None or not _window_contains(query, anchor, start, end):
             continue
         # An old page updated recently is a follow-up only when an exact status
@@ -1045,7 +1244,8 @@ def eligible_documents(
     background = [
         document
         for document in survivors
-        if document not in recent
+        if query.window_basis == "activity"
+        and document not in recent
         and _matches_query(document, query)
         and document.id not in conflicted_assertions
         and _is_effective_background(document, query)
@@ -1126,7 +1326,7 @@ def _cap_by_event(
                         tier = 3
                     elif not (_SCHOOL.search(headline) or _EDUCATION_HEADLINE.search(headline)):
                         tier = 2 if headline_issuers == query.tickers else 1
-                return tier, _window_anchor(document)
+                return tier, _window_anchor(document, query) or datetime.min.replace(tzinfo=UTC)
 
             # A freshly downloaded older article is still an older article.
             ordered.sort(key=recency_key, reverse=True)
@@ -1174,15 +1374,15 @@ class NewsRetrievalResult:
     research_context: dict | None = None
 
 
-def _source_reference(document: NewsDocument) -> tuple[str, str] | None:
+def _source_reference(document: NewsDocument, issuer: str | None = None) -> tuple[str, str] | None:
     """Find one explicit program/project/contract identifier in retained text.
 
     These identities are derived for this request, never persisted as source
     annotations. An article naming several references is not a bridge that can
     silently merge those events. Common issuer/topic/month words are not keys.
     """
-    text = unicodedata.normalize("NFD", primary_search_text(document).casefold())
-    folded = "".join(c for c in text if unicodedata.category(c) != "Mn").replace("đ", "d")
+    text = primary_search_text(document)
+    folded = _history_text(text)
     references = {
         (match.group(1), " ".join(match.group(2).split()))
         for match in re.finditer(
@@ -1192,7 +1392,9 @@ def _source_reference(document: NewsDocument) -> tuple[str, str] | None:
             folded,
         )
     }
-    issuers = resolve_tickers(primary_search_text(document))
+    issuers = resolve_tickers(text)
+    if not issuers and issuer and _ticker_match(document, issuer):
+        issuers = [issuer]
     if len(references) != 1 or len(issuers) != 1:
         return None
     kind, identifier = next(iter(references))
@@ -1200,7 +1402,7 @@ def _source_reference(document: NewsDocument) -> tuple[str, str] | None:
     for match in re.finditer(
         r"\b(?i:ông|bà|mr\.?|ms\.?)\s+"
         r"([^\W\d_]+(?:\s+[^\W\d_]+){0,5})",
-        primary_search_text(document),
+        text,
     ):
         name_parts = []
         for word in match.group(1).split():
@@ -1220,7 +1422,7 @@ def _source_reference(document: NewsDocument) -> tuple[str, str] | None:
 
 
 def _history_components(
-    documents: Sequence[NewsDocument],
+    documents: Sequence[NewsDocument], issuer: str | None = None,
 ) -> list[tuple[list[NewsDocument], list[str]]]:
     """Unite explicit known lineage and unambiguous source reference identities."""
     by_id = {document.id: document for document in documents}
@@ -1254,7 +1456,7 @@ def _history_components(
         revision_key = _version_key(document)
         prior_revision = revision_roots.setdefault(revision_key, document.id)
         union(prior_revision, document.id, "same_canonical_source_revision")
-        reference = _source_reference(document)
+        reference = _source_reference(document, issuer)
         if reference is not None:
             key, label = reference
             prior_reference = reference_roots.setdefault(key, document.id)
@@ -1265,6 +1467,93 @@ def _history_components(
     return [
         (group, sorted({reason for doc in group for reason in reasons[doc.id]}))
         for group in grouped.values()
+    ]
+
+
+def _retained_sentence_spans(text: str) -> list[str]:
+    """Retain sentences with their original wording, excluding recommendation lists."""
+    spans = []
+    for left, right in retained_article_ranges(text):
+        fragment = text[left:right]
+        start = 0
+        for boundary in article_sentence_breaks(fragment):
+            spans.append(fragment[start:boundary.start()])
+            start = boundary.end()
+        spans.append(fragment[start:])
+    return [span for span in spans if span and not is_related_story_span(span)]
+
+
+def _history_text(text: str) -> str:
+    """Fold accents but preserve a source identifier's hyphen or slash."""
+    return "".join(
+        char for char in unicodedata.normalize("NFD", text.casefold())
+        if unicodedata.category(char) != "Mn"
+    ).replace("đ", "d")
+
+
+def _project_history_matches(
+    document: NewsDocument, anchor: str, code_pattern: re.Pattern | None,
+) -> bool:
+    title = _history_text(document.title)
+    title_codes = set(_NAMED_HISTORY_CODE.findall(title))
+    if code_pattern and title_codes and not code_pattern.search(title):
+        return False
+    text = _history_text(primary_search_text(document))
+    pattern = code_pattern or re.compile(rf"(?<!\w){re.escape(_history_text(anchor))}(?!\w)")
+    return any(
+        not _HISTORY_IDENTITY_NEGATION.search(text[:match.start()])
+        for match in pattern.finditer(text)
+    )
+
+
+def _dividend_history_components(
+    documents: Sequence[NewsDocument], query: NewsQuery, fiscal_year: int, *, cash_only: bool,
+) -> list[tuple[list[NewsDocument], list[str]]]:
+    """Use an asserted dividend year to seed each independent event chain."""
+    candidates = []
+    year_anchors = set()
+    installment_anchors = set()
+    requested_installments = set(_DIVIDEND_INSTALLMENT.findall(fold_text(query.question)))
+    installment = next(iter(requested_installments)) if len(requested_installments) == 1 else None
+    for document in documents:
+        if (
+            query.explicit_window and _assertion_time(document) >= query.window_end
+            or not _ticker_match(document, query.tickers[0], query.question)
+        ):
+            continue
+        spans = [document.title, *_retained_sentence_spans(document.text)]
+        dividend_spans = [
+            folded for span in spans if _DIVIDEND_TOPIC.search(folded := fold_text(span))
+        ]
+        if not dividend_spans or cash_only and not any(map(_CASH_DIVIDEND.search, dividend_spans)):
+            continue
+        title_years = dividend_fiscal_years(document.title)
+        years = title_years or {year for span in spans for year in dividend_fiscal_years(span)}
+        if not years and _DIVIDEND_TOPIC.search(fold_text(document.title)):
+            # Some publisher extracts embed related links immediately before
+            # the first body paragraph. This source's headline already binds
+            # the issuer and the topic, though it may omit the fiscal year.
+            years = dividend_fiscal_years(document.text)
+        if years and fiscal_year not in years:
+            continue
+        if installment:
+            installments = {
+                number for span in dividend_spans for number in _DIVIDEND_INSTALLMENT.findall(span)
+            }
+            if installments and installment not in installments:
+                continue
+            if installment in installments:
+                installment_anchors.add(document.id)
+        if fiscal_year in years:
+            year_anchors.add(document.id)
+        candidates.append(document)
+
+    # Unspecified years can only enter through a source link to the requested
+    # program. Grouping after the year filter avoids bridging distinct years.
+    return [
+        (group, basis) for group, basis in _history_components(candidates, query.tickers[0])
+        if any(doc.id in year_anchors for doc in group)
+        and (not installment or any(doc.id in installment_anchors for doc in group))
     ]
 
 
@@ -1287,16 +1576,66 @@ def _evolution_retrieval(
     ):
         warnings.append("event_annotation_not_known_as_of_ignored")
     known = _as_of_documents(query, documents)
-    matching = [doc for doc in known if _matches_query(doc, query)]
+    focus = query_news_focus(query)
+    scope = (
+        named_news_scope(query.question)
+        if len(query.tickers) == 1 and not intent.compare_previous else None
+    )
+    request_text = _history_text(query.question)
+    requested_ids = set(re.findall(rf"\b{_HISTORY_CODE}\b", request_text))
+    named_code = (
+        _NAMED_HISTORY_CODE.search(request_text)
+        if len(query.tickers) == 1 and not intent.compare_previous and len(requested_ids) == 1
+        else None
+    )
+    project = scope.project if scope and not focus.event_anchors else None
+    event_scope = scope.label if scope else named_code[1].upper() if named_code else None
+    scoped_dividend = bool(scope and scope.fiscal_year)
+    scoped_reference = bool(named_code or project)
+    explicit_event_focus = (
+        scoped_dividend or scoped_reference or focus.event_anchors or focus.required_topic_groups
+    )
+    dividend_revision_requested = (
+        asks_dividend_revision(query.question) and not intent.compare_previous
+    )
+    revision_requested = not intent.compare_previous and bool(
+        dividend_revision_requested
+        or _HISTORY_CHANGE.search(request_text)
+        or _HISTORY_CHANGE_QUESTION.search(request_text)
+    )
+    if scoped_dividend:
+        components = _dividend_history_components(
+            known, query, scope.fiscal_year, cash_only=scope.label.startswith("cổ tức tiền mặt"),
+        )
+        matching = [doc for component, _ in components for doc in component]
+    elif scoped_reference:
+        code_pattern = (
+            re.compile(rf"(?<![\w/-]){re.escape(named_code[1])}(?![\w/-])") if named_code else None
+        )
+        matching = []
+        for doc in known:
+            if (
+                query.explicit_window and query.window_basis == "activity"
+                and _assertion_time(doc) >= query.window_end
+            ):
+                continue
+            if not _ticker_match(doc, query.tickers[0], query.question):
+                continue
+            if _project_history_matches(doc, project or "", code_pattern):
+                matching.append(doc)
+        components = _history_components(matching, query.tickers[0])
+    else:
+        components = _history_components(known)
+        matching = [doc for doc in known if _matches_query(doc, query)]
+    scores = _bm25_scores(query, known)
     seeds = [
         doc for doc in matching
-        if _window_contains(query, _window_anchor(doc), query.window_start, query.window_end)
+        if ((scoped_dividend or scoped_reference) and not query.explicit_window)
+        or _window_contains(query, _window_anchor(doc, query), query.window_start, query.window_end)
     ]
     no_recent_update = False
     # A status by a cutoff differs from a publication-day-only request.
-    as_of_text = unicodedata.normalize("NFD", query.question.casefold())
-    as_of_text = "".join(c for c in as_of_text if unicodedata.category(c) != "Mn").replace("đ", "d")
-    as_of_status = bool(re.search(r"\b(?:den ngay|as of)\b", as_of_text))
+    as_of_status = bool(re.search(r"\b(?:den ngay|as of)\b", request_text))
     if not seeds and as_of_status:
         prior_known = [doc for doc in matching if _assertion_time(doc) < query.window_end]
         if prior_known:
@@ -1305,7 +1644,8 @@ def _evolution_retrieval(
     if not seeds and not query.explicit_window:
         seeds = [
             doc for doc in matching
-            if query.as_of - timedelta(days=_EXPANDED_DAYS) <= _window_anchor(doc) <= query.as_of
+            if _window_contains(query, _window_anchor(doc, query),
+                                query.as_of - timedelta(days=_EXPANDED_DAYS), query.as_of)
         ]
         if seeds:
             warnings.append("news_window_expanded_to_30_days")
@@ -1318,7 +1658,6 @@ def _evolution_retrieval(
     if not query.explicit_window:
         # Explicitly named projects each need a source even when only another
         # project has a recent update. This does not join unrelated histories.
-        requested_ids = set(re.findall(r"\b[a-z][a-z0-9]*(?:[-/][a-z0-9]+)+\b", as_of_text))
         anchors: dict[str, list[NewsDocument]] = defaultdict(list)
         for doc in matching:
             reference = _source_reference(doc)
@@ -1338,39 +1677,41 @@ def _evolution_retrieval(
         # multi-stage event, then let normal ranking and grouping decide.
         matching_ids = {doc.id for doc in matching}
         seeded_ids = {doc.id for doc in seeds}
-        historical_scores = _bm25_scores(query, known)
-        for component, _basis in _history_components(known):
+        for component, _basis in components:
             if len({_assertion_time(doc) for doc in component}) < 2:
                 continue
             relevant = [doc for doc in component if doc.id in matching_ids]
             if not relevant or any(doc.id in seeded_ids for doc in component):
                 continue
-            endpoint = max(relevant, key=lambda doc: (historical_scores.get(doc.id, 0),
+            endpoint = max(relevant, key=lambda doc: (scores.get(doc.id, 0),
                                                        _assertion_time(doc), doc.id))
             seeds.append(endpoint)
             seeded_ids.add(endpoint.id)
     ranked = ranker.rank(query, seeds)
     seed_order = {doc.id: index for index, doc in enumerate(ranked) if doc in seeds}
-    scores = _bm25_scores(query, known)
     groups = []
-    for component, basis in _history_components(known):
+    for component, basis in components:
         relevant_seeds = [doc for doc in component if doc.id in seed_order]
         if not relevant_seeds:
             continue
         # Do not cross an explicit publication end when adding related context.
-        focus = query_news_focus(query)
         component = [
             doc for doc in component
-            if not query.explicit_window or _assertion_time(doc) < query.window_end
+            if not query.explicit_window or (
+                _window_contains(query, _window_anchor(doc, query),
+                                 query.window_start, query.window_end)
+                if query.window_basis != "activity"
+                else _assertion_time(doc) < query.window_end
+            )
         ]
-        if focus.event_anchors or focus.required_topic_groups:
+        if explicit_event_focus:
             # Named events and fiscal programs should not borrow stages from
             # another scope, even when a source has linked annotations.
             component = [
                 doc for doc in component if doc in matching and (
                     not query.explicit_window
                     or _window_contains(
-                        query, _window_anchor(doc), query.window_start, query.window_end,
+                        query, _window_anchor(doc, query), query.window_start, query.window_end,
                     )
                 )
             ]
@@ -1380,13 +1721,25 @@ def _evolution_retrieval(
         # historical stages. Distinct revisions/stages from that origin remain.
         unique: dict[tuple[str, str], NewsDocument] = {}
         for doc in sorted(component, key=lambda item: (_assertion_time(item), item.id)):
-            unique.setdefault((doc.origin_group, doc.content_hash), doc)
+            identity = ("", doc.source_content_hash) if scoped_dividend else (
+                doc.origin_group, doc.content_hash,
+            )
+            unique.setdefault(identity, doc)
         ordered = sorted(unique.values(), key=lambda doc: (_assertion_time(doc), doc.id))
+        revisions = [
+            doc for doc in ordered if revision_requested and any(
+                matching_news_answer_targets(
+                    ("dividend_revision",), span, context=doc.title, question=query.question,
+                )
+                if dividend_revision_requested else _HISTORY_CHANGE.search(_history_text(span))
+                for span in _retained_sentence_spans(doc.text)
+            )
+        ]
         groups.append({
             "documents": ordered, "link_basis": basis,
-            "priority": min(seed_order[doc.id] for doc in relevant_seeds),
+            "revisions": revisions,
+            "priority": (not revisions, min(seed_order[doc.id] for doc in relevant_seeds)),
         })
-    focus = query_news_focus(query)
     related_updates = []
     if (focus.event_anchors or focus.required_topic_groups) and not intent.compare_previous:
         # A matching name alone does not make an article another stage of a
@@ -1396,11 +1749,12 @@ def _evolution_retrieval(
             if len({_assertion_time(doc) for doc in group["documents"]}) > 1
         ]
         if linked:
+            direct = [group for group in groups if group in linked or group["revisions"]]
             if len(focus.event_anchors) >= 2:
                 # A separately published project update can be relevant without
                 # supplying an explicit link to the earlier source series.
                 related_updates = sorted(
-                    (group for group in groups if group not in linked),
+                    (group for group in groups if group not in direct),
                     key=lambda group: (
                         sum(phrase_in(fold_text(group["documents"][-1].title), anchor)
                             for anchor in focus.event_anchors),
@@ -1408,7 +1762,7 @@ def _evolution_retrieval(
                     ),
                     reverse=True,
                 )[:1]
-            groups = linked
+            groups = direct
     groups.sort(key=lambda group: group["priority"])
     selected: list[NewsDocument] = []
 
@@ -1416,10 +1770,12 @@ def _evolution_retrieval(
         if len(selected) < query.top_k and all(item.id != doc.id for item in selected):
             selected.append(doc)
 
-    # Keep both ends of a chronology before its intermediate stages. A strict
-    # overall document budget still applies; truncation is exposed below.
+    # Reserve space for the requested revision and its endpoints before
+    # filling the remaining budget with other stages.
     for group in groups:
         ordered = group["documents"]
+        for doc in reversed(group["revisions"]):
+            add(doc)
         add(ordered[0])
         add(ordered[-1])
     for group in related_updates:
@@ -1471,14 +1827,17 @@ def _evolution_retrieval(
             else f"history:{all_docs[0].id}"
         )
         linked_history = len({_assertion_time(doc) for doc in visible}) > 1
-        context_groups.append({
+        context_group = {
             "group_id": group_id,
             "source_document_ids": [doc.id for doc in visible],
             "link_basis": group["link_basis"], "timeline": timeline,
             "has_linked_history": linked_history,
             "history_truncated": len(visible) < len(all_docs),
             "conflicting_source_ids": sorted(conflict_ids),
-        })
+        }
+        if explicit_event_focus:
+            context_group["focus_match"] = group not in related_updates
+        context_groups.append(context_group)
     # Return documents in the same order as their explicit grouped timeline.
     by_id = {doc.id: doc for doc in selected}
     selected = [by_id[item["source_document_id"]] for group in context_groups
@@ -1496,6 +1855,8 @@ def _evolution_retrieval(
                                   if len(group["source_document_ids"]) == 1],
         "warnings": list(dict.fromkeys(warnings)),
     }
+    if event_scope:
+        research_context["event_scope"] = event_scope
     return NewsRetrievalResult(
         selected, list(dict.fromkeys(warnings)),
         {doc.id: scores.get(doc.id, 0.0) for doc in selected}, research_context,

@@ -1,9 +1,19 @@
 [CmdletBinding()]
-param([switch]$CheckOnly, [switch]$Automatic, [switch]$Restart, [switch]$StopOnly)
+param(
+  [switch]$CheckOnly, [switch]$Automatic, [switch]$Restart, [switch]$StopOnly,
+  [string]$PythonPath = '', [string]$EnvFile = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$python = Join-Path $repoRoot 'backend\.venv\Scripts\python.exe'
+$python = if ($PythonPath) { (Resolve-Path -LiteralPath $PythonPath).Path } else { Join-Path $repoRoot 'backend\.venv\Scripts\python.exe' }
+$workerArgs = @('-m', 'app.integrations.telegram')
+$processArgs = @('-m', 'app.integrations.telegram')
+if ($EnvFile) {
+  $resolvedEnvFile = (Resolve-Path -LiteralPath $EnvFile).Path
+  $workerArgs += @('--env-file', $resolvedEnvFile)
+  $processArgs += @('--env-file', ('"' + $resolvedEnvFile + '"'))
+}
 $runtime = Join-Path $repoRoot '.runtime'
 $env:PYTHONPATH = Join-Path $repoRoot 'backend'
 $env:PYTHONIOENCODING = 'utf-8'
@@ -31,7 +41,7 @@ if (($Restart -or $StopOnly) -and -not $CheckOnly) {
   }
   if ($StopOnly) { exit 0 }
 }
-$reportText = & $python -m app.integrations.telegram --check
+$reportText = & $python @workerArgs --check
 if ($LASTEXITCODE -ne 0) { throw 'Telegram configuration is invalid. No token is printed.' }
 $report = $reportText | ConvertFrom-Json
 if ($CheckOnly) { $reportText; exit 0 }
@@ -56,7 +66,7 @@ if (Test-Path -LiteralPath $pidFile) {
     }
   }
 }
-$worker = Start-Process -FilePath $python -WindowStyle Hidden -WorkingDirectory (Join-Path $repoRoot 'backend') -ArgumentList @('-m','app.integrations.telegram') -RedirectStandardOutput (Join-Path $runtime 'telegram-worker.stdout.log') -RedirectStandardError (Join-Path $runtime 'telegram-worker.stderr.log') -PassThru
+$worker = Start-Process -FilePath $python -WindowStyle Hidden -WorkingDirectory (Join-Path $repoRoot 'backend') -ArgumentList $processArgs -RedirectStandardOutput (Join-Path $runtime 'telegram-worker.stdout.log') -RedirectStandardError (Join-Path $runtime 'telegram-worker.stderr.log') -PassThru
 if ($worker.WaitForExit(1500)) { throw 'Telegram worker exited. Check its sanitized log; do not post your .env.' }
 $workerProcessId = $worker.Id
 $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($worker.Id)" -ErrorAction SilentlyContinue

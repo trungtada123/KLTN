@@ -7,11 +7,23 @@ from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from app.contexts.news.application.disclosure_intent import dividend_time_is_event_schedule
 from app.contexts.news.application.event_scope import (
+    asks_dividend_revision,
     has_only_dividend_fiscal_year,
     named_news_scope,
 )
-from app.contexts.news.application.planner import news_search_focus, resolve_tickers
+from app.contexts.news.application.planner import (
+    news_knowledge_boundary,
+    news_knowledge_day,
+    news_publication_month,
+    news_relative_day,
+    news_requested_day,
+    news_rolling_hours,
+    news_search_focus,
+    news_window_basis,
+    resolve_tickers,
+)
 from app.contexts.news.application.search_focus import (
     bind_literal_subject,
     bind_named_event,
@@ -51,6 +63,20 @@ def news_request_from_task(
         if literal_question and len(task.entities) == 1 and not task.unverified_hints
         else None
     )
+    request_text = literal_question or task.interpreted_question
+    scheduled_dividend = dividend_time_is_event_schedule(request_text)
+    knowledge_day = news_knowledge_day(request_text)
+    if knowledge_day:
+        as_of = news_knowledge_boundary(knowledge_day, as_of)
+    if (scheduled_dividend or knowledge_day) and window.kind in {
+        "date", "date_range", "calendar_period", "relative",
+    }:
+        window = type(window)()
+    hours = news_rolling_hours(request_text)
+    requested_day = news_requested_day(request_text)
+    requested_basis = news_window_basis(request_text, explicit=True)
+    relative_day = news_relative_day(request_text, as_of)
+    publication_month = news_publication_month(request_text)
     explicit = False
     start = as_of - timedelta(days=7)
     end = as_of
@@ -65,7 +91,20 @@ def news_request_from_task(
         )
         and has_only_dividend_fiscal_year(literal_question, fiscal_start.year)
     )
-    if fiscal_year_as_publication_window and fiscal_start is not None:
+    if hours is not None:
+        # A model plan can preserve the number while changing the unit.
+        start = as_of - timedelta(hours=hours)
+        explicit = True
+    elif (explicit_day := requested_day or relative_day) and requested_basis != "activity":
+        start = datetime.combine(explicit_day, time.min, VN).astimezone(UTC)
+        end = min(start + timedelta(days=1), as_of)
+        explicit = True
+    elif publication_month:
+        first_day, last_day = publication_month
+        start = datetime.combine(first_day, time.min, VN).astimezone(UTC)
+        end = min(datetime.combine(last_day + timedelta(days=1), time.min, VN).astimezone(UTC), as_of)
+        explicit = True
+    elif fiscal_year_as_publication_window and fiscal_start is not None:
         start = min(datetime.combine(fiscal_start, time.min, VN).astimezone(UTC), as_of)
         explicit = True
     elif window.kind in {"date_range", "calendar_period"}:
@@ -89,9 +128,12 @@ def news_request_from_task(
         )
         explicit = True
     elif window.kind == "rolling":
-        if window.unit != "calendar_days" or not window.count:
-            raise ValueError("News rolling windows must resolve to calendar days")
-        start = as_of - timedelta(days=window.count)
+        if window.unit not in {"calendar_days", "hours"} or not window.count:
+            raise ValueError("News rolling windows require calendar days or hours")
+        duration = (
+            timedelta(hours=window.count) if window.unit == "hours" else timedelta(days=window.count)
+        )
+        start = as_of - duration
         explicit = True
     elif window.kind in {"unspecified", "latest_available"} and scope and (
         scope.fiscal_year or scope.action_year
@@ -108,7 +150,7 @@ def news_request_from_task(
         start = as_of - timedelta(days=366)
     elif window.kind not in {"unspecified", "latest_available", "since_previous_read"}:
         raise ValueError("Unresolved News time window")
-    mode = "live" if task.constraints.source_mode == "live" else "snapshot"
+    mode = "live" if task.constraints.source_mode == "live" and not knowledge_day else "snapshot"
     if snapshot_id and mode == "live":
         raise ValueError("A pinned snapshot cannot update current web sources")
     subjects = [entity.ticker or entity.mention for entity in task.entities]
@@ -151,6 +193,11 @@ def news_request_from_task(
         focus = bind_scoped_event(
             focus, scope.label, project=scope.project, fiscal_year=scope.fiscal_year,
         )
+        if scope.fiscal_year and mode == "live" and asks_dividend_revision(literal_question):
+            event_query = focus.search_queries[-1]
+            focus = replace(focus, search_queries=(
+                f"{event_query} nghị quyết điều chỉnh phương án", *focus.search_queries,
+            ))
     elif literal_question and not task.unverified_hints:
         issuer_aliases = tuple(entity.mention for entity in task.entities if entity.ticker)
         if task.operation == "latest" and len(task.entities) <= 1:
@@ -216,9 +263,11 @@ def news_request_from_task(
         topics=topics,
         keywords=keywords,
         as_of=as_of,
-        window_start=start,
+        window_start=min(start, end),
         window_end=end,
         explicit_window=explicit,
+        window_basis=news_window_basis(request_text, explicit=explicit),
+        requested_day=requested_day or (window.date if window.kind == "date" else None),
         mode=mode,
         snapshot_id=snapshot_id,
         top_k=top_k,

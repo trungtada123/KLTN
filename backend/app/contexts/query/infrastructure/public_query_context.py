@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from datetime import datetime
 
 from app.contexts.market.application.data_catalog import build_data_catalog
-from app.contexts.news.application.planner import _COMPANY_ALIASES
+from app.contexts.news.application.planner import _COMPANY_ALIASES, _TICKER_NAMES, resolve_tickers
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
 from app.db.models import InstrumentRecord
 from app.integrations.financial_report_selection import COMPANY_ALIASES, current_report_documents
@@ -157,6 +157,14 @@ def build_public_query_context(
                     id=aliases[0].upper(), name=aliases[0], aliases=list(aliases), services=["news"]
                 )
             )
+    for ticker in resolve_tickers(question, user_query=True):
+        if ticker in _TICKER_NAMES and not any(row.get("ticker") == ticker for row in entities):
+            name = _TICKER_NAMES[ticker]
+            aliases = [alias for alias, owner in _COMPANY_ALIASES.items() if owner == ticker]
+            entities.append(dict(
+                id=ticker, ticker=ticker, name=name, services=["news"],
+                aliases=list(dict.fromkeys([ticker, name, *aliases])),
+            ))
     return dict(
         calendar_anchor=now.isoformat(),
         timezone="Asia/Ho_Chi_Minh",

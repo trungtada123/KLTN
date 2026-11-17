@@ -27,6 +27,7 @@ type LiveStatus = {
   mapping_error: string | null;
   fcdata_configured: boolean;
   trading_configured: boolean;
+  trading_configured_from_env?: boolean;
   ready_for_fcdata: boolean;
   ready_for_trading: boolean;
 };
@@ -481,7 +482,7 @@ export function ConnectionsPage() {
           <p className="section-kicker">Tài khoản &amp; dữ liệu</p>
           <h1 id="connections-page-title">Kết nối SSI</h1>
           <p className="connections-lede">
-            Dữ liệu giá FCData dùng cấu hình chung của hệ thống. Kết nối SSI Trading bằng khóa của bạn để đọc tiểu khoản và danh mục riêng.
+            Dữ liệu giá FCData dùng cấu hình chung của hệ thống. Xác thực SSI Trading để đọc tiểu khoản và danh mục.
           </p>
         </div>
         <button
@@ -579,7 +580,7 @@ export function ConnectionsPage() {
 
           <dl className="connections-facts">
             <div>
-              <dt>Khóa Trading của phiên riêng</dt>
+              <dt>Khóa SSI Trading</dt>
               <dd>{tradingCredential.label}</dd>
             </div>
             <div>
@@ -596,11 +597,17 @@ export function ConnectionsPage() {
             </div>
           </dl>
 
-          <TradingCredentialsForm
-            configured={statuses.trading?.configured === true}
-            encryptionConfigured={statuses.trading?.encryption_configured === true}
-            onSave={savePrivateTradingCredentials}
-          />
+          {liveStatus?.trading_configured_from_env ? (
+            <p className="connections-section-note">
+              Đã nạp khóa SSI Trading từ cấu hình máy. Bấm bắt đầu xác thực để nhập OTP.
+            </p>
+          ) : (
+            <TradingCredentialsForm
+              configured={statuses.trading?.configured === true}
+              encryptionConfigured={statuses.trading?.encryption_configured === true}
+              onSave={savePrivateTradingCredentials}
+            />
+          )}
 
           {session && (
             <div className={`connections-session-state connections-session-${sessionStatus?.tone ?? "neutral"}`} role="status">

@@ -425,6 +425,11 @@ def live_status(
     trading_configured = (
         _ensure_system_trading_credentials(vault, user_id) if user_id is not None else False
     )
+    trading_configured_from_env = (
+        trading_configured
+        and not get_settings().portfolio_private_auth_enabled
+        and _system_trading_credentials() is not None
+    )
     return {
         "live_enabled": live_enabled,
         "protocol": get_settings().ssi_fcdata_protocol,
@@ -434,6 +439,7 @@ def live_status(
         "mapping_error": mapping_error,
         "fcdata_configured": fcdata_configured,
         "trading_configured": trading_configured,
+        "trading_configured_from_env": trading_configured_from_env,
         "private_session_required": user_id is None,
         "ready_for_fcdata": live_enabled and mapping_configured and fcdata_configured,
         "ready_for_trading": live_enabled and mapping_configured and trading_configured,

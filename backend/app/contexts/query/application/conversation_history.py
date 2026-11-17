@@ -16,6 +16,7 @@ from app.contexts.news.application.planner import (
     requires_market,
     requires_news,
 )
+from app.contexts.news.application.disclosure_intent import corporate_disclosure_requested
 from app.contexts.news.application.research_intent import news_research_intent
 from app.db.models import ConversationRecord, ConversationTurnRecord, QueryTraceRecord
 from sqlalchemy import select
@@ -310,7 +311,7 @@ def _detect_task(question: str) -> str | None:
         term in folded
         for term in ("tin tuc", "tin ve", "news", "su kien", "announcement", "bao chi")
     ) or folded.startswith("tin ")
-    if explicit_news or (news_intent and topics):
+    if explicit_news or corporate_disclosure_requested(question) or (news_intent and topics):
         return "news_market" if market_intent else "news"
     if news_intent and any(term in folded for term in ("moi nhat", "latest", "recent")):
         return "news_market" if market_intent else "news"

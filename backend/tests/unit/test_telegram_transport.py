@@ -16,6 +16,28 @@ _TOKEN = "123456:mock-token-do-not-log"
 
 
 @pytest.mark.asyncio
+async def test_document_upload_keeps_binary_content_and_ambiguous_delivery_is_not_retried():
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.headers["content-type"].startswith("multipart/form-data;")
+        assert b"%PDF-original" in request.content
+        assert b"Trang 3" in request.content
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        transport = TelegramTransport(_TOKEN, client=client)
+        with pytest.raises(TelegramDeliveryUnknown) as exc:
+            await transport.call(
+                "sendDocument", {"chat_id": 42, "caption": "Trang 3"},
+                files={"document": ("report.pdf", b"%PDF-original", "application/pdf")}
+            )
+    assert len(calls) == 1
+    assert _TOKEN not in str(exc.value)
+
+
+@pytest.mark.asyncio
 async def test_call_uses_mock_transport_and_returns_result() -> None:
     requests: list[httpx.Request] = []
 
