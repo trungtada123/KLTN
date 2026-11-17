@@ -145,6 +145,16 @@ def test_local_answer_keeps_currency_uncertainty_visible():
     assert " đồng" not in answer
 
 
+def test_local_pnl_answer_states_when_all_held_positions_are_nonprofitable():
+    snapshot = portfolio()
+    snapshot["holdings"][0]["unrealized_pnl"] = Decimal("-2000000")
+    snapshot["unrealized_pnl"] = Decimal("-6000000")
+    answer = render_portfolio_answer(analyze_portfolio(snapshot), ["unrealized_pnl"])
+    assert "-6.000.000 đồng" in answer
+    assert "FPT đóng góp lỗ lớn nhất" in answer
+    assert "chưa có mã nào lãi" in answer
+
+
 def test_local_answer_contains_exact_assumption_and_user_scenario_results():
     snapshot = portfolio()
     answer = render_portfolio_answer(

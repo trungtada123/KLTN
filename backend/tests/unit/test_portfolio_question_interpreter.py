@@ -147,6 +147,48 @@ async def test_unsupported_advice_stays_explicit():
     assert result.status == "unsupported"
 
 
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        (
+            "Tính theo giá vốn thì tui đang lời hay lỗ? "
+            "Mã nào kéo xuống nhiều nhất, có mã nào đang lời không?",
+            "ready",
+        ),
+        ("So với giá vốn, danh mục đang lỗ bao nhiêu?", "ready"),
+        ("Tính theo giá vốn, tui đang lời bao nhiêu nếu bán?", "unsupported"),
+        ("So với giá vốn tôi đang lời không, riêng phiên này thay đổi bao nhiêu?", "unsupported"),
+        ("Tui đang lời bao nhiêu phần trăm so với giá vốn?", "unsupported"),
+        ("Tính lời lỗ đã chốt của các mã tui đã bán theo giá vốn.", "unsupported"),
+    ],
+)
+async def test_cost_based_pnl_refusal_can_only_be_recovered_for_current_total(question, expected):
+    gateway = Gateway(payload(status="unsupported", intents=[], clarification="Chưa hỗ trợ."))
+    result = await interpret_portfolio_question(question, "synthetic-user", gateway)
+    assert result.status == expected
+    if expected == "ready":
+        assert result.intents == ["unrealized_pnl"]
+        assert result.source == "local"
+        assert result.clarification is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Tháng này tính cả tiền nạp rút thì tui đầu tư lời hay lỗ bao nhiêu phần trăm?",
+        "Tính hiệu suất năm nay sau khi trừ các khoản nạp tiền và rút tiền.",
+    ],
+)
+async def test_cash_flow_adjusted_return_explains_missing_history_without_model(question):
+    gateway = Gateway(RuntimeError("model unavailable"))
+    result = await interpret_portfolio_question(question, "synthetic-user", gateway)
+    assert result.status == "unsupported"
+    assert result.intents == []
+    assert "đầu và cuối kỳ" in result.clarification
+    assert "từng lần nạp/rút" in result.clarification
+    assert gateway.calls == []
+
+
 @pytest.mark.parametrize("model_percent", [-20, 10, 0])
 async def test_scenario_rejects_model_hallucinated_magnitude_or_direction(model_percent):
     gateway = Gateway(

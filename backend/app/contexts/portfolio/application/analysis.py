@@ -205,6 +205,15 @@ def render_portfolio_answer(
                         f"{row.get('ticker')} đóng góp {label} lớn nhất với "
                         f"{_format(row.get('unrealized_pnl'), signed=True)}{money_unit}."
                     )
+            if (
+                "unrealized_pnl" in intents
+                and analysis.get("top_gain") is None
+                and any(
+                    (_decimal(row.get("quantity")) or Decimal(0)) > 0
+                    for row in analysis.get("holdings", [])
+                )
+            ):
+                paragraphs.append("Trong các mã đang nắm, hiện chưa có mã nào lãi theo giá vốn.")
         else:
             paragraphs.append("Chưa đủ giá hoặc giá vốn để tính lãi/lỗ toàn bộ phần cổ phiếu.")
     if scenario is not None:
