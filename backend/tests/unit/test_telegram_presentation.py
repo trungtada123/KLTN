@@ -17,6 +17,21 @@ def utf16_length(value: str) -> int:
     return len(value.encode("utf-16-le")) // 2
 
 
+def test_financial_answer_names_verified_pdf_pages_without_a_public_trace_link():
+    rendered = render_answer({
+        "trace_id": "fr_private",
+        "status": "success",
+        "answer": "Số dư cuối kỳ là 2.655 đồng.",
+        "financial": {"citations": [{"page": 8}, {"page": 8}, {"page": 9}]},
+    }, web_base_url=WEB)
+
+    assert "Số dư cuối kỳ là 2.655 đồng." in rendered.parts[0]
+    assert "📄 Nguồn BCTC · Trang 8, 9" in rendered.parts[0]
+    assert rendered.evidence_url is None
+    for row in rendered.reply_markup["inline_keyboard"]:
+        assert all("/evidence/" not in button.get("url", "") for button in row)
+
+
 def test_market_response_keeps_synthesis_status_as_of_and_source_provenance() -> None:
     payload = {
         "trace_id": "tr_a1b2c3",

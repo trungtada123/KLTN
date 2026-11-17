@@ -201,16 +201,19 @@ def test_provider_failure_preserves_search_preview_and_retry_status(
     assert client.get(url, headers=OTHER, params=params).status_code == 404
 
 
-def test_owned_history_citation_and_replay_stay_out_of_public_traces(unified):
+@pytest.mark.parametrize("channel", ["web", "telegram"])
+def test_owned_history_citation_and_replay_stay_out_of_public_traces(unified, channel):
     client, conversation, _, worker, ordinary = unified
     assert client.get(REPORTS, headers=OWNER).json()["unified_chat_enabled"] is True
-    pending = ask(client, conversation, "Tổng tài sản là bao nhiêu?").json()["financial"]
+    pending = ask(
+        client, conversation, "Tổng tài sản là bao nhiêu?", channel=channel,
+    ).json()["financial"]
     assert pending["status"] == "clarify" and pending["document_id"] is None
     assert not worker.calls
-    pending = ask(client, conversation, "HPG").json()["financial"]
+    pending = ask(client, conversation, "HPG", channel=channel).json()["financial"]
     assert pending["status"] == "clarify" and pending["revision"] == 2
     choice = _request(
-        "Cuối kỳ", conversation, str(uuid4()),
+        "Cuối kỳ", conversation, str(uuid4()), channel=channel,
         options={"financial_followup": {
             "turn_id": pending["turn_id"], "revision": 2, "option_id": "period",
         }},
@@ -269,11 +272,16 @@ def test_market_and_news_skip_worker_even_with_pending_clarification(unified, mo
     assert unavailable_result.json()["financial"]["status"] == "temporarily_unavailable"
     assert ask(client, conversation, "Giá HPG hôm nay?").status_code == 200
     assert ask(client, conversation, "Tin HPG hôm nay?").status_code == 200
-    assert "financial" not in ask(
+    assert ask(
         client, conversation, "Tổng tài sản HPG cuối kỳ?", channel="telegram",
-    ).json()
+    ).json()["financial"]["status"] == "temporarily_unavailable"
+    for question in ("Giá HPG hôm nay?", "Tin HPG hôm nay?"):
+        assert "financial" not in ask(client, conversation, question, channel="telegram").json()
     reports.settings.financial_reports_unified_chat_enabled = False
-    assert "financial" not in ask(client, conversation, "Tổng tài sản HPG cuối kỳ?").json()
+    for channel in ("web", "telegram"):
+        assert "financial" not in ask(
+            client, conversation, "Tổng tài sản HPG cuối kỳ?", channel=channel,
+        ).json()
 
 
 @pytest.mark.parametrize("first_status", ["draft", "insufficient_evidence"])

@@ -79,6 +79,21 @@ _HELP_TEXT = "\n".join([
     "Không gửi khóa API, OTP hoặc thông tin tài khoản vào bot.",
 ])
 
+_CASH_EQUIVALENTS = r"tien (?:mat )?va (?:cac khoan )?tuong duong tien"
+_PRIVATE_ACCOUNT_QUESTION = re.compile(
+    r"\b(?:portfolio|otp|mat khau|my (?:balance|holdings|portfolio|account)|"
+    rf"(?:danh muc(?: dau tu)?|tai khoan|tieu khoan|vi the|"
+    rf"so du(?: (?:tien(?: mat)?|{_CASH_EQUIVALENTS}))?"
+    r"(?: hien tai| hom nay| con lai)?) "
+    r"(?:cua )?(?:toi|minh|tui|em|ca nhan)|"
+    r"(?:tai khoan|tieu khoan) (?:ssi|ca nhan|giao dich|chung khoan)|"
+    r"so du (?:tien(?: mat)? )?(?:(?:cua|trong|tren|o) )?(?:tai khoan|tieu khoan|vi))\b"
+)
+_PUBLIC_REPORT_BALANCE = re.compile(
+    rf"\b(?:bctc|bao cao (?:tai chinh|tinh hinh tai chinh)|bang can doi ke toan|"
+    rf"{_CASH_EQUIVALENTS})\b"
+)
+
 
 def format_ssc_filings(reports: list[dict[str, Any]], ticker: str) -> str:
     """Compatibility formatter; discovery belongs to the shared backend."""
@@ -135,15 +150,16 @@ class RequestLimiter:
 
 
 def _private_question(text: str) -> bool:
-    folded = "".join(
-        c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn"
+    """Keep account questions on the web while allowing public report balances."""
+    normalized = text.casefold().replace("đ", "d").replace("&", " va ")
+    unaccented = "".join(
+        c for c in unicodedata.normalize("NFD", normalized) if not unicodedata.combining(c)
     )
+    folded = " ".join(re.findall(r"[a-z0-9]+", unaccented))
+    if _PRIVATE_ACCOUNT_QUESTION.search(folded):
+        return True
     return bool(
-        re.search(
-            r"\b(?:portfolio|danh muc (?:cua )?(?:toi|minh)|so du|"
-            r"tai khoan (?:cua )?(?:toi|minh)|otp|mat khau|my (?:balance|holdings))\b",
-            folded,
-        )
+        re.search(r"\bso du\b", folded) and not _PUBLIC_REPORT_BALANCE.search(folded)
     )
 
 

@@ -1309,9 +1309,7 @@ async def query(
     http_response: Response = None,
 ) -> QueryResponse:
     """Run the ordinary query path and optionally persist its conversation turn."""
-    financial_enabled = (
-        reports is not None and reports.unified_chat_enabled and request.channel == "web"
-    )
+    financial_enabled = reports is not None and reports.unified_chat_enabled
     settings = get_settings()
     ai_enabled = request.channel == "web" and settings.query_router_mode == "ai"
     if http_response is not None and (ai_enabled or financial_enabled):

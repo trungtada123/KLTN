@@ -159,6 +159,58 @@ async def test_refresh_is_explicit_and_uses_normal_shared_query(bot):
 
 
 @pytest.mark.parametrize(
+    ("text", "question"),
+    [
+        (
+            "Số dư tiền và các khoản tương đương tiền của FPT là bao nhiêu?",
+            "Số dư tiền và các khoản tương đương tiền của FPT là bao nhiêu?",
+        ),
+        (
+            "/ask Xem giúp tôi số dư các khoản phải thu theo BCTC riêng của FPT.",
+            "Xem giúp tôi số dư các khoản phải thu theo BCTC riêng của FPT.",
+        ),
+        (
+            "so du tien & tuong duong tien cua FPT cuoi thang 6/2026?",
+            "so du tien & tuong duong tien cua FPT cuoi thang 6/2026?",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_public_report_balance_reaches_query_through_intake(bot, text, question):
+    channel = Channel()
+    intake = bot._safe_update(update(text))
+    assert intake["message"]["text"] == text
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, intake)
+    assert channel.questions == [question]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Số dư là bao nhiêu?",
+        "Số dư tài khoản là bao nhiêu?",
+        "Số dư tiền mặt trong tài khoản hôm nay?",
+        "Cho tôi số dư tài khoản SSI.",
+        "Số dư tiền của em là bao nhiêu?",
+        "Số dư tiền và tương đương tiền của tui là bao nhiêu?",
+        "/ask Theo BCTC FPT có bao nhiêu tiền, và cho xem số dư tài khoản của tôi.",
+        "Xem BCTC FPT rồi kiểm tra số dư hiện tại của tôi.",
+    ],
+)
+@pytest.mark.asyncio
+async def test_private_balance_is_removed_before_intake_and_stays_on_web(bot, text):
+    channel = Channel()
+    intake = bot._safe_update(update(text))
+    assert intake["message"]["text"] == "/portfolio"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, intake)
+    assert not any(call[0].startswith("/api/") for call in channel.calls)
+    buttons = channel.calls[-1][2]["reply_markup"]["inline_keyboard"]
+    assert buttons[0][0]["url"].endswith("/portfolio")
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "123456",
@@ -166,6 +218,7 @@ async def test_refresh_is_explicit_and_uses_normal_shared_query(bot):
         "accessToken: secret",
         "My password is testsecret",
         "API Secret: local-secret",
+        "Cho xem số dư tiền và tương đương tiền theo BCTC FPT. OTP: 123456",
         "Danh mục của tôi",
         "Số dư của tôi",
     ],
@@ -173,6 +226,7 @@ async def test_refresh_is_explicit_and_uses_normal_shared_query(bot):
 @pytest.mark.asyncio
 async def test_private_or_secret_inputs_never_reach_query(bot, text):
     channel = Channel()
+    assert bot._safe_update(update(text))["message"]["text"] != text
     async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
         await bot.handle_update(client, update(text))
     assert not any(call[0].startswith("/api/") for call in channel.calls)

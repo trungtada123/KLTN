@@ -587,6 +587,15 @@ def _supplement(payload: Mapping[str, Any]) -> str:
     claim_lines = _claim_lines(payload.get("claims"))
     if claim_lines:
         lines.extend(["", *claim_lines])
+    financial = payload.get("financial")
+    if isinstance(financial, Mapping) and isinstance(citations := financial.get("citations"), list):
+        pages = sorted({
+            page for citation in citations
+            if isinstance(citation, Mapping) and type(page := citation.get("page")) is int
+            and page > 0
+        })
+        if pages:
+            lines.append(icon_label("source", "Nguồn BCTC · Trang " + ", ".join(map(str, pages))))
     return "\n".join(lines).strip()
 
 
@@ -610,7 +619,9 @@ def render_answer(
     supplement = _supplement(payload)
     text = f"{answer}\n\n{supplement}" if supplement else answer
     split = split_telegram_text(text, limit=limit)
-    evidence_url = _evidence_url(payload.get("trace_id"), web_base_url)
+    # The private report source requires the conversation capability held by the bot.
+    trace_id = None if isinstance(payload.get("financial"), Mapping) else payload.get("trace_id")
+    evidence_url = _evidence_url(trace_id, web_base_url)
 
     # If the complete answer plus compact metadata stays in budget, keep it as
     # a single coherent sequence. For a long answer, reserve all parts for the
@@ -644,11 +655,11 @@ def render_answer(
 
     # If metadata was omitted by the message cap, make that visible where a
     # spare part exists. It never replaces or cuts any portion of the answer.
-    if omitted and len(parts) < max_messages:
+    if omitted and evidence_url and len(parts) < max_messages:
         parts.append("Bằng chứng chi tiết xem tại nút Mở bằng chứng.")
     return RenderedAnswer(
         parts=parts,
-        reply_markup=_keyboard(payload.get("trace_id"), web_base_url),
+        reply_markup=_keyboard(trace_id, web_base_url),
         evidence_url=evidence_url,
         omitted_supplementary_details=omitted,
     )
