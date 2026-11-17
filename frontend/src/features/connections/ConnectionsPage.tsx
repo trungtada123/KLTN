@@ -12,6 +12,7 @@ import {
 import { apiBase } from "../../api/apiBase";
 import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath, privateSessionEvent, rememberedPrivateActor } from "../../api/privateSession";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
+import { TradingCredentialsForm, type TradingCredentials } from "./TradingCredentialsForm";
 
 type Service = "fcdata" | "trading";
 type ConnectionStatus = {
@@ -102,6 +103,14 @@ async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+export function saveTradingCredentials(credentials: TradingCredentials, signal?: AbortSignal): Promise<ConnectionStatus> {
+  return jsonRequest<ConnectionStatus>("/connections/ssi/credentials/trading", {
+    method: "PUT",
+    body: JSON.stringify(credentials),
+    signal,
+  });
+}
+
 function formatDateTime(value: string): string {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "không đọc được thời hạn";
@@ -144,6 +153,7 @@ export function ConnectionsPage() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [sessionStarting, setSessionStarting] = useState(false);
+  const [credentialsSaving, setCredentialsSaving] = useState(false);
   const [otpDialogOpen, setOtpDialogOpen] = useState(false);
   const [otp, setOtp] = useState("");
   const [verifyState, setVerifyState] = useState<VerifyState>("idle");
@@ -219,6 +229,7 @@ export function ConnectionsPage() {
       setLiveStatus(null);
       setSession(null);
       setSessionStarting(false);
+      setCredentialsSaving(false);
       setOtpDialogOpen(false);
       setOtp("");
       setVerifyState("idle");
@@ -429,12 +440,37 @@ export function ConnectionsPage() {
     }
   }
 
+  async function savePrivateTradingCredentials(credentials: TradingCredentials, signal: AbortSignal) {
+    setCredentialsSaving(true);
+    try {
+      const configured = await saveTradingCredentials(credentials, signal);
+      if (signal.aborted) return;
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+      setSession(null);
+      setSessionStarting(false);
+      setOtp("");
+      setOtpDialogOpen(false);
+      setVerifyState("idle");
+      setVerifyMessage("");
+      sessionStorage.removeItem("ssiTradingSessionId");
+      setStatuses((current) => ({ ...current, trading: configured }));
+      setNotice({ tone: "success", text: "Đã lưu khóa Trading cho phiên riêng. Bạn có thể bắt đầu xác thực OTP." });
+      await refresh();
+    } finally {
+      if (!signal.aborted) setCredentialsSaving(false);
+    }
+  }
+
   const fcdataCredential = credentialPresentation(requestLoadState, statuses.fcdata);
   const tradingCredential = credentialPresentation(requestLoadState, statuses.trading);
   const sessionStatus = session ? sessionPresentation(session, verifyState) : null;
   const canStartSession = statuses.trading?.configured === true
     && requestLoadState !== "loading"
     && !sessionStarting
+    && !credentialsSaving
     && !sessionRequestRef.current
     && session?.status !== "otp_required";
 
@@ -445,7 +481,7 @@ export function ConnectionsPage() {
           <p className="section-kicker">Tài khoản &amp; dữ liệu</p>
           <h1 id="connections-page-title">Kết nối SSI</h1>
           <p className="connections-lede">
-            Dữ liệu giá FCData và quyền đọc tài khoản Trading có trạng thái riêng. Thông tin xác thực được cấu hình phía máy chủ; trang này không nhận khóa SSI.
+            Dữ liệu giá FCData dùng cấu hình chung của hệ thống. Kết nối SSI Trading bằng khóa của bạn để đọc tiểu khoản và danh mục riêng.
           </p>
         </div>
         <button
@@ -543,7 +579,7 @@ export function ConnectionsPage() {
 
           <dl className="connections-facts">
             <div>
-              <dt>Cấu hình Trading phía máy chủ</dt>
+              <dt>Khóa Trading của phiên riêng</dt>
               <dd>{tradingCredential.label}</dd>
             </div>
             <div>
@@ -559,6 +595,12 @@ export function ConnectionsPage() {
               </dd>
             </div>
           </dl>
+
+          <TradingCredentialsForm
+            configured={statuses.trading?.configured === true}
+            encryptionConfigured={statuses.trading?.encryption_configured === true}
+            onSave={savePrivateTradingCredentials}
+          />
 
           {session && (
             <div className={`connections-session-state connections-session-${sessionStatus?.tone ?? "neutral"}`} role="status">
@@ -604,7 +646,7 @@ export function ConnectionsPage() {
             </button>
             <p>
               {statuses.trading?.configured === false
-                ? "Trading chưa được cấu hình phía máy chủ. Trang này không có trường nhập khóa."
+                ? "Lưu API Key và API Secret Trading của bạn ở trên, rồi bắt đầu bước OTP."
                 : session?.status === "otp_required"
                   ? verifyState === "unknown"
                     ? "Đang giữ phiên này đến khi hết hạn vì SSI có thể vẫn xử lý yêu cầu trước đó."
