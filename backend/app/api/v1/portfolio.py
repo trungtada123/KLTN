@@ -4,9 +4,10 @@ import os
 import secrets
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1.credentials import request_vault
@@ -17,11 +18,23 @@ from app.contexts.identity.application.credential_vault import (
     SqlAlchemyCredentialVault,
 )
 from app.contexts.market.infrastructure.ssi_client import SsiTradingClient
+from app.contexts.portfolio.application.analysis import (
+    analyze_portfolio,
+    price_scenario,
+    render_portfolio_answer,
+)
+from app.contexts.portfolio.application.holding_news import holding_news_window, read_holding_news
 from app.contexts.portfolio.application.ingestion import persist_provider_snapshot
 from app.contexts.portfolio.application.live_service import enrich_provider_portfolio
+from app.contexts.portfolio.application.question_interpreter import (
+    IntentName,
+    PortfolioIntent,
+    interpret_portfolio_question,
+)
 from app.contexts.portfolio.application.service import PortfolioService
 from app.contexts.portfolio.domain.provider_models import normalize_trading_portfolio
 from app.contexts.portfolio.infrastructure.fixture_provider import FixturePortfolioProvider
+from app.contexts.portfolio.infrastructure.sample_provider import SampleCase, sample_overview
 from app.contexts.portfolio.infrastructure.sqlalchemy_reader import SqlAlchemyPortfolioReader
 from app.contexts.portfolio.infrastructure.ssi_capture import (
     capture_ssi_snapshot,
@@ -31,6 +44,7 @@ from app.contexts.portfolio.infrastructure.ssi_capture import (
 )
 from app.contexts.portfolio.infrastructure.ssi_quotes import collect_ssi_quotes
 from app.core.config import get_settings
+from app.core.session_identity import get_private_user, private_response_headers
 from app.db.session import _session_factory, get_db
 
 router = APIRouter(prefix="/portfolio", tags=["portfolio"])
@@ -41,7 +55,7 @@ database_reader = SqlAlchemyPortfolioReader(lambda: _session_factory(get_setting
 Vault = InMemoryCredentialVault | SqlAlchemyCredentialVault
 
 
-def _decimal_wire(value):
+def _decimal_wire(value: Any) -> Any:
     """Preserve financial Decimal precision across JSON serialization."""
     if isinstance(value, Decimal):
         return str(value)
@@ -65,6 +79,28 @@ class SsiAccount(BaseModel):
 class SsiLiveOverviewRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=64)
     account_no: str = Field(min_length=1, max_length=64)
+
+
+class PortfolioScenarioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticker: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,9}$")
+    change_percent: Decimal = Field(ge=-100, le=1000000, allow_inf_nan=False)
+
+
+class PortfolioAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["sample", "live", "saved"]
+    sample_case: SampleCase = "complete"
+    session_id: str | None = Field(default=None, min_length=1, max_length=64)
+    account_no: str | None = Field(default=None, min_length=1, max_length=64)
+    portfolio_id: str | None = Field(default=None, min_length=1, max_length=36)
+    as_of: datetime | None = None
+    question: str | None = Field(default=None, min_length=1, max_length=1000)
+    intents: list[IntentName] = Field(default_factory=lambda: ["overview"], max_length=5)
+    scenario: PortfolioScenarioRequest | None = None
+    previous_intent: PortfolioIntent | None = None
+    include_news: bool = False
+    news_days: int = Field(default=30, ge=1, le=365)
 
 
 def _normalize_ssi_accounts(payload: object) -> list[SsiAccount]:
@@ -210,7 +246,9 @@ def _fcdata_token(vault: Vault, user_id: str) -> str | None:
     if not callable(session_finder):
         return None
     session_id = session_finder(user_id, ProviderService.FCDATA)
-    return vault.access_token(session_id, user_id, ProviderService.FCDATA) if session_id else None
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    return vault.access_token(session_id, user_id, ProviderService.FCDATA)
 
 
 async def _equity_valuation(
@@ -220,7 +258,7 @@ async def _equity_valuation(
     quotes = await collect_ssi_quotes(
         token, tickers, stream_url=get_settings().ssi_stream_url, market_token=fcdata_token
     )
-    overview = enrich_provider_portfolio(
+    overview: dict[str, Any] = enrich_provider_portfolio(
         portfolio,
         market_provider,
         price_overrides={ticker: quote.price for ticker, quote in quotes.items()},
@@ -245,6 +283,7 @@ async def _equity_valuation(
 @router.get("/overview")
 def overview(
     response: Response,
+    http_request: Request,
     as_of: datetime | None = Query(default=None),  # noqa: B008
     account_no: str | None = Query(default=None, max_length=64),
     portfolio_id: str | None = Query(default=None, max_length=36),
@@ -256,7 +295,7 @@ def overview(
         try:
             return _decimal_wire(
                 database_reader.overview(
-                    x_user_id or "demo-user",
+                    get_private_user(http_request),
                     as_of=as_of,
                     account_no=account_no,
                     portfolio_id=portfolio_id,
@@ -284,7 +323,7 @@ def overview(
 async def ssi_accounts(
     session_id: str = Query(min_length=1, max_length=64),
     vault: Vault = Depends(request_vault),  # noqa: B008
-    x_user_id: str | None = Header(default=None),
+    user_id: str = Depends(get_private_user),  # noqa: B008
 ) -> list[SsiAccount]:
     """Discover SSI sub-accounts for an authenticated Trading session.
 
@@ -293,7 +332,6 @@ async def ssi_accounts(
     """
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
-    user_id = x_user_id or "demo-user"
     access_token = vault.access_token(session_id, user_id, ProviderService.TRADING)
     if access_token is None:
         raise HTTPException(status_code=401, detail="authenticated Trading session is required")
@@ -313,7 +351,7 @@ async def import_ssi_portfolio(
     request: SsiPortfolioImportRequest,
     db=Depends(get_db),  # noqa: B008
     vault: Vault = Depends(request_vault),  # noqa: B008
-    x_user_id: str | None = Header(default=None),
+    user_id: str = Depends(get_private_user),  # noqa: B008
 ) -> dict[str, object]:
     """Import one SSI account snapshot after a server-side live session.
 
@@ -323,7 +361,6 @@ async def import_ssi_portfolio(
     """
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
-    user_id = x_user_id or "demo-user"
     access_token = vault.access_token(request.session_id, user_id, ProviderService.TRADING)
     if access_token is None:
         raise HTTPException(status_code=401, detail="authenticated Trading session is required")
@@ -344,9 +381,10 @@ async def import_ssi_portfolio(
         valuation = await _equity_valuation(
             portfolio, access_token, fcdata_token=_fcdata_token(vault, user_id)
         )
+        snapshot_at = datetime.now(UTC)
         valuation.update(
             {
-                "as_of": datetime.now(UTC),
+                "as_of": snapshot_at,
                 "provider_received_at": _receipt_times(raw_provider),
                 "realized_pnl": None,
             }
@@ -356,7 +394,7 @@ async def import_ssi_portfolio(
             user_id=user_id,
             portfolio=portfolio,
             market=market_provider,
-            as_of=valuation["as_of"],
+            as_of=snapshot_at,
             valuation=valuation,
             portfolio_name=f"SSI Trading:{request.account_no}",
         )
@@ -377,14 +415,13 @@ async def ssi_live_overview(
     request: SsiLiveOverviewRequest,
     response: Response,
     vault: Vault = Depends(request_vault),  # noqa: B008
-    x_user_id: str | None = Header(default=None),
+    user_id: str = Depends(get_private_user),  # noqa: B008
 ) -> dict[str, object]:
     """Return account-scoped provider facts and separately calculated values."""
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
-    user_id = x_user_id or "demo-user"
     token = vault.access_token(request.session_id, user_id, ProviderService.TRADING)
     stored = vault.get(user_id, ProviderService.TRADING)
     if token is None or stored is None:
@@ -393,6 +430,8 @@ async def ssi_live_overview(
         client = SsiTradingClient(token)
         account = await _selected_account(client, request.account_no)
         kind = (account.account_type or "").upper()
+        provider_fields = {"account_balance": True, "positions": True, "ppmmr": False}
+        overview: dict[str, Any]
         if kind == "DERIVATIVE":
             from app.contexts.portfolio.domain.derivative_models import (
                 normalize_derivative_portfolio,
@@ -404,6 +443,7 @@ async def ssi_live_overview(
             overview = normalize_derivative_portfolio(
                 raw, requested_account=request.account_no, position_scope="provider_detail"
             )
+            provider_fields["ppmmr"] = overview.get("derivative", {}).get("ppmmr_available", False)
         elif kind in {"CASH", "MARGIN"}:
             portfolio, raw = await _read_combined_ssi_portfolio_with_raw(
                 client, request.account_no, stored[1].consumer_id
@@ -411,6 +451,7 @@ async def ssi_live_overview(
             overview = await _equity_valuation(
                 portfolio, token, fcdata_token=_fcdata_token(vault, user_id)
             )
+            provider_fields["ppmmr"] = portfolio.ppmmr_available
         else:
             raise ValueError("SSI account type is unsupported; no equity valuation was applied")
         collected_at = datetime.now(UTC)
@@ -429,7 +470,7 @@ async def ssi_live_overview(
         )
         warnings = list(overview.get("warnings", []))
         capture_result = None
-        if os.getenv("SSI_CAPTURE_ENABLED", "true").lower() in {"1", "true", "yes", "on"}:
+        if os.getenv("SSI_CAPTURE_ENABLED", "false").lower() in {"1", "true", "yes", "on"}:
             try:
                 capture_result = capture_ssi_snapshot(
                     account=request.account_no,
@@ -452,13 +493,7 @@ async def ssi_live_overview(
                 else "positions_available"
                 if holdings
                 else "empty_account",
-                "provider_fields": {
-                    "account_balance": True,
-                    "positions": True,
-                    "ppmmr": overview.get("derivative", {}).get("ppmmr_available", False)
-                    if kind == "DERIVATIVE"
-                    else portfolio.ppmmr_available,
-                },
+                "provider_fields": provider_fields,
                 "snapshot": snapshot,
                 "warnings": list(dict.fromkeys(warnings)),
                 "capture": {
@@ -476,6 +511,141 @@ async def ssi_live_overview(
     except Exception as exc:
         logger.error("SSI portfolio read failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="SSI portfolio read failed") from exc
+
+
+@router.get("/sample")
+def sample_portfolio(
+    response: Response,
+    case: SampleCase = "complete",
+    user_id: str = Depends(get_private_user),  # noqa: B008
+) -> dict[str, object]:
+    private_response_headers(response)
+    return _decimal_wire(sample_overview(case))
+
+
+async def _analysis_overview(
+    body: PortfolioAnalysisRequest,
+    response: Response,
+    vault: Vault,
+    user_id: str,
+) -> dict[str, Any]:
+    if body.source == "sample":
+        return sample_overview(body.sample_case)
+    if body.source == "live":
+        if not body.session_id or not body.account_no:
+            raise HTTPException(
+                status_code=422, detail="Chọn phiên SSI và tiểu khoản để phân tích."
+            )
+        return await ssi_live_overview(
+            SsiLiveOverviewRequest(session_id=body.session_id, account_no=body.account_no),
+            response,
+            vault,
+            user_id,
+        )
+    if not body.portfolio_id and not body.account_no:
+        raise HTTPException(status_code=422, detail="Chọn bản lưu hoặc tiểu khoản để xem lại.")
+    try:
+        return database_reader.overview(
+            user_id,
+            portfolio_id=body.portfolio_id,
+            account_no=body.account_no,
+            as_of=body.as_of,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Bản lưu chưa có cho phiên hiện tại.") from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Chưa đọc được bản lưu danh mục.") from exc
+
+
+@router.post("/analysis")
+async def portfolio_analysis(
+    body: PortfolioAnalysisRequest,
+    response: Response,
+    vault: Vault = Depends(request_vault),  # noqa: B008
+    user_id: str = Depends(get_private_user),  # noqa: B008
+    db=Depends(get_db),  # noqa: B008
+) -> dict[str, object]:
+    """Analyze one owner-scoped snapshot; the model only interprets the question."""
+    private_response_headers(response)
+    source = await _analysis_overview(body, response, vault, user_id)
+    analysis = analyze_portfolio(source)
+    interpretation = None
+    intents = body.intents
+    scenario_request = body.scenario
+    if body.question is not None:
+        interpretation = await interpret_portfolio_question(
+            body.question,
+            user_id,
+            previous_intent=body.previous_intent,
+        )
+        if interpretation.status == "ready":
+            intents = interpretation.intents
+            if "price_scenario" in intents:
+                scenario_request = PortfolioScenarioRequest.model_validate(
+                    interpretation.model_dump(include={"ticker", "change_percent"})
+                )
+        else:
+            intents = []
+            scenario_request = None
+    scenario = None
+    if scenario_request is not None:
+        scenario = price_scenario(
+            source,
+            scenario_request.ticker,
+            scenario_request.change_percent,
+        )
+    news = None
+    if body.include_news or "news" in intents:
+        try:
+            now = datetime.now(UTC)
+            start, end = holding_news_window(body.question, days=body.news_days, now=now)
+            news = read_holding_news(
+                db,
+                source["snapshot"],
+                now=now,
+                window_start=start,
+                window_end=end,
+            )
+        except ValueError as exc:
+            news = {"status": "needs_clarification", "items": [], "message": str(exc)}
+        except SQLAlchemyError:
+            db.rollback()
+            news = {
+                "status": "unavailable",
+                "items": [],
+                "scope": "saved_news",
+                "checked_at": datetime.now(UTC),
+            }
+    answer = render_portfolio_answer(analysis, intents, scenario)
+    if interpretation is not None and interpretation.status != "ready":
+        answer = interpretation.clarification or "Bạn chọn phần phân tích muốn xem bên dưới nhé."
+    if news is not None:
+        window_label = f"trong {body.news_days} ngày"
+        if news.get("window_start") and news.get("window_end"):
+            from zoneinfo import ZoneInfo
+
+            local_zone = ZoneInfo("Asia/Ho_Chi_Minh")
+            start_label = news["window_start"].astimezone(local_zone).strftime("%d/%m/%Y %H:%M")
+            end_label = news["window_end"].astimezone(local_zone).strftime("%d/%m/%Y %H:%M")
+            window_label = f"từ {start_label} đến {end_label} (giờ Việt Nam)"
+        if news["status"] == "ready":
+            answer += f"\n\nTìm được {len(news['items'])} tin đã lưu {window_label}."
+        elif news["status"] == "empty":
+            answer += f"\n\nChưa tìm thấy tin đã lưu của các mã đang nắm {window_label}."
+        elif news["status"] == "needs_clarification":
+            answer += "\n\n" + news["message"]
+        else:
+            answer += "\n\nChưa đọc được kho tin trong lượt này."
+    return _decimal_wire(
+        {
+            "overview": source,
+            "analysis": analysis,
+            "interpretation": interpretation.model_dump(mode="json") if interpretation else None,
+            "scenario": scenario,
+            "news": news,
+            "answer": answer.strip(),
+        }
+    )
 
 
 def _capture_debug_allowed(internal_key: str | None) -> bool:

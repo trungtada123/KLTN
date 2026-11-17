@@ -84,6 +84,7 @@ export function portfolioSummary(snapshot: PortfolioSnapshot) {
 
 export function quoteSourceLabel(holding: Holding): string {
   const source = holding.price_source?.toLowerCase();
+  if (source === "sample" || source === "synthetic-example") return "Giá giả lập của danh mục mẫu";
   if (source === "ssi-v3-trade") return "Giá giao dịch SSI";
   if (source === "ssi-securities-summary") return "Giá thống kê ngày SSI";
   if (holding.price_source) return `Nguồn SSI: ${holding.price_source}`;
