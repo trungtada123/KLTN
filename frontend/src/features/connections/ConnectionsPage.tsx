@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 
 import { apiBase } from "../../api/apiBase";
+import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath, privateSessionEvent, rememberedPrivateActor } from "../../api/privateSession";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
 
 type Service = "fcdata" | "trading";
@@ -82,14 +83,23 @@ function cancelRequest(ref: { current: PendingRequest | null }) {
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set("Content-Type", "application/json");
-  headers.set("X-User-ID", "demo-user");
-  const response = await fetch(`${apiBase}${path}`, { ...init, headers });
+  const privateRequest = isPrivatePath(path);
+  const privateSession = privateRequest ? await ensurePrivateSession() : null;
+  if (!privateRequest) headers.set("X-User-ID", "demo-user");
+  const response = await fetch(`${apiBase}${path}`, {
+    ...init,
+    headers,
+    credentials: privateRequest ? "include" : "same-origin",
+  });
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
     const detail = typeof body?.detail === "string" ? body.detail : `Request failed (${response.status})`;
     throw new ApiRequestError(detail, response.status);
   }
-  return (response.status === 204 ? undefined : await response.json()) as T;
+  const data = (response.status === 204 ? undefined : await response.json()) as T;
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
+  return data;
 }
 
 function formatDateTime(value: string): string {
@@ -148,6 +158,7 @@ export function ConnectionsPage() {
   const refreshGenerationRef = useRef(0);
   const sessionGenerationRef = useRef(0);
   const verifyGenerationRef = useRef(0);
+  const privateActorRef = useRef(rememberedPrivateActor());
 
   const refresh = useCallback(async () => {
     if (refreshRequestRef.current) return;
@@ -190,6 +201,33 @@ export function ConnectionsPage() {
       cancelRequest(sessionRequestRef);
       cancelRequest(verifyRequestRef);
     };
+  }, [refresh]);
+
+  useEffect(() => {
+    function resetPrivateConnection() {
+      const nextActor = rememberedPrivateActor();
+      const previousActor = privateActorRef.current;
+      privateActorRef.current = nextActor;
+      if (!previousActor || previousActor === nextActor) return;
+      refreshGenerationRef.current += 1;
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(refreshRequestRef);
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+      setStatuses((current) => ({ fcdata: current.fcdata }));
+      setLiveStatus(null);
+      setSession(null);
+      setSessionStarting(false);
+      setOtpDialogOpen(false);
+      setOtp("");
+      setVerifyState("idle");
+      setVerifyMessage("");
+      setNotice({ tone: "info", text: "Phiên riêng đã thay đổi. Kết nối SSI sẽ được kiểm tra lại cho phiên hiện tại." });
+      void refresh();
+    }
+    window.addEventListener(privateSessionEvent, resetPrivateConnection);
+    return () => window.removeEventListener(privateSessionEvent, resetPrivateConnection);
   }, [refresh]);
 
   const pendingSessionId = session?.status === "otp_required" ? session.session_id : null;

@@ -13,9 +13,10 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from typing import NoReturn
 
 from app.db.models import ProviderAuthSessionRecord, ProviderCredentialRecord, UserRecord
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 
@@ -140,13 +141,23 @@ class InMemoryCredentialVault:
     ) -> StoredCredential:
         if self._cipher is None:
             raise RuntimeError("credential encryption is not configured")
+        previous = self.get(user_id, service)
         fingerprint = credential_fingerprint(credentials)
         ciphertext = self._cipher.encrypt(_encode_credentials(credentials))
         stored = StoredCredential(
             user_id, service, fingerprint, ciphertext, "v2", datetime.now(UTC)
         )
         self._credentials[(user_id, service)] = stored
+        if previous is None or previous[1] != credentials:
+            self._revoke_session_tokens(user_id, service)
         return stored
+
+    def _revoke_session_tokens(self, user_id: str, service: ProviderService) -> None:
+        for session in self._sessions.values():
+            if session.user_id == user_id and session.service == service:
+                session.status = "revoked"
+                session.access_token_ciphertext = None
+                session.refresh_token_ciphertext = None
 
     def get(
         self, user_id: str, service: ProviderService
@@ -176,6 +187,7 @@ class InMemoryCredentialVault:
             created_at=stored.created_at,
             revoked_at=datetime.now(UTC),
         )
+        self._revoke_session_tokens(user_id, service)
         return True
 
     def start_trading_session(self, user_id: str) -> TradingSession:
@@ -227,6 +239,7 @@ class InMemoryCredentialVault:
             session is None
             or session.user_id != user_id
             or session.service != ProviderService.TRADING
+            or session.status == "revoked"
         ):
             raise LookupError("trading session not found")
         if datetime.now(UTC) >= session.expires_at:
@@ -280,7 +293,7 @@ class InMemoryCredentialVault:
     ) -> TradingSession:
         """Persist tokens returned by the real SSI OTP exchange encrypted."""
         session = self.session(session_id, user_id)
-        if session is None:
+        if session is None or session.status == "revoked":
             raise LookupError("trading session not found")
         if not access_token.strip():
             raise ValueError("access token is required")
@@ -303,9 +316,7 @@ class InMemoryCredentialVault:
         session = self._sessions.get(session_id)
         return session if session and session.user_id == user_id else None
 
-    def latest_authenticated_session_id(
-        self, user_id: str, service: ProviderService
-    ) -> str | None:
+    def latest_authenticated_session_id(self, user_id: str, service: ProviderService) -> str | None:
         now = datetime.now(UTC)
         return next(
             (
@@ -328,11 +339,14 @@ class InMemoryCredentialVault:
     ) -> str | None:
         """Decrypt a live token only for a server-side caller."""
         session = self.session(session_id, user_id)
+        current = self.status(user_id, service) if service == ProviderService.TRADING else None
         if (
             session is None
             or session.service != service
             or session.status != "authenticated"
             or datetime.now(UTC) >= session.expires_at
+            or service == ProviderService.TRADING
+            and (current is None or session.credential_fingerprint != current.fingerprint)
         ):
             return None
         if not session.access_token_ciphertext or self._cipher is None:
@@ -346,7 +360,12 @@ class InMemoryCredentialVault:
         service: ProviderService = ProviderService.TRADING,
     ) -> str | None:
         session = self.session(session_id, user_id)
+        current = self.status(user_id, service) if service == ProviderService.TRADING else None
         if session is None or session.service != service or session.status != "authenticated":
+            return None
+        if service == ProviderService.TRADING and (
+            current is None or session.credential_fingerprint != current.fingerprint
+        ):
             return None
         if not session.refresh_token_ciphertext or self._cipher is None:
             return None
@@ -403,6 +422,7 @@ class SqlAlchemyCredentialVault:
         self, user_id: str, service: ProviderService, credentials: SsiCredentials
     ) -> StoredCredential:
         self._ensure_user(user_id)
+        previous_credentials = self.get(user_id, service)
         now = datetime.now(UTC)
         fingerprint = credential_fingerprint(credentials)
         existing = self.db.scalar(
@@ -439,6 +459,18 @@ class SqlAlchemyCredentialVault:
             record.key_version = "v2"
             record.created_at = now
             record.revoked_at = None
+        if previous_credentials is None or previous_credentials[1] != credentials:
+            self.db.execute(
+                update(ProviderAuthSessionRecord)
+                .where(
+                    ProviderAuthSessionRecord.user_id == user_id,
+                    ProviderAuthSessionRecord.service == service.value,
+                )
+                .values(
+                    status="revoked", access_token_ciphertext=None, refresh_token_ciphertext=None
+                )
+                .execution_options(synchronize_session=False)
+            )
         self.db.commit()
         self.db.refresh(record)
         return self._stored(record)
@@ -454,6 +486,7 @@ class SqlAlchemyCredentialVault:
                 ProviderCredentialRecord.revoked_at.is_(None),
             )
             .order_by(ProviderCredentialRecord.created_at.desc())
+            .execution_options(populate_existing=True)
         )
         if record is None:
             return None
@@ -463,19 +496,50 @@ class SqlAlchemyCredentialVault:
         item = self.get(user_id, service)
         return item[0] if item else None
 
+    @staticmethod
+    def _active_credential():
+        credential_matches = (
+            select(ProviderCredentialRecord.id)
+            .where(
+                ProviderCredentialRecord.id == ProviderAuthSessionRecord.credential_id,
+                ProviderCredentialRecord.user_id == ProviderAuthSessionRecord.user_id,
+                ProviderCredentialRecord.service == ProviderAuthSessionRecord.service,
+                ProviderCredentialRecord.revoked_at.is_(None),
+            )
+            .exists()
+        )
+        return or_(
+            credential_matches,
+            and_(
+                ProviderAuthSessionRecord.service == ProviderService.FCDATA.value,
+                ProviderAuthSessionRecord.credential_id.is_(None),
+            ),
+        )
+
     def revoke(self, user_id: str, service: ProviderService) -> bool:
-        record = self.db.scalar(
-            select(ProviderCredentialRecord).where(
+        revoked_id = self.db.scalar(
+            update(ProviderCredentialRecord)
+            .where(
                 ProviderCredentialRecord.user_id == user_id,
                 ProviderCredentialRecord.service == service.value,
                 ProviderCredentialRecord.revoked_at.is_(None),
             )
+            .values(revoked_at=datetime.now(UTC))
+            .returning(ProviderCredentialRecord.id)
+            .execution_options(synchronize_session=False)
         )
-        if record is None:
-            return False
-        record.revoked_at = datetime.now(UTC)
+        self.db.execute(
+            update(ProviderAuthSessionRecord)
+            .where(
+                ProviderAuthSessionRecord.user_id == user_id,
+                ProviderAuthSessionRecord.service == service.value,
+            )
+            .values(status="revoked", access_token_ciphertext=None, refresh_token_ciphertext=None)
+            .execution_options(synchronize_session=False)
+        )
         self.db.commit()
-        return True
+        self.db.expire_all()
+        return revoked_id is not None
 
     def start_trading_session(self, user_id: str) -> TradingSession:
         item = self.get(user_id, ProviderService.TRADING)
@@ -541,58 +605,105 @@ class SqlAlchemyCredentialVault:
         *,
         fixture_mode: bool = True,
     ) -> TradingSession:
-        record = self.db.scalar(
-            select(ProviderAuthSessionRecord).where(
-                ProviderAuthSessionRecord.id == session_id,
-                ProviderAuthSessionRecord.user_id == user_id,
-                ProviderAuthSessionRecord.service == ProviderService.TRADING.value,
-            )
-        )
-        if record is None:
-            raise LookupError("trading session not found")
         now = datetime.now(UTC)
-        if now >= _utc(record.expires_at):
-            record.status = "expired"
-            self.db.commit()
-            raise ValueError("trading session expired")
-        if record.otp_attempts >= 5:
-            record.status = "locked"
-            self.db.commit()
-            raise ValueError("too many OTP attempts")
-        record.otp_attempts += 1
         clean_otp = otp.strip()
-        if len(clean_otp) < 4 or len(clean_otp) > 8 or not clean_otp.isdigit():
-            self.db.commit()
-            raise ValueError("invalid OTP format")
-        if not fixture_mode:
-            record.status = "otp_required"
-            self.db.commit()
-            return self._session(record)
-        record.status = "authenticated_fixture"
-        record.access_token_ciphertext = self._cipher.encrypt(
-            "fixture-token-" + secrets.token_urlsafe(12)
-        )
-        self.db.commit()
-        return self._session(record)
-
-    def set_otp_transaction(
-        self, session_id: str, user_id: str, transaction_id: str
-    ) -> TradingSession:
-        record = self.db.scalar(
-            select(ProviderAuthSessionRecord).where(
+        valid_format = 4 <= len(clean_otp) <= 8 and clean_otp.isdigit()
+        values = {
+            "otp_attempts": ProviderAuthSessionRecord.otp_attempts + 1,
+            "status": "authenticated_fixture" if fixture_mode and valid_format else "otp_required",
+        }
+        if fixture_mode and valid_format:
+            values["access_token_ciphertext"] = self._cipher.encrypt(
+                "fixture-token-" + secrets.token_urlsafe(12)
+            )
+        updated_id = self.db.scalar(
+            update(ProviderAuthSessionRecord)
+            .where(
                 ProviderAuthSessionRecord.id == session_id,
                 ProviderAuthSessionRecord.user_id == user_id,
                 ProviderAuthSessionRecord.service == ProviderService.TRADING.value,
                 ProviderAuthSessionRecord.status == "otp_required",
+                ProviderAuthSessionRecord.expires_at > now,
+                ProviderAuthSessionRecord.otp_attempts < 5,
+                self._active_credential(),
             )
+            .values(**values)
+            .returning(ProviderAuthSessionRecord.id)
+            .execution_options(synchronize_session=False)
         )
-        if record is None:
+        self.db.commit()
+        self.db.expire_all()
+        if updated_id is None:
+            self._raise_session_update_error(session_id, user_id, check_attempts=True)
+        if not valid_format:
+            raise ValueError("invalid OTP format")
+        result = self.session(session_id, user_id)
+        if result is None:
             raise LookupError("trading session not found")
+        return result
+
+    def _raise_session_update_error(
+        self, session_id: str, user_id: str, *, check_attempts: bool = False
+    ) -> NoReturn:
+        row = self.db.execute(
+            select(
+                ProviderAuthSessionRecord.status,
+                ProviderAuthSessionRecord.expires_at,
+                ProviderAuthSessionRecord.otp_attempts,
+            ).where(
+                ProviderAuthSessionRecord.id == session_id,
+                ProviderAuthSessionRecord.user_id == user_id,
+                ProviderAuthSessionRecord.status != "revoked",
+                self._active_credential(),
+            )
+        ).first()
+        if row is None:
+            raise LookupError("trading session not found")
+        if datetime.now(UTC) >= _utc(row.expires_at):
+            raise ValueError("trading session expired")
+        if check_attempts and row.otp_attempts >= 5:
+            self.db.execute(
+                update(ProviderAuthSessionRecord)
+                .where(
+                    ProviderAuthSessionRecord.id == session_id,
+                    ProviderAuthSessionRecord.user_id == user_id,
+                    ProviderAuthSessionRecord.status == "otp_required",
+                    ProviderAuthSessionRecord.otp_attempts >= 5,
+                    self._active_credential(),
+                )
+                .values(status="locked")
+                .execution_options(synchronize_session=False)
+            )
+            self.db.commit()
+            self.db.expire_all()
+            raise ValueError("too many OTP attempts")
+        raise LookupError("trading session not found")
+
+    def set_otp_transaction(
+        self, session_id: str, user_id: str, transaction_id: str
+    ) -> TradingSession:
         if not transaction_id.strip():
             raise ValueError("OTP transaction ID is required")
-        record.otp_transaction_id = transaction_id.strip()
+        updated_id = self.db.scalar(
+            update(ProviderAuthSessionRecord)
+            .where(
+                ProviderAuthSessionRecord.id == session_id,
+                ProviderAuthSessionRecord.user_id == user_id,
+                ProviderAuthSessionRecord.service == ProviderService.TRADING.value,
+                ProviderAuthSessionRecord.status == "otp_required",
+                ProviderAuthSessionRecord.expires_at > datetime.now(UTC),
+                self._active_credential(),
+            )
+            .values(otp_transaction_id=transaction_id.strip())
+            .returning(ProviderAuthSessionRecord.id)
+            .execution_options(synchronize_session=False)
+        )
         self.db.commit()
-        return self._session(record)
+        self.db.expire_all()
+        result = self.session(session_id, user_id) if updated_id is not None else None
+        if result is None:
+            raise LookupError("trading session not found")
+        return result
 
     def authenticate_session(
         self,
@@ -605,56 +716,73 @@ class SqlAlchemyCredentialVault:
         allow_expired: bool = False,
     ) -> TradingSession:
         """Persist real SSI tokens encrypted after the server-side exchange."""
-        record = self.db.scalar(
-            select(ProviderAuthSessionRecord).where(
-                ProviderAuthSessionRecord.id == session_id,
-                ProviderAuthSessionRecord.user_id == user_id,
-            )
-        )
-        if record is None:
-            raise LookupError("trading session not found")
         if not access_token.strip():
             raise ValueError("access token is required")
-        if not allow_expired and datetime.now(UTC) >= _utc(record.expires_at):
-            record.status = "expired"
-            self.db.commit()
-            raise ValueError("trading session expired")
-        record.access_token_ciphertext = self._cipher.encrypt(access_token)
-        record.refresh_token_ciphertext = (
-            self._cipher.encrypt(refresh_token) if refresh_token else None
+        now = datetime.now(UTC)
+        allowed_statuses = (
+            ("authenticated",)
+            if allow_expired
+            else ("otp_required", "token_required", "authenticated_fixture", "authenticated")
         )
+        guards = [
+            ProviderAuthSessionRecord.id == session_id,
+            ProviderAuthSessionRecord.user_id == user_id,
+            ProviderAuthSessionRecord.status.in_(allowed_statuses),
+            self._active_credential(),
+        ]
+        if not allow_expired:
+            guards.append(ProviderAuthSessionRecord.expires_at > now)
+        values = {
+            "access_token_ciphertext": self._cipher.encrypt(access_token),
+            "refresh_token_ciphertext": (
+                self._cipher.encrypt(refresh_token) if refresh_token else None
+            ),
+            "status": "authenticated",
+            "last_error_code": None,
+        }
         if expires_at is not None:
-            record.expires_at = _utc(expires_at)
-        record.status = "authenticated"
-        record.last_error_code = None
+            values["expires_at"] = _utc(expires_at)
+        updated_id = self.db.scalar(
+            update(ProviderAuthSessionRecord)
+            .where(*guards)
+            .values(**values)
+            .returning(ProviderAuthSessionRecord.id)
+            .execution_options(synchronize_session=False)
+        )
         self.db.commit()
-        return self._session(record)
+        self.db.expire_all()
+        if updated_id is None:
+            self._raise_session_update_error(session_id, user_id)
+        result = self.session(session_id, user_id)
+        if result is None:
+            raise LookupError("trading session not found")
+        return result
 
     def session(self, session_id: str, user_id: str) -> TradingSession | None:
         record = self.db.scalar(
-            select(ProviderAuthSessionRecord).where(
+            select(ProviderAuthSessionRecord)
+            .where(
                 ProviderAuthSessionRecord.id == session_id,
                 ProviderAuthSessionRecord.user_id == user_id,
             )
+            .execution_options(populate_existing=True)
         )
         return self._session(record) if record else None
 
-    def latest_authenticated_session_id(
-        self, user_id: str, service: ProviderService
-    ) -> str | None:
-        record = self.db.scalar(
-            select(ProviderAuthSessionRecord)
+    def latest_authenticated_session_id(self, user_id: str, service: ProviderService) -> str | None:
+        return self.db.scalar(
+            select(ProviderAuthSessionRecord.id)
             .where(
                 ProviderAuthSessionRecord.user_id == user_id,
                 ProviderAuthSessionRecord.service == service.value,
                 ProviderAuthSessionRecord.status == "authenticated",
                 ProviderAuthSessionRecord.expires_at > datetime.now(UTC),
                 ProviderAuthSessionRecord.access_token_ciphertext.is_not(None),
+                self._active_credential(),
             )
             .order_by(ProviderAuthSessionRecord.created_at.desc())
             .limit(1)
         )
-        return record.id if record else None
 
     def access_token(
         self,
@@ -663,22 +791,17 @@ class SqlAlchemyCredentialVault:
         service: ProviderService = ProviderService.TRADING,
     ) -> str | None:
         """Decrypt a live token only for a server-side caller."""
-        record = self.db.scalar(
-            select(ProviderAuthSessionRecord).where(
+        ciphertext = self.db.scalar(
+            select(ProviderAuthSessionRecord.access_token_ciphertext).where(
                 ProviderAuthSessionRecord.id == session_id,
                 ProviderAuthSessionRecord.user_id == user_id,
+                ProviderAuthSessionRecord.service == service.value,
+                ProviderAuthSessionRecord.status == "authenticated",
+                ProviderAuthSessionRecord.expires_at > datetime.now(UTC),
+                self._active_credential(),
             )
         )
-        if (
-            record is None
-            or record.service != service.value
-            or record.status != "authenticated"
-            or datetime.now(UTC) >= _utc(record.expires_at)
-        ):
-            return None
-        if not record.access_token_ciphertext:
-            return None
-        return self._cipher.decrypt(record.access_token_ciphertext)
+        return self._cipher.decrypt(ciphertext) if ciphertext else None
 
     def refresh_token(
         self,
@@ -686,14 +809,13 @@ class SqlAlchemyCredentialVault:
         user_id: str,
         service: ProviderService = ProviderService.TRADING,
     ) -> str | None:
-        record = self.db.scalar(
-            select(ProviderAuthSessionRecord).where(
+        ciphertext = self.db.scalar(
+            select(ProviderAuthSessionRecord.refresh_token_ciphertext).where(
                 ProviderAuthSessionRecord.id == session_id,
                 ProviderAuthSessionRecord.user_id == user_id,
+                ProviderAuthSessionRecord.service == service.value,
+                ProviderAuthSessionRecord.status == "authenticated",
+                self._active_credential(),
             )
         )
-        if record is None or record.service != service.value or record.status != "authenticated":
-            return None
-        if not record.refresh_token_ciphertext:
-            return None
-        return self._cipher.decrypt(record.refresh_token_ciphertext)
+        return self._cipher.decrypt(ciphertext) if ciphertext else None

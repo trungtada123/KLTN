@@ -1,6 +1,7 @@
 import type { AssetDetail, BacktestResult, MarketBar, MarketQuotes, MarketUniverse, PortfolioOverview, SsiAccount, SsiIndexResponse, SsiSession, SsiSecuritiesResponse, SsiQuotesResponse, SsiAssetResponse } from "../types/api";
 
 import { apiBase } from "./apiBase";
+import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath } from "./privateSession";
 
 class ApiRequestError extends Error {
   constructor(message: string, readonly status: number) {
@@ -9,10 +10,14 @@ class ApiRequestError extends Error {
 }
 
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const privateRequest = isPrivatePath(path);
+  const privateSession = privateRequest ? await ensurePrivateSession() : null;
   const response = await fetch(`${apiBase}${path}`, {
-    headers: { "X-User-ID": "demo-user" },
+    headers: privateRequest ? undefined : { "X-User-ID": "demo-user" },
+    credentials: privateRequest ? "include" : "same-origin",
     signal,
   });
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))) as { detail?: string };
     throw new ApiRequestError(
@@ -20,7 +25,9 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
       response.status,
     );
   }
-  return (await response.json()) as T;
+  const data = await response.json() as T;
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
+  return data;
 }
 
 async function withTradingRefresh<T>(sessionId: string, request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -96,12 +103,16 @@ function ssiAsset(ticker: string, sessionId: string, days = 1000): Promise<SsiAs
 }
 
 async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const privateRequest = isPrivatePath(path);
+  const privateSession = privateRequest ? await ensurePrivateSession() : null;
   const response = await fetch(`${apiBase}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-User-ID": "demo-user" },
+    headers: privateRequest ? { "Content-Type": "application/json" } : { "Content-Type": "application/json", "X-User-ID": "demo-user" },
+    credentials: privateRequest ? "include" : "same-origin",
     body: JSON.stringify(body),
     signal,
   });
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))) as { detail?: string };
     throw new ApiRequestError(
@@ -109,7 +120,9 @@ async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promi
       response.status,
     );
   }
-  return (await response.json()) as T;
+  const data = await response.json() as T;
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
+  return data;
 }
 
 async function fcdataGet<T>(sessionId: string, path: (id: string) => string): Promise<T> {

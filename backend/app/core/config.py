@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     query_mixed_financial_enabled: bool = False
     query_synthesis_enabled: bool = False
     credential_storage_mode: str = "memory"
+    portfolio_private_auth_enabled: bool = True
+    identity_session_secret: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    identity_session_seconds: int = Field(default=43200, ge=300, le=604800)
+    identity_session_store: Path = Path(".runtime/identity/browser-sessions.sqlite3")
     valkey_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
     minio_endpoint: str = "localhost:9000"

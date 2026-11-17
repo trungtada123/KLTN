@@ -11,6 +11,7 @@ describe("SSI live portfolio API", () => {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }));
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ actor_id: "actor-1", expires_at: "2099-01-01T00:00:00Z", kind: "browser_session" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const controller = new AbortController();
 
@@ -19,8 +20,10 @@ describe("SSI live portfolio API", () => {
     expect(fetchMock).toHaveBeenCalledWith(`${apiBase}/portfolio/ssi/overview`, expect.objectContaining({
       method: "POST",
       signal: controller.signal,
+      credentials: "include",
     }));
-    expect(JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string)).toEqual({
+    const liveRequest = fetchMock.mock.calls.find(([url]) => url === `${apiBase}/portfolio/ssi/overview`);
+    expect(JSON.parse(liveRequest?.[1]?.body as string)).toEqual({
       session_id: "session-1",
       account_no: "001",
     });
