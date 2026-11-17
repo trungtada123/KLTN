@@ -32,14 +32,27 @@ def resolve_guided(
     state: SQLiteTelegramState, chat_id: int | str, text: str, *, now: float | None = None,
 ) -> str | None:
     """Expand a ticker reply once. A normal question instead leaves guided mode."""
+    return resolve_interaction(state, chat_id, text, now=now)[0]
+
+
+def resolve_interaction(
+    state: SQLiteTelegramState, chat_id: int | str, text: str, *, now: float | None = None,
+) -> tuple[str | None, str | None]:
+    """Consume a one-shot menu input or a selected report for a free question."""
     pending = state.take_pending_command(chat_id, now=now)
     if pending is None:
-        return None
+        return None, None
     argument = text.strip()
+    if argument.startswith("/"):
+        return None, None
+    if pending.startswith("report:"):
+        return None, pending.removeprefix("report:")
+    if pending == "/reports":
+        return (f"{pending} {argument}", None) if len(argument) <= 120 else (None, None)
     pattern = _COMPARE if pending == "/compare" else (
         _WITH_PERIOD if pending in {"/chart", "/history"} else _ONE_SYMBOL
     )
     if pattern.fullmatch(argument) is None:
-        return None
+        return None, None
     expanded = f"{pending} {argument}"
-    return expanded
+    return expanded, None

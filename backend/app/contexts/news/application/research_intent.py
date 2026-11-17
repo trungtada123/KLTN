@@ -6,6 +6,12 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from app.contexts.news.application.event_scope import (
+    asks_dividend_revision,
+    has_only_dividend_fiscal_year,
+    named_news_scope,
+)
+
 
 def _fold(text: str) -> str:
     return "".join(
@@ -21,19 +27,29 @@ class NewsResearchIntent:
 
 
 def query_news_intent(query) -> NewsResearchIntent:
-    """Honor a validated task; parse prose only for the unchanged legacy path."""
-    operation = getattr(query, "request_operation", None)
-    if operation is None:
-        return news_research_intent(query.question)
-    return NewsResearchIntent(
-        "evolution"
-        if operation in {"evolution", "compare_previous_read"}
-        else "impact"
-        if operation == "impact"
-        else "latest",
-        operation == "compare_previous_read" or query.compare_previous,
-        operation == "impact",
+    """Choose retrieval intent without mistaking an event's fiscal year for article recency."""
+    operation = query.request_operation
+    intent = (
+        news_research_intent(query.question)
+        if operation is None
+        else NewsResearchIntent(
+            "evolution"
+            if operation in {"evolution", "compare_previous_read"}
+            else "impact"
+            if operation == "impact"
+            else "latest",
+            operation == "compare_previous_read" or query.compare_previous,
+            operation == "impact",
+        )
     )
+    if intent.mode != "latest" or len(query.tickers) != 1 or query.compare_previous:
+        return intent
+    scope = named_news_scope(query.question)
+    # An archived dividend program needs the linked notices for that program
+    # even if the user asks only for one milestone, such as the payment date.
+    if scope and scope.fiscal_year and has_only_dividend_fiscal_year(query.question, scope.fiscal_year):
+        return NewsResearchIntent("evolution")
+    return intent
 
 
 _PREVIOUS = re.compile(
@@ -45,7 +61,7 @@ _PREVIOUS = re.compile(
 )
 _EVOLUTION = re.compile(
     r"\b(?:dien bien|tien trien|tien do|dong thoi gian|timeline|evolution|"
-    r"co gi thay doi|thay doi (?:gi|ra sao|the nao)|da thay doi|"
+    r"co gi thay doi|thay doi (?:gi|ra sao|the nao)|da thay doi|(?:doi|doi lai|lui) lich|"
     r"tu (?:luc |khi )?(?:cong bo|dang ky)|thuc hien (?:chua|den dau)|"
     r"ket qua (?:thuc hien|giao dich)|con duoc trien khai|"
     r"sau (?:do|khi cong bo)|ke hoach.*(?:da |co ).*(?:chua|khong)|"
@@ -69,7 +85,7 @@ def news_research_intent(question: str) -> NewsResearchIntent:
     folded = _fold(question)
     previous = bool(_PREVIOUS.search(folded))
     impact = bool(_IMPACT.search(folded))
-    evolution = previous or bool(_EVOLUTION.search(folded))
+    evolution = previous or bool(_EVOLUTION.search(folded)) or asks_dividend_revision(question)
     if re.search(r"\b(?:dien bien gia|lich su gia|price history)\b", folded) and not re.search(
         r"\b(?:tin|su kien|ke hoach|hop dong|news|event)\b",
         folded,

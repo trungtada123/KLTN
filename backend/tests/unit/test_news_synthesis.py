@@ -139,6 +139,25 @@ async def test_rules_final_agent_composes_all_articles_without_altering_evidence
 
 
 @pytest.mark.asyncio
+async def test_model_cannot_replace_a_requested_excerpt_with_a_mention_of_its_article():
+    data = result()
+    first, detail = data["claims"]
+    detail["evidence"][0].update(
+        source_document_id=first["evidence"][0]["source_document_id"],
+        source_url=first["evidence"][0]["source_url"],
+    )
+    data["_news_requested_detail_claim_ids"] = [detail["id"]]
+    gateway = Gateway()
+    gateway.synthesize_news = AsyncMock(return_value={"paragraphs": [{
+        "text": first["statement"], "fact_ids": ["f0"], "role": "answer",
+    }]})
+    final = await synthesize_news_result("Tin tức FPT", data, gateway, user_id="test")
+    assert detail["statement"] in final["answer"]
+    assert "news_synthesis_rejected_mandatory" in final["warnings"]
+    gateway.verify_news_synthesis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_final_llm_runs_once_then_reuses_disk_cache_across_gateway_recreation(tmp_path):
     first_gateway = Gateway()
     first = await synthesize_news_result(

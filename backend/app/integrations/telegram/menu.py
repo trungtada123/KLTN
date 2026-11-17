@@ -2,11 +2,7 @@
 
 COMMANDS = (
     ("start", "Mở menu Astro Fi"),
-    ("price", "Xem giá phiên gần nhất"),
-    ("chart", "Xem biểu đồ cổ phiếu"),
-    ("news", "Đọc tin theo mã cổ phiếu"),
-    ("bctc", "Hỏi báo cáo tài chính"),
-    ("help", "Hướng dẫn sử dụng"),
+    ("new", "Bắt đầu cuộc trò chuyện mới"),
 )
 
 SECTIONS = {
@@ -27,7 +23,7 @@ SECTIONS = {
     ),
     "news": (
         "Tin tức",
-        "Bạn muốn xem tin về mã nào? Gửi mã, ví dụ FPT, hoặc gõ câu hỏi đầy đủ.",
+        "Chọn nguồn để xem tin theo mã, hoặc gõ câu hỏi ngay trong chat.",
     ),
     "watch": (
         "Theo dõi",
@@ -53,6 +49,13 @@ def menu_content(web_url: str, section: str | None = None) -> tuple[str, dict]:
     if section in SECTIONS:
         title, content = SECTIONS[section]
         rows = [[{"text": "Quay lại menu", "callback_data": "astro:menu"}]]
+        if section == "financial":
+            rows.insert(0, [{"text": "Xem báo cáo đang có", "callback_data": "astro:reports"}])
+        if section == "news":
+            rows.insert(0, [
+                {"text": "Xem tin đã lưu", "callback_data": "astro:news_saved"},
+                {"text": "Tìm trên web", "callback_data": "astro:news_live"},
+            ])
         if section in {"market", "more"}:
             rows = [
                 [{"text": SECTIONS[key][0], "callback_data": "astro:" + key} for key in pair]

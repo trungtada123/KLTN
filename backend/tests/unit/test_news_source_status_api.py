@@ -1,4 +1,4 @@
-"""The existing API modes expose operational status in the actual answer."""
+"""News answers retain material source limits while diagnostics stay structured."""
 
 from types import SimpleNamespace
 
@@ -34,10 +34,10 @@ def configure(monkeypatch, mode="live"):
 @pytest.mark.parametrize(
     "warning,phrase",
     [
-        ("RSS discovery failed for Vietstock.", "kiểm tra chưa đầy đủ"),
+        ("RSS discovery failed for Vietstock.", "Chưa kiểm tra đầy đủ tin mới nhất"),
         (
             "Some articles have no verified publisher publication date; the date remains unknown.",
-            "đã cập nhật web và đối chiếu kho",
+            None,
         ),
     ],
 )
@@ -58,10 +58,13 @@ def test_live_warning_classification_preserves_real_saved_evidence(
     assert response.status_code == 200
     data = response.json()
     assert data["claims"]
-    assert phrase in data["answer"]
+    if phrase:
+        assert phrase in data["answer"]
+    else:
+        assert "Một số nguồn chưa đọc được" not in data["answer"]
     assert "Không có bài mới" not in data["answer"]
     assert warning in data["warnings"]
-    assert "đều đã có trong kho trước lượt này" in data["answer"]
+    assert "phiên bản bài được dẫn vừa thu nhận" not in data["answer"]
 
 
 def test_discovery_timeout_reports_acquisition_failure_without_losing_saved_sources(
@@ -78,10 +81,10 @@ def test_discovery_timeout_reports_acquisition_failure_without_losing_saved_sour
     response = client.post("/api/v1/query", json={"question": "Tin mới FPT có gì?"})
     data = response.json()
     assert response.status_code == 200 and data["claims"]
-    assert "cập nhật web chưa thực hiện được" in data["answer"]
-    assert "chưa thể kết luận có hay không có tin mới" in data["answer"]
+    assert "Chưa cập nhật được tin mới nhất" in data["answer"]
+    assert "kết quả dựa trên kho đã lưu" in data["answer"]
     assert "news_discovery_unavailable" in data["warnings"]
-    assert "đều đã có trong kho trước lượt này" in data["answer"]
+    assert "Cách tổng hợp" not in data["answer"]
 
 
 def test_news_snapshot_transaction_is_committed_before_waiting_for_ranker(news_client, monkeypatch):
@@ -129,4 +132,4 @@ def test_saved_or_pinned_request_displays_effective_mode_and_never_collects(
     assert response.status_code == 200
     data = response.json()
     assert data["claims"]
-    assert ("dữ liệu tại mốc đã chọn" if historical else "Nguồn: kho đã lưu") in data["answer"]
+    assert ("Dữ liệu tại mốc bạn chọn" if historical else "Theo tin đã lưu trong kho") in data["answer"]

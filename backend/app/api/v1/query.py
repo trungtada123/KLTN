@@ -44,7 +44,6 @@ from app.contexts.news.application.planner import (
 from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.infrastructure.models import (
     NewsDocumentRecord,
-    NewsInstrumentRecord,
     NewsSourceRecord,
     SourceDocumentRecord,
 )
@@ -83,7 +82,7 @@ from app.contexts.query.infrastructure.trace_repository import (
     persist_result,
 )
 from app.core.config import get_settings
-from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord, InstrumentRecord
+from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.db.session import get_db
 from app.integrations.financial_exact_lookup import exact_date_option
 from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
@@ -269,6 +268,7 @@ def news_library(
     limit: int = Query(default=50, ge=1, le=100),
     search: str = Query(default="", max_length=100),
     ticker: str | None = Query(default=None, pattern=r"^[A-Za-z0-9]{1,16}$"),
+    include_tickers: bool = Query(default=False),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> dict[str, object]:
     """Browse canonical public-news metadata; full publisher text is not exposed."""
@@ -283,6 +283,7 @@ def news_library(
         .label("ordinal"),
         func.count().over(partition_by=partition).label("version_count"),
     ).subquery()
+    available_tickers: set[str] = set()
     try:
         total_versions = db.scalar(select(func.count()).select_from(SourceDocumentRecord)) or 0
         total_articles = (
@@ -304,17 +305,19 @@ def news_library(
             .where(versions.c.ordinal == 1)
             .order_by(SourceDocumentRecord.published_at.desc().nulls_last())
         )
-        if ticker is not None:
-            ticker_link = (
-                select(NewsInstrumentRecord.document_id)
-                .join(InstrumentRecord, InstrumentRecord.id == NewsInstrumentRecord.instrument_id)
-                .where(
-                    NewsInstrumentRecord.document_id == NewsDocumentRecord.id,
-                    InstrumentRecord.ticker == ticker.upper(),
-                )
-                .exists()
-            )
-            statement = statement.where(ticker_link)
+        if include_tickers or ticker is not None:
+            from app.contexts.news.infrastructure.retrieval import article_matches_ticker
+
+        if include_tickers:
+            for article, annotated, _, _ in db.execute(statement.execution_options(yield_per=100)):
+                symbols = annotated.annotation_payload.get("tickers", [])
+                for symbol in symbols if isinstance(symbols, list) else []:
+                    if (
+                        isinstance(symbol, str) and re.fullmatch(r"[A-Z0-9]{1,16}", symbol)
+                        and symbol not in available_tickers
+                        and article_matches_ticker(article.title, article.text, symbol)
+                    ):
+                        available_tickers.add(symbol)
         if search.strip():
             escaped = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"
@@ -329,21 +332,28 @@ def news_library(
             filtered_articles = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
             rows = db.execute(statement.limit(limit)).all()
         else:
-            from app.contexts.news.infrastructure.retrieval import article_matches_ticker
-
             rows, filtered_articles = [], 0
             for row in db.execute(statement.execution_options(yield_per=100)):
-                if article_matches_ticker(row[0].title, row[0].text, ticker):
+                if (
+                    ticker.upper() in row[1].annotation_payload.get("tickers", [])
+                    and article_matches_ticker(row[0].title, row[0].text, ticker)
+                ):
                     filtered_articles += 1
                     if len(rows) < limit:
                         rows.append(row)
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="news storage unavailable") from exc
+    def library_time(value: datetime | None) -> datetime | None:
+        # SQLite fixtures store the UTC values without an offset.
+        return value.replace(tzinfo=UTC) if value is not None and value.utcoffset() is None else value
+
     return {
         "total_articles": total_articles,
         "total_versions": total_versions,
         "filtered_articles": filtered_articles,
+        "latest_published_at": library_time(rows[0][0].published_at) if rows else None,
+        **({"available_tickers": sorted(available_tickers)} if include_tickers else {}),
         "storage": "database",
         "content_policy": "excerpts_and_links",
         "items": [
@@ -352,9 +362,9 @@ def news_library(
                 "title": article.title,
                 "source": source,
                 "url": article.canonical_url,
-                "published_at": article.published_at,
-                "updated_at": article.updated_at,
-                "available_at": article.available_at,
+                "published_at": library_time(article.published_at),
+                "updated_at": library_time(article.updated_at),
+                "available_at": library_time(article.available_at),
                 "version_count": count,
                 "tickers": annotated.annotation_payload.get("tickers", []),
             }
@@ -879,6 +889,7 @@ class _FinancialRoute:
     revision: int | None = None
     option_id: str | None = None
     document_bound: bool = False
+    document_id: str | None = None
 
 
 _NEW_REPORT_QUESTION = re.compile(
@@ -897,6 +908,7 @@ def _financial_route(
 ) -> _FinancialRoute | None:
     intent = classify_financial_intent(request.question)
     choice = request.options.financial_followup
+    selected_report = request.context.document_id
     if choice is None:
         if intent == "mixed":
             return _FinancialRoute("mixed")
@@ -927,6 +939,10 @@ def _financial_route(
             choice.option_id,
             document_bound=bool(previous.get("document_id")),
         )
+    if selected_report and (
+        not isinstance(previous, dict) or previous.get("document_id") != selected_report
+    ):
+        return _FinancialRoute("ask", document_id=selected_report)
     text = " ".join(fold(request.question).split())
     if isinstance(previous, dict):
         previous_id, revision = previous.get("turn_id"), previous.get("revision")
@@ -961,8 +977,10 @@ def _financial_route(
             }
             and FOLLOWUP.fullmatch(text)
         ):
-            return _FinancialRoute("followup", previous_id)
-    return _FinancialRoute("ask") if intent == "financial" else None
+            return _FinancialRoute("followup", previous_id, document_id=selected_report)
+    return _FinancialRoute("ask", document_id=selected_report) if (
+        selected_report or intent == "financial"
+    ) else None
 
 
 _REPORT_ERRORS = {
@@ -1050,7 +1068,7 @@ async def _execute_financial(
                 financial = await asyncio.to_thread(
                     ask,
                     owner,
-                    None,
+                    route.document_id,
                     question,
                     route.previous_id,
                 )

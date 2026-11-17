@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .commands import parse_command
+from .report_catalog import DOCUMENT_ID
 
 _SCHEMA_VERSION = 3
 _DEFAULT_CONTEXT_TTL_SECONDS = 30 * 60
@@ -852,6 +853,19 @@ class SQLiteTelegramState:
         """Remember only the selected action, never its future user-supplied input."""
         if parse_command(command).kind != "prompt":
             raise ValueError("Pending command must be an argument-free guided action")
+        self._set_pending_action(user_id, command, now=now)
+
+    def set_pending_report(
+        self, user_id: int | str, document_id: str, *, now: float | None = None,
+    ) -> None:
+        """Apply the selected report to the next free question only."""
+        if DOCUMENT_ID.fullmatch(document_id) is None:
+            raise ValueError("Invalid selected report identifier")
+        self._set_pending_action(user_id, f"report:{document_id}", now=now)
+
+    def _set_pending_action(
+        self, user_id: int | str, command: str, *, now: float | None = None,
+    ) -> None:
         user_key = self._owner_key(user_id)
         with self._connection() as connection:
             connection.execute(

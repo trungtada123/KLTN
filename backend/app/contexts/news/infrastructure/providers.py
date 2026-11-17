@@ -48,6 +48,7 @@ from app.contexts.news.infrastructure.retrieval import (
     _matches_query,
     _window_anchor,
     _window_contains,
+    _window_timestamp,
 )
 from app.contexts.news.infrastructure.sources import (
     NEWS_SOURCES,
@@ -546,7 +547,7 @@ def _needs_topic_body_check(focus: SearchFocus, item: DiscoveryResult) -> bool:
 
 
 def _matches_collection_window(query: NewsQuery, document: NewsDocument) -> bool:
-    anchor = _window_anchor(document)
+    anchor = _window_anchor(document, query)
     if anchor is None or not _window_contains(
         query, anchor, query.window_start, query.window_end,
     ):
@@ -1703,7 +1704,7 @@ class LiveNewsCollector:
         if scoped_query and scoped_query.explicit_window:
             ranked = [
                 item for item in ranked
-                if not (anchor := item.updated_at or item.published_at)
+                if not (anchor := _window_timestamp(item.published_at, item.updated_at, scoped_query))
                 or _window_contains(scoped_query, anchor, scoped_query.window_start,
                                     scoped_query.window_end)
             ]

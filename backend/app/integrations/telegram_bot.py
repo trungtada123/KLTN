@@ -14,7 +14,7 @@ from collections import deque
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -25,6 +25,7 @@ from app.integrations.telegram.backend_client import (
     cached_price_backend,
     create_backend_conversation,
     delete_backend_conversation,
+    financial_catalog_backend,
     list_backend_conversations,
     query_backend,
     saved_news_backend,
@@ -36,7 +37,7 @@ from app.integrations.telegram.financial_sources import (
     source_groups,
     upgrade_legacy_source,
 )
-from app.integrations.telegram.interaction import begin_guided, cancel_guided, resolve_guided
+from app.integrations.telegram.interaction import begin_guided, cancel_guided, resolve_interaction
 from app.integrations.telegram.menu import COMMANDS, menu_content
 from app.integrations.telegram.presentation import (
     format_query_response as format_query_response,
@@ -45,7 +46,17 @@ from app.integrations.telegram.presentation import (
     render_answer,
     safe_public_source_url,
     safe_web_base_url,
+    source_date_label,
     split_telegram_text,
+)
+from app.integrations.telegram.report_catalog import (
+    REPORT_CHOICE,
+    REPORT_PAGE,
+    matching_report_tickers,
+    ready_reports,
+    report_choice_key,
+    report_label,
+    report_sort_key,
 )
 from app.integrations.telegram.security import (
     contains_credentials,
@@ -283,10 +294,113 @@ class TelegramBot:
         self, client: httpx.AsyncClient, chat_id: int, command: str,
     ) -> None:
         prompt = begin_guided(self.state, chat_id, command)
-        await self._send(client, chat_id, prompt.reply or "Bạn muốn xem mã nào?",
-                         markup={"inline_keyboard": [[
-            {"text": "Quay lại menu", "callback_data": "astro:menu"},
-        ]]})
+        parent_menu = (
+            {"text": "Quay lại Tin tức", "callback_data": "astro:news"}
+            if command in {"/news saved", "/news live"}
+            else {"text": "Quay lại menu", "callback_data": "astro:menu"}
+        )
+        await self._send(
+            client, chat_id, prompt.reply or "Bạn muốn xem mã nào?",
+            markup={"inline_keyboard": [[parent_menu]]},
+        )
+
+    async def _read_report_catalog(
+        self, client: httpx.AsyncClient, chat_id: int,
+    ) -> list[dict] | None:
+        try:
+            binding = self.state.ensure_backend_conversation(
+                str(chat_id), secrets.token_urlsafe(32),
+            )
+            return ready_reports(await financial_catalog_backend(
+                client, self._api_root, capability=binding.capability,
+            ))
+        except (httpx.HTTPError, BackendQueryError, TelegramStateError):
+            await self._send(
+                client, chat_id, "Danh mục báo cáo tạm thời chưa đọc được. Bạn có thể thử lại.",
+            )
+            return None
+
+    async def _show_report_catalog(
+        self, client: httpx.AsyncClient, chat_id: int, search: str = "", offset: int = 0,
+    ) -> None:
+        reports = await self._read_report_catalog(client, chat_id)
+        if reports is None:
+            return
+        tickers = (matching_report_tickers(reports, search) if search
+                   else sorted({report["ticker"] for report in reports}))
+        if search and len(tickers) == 1:
+            cancel_guided(self.state, chat_id)
+            ticker = tickers[0]
+            matching = sorted(
+                (report for report in reports if report["ticker"] == ticker),
+                key=report_sort_key, reverse=True,
+            )
+            page_size = 6
+            offset = min(offset // page_size, (len(matching) - 1) // page_size) * page_size
+            keyboard = [[{
+                "text": report_label(report)[:100],
+                "callback_data": f"astro:report:{report_choice_key(report)}",
+            }] for report in matching[offset:offset + page_size]]
+            rows = self._report_pages(ticker, len(matching), offset, page_size)
+            prompt = f"Báo cáo đang có của {ticker}. Chọn bản bạn muốn hỏi."
+        else:
+            begin_guided(self.state, chat_id, "/reports")
+            page_size = 12
+            offset = min(offset // page_size, max(0, (len(tickers) - 1) // page_size)) * page_size
+            choices = [{
+                "text": ticker, "callback_data": f"astro:reports:{ticker}:0",
+            } for ticker in tickers[offset:offset + page_size]]
+            keyboard = [choices[index:index + 3] for index in range(0, len(choices), 3)]
+            # Ambiguous company names can be narrowed by entering the exact ticker.
+            rows = self._report_pages("all", len(tickers), offset, page_size) if not search else []
+            prompt = (
+                "Chọn mã bên dưới hoặc nhập mã hoặc tên công ty."
+                if tickers else
+                "Chưa tìm thấy mã có báo cáo phù hợp. Bạn có thể nhập mã khác."
+                if search else "Kho hiện chưa có báo cáo sẵn sàng."
+            )
+        await self._send(client, chat_id, prompt, markup={"inline_keyboard": [
+            *keyboard, *rows,
+            [{"text": "Quay lại kho báo cáo" if search else "Quay lại Báo cáo tài chính",
+              "callback_data": "astro:reports" if search else "astro:financial"}],
+        ]})
+
+    @staticmethod
+    def _report_pages(subject: str, total: int, offset: int, size: int) -> list[list[dict]]:
+        navigation = []
+        if offset:
+            navigation.append({
+                "text": "Trang trước", "callback_data": f"astro:reports:{subject}:{offset - size}",
+            })
+        if offset + size < total:
+            navigation.append({
+                "text": "Trang sau", "callback_data": f"astro:reports:{subject}:{offset + size}",
+            })
+        return [navigation] if navigation else []
+
+    async def _select_catalog_report(
+        self, client: httpx.AsyncClient, chat_id: int, key: str,
+    ) -> None:
+        reports = await self._read_report_catalog(client, chat_id)
+        if reports is None:
+            return
+        selected = next((report for report in reports if report_choice_key(report) == key), None)
+        if selected is None:
+            cancel_guided(self.state, chat_id)
+            await self._send(client, chat_id, "Báo cáo này không còn trong danh mục hiện tại.",
+                             markup={"inline_keyboard": [[{
+                                 "text": "Xem báo cáo đang có", "callback_data": "astro:reports",
+                             }]]})
+            return
+        self.state.set_pending_report(chat_id, selected["document_id"])
+        ticker = selected["ticker"]
+        await self._send(
+            client, chat_id,
+            f"Đã chọn {ticker} · {report_label(selected)}. Bạn muốn hỏi gì về báo cáo này?",
+            markup={"inline_keyboard": [[{
+                "text": "Chọn báo cáo khác", "callback_data": f"astro:reports:{ticker}:0",
+            }]]},
+        )
 
     async def _show_source(
         self, client: httpx.AsyncClient, chat_id: int, key: str, *, download: bool = False,
@@ -521,6 +635,15 @@ class TelegramBot:
             if re.fullmatch(r"astro:cancel:[a-f0-9]{12}", data):
                 await self._cancel(client, chat_id, data.rsplit(":", 1)[1])
                 return
+            if report_page := REPORT_PAGE.fullmatch(data):
+                subject, offset = report_page.groups()
+                await self._show_report_catalog(
+                    client, chat_id, "" if subject == "all" else subject, int(offset),
+                )
+                return
+            if report_choice := REPORT_CHOICE.fullmatch(data):
+                await self._select_catalog_report(client, chat_id, report_choice[1])
+                return
             action = parse_callback_data(data)
             if action == "new_question":
                 if not self.limiter.allow(str(chat_id)):
@@ -539,7 +662,12 @@ class TelegramBot:
                 )
                 await self._new_conversation(client, chat_id)
                 return
-            if action in {"price", "chart", "news", "compare"}:
+            if action == "reports":
+                await self._show_report_catalog(client, chat_id)
+            elif action in {"news_saved", "news_live"}:
+                command = "/news saved" if action == "news_saved" else "/news live"
+                await self._prompt_for_ticker(client, chat_id, command)
+            elif action in {"price", "chart", "compare"}:
                 await self._prompt_for_ticker(client, chat_id, f"/{action}")
             elif action:
                 await self._menu(client, chat_id, None if action == "menu" else action)
@@ -561,7 +689,12 @@ class TelegramBot:
                 "trên máy của bạn; nếu đã gửi khóa, hãy thu hồi khóa đó.",
             )
             return
-        command = parse_command(resolve_guided(self.state, chat_id, text) or text)
+        command = parse_command(text)
+        document_id = None
+        if command.kind not in {"cancel", "new", "reset"}:
+            expanded, document_id = resolve_interaction(self.state, chat_id, text)
+            if expanded:
+                command = parse_command(expanded)
         if command.kind == "cancel":
             await self._cancel(client, chat_id, before_update_id=update.get("update_id"))
             return
@@ -610,6 +743,8 @@ class TelegramBot:
             await self._prompt_for_ticker(client, chat_id, command.pending_command)
         elif command.kind == "menu":
             await self._menu(client, chat_id, command.menu_section)
+        elif command.kind == "financial_catalog":
+            await self._show_report_catalog(client, chat_id, command.query or "")
         elif command.kind == "chart":
             await self._send(
                 client, chat_id, command.reply or "Mở biểu đồ trên Astro Fi.",
@@ -626,9 +761,17 @@ class TelegramBot:
                 return
             lines = [f"Tin đã lưu về {command.ticker}"]
             if not rows:
-                lines.append("Kho hiện chưa có bài phù hợp với mã này.")
+                await self._send(
+                    client, chat_id, f"{lines[0]}\nKho hiện chưa có bài phù hợp với mã này.",
+                    markup={"inline_keyboard": [[
+                        {"text": "Tìm trên web", "callback_data": "astro:news_live"},
+                    ]]},
+                )
+                return
+            if latest_date := source_date_label(rows[0].get("published_at")):
+                lines.append(f"Bài mới nhất trong kho đăng lúc {latest_date}.")
             for row in rows:
-                published = row.get("published_at") or "Chưa rõ ngày đăng"
+                published = source_date_label(row.get("published_at")) or "Chưa rõ ngày đăng"
                 lines.append(f"\n{row['title']}\n{row['source']} · {published}")
                 if url := safe_public_source_url(row["url"]):
                     lines.append(url)
@@ -707,6 +850,8 @@ class TelegramBot:
                         nonce,
                         update_id=update_id,
                         cached_price=command.command == "/quote",
+                        news_mode=command.news_mode,
+                        document_id=document_id,
                     )
                 )
                 self._active[chat_id] = (task, nonce)
@@ -738,6 +883,8 @@ class TelegramBot:
         *,
         update_id: int,
         cached_price: bool,
+        news_mode: Literal["live"] | None = None,
+        document_id: str | None = None,
     ) -> None:
         if self._slots.locked():
             await self._send(
@@ -752,6 +899,8 @@ class TelegramBot:
                 nonce,
                 update_id=update_id,
                 cached_price=cached_price,
+                news_mode=news_mode,
+                document_id=document_id,
             )
 
     async def _answer(
@@ -764,6 +913,8 @@ class TelegramBot:
         *,
         update_id: int,
         cached_price: bool = False,
+        news_mode: Literal["live"] | None = None,
+        document_id: str | None = None,
     ) -> None:
         result_message = await self._telegram_call(
             client,
@@ -850,6 +1001,8 @@ class TelegramBot:
                         question=question,
                         user_id=f"telegram:{chat_id}",
                         force_refresh=force_refresh,
+                        news_mode=news_mode,
+                        document_id=document_id,
                         progress=progress,
                         timeout_seconds=self.settings.telegram_query_timeout_seconds,
                         conversation_id=conversation_id,
@@ -964,8 +1117,11 @@ class TelegramBot:
         callback = update.get("callback_query")
         if isinstance(callback, dict):
             data = str(callback.get("data") or "")
-            if parse_callback_data(data) is None and not re.fullmatch(
-                r"astro:(?:cancel|pdf|document):[a-f0-9]{12}", data
+            if (
+                parse_callback_data(data) is None
+                and not re.fullmatch(r"astro:(?:cancel|pdf|document):[a-f0-9]{12}", data)
+                and not REPORT_CHOICE.fullmatch(data)
+                and not REPORT_PAGE.fullmatch(data)
             ):
                 data = ""
             return {

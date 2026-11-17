@@ -55,12 +55,15 @@ from app.integrations.financial_publication_validator import (
 )
 from app.integrations.financial_report_selection import (
     ANY_EDITION,
+    COMPANY_ALIASES,
     COMPANY_NOT_REGISTERED,
     COMPANY_REQUIRED,
     EDITION_NOT_AVAILABLE,
     EDITION_REQUIRED,
     MULTI_COMPANY,
     MULTI_EDITION,
+    catalog_report_scope,
+    current_report_documents,
     fold,
     has_requested_scope,
     requested_edition_dates,
@@ -568,13 +571,20 @@ class FinancialReports:
                 )
                 if isinstance(company_name, str) and company_name.strip():
                     documents[-1]["company_name"] = company_name.strip()
+                elif aliases := COMPANY_ALIASES.get(ticker):
+                    documents[-1]["company_name"] = aliases[0]
                 if isinstance(period_end := disclosure.get("period_end"), str):
                     documents[-1]["period_end"] = period_end
+                if display_scope := catalog_report_scope(period or title, disclosure.get("report_scope")):
+                    documents[-1]["catalog_scope"] = display_scope
                 if provenance == "cafef" and disclosure.get("report_scope") == "combined":
                     documents[-1]["report_scope"] = "combined"
                 previous = disclosure.get("replaces_sha256")
                 if provenance == "cafef" and isinstance(previous, str) and SHA256.fullmatch(previous):
                     documents[-1]["replaces_sha256"] = previous
+            current_ids = {doc["document_id"] for doc in current_report_documents(documents)}
+            for doc in documents:
+                doc["catalog_current"] = doc["document_id"] in current_ids
             with self._state:
                 startup_state = self._startup_state
             result = dict(enabled=True, documents=documents, worker_startup=startup_state)

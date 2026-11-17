@@ -3,6 +3,7 @@
 import re
 from typing import Literal
 
+from app.contexts.news.application.disclosure_intent import corporate_disclosure_requested
 from app.contexts.news.application.planner import requires_market, resolve_tickers
 from app.integrations.financial_report_selection import fold
 
@@ -51,6 +52,11 @@ def classify_financial_intent(question: str) -> Literal["financial", "ordinary",
     report = bool(_STATEMENT.search(text) or _ACCOUNTING.search(text))
     if not report:
         return "ordinary"
+    if (
+        not _STATEMENT.search(text) and corporate_disclosure_requested(question)
+        and not _market(text)
+    ):
+        return "ordinary"
 
     news = bool(_NEWS.search(text))
     market = _market(text)
@@ -72,4 +78,7 @@ def classify_financial_intent(question: str) -> Literal["financial", "ordinary",
 def is_new_ordinary_request(question: str) -> bool:
     """A new price/news request interrupts a pending report clarification."""
     text = _normalized(question)
-    return bool(_market(text) or _NEWS.search(text) or requires_market(question))
+    return bool(
+        _market(text) or _NEWS.search(text) or requires_market(question)
+        or corporate_disclosure_requested(question)
+    )

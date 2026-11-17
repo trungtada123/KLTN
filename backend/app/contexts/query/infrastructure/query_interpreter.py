@@ -19,7 +19,8 @@ from itertools import groupby
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.contexts.news.application.planner import infer_news_mode
+from app.contexts.news.application.event_scope import asks_dividend_revision
+from app.contexts.news.application.planner import infer_news_mode, saved_only_news_requested
 from app.contexts.query.application.clarification_reply import (
     merge_clarification_reply,
     pending_clarification,
@@ -112,7 +113,7 @@ _TIME_SCHEMA = _object(
         "end": _DATE,
         "count": {"type": "INTEGER", "minimum": 1, "maximum": 10000, "nullable": True},
         "unit": _string(
-            values=["calendar_days", "trading_sessions", "weeks", "months", "quarters", "years"],
+            values=["hours", "calendar_days", "trading_sessions", "weeks", "months", "quarters", "years"],
             nullable=True,
         ),
         "expression": _string(
@@ -601,6 +602,10 @@ khi người dùng hỏi thông báo, điều khoản hoặc lịch. Giữ các 
 trong một task. Năm tài chính của cổ tức và ngày dự kiến thực hiện thuộc sự kiện,
 không tự dùng làm khoảng ngày đăng tin. Tìm kế hoạch tương lai trong thông báo
 đã công bố tới mốc knowledge_scope, giữ rõ trạng thái dự kiến.
+Tỷ lệ sở hữu sau giao dịch, chào mua công khai, bổ nhiệm/miễn nhiệm và các mốc
+cổ tức là News khi hỏi sự kiện doanh nghiệp. Cụm “giao dịch xong” trong một vụ
+thâu tóm không phải dữ liệu giá. Giữ tên các bên và tách trạng thái đã thực hiện
+khỏi phương án dự kiến. Số người dùng nêu để đối chiếu chưa phải dữ kiện đã xác minh.
 Với điều chưa xác minh, giữ clue trong unverified_hints và operation=verify;
 không mặc định công ty bị lỗ, ai mất tiền, nguyên nhân hay loại thiệt hại.
 Yêu cầu kiểm chứng một điều nghe nói vẫn phải giữ operation=verify dù cũng có từ
@@ -615,6 +620,7 @@ literal_evidence.dates chỉ chuẩn hóa những ngày viết bằng số trong
 theo dd/mm/yyyy sang ISO; dùng đúng giá trị tương ứng, không tự đổi tháng/ngày.
 Chúng không xác nhận vai trò bắt đầu/kết thúc, kỳ báo cáo hay ngày giao dịch.
 - Hôm nay/hôm qua dùng kind=date và date từ calendar_reference.today/yesterday.
+- “N giờ qua” của tin tức là kind=rolling, count=N, unit=hours. Giữ nguyên giờ.
   Với giá của phiên hôm nay, giữ chính xác ngày đó ngay cả khi ngày này chưa có
   giao dịch hoặc chưa có dữ liệu. Phiên giao dịch liền trước dùng baseline
   previous_trading_session để executor tìm theo nguồn, kể cả qua cuối tuần/ngày lễ.
@@ -642,6 +648,9 @@ Chúng không xác nhận vai trò bắt đầu/kết thúc, kỳ báo cáo hay 
   chỉ tìm một sự kiện không rõ xảy ra khi nào. since_previous_read chỉ mốc đọc
   do server tìm lại, không tự điền ngày giả. Date range không bao giờ chỉ có start.
 Với BCTC, selected_report là báo cáo người dùng đang chọn, khác toàn bộ documents.
+'Báo cáo này' hoặc câu chỉ nêu chỉ tiêu có thể dùng mã và document_id của
+selected_report, với provenance=confirmed_turn. Câu ghi rõ công ty hoặc bản
+báo cáo khác vẫn phải giữ lựa chọn mới của người dùng.
 'Kỳ này' có thể tham chiếu kỳ đã xác minh của báo cáo đang chọn; không tự đổi nó
 thành quý hiện tại theo calendar_anchor. Nếu người dùng hỏi một chỉ tiêu rõ của
 một doanh nghiệp và không nêu mốc kỳ, dùng latest_available để backend tìm ô mới
@@ -1410,6 +1419,8 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         proposed = task.constraints.source_mode
         if context.get("snapshot_id") or context.get("as_of"):
             mode = "snapshot"
+        elif saved_only_news_requested(question):
+            mode = "saved"
         elif configured in {"live", "saved", "snapshot"}:
             mode = configured
         elif stated is not None:
@@ -2429,6 +2440,21 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     }
     history_text = _trusted_history_text(context)
     original = plan.original_question
+    selected = context.get("selected_report")
+    selected_doc = (
+        documents.get(selected.get("document_id"))
+        if isinstance(selected, Mapping) and selected.get("metadata_status") == "verified"
+        else None
+    )
+    selected_ticker = selected_doc.get("ticker") if selected_doc else None
+    requested_tickers = {
+        ticker
+        for ticker, row in by_ticker.items()
+        if any(
+            isinstance(alias, str) and _contains(original, alias)
+            for alias in (ticker, row.get("name"), *row.get("aliases", []))
+        )
+    } if selected_ticker else set()
     _ground_report_scope_followup(plan, context, documents, catalog)
     _ground_financial_note_sections(plan, history_text)
     recent_note = _bind_recent_note_report(plan, context, documents, catalog)
@@ -2496,7 +2522,16 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
                 in_history = task.task_id in recent_note or any(
                     _contains(history_text, alias) for alias in aliases if alias
                 )
-                if not in_current and not in_history:
+                in_selected = (
+                    task.service == "financial" and selected_ticker
+                    and row.get("ticker") == selected_ticker
+                    and not (requested_tickers - {selected_ticker})
+                )
+                if in_selected and task.constraints.document_id is None and (
+                    task.constraints.scope in {"unspecified", selected_doc.get("scope")}
+                ):
+                    task.constraints.document_id = str(selected_doc["id"])
+                if not (in_current or in_history or in_selected):
                     entity.provenance = "proposal"
                     if plan.action == "execute":
                         raise InterpretationError(
@@ -2553,7 +2588,12 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
         if valid and len(valid) == len(task["entities"]):
             if (
                 len(valid) == 1 and "entity" in task["missing_fields"]
-                and (valid[0]["provenance"] == "explicit_user" or task["task_id"] in recent_note)
+                and (
+                    valid[0]["provenance"] == "explicit_user" or task["task_id"] in recent_note
+                    or (task["service"] == "financial" and selected_ticker
+                        and valid[0].get("ticker") == selected_ticker
+                        and task["constraints"]["document_id"] == selected_doc["id"])
+                )
             ):
                 task["missing_fields"].remove("entity")
                 grounded.add(task["task_id"])
@@ -2620,8 +2660,18 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     _normalize_financial_sources(plan, documents)
     plan = _bind_balance_column_followup(plan, context)
     plan = bind_explicit_catalog_metrics(plan, context)
+    _ground_opening_report_dates(plan, documents)
     plan = _bind_history_calendar_window(plan, context)
     plan = _require_complete_calendar_periods(plan)
+    if plan.action == "execute" and len(plan.tasks) == 1 and asks_dividend_revision(original):
+        task = plan.tasks[0]
+        if task.service == "news" and task.operation == "latest" and not task.unverified_hints:
+            task.operation = "evolution"
+            task.field_provenance = [
+                item for item in task.field_provenance if item.field != "operation"
+            ] + [FieldProvenance(
+                field="operation", source="explicit_user", evidence=original[:400],
+            )]
     resolve_plan_news_source_modes(plan, context)
     plan = _apply_metric_ambiguities(plan, context)
     if plan.clarification:
@@ -2638,6 +2688,30 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
             if _dates([option.label, option.value]) - allowed_dates:
                 raise InterpretationError("Clarification date is not grounded in metadata/request")
     return _filter_financial_search_queries(_coalesce_financial_narratives(plan), set(by_ticker))
+
+
+def _ground_opening_report_dates(plan: QueryPlan, documents: Mapping[str, Mapping]) -> None:
+    """Use the source's opening balance date when an inferred January 1 is absent."""
+    if not re.search(r"\bdau nam\b", _fold(plan.original_question)):
+        return
+    explicit_dates = _dates([plan.original_question])
+    for task in plan.tasks:
+        day = task.time_scope.date
+        document = documents.get(task.constraints.document_id)
+        if (
+            task.service != "financial" or task.operation != "lookup"
+            or task.time_scope.kind != "date" or day is None
+            or day.month != 1 or day.day != 1 or day.isoformat() in explicit_dates
+            or document is None
+        ):
+            continue
+        source_dates = document.get("instant_dates") or []
+        preceding = day - timedelta(days=1)
+        if day.isoformat() not in source_dates and preceding.isoformat() in source_dates:
+            task.time_scope.date = preceding
+            task.field_provenance = [
+                item for item in task.field_provenance if item.field != "time_scope"
+            ] + [FieldProvenance(field="time_scope", source="confirmed_turn")]
 
 
 def _bind_history_calendar_window(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:

@@ -6,6 +6,7 @@ import pytest
 from app.contexts.query.application.query_plan import QueryTask, TimeScope
 from app.contexts.query.infrastructure.query_interpreter import (
     InterpretationError,
+    _ground_opening_report_dates,
     _schema_error_summary,
     interpret_question,
     interpreter_context,
@@ -17,6 +18,43 @@ CATALOG = {
         {"id": "BBB", "ticker": "BBB", "name": "Beta", "services": ["financial", "news"]},
     ]
 }
+
+
+@pytest.mark.parametrize("source_dates,question,expected", [
+    (["2025-12-31", "2026-06-30"], "Còn đầu năm thì sao?", "2025-12-31"),
+    (["2026-01-01", "2026-06-30"], "Còn đầu năm thì sao?", "2026-01-01"),
+    (["2025-12-31", "2026-06-30"], "Đầu năm đúng ngày 01/01/2026 thì sao?", "2026-01-01"),
+])
+def test_opening_balance_reference_uses_only_registered_dates(source_dates, question, expected):
+    from app.contexts.query.application.query_plan import QueryPlan
+
+    plan = QueryPlan(action="execute", original_question=question, tasks=[{
+        "task_id": "cash", "service": "financial", "operation": "lookup",
+        "interpreted_question": question,
+        "constraints": {"document_id": "test"},
+        "time_scope": {"kind": "date", "date": "2026-01-01"},
+    }])
+    _ground_opening_report_dates(plan, {"test": {"instant_dates": source_dates}})
+    assert plan.tasks[0].time_scope.date.isoformat() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Cổ tức năm 2025 của AAA đã đổi thế nào từ tiền mặt sang cổ phiếu?", "evolution"),
+    ("Mức cổ tức năm 2025 của AAA cuối cùng bao nhiêu?", "latest"),
+])
+async def test_explicit_dividend_revision_is_grounded_as_history(question, expected):
+    gateway = Gateway({
+        "task_id": "news", "service": "news", "operation": "latest",
+        "interpreted_question": question,
+        "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+        "constraints": {"source_mode": "saved", "event": "cổ tức năm 2025"},
+    })
+    plan = await interpret_question(question, CATALOG, "test", gateway)
+    assert plan.tasks[0].operation == expected
+    if expected == "evolution":
+        assert any(item.field == "operation" and item.evidence == question
+                   for item in plan.tasks[0].field_provenance)
 
 
 class Gateway:
@@ -322,6 +360,34 @@ DISCLOSURE_CATALOG = {
     **CATALOG,
     "documents": [{"id": "aaa-report", "ticker": "AAA", "scope": "separate"}],
 }
+
+
+@pytest.mark.asyncio
+async def test_selected_registered_report_grounds_a_question_without_the_company_name():
+    question = "Tiền và tương đương tiền cuối kỳ là bao nhiêu?"
+    doc = {
+        "id": "aaa-report", "ticker": "AAA", "scope": "separate",
+        "report_period": {"kind": "duration", "start": "2024-01-01", "end": "2024-06-30"},
+    }
+    context = {
+        **CATALOG, "documents": [doc],
+        "selected_report": {
+            "document_id": doc["id"], "ticker": "AAA", "scope": "separate",
+            "report_period": doc["report_period"], "metadata_status": "verified",
+        },
+    }
+    task = disclosure_task("cash", "Tiền và tương đương tiền", question, operation="lookup",
+                           constraints={"scope": "unspecified"},
+                           time_scope={"kind": "latest_available"})
+    plan = await interpret_question(question, context, "owner", Gateway(task))
+    assert plan.tasks[0].entities[0].ticker == "AAA"
+    assert plan.tasks[0].entities[0].provenance == "confirmed_turn"
+    assert plan.tasks[0].constraints.document_id == "aaa-report"
+    task["service"] = "market"
+    task["operation"] = "quote"
+    task["metrics"] = ["price_bars.close"]
+    with pytest.raises(InterpretationError, match="not grounded"):
+        await interpret_question(question, context, "owner", Gateway(task))
 
 
 @pytest.mark.asyncio

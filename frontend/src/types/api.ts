@@ -115,6 +115,8 @@ export type NewsLibraryResponse = {
   total_articles: number;
   total_versions: number;
   filtered_articles?: number;
+  latest_published_at?: string | null;
+  available_tickers?: string[];
   items: NewsLibraryArticle[];
   storage: string;
   content_policy: string;

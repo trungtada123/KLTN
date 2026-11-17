@@ -69,6 +69,15 @@ def ask(client, conversation, question, **kwargs):
     )
 
 
+def test_selected_catalog_document_is_used_for_short_chat_question(unified):
+    client, conversation, _, worker, ordinary = unified
+    response = ask(client, conversation, "clear", context={"document_id": DOC})
+    assert response.status_code == 200
+    assert response.json()["financial"]["document_id"] == DOC
+    assert worker.calls[0][:2] == ("interpret", DOC)
+    assert not ordinary
+
+
 def test_explicit_disclosure_uses_one_answer_without_interpreter_and_keeps_source_acl(
     unified, monkeypatch,
 ):

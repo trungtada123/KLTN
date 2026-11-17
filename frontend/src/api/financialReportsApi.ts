@@ -8,6 +8,9 @@ export type FinancialReportDocument = {
   ticker: string | null;
   company_name?: string | null;
   period: string | null;
+  period_end?: string | null;
+  catalog_scope?: "separate" | "consolidated" | "combined" | null;
+  catalog_current?: boolean;
   provenance: "research_bundle" | "ssc" | "hnx" | "cafef";
   status: "ready" | "pending_parse";
 };

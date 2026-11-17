@@ -71,7 +71,7 @@ def test_cancel_and_prune_clear_only_the_temporary_action(state):
 
 
 def test_menu_keeps_four_primary_choices_and_advanced_commands_remain_callable():
-    assert len(COMMANDS) <= 6
+    assert [command for command, _ in COMMANDS] == ["start", "new"]
     _, markup = menu_content("https://example.com")
     rows = markup["inline_keyboard"]
     assert [len(row) for row in rows] == [2, 2, 1]
@@ -85,5 +85,8 @@ def test_menu_keeps_four_primary_choices_and_advanced_commands_remain_callable()
             if action := button.get("callback_data"):
                 assert parse_callback_data(action) is not None
     assert parse_command("/watch FPT").kind == "watch"
+    assert parse_command("/price FPT").kind == "query"
+    assert parse_command("/chart FPT").kind == "chart"
+    assert parse_command("/news FPT").kind == "query"
     assert parse_command("/history FPT 1y").kind == "query"
     assert parse_command("/technical FPT").kind == "query"

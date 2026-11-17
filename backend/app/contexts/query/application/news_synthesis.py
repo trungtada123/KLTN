@@ -214,6 +214,7 @@ def _surface_lexemes(value: str) -> dict[str, list[str]]:
 def evidence_facts(result: dict, market_answer: str | None = None) -> list[dict]:
     """Only include already selected/validated evidence, never the whole corpus."""
     facts = []
+    requested_detail_ids = set(result.get("_news_requested_detail_claim_ids") or ())
     claims = [claim for claim in result.get("claims", []) if isinstance(claim, dict)]
     market_count = sum(_is_market_metric(claim) for claim in claims)
     for claim in claims:
@@ -300,6 +301,7 @@ def evidence_facts(result: dict, market_answer: str | None = None) -> list[dict]
                         or kind == "hypothesis"
                         or status_quote_fact
                         or event_status in {"cancelled", "retracted"}
+                        or claim.get("id") in requested_detail_ids
                     ),
                     **_surface_lexemes(surface_text),
                     "evidence": normalized_evidence,
@@ -626,10 +628,19 @@ def _research_notices(question: str, facts: list[dict], context: dict | None) ->
     # requested as well, rather than presenting every comparison as an error.
     wants_history = _wants_event_history(question, compare_previous)
     if context.get("missing_linked_history") and wants_history:
-        notes.append(
-            "Kho hiện có chưa đủ các mốc nguồn liên kết để xác minh toàn bộ diễn biến. "
-            "Chưa tìm thấy cập nhật không có nghĩa kế hoạch chưa thực hiện, đã hoàn tất hay bị hủy."
-        )
+        direct = [fact for fact in facts if fact.get("mandatory") and fact.get("evidence")]
+        direct_documents = {doc for fact in direct for doc in _fact_documents(fact)}
+        if len(direct) >= 2 and len(direct_documents) == 1:
+            notes.append(
+                "Các đoạn đối chiếu dưới đây cùng thuộc một bài. "
+                "Chưa có chuỗi bài bổ sung để đối chiếu diễn biến từ nhiều nguồn."
+            )
+        else:
+            notes.append(
+                "Kho hiện có chưa đủ các mốc nguồn liên kết để xác minh toàn bộ diễn biến. "
+                "Chưa tìm thấy cập nhật không có nghĩa kế hoạch chưa thực hiện, "
+                "đã hoàn tất hay bị hủy."
+            )
     if context.get("no_recent_update") and wants_history:
         notes.append(
             "Chỉ tìm được mốc nguồn cũ trong kho; "
@@ -652,26 +663,36 @@ def _research_notices(question: str, facts: list[dict], context: dict | None) ->
     return notes
 
 
-def _final_source_status(result: dict) -> dict:
-    """Display operational provenance after editing, never as an LLM fact."""
+def _final_source_status(result: dict, *, question: str | None = None) -> dict:
+    """Add relevant source limits; leave execution diagnostics in the trace."""
     discovery = result.get("_news_discovery")
     if not isinstance(discovery, dict):
         return result
-    lines = source_status_lines(discovery)
+    coverage = result.get("_news_answer_coverage")
+    has_news_evidence = any(
+        isinstance(claim, dict) and claim.get("evidence")
+        and not str(claim.get("claim_type") or "").startswith("market_")
+        for claim in result.get("claims", [])
+    )
+    answer_supported = (
+        has_news_evidence and result.get("status") == "success"
+        and "news_answer_coverage_incomplete" not in result.get("warnings", [])
+        and (not isinstance(coverage, dict) or all(coverage.values()))
+    )
+    lines = source_status_lines(
+        discovery, question=question, answer_supported=answer_supported,
+        answer_has_specific_gap=(
+            has_news_evidence and isinstance(coverage, dict)
+            and bool(coverage) and not all(coverage.values())
+        ),
+    )
     if subject := result.get("_news_corrected_subject"):
         lines.append(f"Mình hiểu tên bạn nhập là **{_safe_markdown_text(subject)}**.")
     focus = result.get("_news_search_focus") or {}
     if focus.get("verification"):
         if result.get("claims"):
-            lines.append(
-                "**Đang đối chiếu thông tin bạn nêu.** Các đoạn bên dưới liên quan đến "
-                "chủ thể và diễn biến được hỏi."
-            )
             if focus.get("unverified_amount_literals"):
-                lines.append(
-                    "Số tiền bạn nhớ là chi tiết cần kiểm chứng; không tự coi đó là tiền "
-                    "doanh nghiệp thực chi, mất vốn hóa hay tài sản cá nhân."
-                )
+                lines.append("Chưa xác minh được số tiền bạn nêu.")
             result["answer"] = str(result.get("answer") or "").replace(
                 "### Tin đáng chú ý", "### Nguồn liên quan đến thông tin cần kiểm chứng",
             )
@@ -682,24 +703,6 @@ def _final_source_status(result: dict) -> dict:
                 "đúng hay sai. Bạn có thể gửi link, tên người được nhắc hoặc ngày của tin "
                 "để thu hẹp việc kiểm tra."
             )
-    warnings = result.get("warnings", [])
-    if "news_final_synthesis_unavailable" in warnings:
-        lines.append(
-            "**Cách tổng hợp:** Mô hình đang gián đoạn; mình trình bày phần bằng chứng "
-            "đã kiểm bằng phản hồi dự phòng theo nguồn."
-        )
-    elif "news_final_synthesis_rejected" in warnings:
-        lines.append(
-            "**Cách tổng hợp:** Bản tổng hợp AI chưa đạt kiểm tra bằng chứng; "
-            "phần trả lời dưới đây dùng phản hồi dự phòng theo nguồn đã kiểm."
-        )
-    elif "news_synthesis_budget" in warnings:
-        lines.append(
-            "**Cách tổng hợp:** Khối nguồn vượt ngân sách tổng hợp AI; "
-            "mình giữ phản hồi dự phòng theo bằng chứng đã kiểm."
-        )
-    elif "news_final_synthesis_rules" in warnings and result.get("claims"):
-        lines.append("**Cách tổng hợp:** Theo nguồn và quy tắc đã kiểm; không dùng tổng hợp AI.")
     if lines:
         result["answer"] = "\n\n".join([*lines, str(result.get("answer") or "")])
     return result
@@ -730,30 +733,57 @@ def _fact_links(fact: dict, ordinals: dict[str, int]) -> str:
     ))
 
 
-def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> str:
+def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> tuple[str, set[str]]:
     """Give each requested item its own verified passage or explicit limitation."""
     ordinals = _source_ordinals(facts)
     missing = []
     by_passage: dict[str, tuple[dict, list[str]]] = {}
+    selected_targets = {}
     for target, claim_ids in coverage.items():
         label = TARGET_LABELS[target]
         matching = [fact for fact in facts if fact.get("claim_id") in claim_ids]
         if not matching:
-            missing.append(f"- **{label.capitalize()}** — Chưa tìm được đoạn nguồn đủ căn cứ.")
+            message = (
+                "Các nguồn đã kiểm chưa xác nhận cổ tức đã được thanh toán."
+                if target == "actual_payment" else "Chưa tìm được đoạn nguồn đủ căn cứ."
+            )
+            missing.append(f"- **{label.capitalize()}** — {message}")
             continue
+        if target in {"dividend_original_plan", "dividend_revision"}:
+            dates = [_fact_publication(item) for item in matching if _fact_publication(item)]
+            if dates:
+                date = min(dates) if target == "dividend_original_plan" else max(dates)
+                matching = [item for item in matching if _fact_publication(item) == date]
         fact = min(matching, key=lambda item: (
             target == "dividend_amount"
             and not matches_dividend_fiscal_year(question, item["statement"]),
             target == "dividend_amount" and len(_number_tokens(item["statement"])),
             len(item["statement"]),
         ))
+        selected_targets[target] = fact
         by_passage.setdefault(fact["id"], (fact, []))[1].append(label)
     lines = []
+    cited_ids = {fact["claim_id"] for fact, _ in by_passage.values()}
     for fact, labels in by_passage.values():
         quote = _safe_markdown_text(fact["statement"])
         label = " và ".join(labels).capitalize()
         lines.append(f"- **{label}** — “{quote}” {_fact_links(fact, ordinals)}")
-    return "\n".join([*lines, *missing])
+    if {"ownership_actual", "ownership_conditional"} <= selected_targets.keys():
+        planned = _number_tokens(selected_targets["ownership_conditional"]["statement"])
+        verified = {
+            number for fact in facts
+            if fact["claim_id"] in coverage["ownership_actual"]
+            for number in _number_tokens(fact["statement"])
+        }
+        if planned and not planned.intersection(verified):
+            lines.append("Các nguồn đã kiểm chưa xác nhận tỷ lệ dự kiến đã đạt được.")
+    if set(coverage) & {"planned_milestone", "observed_milestone", "operating_milestone"}:
+        for fact in facts:
+            if fact.get("requested_detail") and fact["id"] not in by_passage:
+                quote = _safe_markdown_text(fact["statement"])
+                lines.append(f"- “{quote}” {_fact_links(fact, ordinals)}")
+                cited_ids.add(fact["claim_id"])
+    return "\n".join([*lines, *missing]), cited_ids
 
 
 def _fact_publication(fact: dict) -> str:
@@ -1542,12 +1572,27 @@ async def synthesize_news_result(
         # reusable synthesis input or its cross-turn cache key.
         cited_claims = (claim for claim in result["claims"] if claim.get("evidence"))
         focused_facts = [
-            {**fact, "claim_id": claim["id"]}
+            {**fact, "claim_id": claim["id"], "requested_detail": claim["id"] in set(
+                result.get("_news_requested_detail_claim_ids") or (),
+            )}
             for fact, claim in zip(
                 (fact for fact in facts if fact.get("evidence")), cited_claims, strict=True,
             )
         ]
-        focused_answer = _requested_news_answer(coverage, focused_facts, question)
+        focused_answer, cited_ids = _requested_news_answer(coverage, focused_facts, question)
+        if cited_ids:
+            # The user and the channel renderers should see the same evidence
+            # used in the focused answer. Other validated excerpts remain part
+            # of retrieval diagnostics rather than a second unsolicited answer.
+            result["claims"] = [claim for claim in result["claims"] if claim["id"] in cited_ids]
+            result["_news_answer_coverage"] = {
+                target: [claim_id for claim_id in claim_ids if claim_id in cited_ids]
+                for target, claim_ids in coverage.items()
+            }
+            if detail_ids := result.get("_news_requested_detail_claim_ids"):
+                result["_news_requested_detail_claim_ids"] = [
+                    claim_id for claim_id in detail_ids if claim_id in cited_ids
+                ]
         if not any(coverage.values()) and not facts:
             focused_answer = f"{focused_answer}\n\n{baseline}"
         baseline = focused_answer
@@ -1564,7 +1609,7 @@ async def synthesize_news_result(
             "Chưa có claim để tổng hợp",
             "Giữ nguyên câu trả lời hiện có vì không có claim tin tức hoặc SSI.",
         )
-        return _final_source_status(result)
+        return _final_source_status(result, question=question)
     if not allow_model or not gateway.enabled():
         result["warnings"] = [*warnings, "news_final_synthesis_rules"]
         report_progress(
@@ -1573,7 +1618,7 @@ async def synthesize_news_result(
             "Đã tổng hợp theo quy tắc",
             "Câu trả lời dùng bằng chứng đã kiểm tra trong lượt này.",
         )
-        return _final_source_status(result)
+        return _final_source_status(result, question=question)
     payload = {
         "version": PROMPT_VERSION,
         "question": question,
@@ -1601,7 +1646,7 @@ async def synthesize_news_result(
             "Đã tổng hợp theo quy tắc",
             "Khối bằng chứng vượt giới hạn của bước tổng hợp LLM.",
         )
-        return _final_source_status(result)
+        return _final_source_status(result, question=question)
     key = sha256(serialized_payload.encode()).hexdigest()
     path = cache_root / f"{key}.json" if cache_root else None
     try:
@@ -1683,4 +1728,4 @@ async def synthesize_news_result(
         if fallback
         else "Câu trả lời được đối chiếu với các bằng chứng đã chọn.",
     )
-    return _final_source_status(result)
+    return _final_source_status(result, question=question)

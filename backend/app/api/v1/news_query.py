@@ -10,7 +10,7 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.contexts.news.application.planner import plan_news_query, resolve_news_mode
+from app.contexts.news.application.planner import news_knowledge_day, plan_news_query, resolve_news_mode
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.application.source_status import discovery_outcome, ingestion_progress
 from app.contexts.news.domain.models import NewsQuery
@@ -128,7 +128,11 @@ async def answer_news_request(
         artifact_root = Path(__file__).resolve().parents[4] / artifact_root
     repository = SqlAlchemyNewsRepository(db, artifact_root=artifact_root)
     warnings: list[str] = []
-    historical = bool(request.dataset_snapshot_id or request.context.as_of is not None)
+    mode = query.mode
+    historical = bool(
+        request.dataset_snapshot_id or request.context.as_of is not None
+        or news_knowledge_day(query.question)
+    )
     discovery = discovery_outcome(mode=mode, historical=historical, attempted=False)
     try:
         documents = repository.load_documents(request.dataset_snapshot_id)
@@ -279,6 +283,8 @@ async def answer_news_request(
             "as_of": query.as_of.isoformat(),
             "window_start": query.window_start.isoformat(),
             "window_end": query.window_end.isoformat(),
+            "window_basis": query.window_basis,
+            "requested_day": query.requested_day.isoformat() if query.requested_day else None,
             "explicit_window": query.explicit_window,
             "mode": query.mode,
         }

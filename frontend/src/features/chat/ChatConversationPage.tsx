@@ -34,13 +34,14 @@ import { conversationApi, isConversationNotFound, readChatDraft, saveChatDraft, 
 import { financialReportsApi, type FinancialFollowup, type FinancialReportDocument, type FinancialReportTurn } from "../../api/financialReportsApi";
 import { queryApi } from "../../api/queryApi";
 import { FINANCIAL_STOP_LABELS, FinancialReportGroup, FinancialReportResult, relatedFinancialSources } from "./FinancialReportChat";
+import { FinancialReportCatalogDialog } from "./FinancialReportCatalog";
 import { PlanClarificationForm } from "./PlanClarificationForm";
 import { latestStages, queryProgressLabel } from "./queryProgress";
 import { readChatNavigationIntent, restoreConversationQuerySettings } from "./conversationSettings";
 import type { ConversationTurn, PlanFollowup, QueryClaim, QueryProgressEvent, QueryResponse, QuerySection } from "../../types/api";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
-import { finalSynthesisMode, hasSimulatedMarketClaims, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
+import { chatWarnings, finalSynthesisMode, hasSimulatedMarketClaims, newsAnswerText, newsAnswerWarnings, newsProcessingWarnings, processingWarnings, uniqueNewsCounts } from "../news/newsPresentation";
 import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
 
 export { MarkdownAnswer } from "./AnswerMarkdown";
@@ -58,6 +59,7 @@ type ChatTurn = {
   progressAvailable: boolean;
   restored?: boolean;
   financialReply?: boolean;
+  reportDocumentId?: string;
   response?: QueryResponse;
   error?: string;
 };
@@ -175,6 +177,9 @@ function restoreTurn(turn: ConversationTurn, conversationId: string): ChatTurn {
         dataset_snapshot_id: turn.response.dataset_snapshot_id ?? turn.dataset_snapshot_id ?? "",
       }
     : undefined;
+  const context = turn.request_context?.context;
+  const documentId = typeof context === "object" && context !== null && "document_id" in context
+    ? context.document_id : undefined;
   return {
     id: turn.id,
     question: turn.question,
@@ -185,6 +190,7 @@ function restoreTurn(turn: ConversationTurn, conversationId: string): ChatTurn {
     progressAvailable: false,
     restored: true,
     financialReply: Boolean(turn.request_options?.financial_followup),
+    reportDocumentId: typeof documentId === "string" ? documentId : undefined,
     response,
     error: turn.error ?? undefined,
   };
@@ -221,23 +227,25 @@ const incompleteStatuses: Record<string, string> = {
   review_required: "Cần rà soát nguồn",
 };
 
-function AssistantAnswer({ result }: { result: QueryResponse }) {
+function AssistantAnswer({ result, service, question }: { result: QueryResponse; service?: QuerySection["service"]; question?: string }) {
   const newsCounts = uniqueNewsCounts(result.claims);
+  const isNews = service === "news" || newsCounts.articles > 0 || result.dataset_snapshot_id.startsWith("news-");
   const synthesisMode = finalSynthesisMode(result.warnings);
-  const visibleWarnings = warningsWithoutSynthesisMarkers(result.warnings).filter(
-    (warning) => warning !== "fixture_mode" && warning !== "rule_router" && warning !== "no_provider_called",
-  );
-  const issue = primaryQueryIssue(visibleWarnings);
+  const originalQuestion = question ?? (typeof result.query_plan?.original_question === "string" ? result.query_plan.original_question : "");
+  const readableAnswer = newsAnswerText(result.answer, originalQuestion, result.claims, result.warnings);
+  const processingCodes = isNews ? newsProcessingWarnings(result.warnings) : processingWarnings(result.warnings);
+  const visibleWarnings = isNews ? newsAnswerWarnings(result.warnings, readableAnswer) : chatWarnings(result.warnings);
+  const issue = primaryQueryIssue(isNews && !result.claims.length ? chatWarnings(result.warnings) : visibleWarnings);
   const warningLabels = [...new Set(visibleWarnings.map(newsWarningLabel))];
   const warningHeading = issue || visibleWarnings.includes("ai_query_planner_fallback") ? "Lưu ý" : "Giới hạn dữ liệu";
-  const incompleteStatus = issue?.title ?? incompleteStatuses[result.status] ?? "Có giới hạn dữ liệu";
+  const incompleteStatus = issue?.title ?? incompleteStatuses[result.status] ?? "Kết quả một phần";
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [selectedClaimIndex, setSelectedClaimIndex] = useState<number | undefined>();
   const claimRefs = useRef<Array<HTMLElement | null>>([]);
   const claims = result.claims ?? [];
   const answer = result.status !== "success" && claims.length === 0
-    ? queryProgressLabel(result.answer)
-    : result.answer;
+    ? queryProgressLabel(readableAnswer)
+    : readableAnswer;
   const sourceTotal = sourceCount(claims);
 
   useEffect(() => {
@@ -288,7 +296,7 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
       {hasSimulatedMarketClaims(claims) && (
         <p className="chat-answer-warnings" role="note">Dữ liệu thị trường mô phỏng</p>
       )}
-      {warningLabels.length > 0 && (
+      {!isNews && warningLabels.length > 0 && (
         <div className="chat-answer-warnings" role="note" aria-label={warningHeading}>
           <AlertCircle size={16} aria-hidden="true" />
           <div><strong>{warningHeading}</strong><ul>{warningLabels.map((warning) => <li key={warning}>{warning}</li>)}</ul></div>
@@ -297,14 +305,23 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
 
       <MarkdownAnswer text={answer} citationClaims={claims} onCitation={openEvidence} />
 
-      {(newsCounts.articles > 0 || synthesisMode) && (
-        <div className="news-answer-meta" aria-label="Nguồn tin và cách tổng hợp">
-          {newsCounts.articles > 0 && (
+      {isNews && warningLabels.length > 0 && (
+        <div className="news-answer-notes" role="note" aria-label="Lưu ý về kết quả">
+          {warningLabels.map((warning) => <p key={warning}>{warning}</p>)}
+        </div>
+      )}
+
+      {newsCounts.articles > 0 && (
+        <div className="news-answer-meta" aria-label="Nguồn tin">
             <div className="news-answer-count">
               <FileText size={16} aria-hidden="true" />
               <span><strong>{newsCounts.articles} bài</strong> từ <strong>{newsCounts.sources} nguồn</strong></span>
             </div>
-          )}
+        </div>
+      )}
+      {(synthesisMode || processingCodes.length > 0) && (
+        <details className="news-processing-details">
+          <summary>Chi tiết xử lý</summary>
           {synthesisMode && (
             <div className={`news-synthesis-mode ${synthesisMode.tone === "warning" ? "warning" : ""}`}>
               <span>Chế độ tổng hợp cuối</span>
@@ -312,7 +329,8 @@ function AssistantAnswer({ result }: { result: QueryResponse }) {
               <small>{synthesisMode.description}</small>
             </div>
           )}
-        </div>
+          {processingCodes.length > 0 && <ul>{processingCodes.map((code) => <li key={code}><code>{code}</code></li>)}</ul>}
+        </details>
       )}
 
       {data && (
@@ -511,9 +529,10 @@ function financialConclusions(sections: QuerySection[], sources: FinancialReport
   return conclusions;
 }
 
-export function PlanQueryResult({ result, current, disabled = false, documents = [], onFinancialReply, onPlanReply, onFinancialAlternative, financialRetry }: {
+export function PlanQueryResult({ result, current, question, disabled = false, documents = [], onFinancialReply, onPlanReply, onFinancialAlternative, financialRetry }: {
   result: QueryResponse;
   current: boolean;
+  question?: string;
   disabled?: boolean;
   documents?: FinancialReportDocument[];
   onFinancialReply: (text: string, followup: FinancialFollowup) => void;
@@ -601,7 +620,7 @@ export function PlanQueryResult({ result, current, disabled = false, documents =
           )}
         </section>;
       }
-      return <AssistantAnswer key={section.task_id} result={{
+      return <AssistantAnswer key={section.task_id} service={section.service} question={question} result={{
         ...result, status: section.status === "complete" ? "success" : section.status,
         answer: section.answer ?? "", claims: section.claims ?? [], warnings,
         dataset_snapshot_id: section.dataset_snapshot_id ?? result.dataset_snapshot_id,
@@ -797,6 +816,9 @@ export function ChatConversationPage() {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [selectedConversation, setSelectedConversation] = useState<string | null>(readSelectedConversationId);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [reportCatalogOpen, setReportCatalogOpen] = useState(false);
+  const [selectedReport, setSelectedReport] = useState<FinancialReportDocument | null>(null);
+  const [focusComposerAfterCatalog, setFocusComposerAfterCatalog] = useState(false);
   const [historyActionError, setHistoryActionError] = useState<string | null>(null);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const [preparingConversation, setPreparingConversation] = useState(false);
@@ -827,6 +849,8 @@ export function ChatConversationPage() {
   const abortControllerRef = useRef<AbortController | null>(null);
   const consumedPrefillKeyRef = useRef<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const reportCatalogTriggerRef = useRef<HTMLButtonElement>(null);
   const followsConversationEndRef = useRef(true);
   const previousTurnCountRef = useRef(0);
   const busy = activeTurnId !== null || preparingConversation;
@@ -957,6 +981,7 @@ export function ChatConversationPage() {
     setAsOf("");
     setSnapshotId("");
     setNewsMode("auto");
+    setSelectedReport(null);
     settingsConversationRef.current = null;
     setHistoryOpen(false);
   }
@@ -972,11 +997,20 @@ export function ChatConversationPage() {
     setAsOf("");
     setSnapshotId("");
     setNewsMode("auto");
+    setSelectedReport(null);
     settingsConversationRef.current = null;
     setHistoryOpen(false);
   }
 
-  async function handleAsk(queryText: string, financialFollowup?: FinancialFollowup, retry = false, planFollowup?: PlanFollowup) {
+  async function handleAsk(
+    queryText: string,
+    { financialFollowup, retry = false, planFollowup, reportDocumentId }: {
+      financialFollowup?: FinancialFollowup;
+      retry?: boolean;
+      planFollowup?: PlanFollowup;
+      reportDocumentId?: string;
+    } = {},
+  ) {
     const prompt = queryText.trim();
     if (!prompt || activeTurnRef.current || preparingRef.current || restoringConversation || remoteTurnPending) return;
     preparingRef.current = true;
@@ -1008,6 +1042,7 @@ export function ChatConversationPage() {
     const turn: ChatTurn = {
       id, question: prompt, startedAt, status: "connecting", progress: [], progressAvailable: true,
       financialReply: Boolean(financialFollowup),
+      reportDocumentId,
     };
     if (!turns.length) followsConversationEndRef.current = true;
     else {
@@ -1034,6 +1069,7 @@ export function ChatConversationPage() {
           conversationId,
           clientTurnId: id,
           financialFollowup,
+          financialDocumentId: financialFollowup || planFollowup ? undefined : reportDocumentId,
           planFollowup,
           financialNewQuestion: financialFollowup || planFollowup ? undefined : true,
           onProgress: (event) => {
@@ -1092,13 +1128,13 @@ export function ChatConversationPage() {
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    void handleAsk(question);
+    void handleAsk(question, { reportDocumentId: selectedReport?.document_id ?? undefined });
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      void handleAsk(question);
+      void handleAsk(question, { reportDocumentId: selectedReport?.document_id ?? undefined });
     }
   }
 
@@ -1168,7 +1204,7 @@ export function ChatConversationPage() {
           </div>
         </section>
       ) : !hasConversation ? (
-        <section className="chat-welcome-card" aria-labelledby="chat-welcome-title">
+        <section className={`chat-welcome-card${selectedReport ? " is-report-selected" : ""}`} aria-labelledby="chat-welcome-title">
           <div className="chat-welcome-copy">
             <div className="chat-welcome-symbol chat-brand-avatar" aria-hidden="true">
               <img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" />
@@ -1177,7 +1213,7 @@ export function ChatConversationPage() {
             <h1 id="chat-welcome-title">Bạn muốn tìm hiểu điều gì?</h1>
             <p className="muted">{financialEnabled ? "Hỏi về giá, kỹ thuật, tin tức hoặc báo cáo tài chính." : "Hỏi về giá, kỹ thuật hoặc tin tức."} Mỗi câu trả lời ghi rõ tiến trình và dẫn tới bằng chứng liên quan.</p>
           </div>
-          <div className="chat-welcome-prompts">
+          {!selectedReport && <div className="chat-welcome-prompts">
             <div className="quick-prompts-label">Gợi ý câu hỏi</div>
             <div className="quick-prompts chat-quick-prompts">
               {quickPrompts.map(({ label, question: prompt, Icon }) => (
@@ -1186,7 +1222,7 @@ export function ChatConversationPage() {
                 </button>
               ))}
             </div>
-          </div>
+          </div>}
         </section>
       ) : (
         <section className="chat-thread" aria-label="Cuộc trò chuyện">
@@ -1211,10 +1247,16 @@ export function ChatConversationPage() {
               if (restartId) {
                 const original = turns.find((prior) => (financial || prior.response?.sections?.every((section) => section.service === "financial"))
                   && responseFinancialSources(prior.response).some((source) => source.turn_id === restartId));
-                if (original) retry = { label: "Hỏi lại câu gốc", submit: () => void handleAsk(original.question, undefined, true) };
+                if (original) retry = {
+                  label: "Hỏi lại câu gốc",
+                  submit: () => void handleAsk(original.question, { retry: true, reportDocumentId: original.reportDocumentId }),
+                };
               } else if ((!followup && (financial || !turn.financialReply))
                 || (financial && followup && pendingClarification && previousFinancial?.turn_id === followup.turn_id && previousFinancial.revision === followup.revision)) {
-                retry = { label: "Thử lại", submit: () => void handleAsk(turn.question, followup, true) };
+                retry = {
+                  label: "Thử lại",
+                  submit: () => void handleAsk(turn.question, { financialFollowup: followup, retry: true, reportDocumentId: turn.reportDocumentId }),
+                };
               }
             }
             return (
@@ -1232,11 +1274,12 @@ export function ChatConversationPage() {
                     <ProgressPanel turn={turn} now={now} active={active} onCancel={cancelActive} />
                     {turn.response?.sections?.length || turn.response?.clarification || turn.response?.synthesis?.answer ? <PlanQueryResult
                       result={{ ...turn.response!, turn_id: turn.response!.turn_id ?? turn.id }}
+                      question={turn.question}
                       current={latestCompletedTurn?.id === turn.id && latestTurn?.id === turn.id}
                       disabled={composerBlocked}
                       documents={financialCatalog.data?.documents}
-                      onFinancialReply={(text, followup) => void handleAsk(text, followup)}
-                      onPlanReply={(text, followup) => void handleAsk(text, undefined, false, followup)}
+                      onFinancialReply={(text, followup) => void handleAsk(text, { financialFollowup: followup })}
+                      onPlanReply={(text, followup) => void handleAsk(text, { planFollowup: followup })}
                       onFinancialAlternative={(text) => void handleAsk(text)}
                       financialRetry={(source) => source === retrySource ? retry : undefined}
                     /> : financial && conversationId ? (
@@ -1246,10 +1289,10 @@ export function ChatConversationPage() {
                         reportTitle={reportTitle}
                         pending={pendingClarification === turn.id}
                         disabled={composerBlocked}
-                        onReply={(text, followup) => void handleAsk(text, followup)}
+                        onReply={(text, followup) => void handleAsk(text, { financialFollowup: followup })}
                         retry={retry}
                       />
-                    ) : turn.response && <AssistantAnswer result={turn.response} />}
+                    ) : turn.response && <AssistantAnswer result={turn.response} question={turn.question} />}
                     {(turn.status === "error" || turn.status === "cancelled") && !turn.response && (
                       <div className="chat-failure-card" role="alert">
                         <XCircle size={17} />
@@ -1271,16 +1314,41 @@ export function ChatConversationPage() {
 
       <form className="chat-composer" onSubmit={submit}>
         <label className="chat-composer-label" htmlFor="chat-question">Câu hỏi của bạn</label>
+        {selectedReport && (
+          <div className="chat-report-selected">
+            <span><FileText size={15} aria-hidden="true" /> <span id="chat-selected-report">Đang hỏi về <strong>{selectedReport.title}</strong></span></span>
+            <button type="button" disabled={composerBlocked} onClick={() => {
+              setSelectedReport(null);
+              composerRef.current?.focus();
+            }}>Bỏ chọn</button>
+          </div>
+        )}
         <textarea
+          ref={composerRef}
           id="chat-question"
+          aria-describedby={selectedReport ? "chat-selected-report" : undefined}
           value={question}
           onChange={(event) => updateDraft(event.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={pendingClarification ? "Đặt câu hỏi mới…" : financialEnabled ? "Hỏi về giá, tin tức hoặc báo cáo tài chính…" : "Hỏi về một mã cổ phiếu, diễn biến giá hoặc tin tức thị trường…"}
+          placeholder={selectedReport ? "Nhập câu hỏi về báo cáo đã chọn…" : pendingClarification ? "Đặt câu hỏi mới…" : financialEnabled ? "Hỏi về giá, tin tức hoặc báo cáo tài chính…" : "Hỏi về một mã cổ phiếu, diễn biến giá hoặc tin tức thị trường…"}
           rows={2}
           disabled={composerBlocked}
         />
         <div className="chat-composer-toolbar">
+          {financialCatalog.data?.enabled !== false && (
+            <button
+              ref={reportCatalogTriggerRef}
+              className="chat-report-catalog-trigger"
+              type="button"
+              aria-haspopup="dialog"
+              disabled={composerBlocked}
+              onClick={() => {
+                setFocusComposerAfterCatalog(false);
+                setReportCatalogOpen(true);
+                void financialCatalog.refetch({ cancelRefetch: false });
+              }}
+            ><FileText size={15} aria-hidden="true" /> Báo cáo đang có</button>
+          )}
           <details className="chat-query-options">
             <summary><CalendarDays size={15} /> Thời điểm và nguồn tin <ChevronDown size={13} /></summary>
             <div className="chat-options-popover">
@@ -1318,6 +1386,23 @@ export function ChatConversationPage() {
         </div>
       </form>
       <p className="chat-disclaimer">Kết quả nghiên cứu có thể chưa đầy đủ; hãy mở bằng chứng để kiểm tra nguồn và thời điểm.</p>
+
+      <FinancialReportCatalogDialog
+        open={reportCatalogOpen}
+        onClose={() => setReportCatalogOpen(false)}
+        returnFocusRef={focusComposerAfterCatalog ? composerRef : reportCatalogTriggerRef}
+        catalog={financialCatalog.data}
+        loading={financialCatalog.isPending}
+        refreshing={financialCatalog.isFetching}
+        failed={financialCatalog.isError}
+        onReload={() => void financialCatalog.refetch()}
+        activeId={selectedReport?.document_id ?? undefined}
+        onSelect={(report) => {
+          setSelectedReport(report);
+          setFocusComposerAfterCatalog(true);
+          setReportCatalogOpen(false);
+        }}
+      />
 
       <AccessibleDialog
         open={historyOpen}

@@ -93,6 +93,10 @@ def test_news_library_exposes_metadata_and_versions_without_publisher_full_text(
     assert response.status_code == 200
     data = response.json()
     assert data["total_articles"] == data["total_versions"] == 1
+    assert data["latest_published_at"] == data["items"][0]["published_at"]
+    assert "available_tickers" not in data
+    coverage = client.get("/api/v1/query/news/library?include_tickers=true&limit=1").json()
+    assert coverage["available_tickers"] == ["FPT"]
     assert data["items"][0]["source"] == "CafeF"
     assert data["items"][0]["tickers"] == ["FPT"]
     assert data["items"][0]["version_count"] == 1
@@ -119,6 +123,10 @@ def test_exact_ticker_library_applies_issuer_relevance_before_limit(news_client)
     data = client.get("/api/v1/query/news/library?ticker=fpt&limit=1").json()
     assert data["filtered_articles"] == 1
     assert [row["title"] for row in data["items"]] == ["FPT công bố kết quả"]
+    coverage = client.get("/api/v1/query/news/library?include_tickers=true&limit=1").json()
+    assert coverage["available_tickers"] == ["FPT", "HPG"]
+    assert data["latest_published_at"] == data["items"][0]["published_at"]
+    assert data["latest_published_at"] < coverage["latest_published_at"]
     assert client.get("/api/v1/query/news/library?ticker=VCB").json()["items"] == []
     assert client.get("/api/v1/query/news/library?ticker=FPT&search=missing").json()["items"] == []
 
@@ -140,6 +148,26 @@ def test_exact_ticker_library_excludes_school_tournament(news_client):
     data = client.get("/api/v1/query/news/library?ticker=FPT&limit=1").json()
     assert data["filtered_articles"] == 1
     assert [row["title"] for row in data["items"]] == ["FPT công bố kết quả"]
+
+
+def test_news_catalog_keeps_symbols_outside_the_market_fixture_universe(news_client):
+    client, _, engine = news_client
+    with Session(engine) as db:
+        repo = SqlAlchemyNewsRepository(db)
+        original = repo.load_documents()[0]
+        doc = NewsDocument.model_validate({**original.model_dump(), **{
+            "id": "news_ors_appointment", "title": "TPS bổ nhiệm Quyền Tổng Giám đốc",
+            "text": "Chứng khoán Tiên Phong (TPS, mã chứng khoán: ORS) bổ nhiệm Quyền Tổng Giám đốc.",
+            "canonical_url": "https://cafef.vn/test-ors-appointment.html",
+            "content_hash": "", "source_content_hash": "", "tickers": ["ORS"],
+        }})
+        repo.save_documents([doc])
+        db.commit()
+    data = client.get("/api/v1/query/news/library?include_tickers=true&limit=1").json()
+    assert data["available_tickers"] == ["FPT", "ORS"]
+    ors = client.get("/api/v1/query/news/library?ticker=ORS").json()
+    assert ors["filtered_articles"] == 1
+    assert [item["title"] for item in ors["items"]] == [doc.title]
 
 
 def test_status_repair_appends_current_annotation_without_rewriting_historical_snapshot(

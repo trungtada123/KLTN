@@ -167,6 +167,67 @@ async def test_news_uses_shared_synthesis_real_progress_and_correct_sources(bot)
 
 
 @pytest.mark.asyncio
+async def test_bctc_catalog_lists_registered_editions_and_waits_for_a_question(bot):
+    class CatalogChannel(Channel):
+        def handle(self, request):
+            if request.url.path == "/api/v1/financial-reports":
+                assert len(request.headers["X-Conversation-Key"]) >= 32
+                return httpx.Response(200, json={"enabled": True, "documents": [
+                    {"document_id": "tcb-consolidated", "ticker": "TCB",
+                     "title": "TCB · Báo cáo quý II/2025", "period": "Quý II/2025",
+                     "company_name": "Techcombank", "catalog_scope": "consolidated",
+                     "status": "ready"},
+                    {"document_id": "tcb-separate", "ticker": "TCB",
+                     "title": "TCB · Báo cáo quý II/2025", "period": "Quý II/2025",
+                     "company_name": "Techcombank", "catalog_scope": "separate",
+                     "status": "ready"},
+                    {"document_id": "fpt-pending", "ticker": "FPT",
+                     "title": "FPT · Quý I/2026", "status": "pending_parse"},
+                ]})
+            return super().handle(request)
+
+    channel = CatalogChannel()
+
+    async def handle(client, event):
+        await bot.handle_update(client, bot._safe_update(event))
+        return next(call[2] for call in reversed(channel.calls) if call[0].endswith("/sendMessage"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        menu = await handle(client, callback("astro:financial"))
+        assert menu["reply_markup"]["inline_keyboard"][0][0]["text"] == "Xem báo cáo đang có"
+        catalog = await handle(client, callback("astro:reports"))
+        assert catalog["reply_markup"]["inline_keyboard"][0] == [
+            {"text": "TCB", "callback_data": "astro:reports:TCB:0"},
+        ]
+        options = await handle(client, update("Techcombank", update_id=2))
+        buttons = [row[0] for row in options["reply_markup"]["inline_keyboard"]]
+        assert {button["text"] for button in buttons[:2]} == {
+            "Quý II/2025 · Hợp nhất", "Quý II/2025 · Riêng",
+        }
+        choice = next(
+            button["callback_data"] for button in buttons if button["text"].endswith("Hợp nhất")
+        )
+        selected = await handle(client, callback(choice))
+        assert "Đã chọn TCB · Quý II/2025 · Hợp nhất" in selected["text"]
+        assert channel.questions == []
+        assert bot.state.get_backend_conversation(42).conversation_id is None
+
+        await handle(client, update("Số dư bao nhiêu?", chat=99, update_id=3))
+        await handle(client, update("Tiền gửi cuối kỳ bao nhiêu?", update_id=4))
+        await handle(client, update("Còn đầu kỳ?", update_id=5))
+
+    queries = [call[2] for call in channel.calls if call[0] == "/api/v1/query/stream"]
+    assert [query["question"] for query in queries] == [
+        "Số dư bao nhiêu?", "Tiền gửi cuối kỳ bao nhiêu?", "Còn đầu kỳ?",
+    ]
+    assert "context" not in queries[0]
+    assert queries[1]["context"] == {"document_id": "tcb-consolidated"}
+    assert queries[1]["options"]["financial_new_question"] is True
+    assert "context" not in queries[2]
+    assert queries[2]["conversation_id"] == queries[1]["conversation_id"]
+
+
+@pytest.mark.asyncio
 async def test_quote_is_cache_only_not_a_costly_query(bot):
     channel = Channel()
     async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
@@ -370,8 +431,60 @@ async def test_saved_news_preserves_metadata_and_reports_store_failure(bot):
         failing = True
         await bot.handle_update(client, update("/news saved FPT", update_id=2))
     texts = [call[2]["text"] for call in channel.calls if call[0].endswith("sendMessage")]
-    assert all(part in texts[0] for part in ("Báo gốc", "2026-11-01", "https://example.org/fpt"))
+    assert all(part in texts[0] for part in ("Báo gốc", "01/11/2026 08:00", "https://example.org/fpt"))
+    assert "Bài mới nhất trong kho đăng lúc 01/11/2026 08:00" in texts[0]
     assert "Chưa đọc được kho tin" in texts[1]
+
+
+@pytest.mark.asyncio
+async def test_news_menu_waits_for_ticker_and_requires_explicit_live_choice(bot):
+    channel = Channel()
+    saved_tickers = []
+
+    def handle(request):
+        if request.url.path == "/api/v1/query/news/library":
+            saved_tickers.append(request.url.params["ticker"])
+            return httpx.Response(200, json={"items": []})
+        return channel.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await bot.handle_update(client, bot._safe_update(callback("astro:news")))
+        buttons = channel.calls[-1][2]["reply_markup"]["inline_keyboard"][0]
+        assert [button["text"] for button in buttons] == ["Xem tin đã lưu", "Tìm trên web"]
+        await bot.handle_update(client, bot._safe_update(
+            callback(buttons[0]["callback_data"], update_id=501),
+        ))
+        assert "tin đã lưu về mã nào" in channel.calls[-1][2]["text"]
+        assert not channel.questions and not saved_tickers
+
+        await bot.handle_update(client, update("FPT", update_id=502))
+        assert saved_tickers == ["FPT"] and not channel.questions
+        reply = channel.calls[-1][2]
+        assert "Kho hiện chưa có bài" in reply["text"]
+
+        live_button = reply["reply_markup"]["inline_keyboard"][0][0]
+        await bot.handle_update(client, bot._safe_update(
+            callback(live_button["callback_data"], update_id=503),
+        ))
+        assert "trên web về mã nào" in channel.calls[-1][2]["text"]
+        assert not channel.questions
+        await bot.handle_update(client, update("F P T", update_id=504))
+
+    query = next(call[2] for call in channel.calls if call[0] == "/api/v1/query/stream")
+    assert query["options"]["news_mode"] == "live"
+    assert "trên web" in query["question"] and "FPT" in query["question"]
+
+
+@pytest.mark.asyncio
+async def test_news_menu_still_accepts_natural_questions(bot):
+    channel = Channel()
+    question = "Trong tin đã lưu, FPT có thông báo cổ tức mới không?"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, bot._safe_update(callback("astro:news")))
+        await bot.handle_update(client, update(question, update_id=501))
+    assert channel.questions == [question]
+    query = next(call[2] for call in channel.calls if call[0] == "/api/v1/query/stream")
+    assert "news_mode" not in query["options"]
 
 
 @pytest.mark.asyncio

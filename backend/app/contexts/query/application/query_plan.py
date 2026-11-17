@@ -71,7 +71,7 @@ class TimeScope(PlanModel):
     end: CalendarDate | None = None
     count: int | None = Field(default=None, ge=1, le=10000)
     unit: (
-        Literal["calendar_days", "trading_sessions", "weeks", "months", "quarters", "years"] | None
+        Literal["calendar_days", "hours", "trading_sessions", "weeks", "months", "quarters", "years"] | None
     ) = None
     expression: str | None = Field(default=None, max_length=180)
     clock_time: str | None = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")

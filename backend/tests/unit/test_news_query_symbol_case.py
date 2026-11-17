@@ -48,3 +48,23 @@ def test_lowercase_multi_issuer_query_keeps_explicit_secondary_company():
     assert set(query.tickers) == {'HPG', 'FPT'}
     assert eligible_documents(query, [document])[0] == [document]
     assert eligible_documents(plan_news_query('Tin fpt', context_as_of=AS_OF), [document])[0] == []
+
+
+def test_explicit_out_of_catalog_ticker_requires_a_source_mention():
+    document = NewsDocument(
+        id='explicit-code', source_id='cafef', source_name='CafeF', source_type='media',
+        canonical_url='https://cafef.vn/explicit-code.chn',
+        title='Doanh nghiệp công bố kế hoạch', text='Công ty (QXH) công bố kế hoạch đầu tư.',
+        published_at=AS_OF - timedelta(hours=2), first_seen_at=AS_OF - timedelta(hours=1),
+        ingested_at=AS_OF - timedelta(hours=1), available_at=AS_OF - timedelta(hours=1),
+    )
+    misleading = document.model_copy(update={
+        'id': 'only-metadata', 'canonical_url': 'https://cafef.vn/different-company.chn',
+        'text': 'Công ty công bố kế hoạch đầu tư.', 'tickers': ['QXH'],
+    })
+    query = plan_news_query('Tin tức mới nhất', context_as_of=AS_OF, context_ticker=' qxh ')
+
+    assert query.tickers == ['QXH']
+    assert eligible_documents(query, [misleading, document])[0] == [document]
+    assert resolve_tickers('Công ty tìm API tốt hơn', user_query=True) == []
+    assert plan_news_query('Tin tức mới nhất', context_ticker='AB--C').tickers == []

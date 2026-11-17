@@ -10,6 +10,7 @@ CommandKind = Literal[
     "query",
     "menu",
     "prompt",
+    "financial_catalog",
     "saved_news",
     "status",
     "source",
@@ -25,7 +26,7 @@ WatchAction = Literal["list", "add", "remove", "clear"]
 MenuSection = Literal["ask", "financial", "market", "news", "watch", "help", "more"]
 CallbackAction = Literal[
     "menu", "new_question", "ask", "financial", "market", "news", "watch", "help",
-    "price", "chart", "compare", "more",
+    "price", "chart", "compare", "more", "news_saved", "news_live", "reports",
 ]
 
 _TICKER = re.compile(r"^[A-Za-z]{2,5}$")
@@ -37,8 +38,11 @@ _CALLBACKS: dict[str, CallbackAction] = {
     "astro:new_question": "new_question",
     "astro:ask": "ask",
     "astro:financial": "financial",
+    "astro:reports": "reports",
     "astro:market": "market",
     "astro:news": "news",
+    "astro:news_saved": "news_saved",
+    "astro:news_live": "news_live",
     "astro:watch": "watch",
     "astro:help": "help",
     "astro:price": "price",
@@ -48,10 +52,13 @@ _CALLBACKS: dict[str, CallbackAction] = {
 }
 
 _GUIDED_PROMPTS = {
+    "/reports": "Nhập mã hoặc tên công ty để xem kỳ báo cáo đang có.",
     "/price": "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT.",
     "/quote": "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT.",
     "/chart": "Bạn muốn xem biểu đồ mã nào? Gửi FPT hoặc FPT 3m.",
     "/news": "Bạn muốn xem tin về mã nào? Gửi mã, ví dụ FPT, hoặc gõ câu hỏi đầy đủ.",
+    "/news saved": "Bạn muốn xem tin đã lưu về mã nào? Gửi mã, ví dụ FPT.",
+    "/news live": "Bạn muốn tìm tin trên web về mã nào? Gửi mã, ví dụ FPT.",
     "/history": "Bạn muốn xem lịch sử giá mã nào? Gửi FPT hoặc FPT 1y.",
     "/compare": "Bạn muốn so sánh những mã nào? Gửi ít nhất hai mã, ví dụ FPT VCB.",
     "/technical": "Bạn muốn xem chỉ báo của mã nào? Gửi mã, ví dụ FPT.",
@@ -74,6 +81,7 @@ class CommandResult:
     watch_action: WatchAction | None = None
     menu_section: MenuSection | None = None
     pending_command: str | None = None
+    news_mode: Literal["live"] | None = None
 
 
 def _error(command: str, usage: str) -> CommandResult:
@@ -126,6 +134,8 @@ def parse_command(text: str) -> CommandResult:
         if not argument:
             return CommandResult(kind="menu", command=command, menu_section="financial")
         return _query(command, f"Theo báo cáo tài chính, {argument}")
+    if command == "/reports" and len(argument) <= 120:
+        return CommandResult(kind="financial_catalog", command=command, query=argument)
     if command in {"/status", "/source"}:
         if argument:
             return _error(command, f"{command} không nhận tham số.")
@@ -245,11 +255,24 @@ def parse_command(text: str) -> CommandResult:
 
     if command == "/news":
         mode, _, value = argument.partition(" ")
-        if mode.casefold() == "saved":
+        mode = mode.casefold()
+        if mode in {"saved", "live"}:
+            if not value.strip():
+                guided = f"{command} {mode}"
+                return CommandResult(
+                    kind="prompt", command=command, pending_command=guided,
+                    reply=_GUIDED_PROMPTS[guided],
+                )
             symbol = _ticker(value)
-            if not symbol:
-                return _error(command, "Dùng /news saved FPT để xem tin đã lưu của một mã.")
-            return CommandResult(kind="saved_news", command=command, ticker=symbol)
+            if mode == "saved":
+                if not symbol:
+                    return _error(command, "Dùng /news saved FPT để xem tin đã lưu của một mã.")
+                return CommandResult(kind="saved_news", command=command, ticker=symbol)
+            if symbol:
+                return CommandResult(
+                    kind="query", command=command, news_mode="live",
+                    query=f"Tìm trên web giúp tôi các tin tức mới nhất về {symbol}.",
+                )
         question = argument or "Tin tức thị trường chứng khoán Việt Nam mới nhất"
         if not re.search(r"\b(?:news|tin|tức|tuc|báo|bao)\b", question, re.IGNORECASE):
             question = f"Tin tức mới nhất về {question}"

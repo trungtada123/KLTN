@@ -13,8 +13,11 @@ from app.contexts.news.application.evidence_coverage import (
     answer_target_context,
     asks_final_dividend_amount,
     coverage_requirements,
+    excerpt_detail_position,
     is_offering_term_continuation,
+    matching_excerpt_details,
     matching_news_answer_targets,
+    requested_excerpt_details,
 )
 from app.contexts.news.application.focus_matching import (
     article_sentence_breaks,
@@ -34,6 +37,8 @@ from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidenc
 from app.contexts.news.infrastructure.retrieval import (
     document_matches_ticker,
     is_related_story_span,
+    requested_event_clause_matches,
+    retained_article_ranges,
     retrieve_news,
     status_quote_span,
 )
@@ -208,6 +213,14 @@ def _contains_prompt_injection(value: str) -> bool:
 
 def _quote_spans(text: str) -> list[tuple[int, int, str]]:
     spans: list[tuple[int, int, str]] = []
+    ranges = retained_article_ranges(text)
+    if ranges != ((0, len(text)),):
+        for start, end in ranges:
+            spans.extend(
+                (start + left, start + right, quote)
+                for left, right, quote in _quote_spans(text[start:end])
+            )
+        return spans
     start = 0
     for match in article_sentence_breaks(text):
         end = match.start()
@@ -264,16 +277,96 @@ def _trusted_event_fields(
 
 
 def _quote_span_score(
-    span: tuple[int, int, str], query: NewsQuery
+    span: tuple[int, int, str], query: NewsQuery, *, prioritize_content: bool = False,
 ) -> tuple[int, int, int]:
     ticker_terms = {term for ticker in query.tickers for term in _tokens(ticker)}
     query_terms = _tokens(" ".join([*query.keywords, *query.tickers, *query.topics]))
     tokens = _tokens(span[2])
+    ticker_match = int(bool(tokens & ticker_terms))
+    overlap = len(tokens & query_terms)
+    length = min(len(span[2]), 1000)
     return (
-        int(bool(tokens & ticker_terms)),
-        len(tokens & query_terms),
-        min(len(span[2]), 1000),
+        (overlap, ticker_match, length) if prioritize_content else (ticker_match, overlap, length)
     )
+
+
+def _answer_evidence_targets(requirements: tuple[str, ...]) -> tuple[str, ...]:
+    if "dividend_revision" in requirements and "dividend_trading_date" not in requirements:
+        return (*requirements, "dividend_implementation_notice")
+    if "divestment_status" in requirements:
+        return (*requirements, "divestment_pending_approval")
+    return requirements
+
+
+def _dividend_notice_span(
+    span: tuple[int, int, str], document: NewsDocument, question: str,
+) -> tuple[int, int, str]:
+    """Keep just the trading-date bullet when a filing retained several bullets in one line."""
+    start, _, text = span
+    for item in re.finditer(r"(?:^| - )(.+?)(?= - |$)", text):
+        left, right = item.span(1)
+        if matching_news_answer_targets(
+            ("dividend_trading_date",), item[1], context=document.title, question=question,
+        ):
+            return start + left, start + right, item[1]
+    return span
+
+
+_DETAIL_CONTINUATION = re.compile(
+    r"^(?:ho|cong ty|doanh nghiep|du an nay|chuong trinh nay|"
+    r"theo do|theo bao cao ket qua|cu the|ket qua|neu|de duoc|doi voi|"
+    r"it|they|the company|specifically|in particular|if)\b"
+)
+_DETAIL_QUERY_WORDS = frozenset(
+    "tin tuc bao nhieu how much many the what which vao khi nao hom ngay "
+    "thoi diem dieu kien moc cua roi sau do va co da thuc te ket qua "
+    "ty le phan tram so luong muc gia tri dau cuoi cong ca ot dot".split()
+)
+
+
+def _detail_question_terms(question: str, kind: str) -> set[str]:
+    parts = re.split(r"[?;,]|\b(?:và|rồi|còn)\b", question, flags=re.IGNORECASE)
+    relevant = [part for part in parts if kind in requested_excerpt_details(part)]
+    return _tokens(" ".join(relevant)) - _DETAIL_QUERY_WORDS
+
+
+def _excerpt_detail_matches(
+    query: NewsQuery, document: NewsDocument, spans: list[tuple[int, int, str]],
+    requested: tuple[str, ...],
+) -> dict[int, frozenset[str]]:
+    topical_terms = _tokens(" ".join([*query.keywords, *query.topics])) - (
+        _DETAIL_QUERY_WORDS | _tokens(" ".join(query.tickers))
+    )
+    matches = {}
+    direct = False
+    end = 0
+    for start, right, text in spans:
+        lexical_overlap = bool(_tokens(text) & topical_terms)
+        continuation = direct and "\n\n" not in document.text[end:start] and bool(
+            _DETAIL_CONTINUATION.match(_fold(text).replace("đ", "d"))
+        )
+        if lexical_overlap or continuation:
+            matches[start] = matching_excerpt_details(requested, text)
+        direct = lexical_overlap
+        end = right
+    return matches
+
+
+def _short_article_context(
+    document: NewsDocument, spans: list[tuple[int, int, str]], limit: int,
+) -> list[tuple[int, int, str]]:
+    """Keep a short article's eligible context within the same excerpt budget."""
+    if not 600 <= len(document.text) <= 2500 or len(spans) < 4:
+        return []
+    grouped: list[tuple[int, int, str]] = []
+    for start, end, quote in spans:
+        gap = document.text[grouped[-1][1]:start] if grouped else ""
+        if grouped and not gap.strip() and end - grouped[-1][0] <= 1200:
+            left = grouped[-1][0]
+            grouped[-1] = (left, end, document.text[left:end])
+        else:
+            grouped.append((start, end, quote))
+    return grouped if len(grouped) <= limit else []
 
 
 def _select_quotes(
@@ -281,6 +374,7 @@ def _select_quotes(
     query: NewsQuery,
     *,
     limit: int = 3,
+    requested_detail_offsets: set[int] | None = None,
 ) -> list[tuple[int, int, str]]:
     """Select a few distinct exact source sentences to give synthesis context."""
     if limit < 1:
@@ -291,7 +385,19 @@ def _select_quotes(
     spans = [span for span in _quote_spans(document.text) if not is_related_story_span(span[2])]
     focus = query_news_focus(query)
     focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
-    requirements = coverage_requirements(query.question)
+    requirements = _answer_evidence_targets(coverage_requirements(query.question))
+    details = requested_excerpt_details(query.question) if not focused else ()
+    detail_matches = _excerpt_detail_matches(query, document, spans, details) if details else {}
+    mentioned_amounts = (
+        (*focus.amount_literals, *re.findall(
+            r"\b\d[\d.,]*\s*(?:đồng|vnd|usd|dollars?)\b", query.question, re.IGNORECASE,
+        )) if not focused else ()
+    )
+    if mentioned_amounts:
+        for start, _, text in spans:
+            if any(_fold(amount) in _fold(text) for amount in mentioned_amounts):
+                detail_matches[start] = detail_matches.get(start, frozenset()) | {"quoted_amount"}
+        details = ("quoted_amount", *details)
     offering = any(target.startswith(("offering_", "placement_")) for target in requirements)
     terms_only = offering or "bond_vote_record_date" in requirements or (
         requirements == ("dividend_amount",) and asks_final_dividend_amount(query.question)
@@ -327,7 +433,7 @@ def _select_quotes(
         spans = [
             span for span in spans
             if event_anchors_match(focus, span[2], excerpt=True)
-            or target_matches.get(span[0])
+            or (target_matches.get(span[0]) or detail_matches.get(span[0]))
             and event_anchors_match(
                 focus, answer_target_context(document, *span[:2]), excerpt=True
             )
@@ -336,12 +442,27 @@ def _select_quotes(
         spans = [span for span in spans if target_matches.get(span[0])]
     if not spans:
         return []
+    question_text = _fold(query.question).replace("đ", "d")
+    if not requirements and re.search(
+        r"\b(?:ai|ten gi|khi nao|bao nhieu|the nao|ra sao|hieu luc|nguoi nao)\b", question_text,
+    ):
+        context = _short_article_context(document, spans, limit)
+        if context:
+            if requested_detail_offsets is not None:
+                requested_detail_offsets.update(span[0] for span in context)
+            return context
 
     selected: list[tuple[int, int, str]] = []
     status_span = status_quote_span(document.text, document.event_status_quote)
     status_quote = document.event_status_quote
     if (
         status_span and status_quote and (not focused or focus_match(focus, status_quote))
+        and (not details or document.event_status != "unknown")
+        and (
+            not (requirements or details) or document.event_status in {"cancelled", "retracted"}
+            or (target_matches if requirements else detail_matches).get(status_span[0])
+        )
+        and requested_event_clause_matches(query.question, status_quote) is not False
         and event_anchors_match(focus, status_quote, excerpt=True)
         and (not focus.require_topic_passage or bool(
             scoped_topic_passages(focus, document.title, [status_quote])
@@ -358,16 +479,18 @@ def _select_quotes(
         spans,
         key=lambda span: (
             len(target_matches.get(span[0], ())),
+            len(detail_matches.get(span[0], ())),
             sum(
                 any(phrase_in(_fold(span[2]).replace("đ", "d"), phrase) for phrase in group)
                 for group in focus.required_topic_groups
             ),
             focus_score(focus, span[2]),
-            _quote_span_score(span, query),
+            _quote_span_score(span, query, prioritize_content=bool(details)),
             -span[0],
         ),
         reverse=True,
     )
+    preferred = []
     if requirements:
         # Give each requested item a chance before filling the budget with
         # multiple passages about an item already covered.
@@ -377,12 +500,51 @@ def _select_quotes(
                 (item for item in ranked if key in target_matches[item[0]]), None,
             )) is not None
         ]
-        ranked = list(dict.fromkeys([*preferred, *ranked]))
+    if details:
+        detail_terms = {key: _detail_question_terms(query.question, key) for key in details}
+        detail_context = {
+            span[0]: " ".join((spans[index - 1][2], span[2]))
+            if index and re.match(
+                r"^(?:theo do|nhu vay|neu thanh cong|theo bao cao ket qua)\b", _fold(span[2]),
+            ) else span[2]
+            for index, span in enumerate(spans)
+        }
+        detail_preferred = [
+            span for key in details
+            if (span := min(
+                (item for item in ranked if key in detail_matches.get(item[0], ())),
+                key=lambda item: (
+                    requested_event_clause_matches(
+                        query.question, detail_context[item[0]],
+                    ) is False,
+                    key == "shares" and "outcome" in details
+                    and "outcome" not in matching_excerpt_details(("outcome",), item[2]),
+                    key == "shares" and bool(re.search(
+                        r"\b(?:hon|gan|khoang)\s+\d[\d.,]*(?:\s+trieu)?\s+co phieu\b",
+                        _fold(item[2]),
+                    )),
+                    excerpt_detail_position(key, item[2])
+                    if key in {"profit_after_tax", "profit_before_tax", "accounting_method"}
+                    else 0,
+                    -len(_tokens(item[2] if key == "shares" else detail_context[item[0]])
+                         & detail_terms[key]),
+                    excerpt_detail_position(key, item[2]),
+                ), default=None,
+            )) is not None
+        ]
+        if requested_detail_offsets is not None:
+            requested_detail_offsets.update(span[0] for span in detail_preferred)
+        preferred.extend(detail_preferred)
+    ranked = list(dict.fromkeys(preferred if details and preferred and not requirements else [
+        *preferred, *ranked,
+    ]))
     for span in ranked:
         if any(span[0] < prior[1] and prior[0] < span[1] for prior in selected):
             continue
         if any(_fold(span[2]) == _fold(prior[2]) for prior in selected):
             continue
+        if {"dividend_trading_date", "dividend_implementation_notice"} & target_matches.get(span[0], frozenset()):
+            span = _dividend_notice_span(span, document, query.question)
         selected.append(span)
         if len(selected) >= limit:
             break
@@ -985,6 +1147,7 @@ def _build_answer(
     *,
     has_news: bool,
     warnings: Sequence[str],
+    event_scope: str | None = None,
 ) -> str:
     by_id = {document.id: document for document in documents}
     if vietnamese:
@@ -1011,8 +1174,18 @@ def _build_answer(
         else query.window_end
     )
     end_label = displayed_end.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+    cutoff_day = query.as_of.astimezone(VIETNAM_TZ).date()
+    requested_after_cutoff = bool(query.requested_day and query.requested_day > cutoff_day)
     if vietnamese:
-        lines.append(f"Phạm vi kiểm tra: {start_label}–{end_label} (Asia/Ho_Chi_Minh).")
+        if requested_after_cutoff:
+            lines.append(
+                f"Ngày được hỏi {query.requested_day:%d/%m/%Y} nằm sau mốc dữ liệu đã chọn "
+                f"{cutoff_day:%d/%m/%Y} (Asia/Ho_Chi_Minh)."
+            )
+        elif event_scope and query.window_basis == "activity":
+            lines.append(f"Sự kiện đã tra cứu: {_safe_markdown_text(event_scope)}.")
+        else:
+            lines.append(f"Phạm vi kiểm tra: {start_label}–{end_label} (Asia/Ho_Chi_Minh).")
         if "historical_publication_window_with_current_status_check" in warnings:
             as_of_label = query.as_of.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
             lines.append(
@@ -1022,7 +1195,13 @@ def _build_answer(
         if "news_window_expanded_to_30_days" in warnings:
             lines.append("Mở rộng từ 7 lên 30 ngày vì cửa sổ mặc định có ít kết quả phù hợp.")
     else:
-        lines.append(f"Search window: {start_label}–{end_label} (Asia/Ho_Chi_Minh).")
+        if requested_after_cutoff:
+            lines.append(
+                f"The requested day {query.requested_day:%d/%m/%Y} follows the selected cutoff "
+                f"{cutoff_day:%d/%m/%Y} (Asia/Ho_Chi_Minh)."
+            )
+        else:
+            lines.append(f"Search window: {start_label}–{end_label} (Asia/Ho_Chi_Minh).")
         if "historical_publication_window_with_current_status_check" in warnings:
             as_of_label = query.as_of.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
             lines.append(
@@ -1147,6 +1326,60 @@ def _build_answer(
     return "\n".join(lines)
 
 
+def _answer_coverage(
+    requirements: tuple[str, ...],
+    claims: Sequence[NewsClaim],
+    documents: Mapping[str, NewsDocument],
+    query: NewsQuery,
+    research_context: dict,
+) -> dict[str, list[str]]:
+    targets = _answer_evidence_targets(requirements)
+    support: dict[str, list[tuple[str, str]]] = {target: [] for target in targets}
+    for claim in claims:
+        if claim.support_status in {"disputed", "insufficient"}:
+            continue
+        for evidence in claim.evidence:
+            document = documents[evidence.source_document_id]
+            matched = matching_news_answer_targets(
+                targets, evidence.quote,
+                context=answer_target_context(document, evidence.char_start, evidence.char_end),
+                question=query.question,
+            )
+            for target in matched:
+                support[target].append((claim.id, document.id))
+
+    if "dividend_revision" not in requirements:
+        return {target: list(dict.fromkeys(claim for claim, _ in rows))
+                for target, rows in support.items() if rows or target in requirements}
+
+    # Terms of two similarly named programs cannot establish that one changed
+    # into the other. Restrict the evidence to a single retrieved event chain.
+    groups = research_context.get("groups")
+    if groups is None:
+        by_event: dict[str, set[str]] = {}
+        for document in documents.values():
+            key = f"event:{document.event_id}" if document.event_id else f"document:{document.id}"
+            by_event.setdefault(key, set()).add(document.id)
+        group_documents = list(by_event.values())
+    else:
+        group_documents = [
+            set(group["source_document_ids"]) for group in groups
+            if group.get("focus_match") is not False
+        ]
+
+    candidates = (
+        {target: list(dict.fromkeys(claim for claim, doc_id in rows if doc_id in group))
+         for target, rows in support.items()}
+        for group in group_documents
+    )
+    coverage = max(candidates, key=lambda candidate: (
+        sum(bool(candidate[target]) for target in requirements),
+        bool(candidate["dividend_revision"]),
+        bool(candidate.get("dividend_trading_date") or candidate.get("dividend_implementation_notice")),
+    ), default={target: [] for target in targets})
+    return {target: ids for target, ids in coverage.items() if ids or target in requirements}
+
+
 class NewsService:
     """Build source-attributed claims from retrieved news without inventing reports."""
 
@@ -1172,6 +1405,7 @@ class NewsService:
         retrieval = retrieve_news(query, documents, self.ranker)
         all_warnings = list(warnings or []) + retrieval.warnings
         claims: list[NewsClaim] = []
+        detail_claim_ids: set[str] = set()
         requirements = () if query.compare_previous else coverage_requirements(query.question)
         quote_limit = max(3, len(requirements))
         for ordinal, document in enumerate(retrieval.documents):
@@ -1191,7 +1425,10 @@ class NewsService:
                 ]
                 if len(text_verified) == 1:
                     ticker = text_verified[0]
-            selected_quotes = _select_quotes(document, query, limit=quote_limit)
+            detail_offsets: set[int] = set()
+            selected_quotes = _select_quotes(
+                document, query, limit=quote_limit, requested_detail_offsets=detail_offsets,
+            )
             for span_ordinal, selected in enumerate(selected_quotes):
                 claim = _make_claim(
                     trace_id=trace_id,
@@ -1203,10 +1440,16 @@ class NewsService:
                 )
                 if claim is not None:
                     claims.append(claim)
+                    if selected[0] in detail_offsets:
+                        detail_claim_ids.add(claim.id)
         source_map = {document.id: document for document in retrieval.documents}
         if any(_contains_prompt_injection(document.text) for document in retrieval.documents):
             all_warnings.append("instruction_like_source_quote_excluded")
         intent = query_news_intent(query)
+        research_context = getattr(retrieval, "research_context", None) or {
+            "mode": intent.mode, "compare_previous": intent.compare_previous,
+            "include_impact": intent.include_impact,
+        }
         disputed_ids = _claim_conflict_pairs(
             claims, source_map, chronological=intent.mode == "evolution",
         )
@@ -1227,22 +1470,10 @@ class NewsService:
                     all_warnings.append("claim_validation_failed")
             claims = validated
         news_claims = list(claims)
-        coverage: dict[str, list[str]] = {target: [] for target in requirements}
-        if requirements:
-            for claim in news_claims:
-                if claim.support_status in {"disputed", "insufficient"}:
-                    continue
-                for evidence in claim.evidence:
-                    document = source_map[evidence.source_document_id]
-                    targets = matching_news_answer_targets(
-                        requirements, evidence.quote,
-                        context=answer_target_context(
-                            document, evidence.char_start, evidence.char_end,
-                        ),
-                        question=query.question,
-                    )
-                    for target in targets:
-                        coverage[target].append(claim.id)
+        coverage = (
+            _answer_coverage(requirements, news_claims, source_map, query, research_context)
+            if requirements else {}
+        )
         claims.extend(_impact_hypotheses(query, trace_id))
         if not news_claims:
             all_warnings.append("no_citable_news_evidence")
@@ -1262,6 +1493,7 @@ class NewsService:
             vietnamese,
             has_news=bool(news_claims),
             warnings=all_warnings,
+            event_scope=research_context.get("event_scope"),
         )
         result = {
             "trace_id": trace_id,
@@ -1270,10 +1502,7 @@ class NewsService:
             "claims": [claim.model_dump(mode="json") for claim in claims],
             "warnings": list(dict.fromkeys(all_warnings)),
             "dataset_snapshot_id": resolved_snapshot,
-            "_news_research": getattr(retrieval, "research_context", None) or {
-                "mode": intent.mode, "compare_previous": intent.compare_previous,
-                "include_impact": intent.include_impact,
-            },
+            "_news_research": research_context,
         }
         if include_trace:
             result["_news_retrieval_top"] = [
@@ -1281,9 +1510,13 @@ class NewsService:
                  "source_id": document.source_id}
                 for document in retrieval.documents[:5]
             ]
+        if detail_claim_ids:
+            result["_news_requested_detail_claim_ids"] = [
+                claim.id for claim in news_claims if claim.id in detail_claim_ids
+            ]
         if coverage:
             result["_news_answer_coverage"] = coverage
-            if any(not claim_ids for claim_ids in coverage.values()):
+            if any(not coverage[target] for target in requirements):
                 result["status"] = "partial" if any(coverage.values()) else "insufficient_evidence"
                 result["warnings"].append("news_answer_coverage_incomplete")
         focus = query_news_focus(query)

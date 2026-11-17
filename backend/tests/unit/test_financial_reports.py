@@ -166,6 +166,43 @@ def ask(client, question="clear", headers=OWNER, **other):
     )
 
 
+@pytest.mark.parametrize(("replacement_source", "replacement_end", "replaces"), [
+    ("cafef", "2025-06-30", True),
+    ("cafef", "2025-09-30", False),
+    ("hnx", "2025-06-30", False),
+])
+def test_catalog_marks_only_proven_predecessors_without_removing_source_access(
+    demo, replacement_source, replacement_end, replaces,
+):
+    client, _, settings, startups = demo
+    path = settings.financial_reports_bundle / "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf8"))
+    original = manifest["documents"][DOC]
+    original["disclosure"] = {"source": "cafef", "period_end": "2025-06-30"}
+    replacement_id = "hpg_corrected"
+    manifest["documents"][replacement_id] = {
+        **original,
+        "document_id": replacement_id,
+        "pdf_sha256": "b" * 64,
+        "disclosure": {
+            "source": replacement_source,
+            "period_end": replacement_end,
+            "replaces_sha256": original["pdf_sha256"],
+        },
+    }
+    path.write_text(json.dumps(manifest), encoding="utf8")
+
+    response = client.get(BASE, headers=OWNER)
+
+    assert response.status_code == 200
+    documents = {row["document_id"]: row for row in response.json()["documents"]}
+    assert set(documents) == {DOC, replacement_id}
+    assert documents[DOC]["catalog_current"] is not replaces
+    assert documents[replacement_id]["catalog_current"] is True
+    assert client.app.state.financial_reports._document(DOC)["sha256"] == original["pdf_sha256"]
+    assert not startups
+
+
 def register_test_table(settings, content, matrix):
     workspace = settings.financial_reports_bundle / "workspace/finagent_v1_1"
     manifest_path = workspace / "configs/pilot_source_manifest.json"

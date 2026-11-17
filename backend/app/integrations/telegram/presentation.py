@@ -46,6 +46,10 @@ _WARNING_LABELS = {
     ),
     "news_final_synthesis_rules": "Câu trả lời dùng phần tổng hợp dự phòng theo quy tắc.",
     "news_source_conflict_detected": "Một số nguồn có thông tin mâu thuẫn.",
+    "news_answer_coverage_incomplete": "Nguồn đã kiểm mới xác nhận được một phần câu hỏi.",
+    "RSS discovery failed for Vietstock.": "Chưa tải được tin từ RSS Vietstock trong lượt này.",
+    "SearxNG discovery failed for publishers.": "Bộ tìm kiếm chưa tìm thêm được bài từ các báo.",
+    "SearxNG discovery failed for official sources.": "Bộ tìm kiếm chưa đọc được nguồn công bố.",
     "independent_sources_conflict_on_linked_event": "Các nguồn mâu thuẫn về cùng sự kiện.",
     "publication_time_unknown_excluded": "Đã loại bài chưa xác minh được ngày công bố.",
     "news_window_expanded_to_30_days": (
@@ -69,6 +73,40 @@ _WARNING_LABELS = {
         "Chỉ báo được tính từ giá đóng cửa ngày trong nguồn được ghi ở nhận định."
     ),
 }
+
+_NEWS_PROCESSING_WARNINGS = frozenset({
+    "news_final_synthesis_rules",
+    "news_final_synthesis_llm",
+    "news_final_synthesis_unavailable",
+    "news_final_synthesis_rejected",
+    "news_synthesis_budget",
+    "news_synthesis_cache_hit",
+    "news_synthesis_cache_unavailable",
+    "news_semantic_model_unavailable_using_bm25",
+    "news_llm_ranking_unavailable_using_saved_evidence",
+})
+_NEWS_COLLECTION_WARNING_PREFIXES = (
+    "RSS discovery failed for ",
+    "SearxNG discovery failed for ",
+    "SearxNG discovery incomplete for ",
+    "Archive discovery failed for ",
+    "Article retrieval failed for ",
+    "Original-article backfill failed for ",
+    "News collection stopped:",
+    "News collection reached ",
+    "Approved URL collection stopped:",
+)
+_NEWS_COLLECTION_WARNINGS = frozenset({
+    "SearxNG discovery provider failed.",
+    "Some article downloads exceeded the remaining collection time.",
+    "Some approved URLs exceeded the collection time budget.",
+    "Some approved original-article references exceeded the time budget.",
+    "Focused news search retry exceeded its time budget.",
+    "Focused news search retry provider failed.",
+})
+_NEWS_SELECTION_WARNINGS = frozenset({
+    "publication_time_unknown_excluded", "news_window_expanded_to_30_days",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,7 +438,7 @@ def _safe_markdown(value: str) -> str:
     return value.strip()
 
 
-def _date_label(value: object) -> str | None:
+def source_date_label(value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     raw = value.strip()
@@ -431,35 +469,77 @@ def _warning_label(warning: object) -> str:
     )
 
 
-def _warning_labels(warnings: object) -> list[str]:
+def _usable_news_evidence(payload: Mapping[str, Any]) -> bool:
+    """Do not mistake a successful market section for a usable news answer."""
+    raw_claims = payload.get("claims")
+    claims = list(raw_claims) if isinstance(raw_claims, list) else []
+    raw_sections = payload.get("sections")
+    for section in raw_sections if isinstance(raw_sections, list) else []:
+        if isinstance(section, Mapping) and section.get("service") == "news":
+            section_claims = section.get("claims")
+            if isinstance(section_claims, list):
+                claims.extend(section_claims)
+    for claim in claims:
+        if not isinstance(claim, Mapping):
+            continue
+        kind = str(claim.get("claim_type") or "")
+        if kind not in {
+            "fact", "news_fact", "news_event", "forecast", "interpretation", "hypothesis",
+        }:
+            continue
+        raw_evidence = claim.get("evidence")
+        evidence = raw_evidence if isinstance(raw_evidence, list) else []
+        if safe_public_source_url(claim.get("source_url")) or any(
+            isinstance(item, Mapping)
+            and (item.get("quote") or safe_public_source_url(
+                item.get("url") or item.get("source_url") or item.get("canonical_url")
+            ))
+            for item in evidence
+        ):
+            return True
+    return False
+
+
+def _source_update_notice(answer: str) -> str | None:
+    # Source scope is curated by the news application from the original
+    # question. Preserve it when a long answer is shortened for Telegram.
+    for line in answer.splitlines():
+        text = line.strip()
+        if text.startswith((
+            "Chưa cập nhật được tin", "Chưa kiểm tra đầy đủ tin", "Một số nguồn chưa đọc được",
+        )):
+            return text
+    return None
+
+
+def _warning_labels(
+    warnings: object, *, payload: Mapping[str, Any] | None = None, answer: str = "",
+) -> list[str]:
     if not isinstance(warnings, list):
         return []
-    values = [str(item) for item in warnings if item]
-    labels: list[str] = []
-    if "news_final_synthesis_rules" in values:
-        if "news_final_synthesis_unavailable" in values:
-            labels.append(
-                "LLM tổng hợp không khả dụng; câu trả lời dùng cách tổng hợp dự phòng theo quy tắc."
-            )
-        elif "news_final_synthesis_rejected" in values:
-            labels.append(
-                "LLM tổng hợp không vượt kiểm tra; câu trả lời dùng cách tổng hợp "
-                "dự phòng theo quy tắc."
-            )
-        else:
-            labels.append("Câu trả lời dùng phần tổng hợp dự phòng theo quy tắc.")
-    filtered = [
-        item
-        for item in values
-        if item
-        not in {
-            "news_final_synthesis_rules",
-            "news_final_synthesis_unavailable",
-            "news_final_synthesis_rejected",
-        }
-    ]
-    labels.extend(_warning_label(item) for item in filtered)
-    return list(dict.fromkeys(labels))
+    # The response/trace retains processing diagnostics. The message surfaces
+    # limits on the evidence or result, rather than which internal route ran.
+    usable_news = _usable_news_evidence(payload or {})
+    source_notice = _source_update_notice(answer)
+    visible = []
+    missing_collection = False
+    for value in warnings:
+        item = str(value or "")
+        if (not item or item in _NEWS_PROCESSING_WARNINGS
+                or item.startswith("news_synthesis_rejected_")):
+            continue
+        if item in _NEWS_COLLECTION_WARNINGS or item.startswith(_NEWS_COLLECTION_WARNING_PREFIXES):
+            missing_collection = True
+            continue
+        if item in _NEWS_SELECTION_WARNINGS and usable_news:
+            continue
+        if item == "news_discovery_unavailable" and (usable_news or source_notice):
+            continue
+        visible.append(_warning_label(item))
+    if (missing_collection and not usable_news and not source_notice
+            and "news_discovery_unavailable" not in warnings):
+        visible.append("Chưa đọc được một số nguồn cập nhật trong lượt này.")
+    return list(dict.fromkeys(visible))
 
 
 def _scalar(value: object) -> str:
@@ -486,7 +566,9 @@ def _scalar(value: object) -> str:
     return ""
 
 
-def _claim_lines(claims: object) -> list[str]:
+def _claim_lines(
+    claims: object, *, inline_news_urls: frozenset[str] = frozenset(), answer: str = "",
+) -> list[str]:
     if not isinstance(claims, list):
         return []
     lines: list[str] = ["Bằng chứng và nguồn:"]
@@ -504,10 +586,32 @@ def _claim_lines(claims: object) -> list[str]:
         else:
             label = " — ".join(item for item in (ticker, metric) if item)
             description = f"{label}: {value}" if label and value else label or value
-        if description:
-            lines.append(f"• {description}")
         support = str(claim.get("support_status") or claim.get("status") or "").lower()
-        if support or claim_type in {"impact_hypothesis", "hypothesis"}:
+        claim_source_url = safe_public_source_url(claim.get("source_url"))
+        raw_evidence = claim.get("evidence")
+        evidence = (
+            [item for item in raw_evidence if isinstance(item, Mapping)]
+            if isinstance(raw_evidence, list) else []
+        )
+        cited_urls = {
+            url for item in evidence
+            if (url := safe_public_source_url(
+                item.get("url") or item.get("source_url") or item.get("canonical_url")
+            ))
+        }
+        if claim_source_url:
+            cited_urls.add(claim_source_url)
+        # Keep the news answer and its inline citations as the main text. An
+        # already linked fact only needs the remaining source metadata here.
+        inline_fact = (
+            claim_type in {"fact", "news_fact"}
+            and support in {"confirmed", "supported", "reported"}
+            and bool(cited_urls) and cited_urls <= inline_news_urls
+            and bool(description) and " ".join(description.split()) in " ".join(answer.split())
+        )
+        if description and not inline_fact:
+            lines.append(f"• {description}")
+        if not inline_fact and (support or claim_type in {"impact_hypothesis", "hypothesis"}):
             if claim_type in {"impact_hypothesis", "hypothesis"}:
                 label = _VERIFICATION_LABELS["hypothesis"]
             else:
@@ -515,17 +619,14 @@ def _claim_lines(claims: object) -> list[str]:
             lines.append(f"  Đối chiếu: {label}")
 
         claim_source = str(claim.get("source") or "").strip()
-        claim_source_url = safe_public_source_url(claim.get("source_url"))
-        claim_published = _date_label(claim.get("published_at"))
-        claim_available = _date_label(claim.get("available_at"))
-        claim_event = _date_label(claim.get("event_at"))
+        claim_published = source_date_label(claim.get("published_at"))
+        claim_available = source_date_label(claim.get("available_at"))
+        claim_event = source_date_label(claim.get("event_at"))
         if claim_event:
             lines.append(f"  Thời điểm giá/sự kiện: {claim_event} (giờ Việt Nam)")
-        evidence: list[Mapping[str, Any]] = []
-        raw_evidence = claim.get("evidence")
-        if isinstance(raw_evidence, list):
-            evidence.extend(item for item in raw_evidence if isinstance(item, Mapping))
-        if claim_source or claim_source_url or claim_published or claim_available:
+        if (not inline_fact or not evidence) and (
+            claim_source or claim_source_url or claim_published or claim_available
+        ):
             evidence.insert(
                 0,
                 {
@@ -540,8 +641,11 @@ def _claim_lines(claims: object) -> list[str]:
             url = safe_public_source_url(
                 item.get("url") or item.get("source_url") or item.get("canonical_url")
             )
-            published = _date_label(item.get("published_at"))
-            available = _date_label(item.get("available_at"))
+            published = source_date_label(item.get("published_at"))
+            available = source_date_label(item.get("available_at"))
+            if inline_fact:
+                published = published or claim_published
+                available = available or claim_available
             key = (source, url or "", published or "", available or "")
             if key in seen_evidence:
                 continue
@@ -551,11 +655,11 @@ def _claim_lines(claims: object) -> list[str]:
                 details.append(f"đăng {published}")
             if available:
                 details.append(f"ghi nhận {available}")
-            if url:
+            if url and not inline_fact:
                 details.append(url)
             lines.append("  Nguồn: " + " · ".join(details))
-        effective_from = _date_label(claim.get("effective_from"))
-        effective_to = _date_label(claim.get("effective_to"))
+        effective_from = source_date_label(claim.get("effective_from"))
+        effective_to = source_date_label(claim.get("effective_to"))
         if effective_from or effective_to:
             period = f"Hiệu lực: {effective_from or 'chưa rõ'}"
             if effective_to:
@@ -566,16 +670,30 @@ def _claim_lines(claims: object) -> list[str]:
     return lines
 
 
-def _supplement(payload: Mapping[str, Any]) -> str:
+def _supplement(payload: Mapping[str, Any], answer: str) -> str:
     lines = ["Trạng thái: " + _status_label(payload.get("status"))]
-    as_of = _date_label(payload.get("as_of") or payload.get("current_as_of"))
+    as_of = source_date_label(payload.get("as_of") or payload.get("current_as_of"))
     if as_of:
         lines.append(f"Mốc dữ liệu: {as_of}")
-    warning_lines = _warning_labels(payload.get("warnings"))
+    warning_lines = _warning_labels(payload.get("warnings"), payload=payload, answer=answer)
     if warning_lines:
         lines.append("Lưu ý:")
         lines.extend(f"• {warning}" for warning in warning_lines)
-    claim_lines = _claim_lines(payload.get("claims"))
+    sections = payload.get("sections")
+    news_only = (
+        all(
+            isinstance(section, Mapping) and section.get("service") == "news"
+            for section in sections
+        )
+        if isinstance(sections, list) and sections
+        else str(payload.get("dataset_snapshot_id") or "").startswith("news-")
+    )
+    inline_news_urls = frozenset(
+        match.rstrip(".,;:!?") for match in re.findall(r"https?://[^\s<>]+", answer)
+    ) if news_only else frozenset()
+    claim_lines = _claim_lines(
+        payload.get("claims"), inline_news_urls=inline_news_urls, answer=answer,
+    )
     if claim_lines:
         lines.extend(["", *claim_lines])
     financial = _financial_lines(payload)
@@ -646,7 +764,7 @@ def render_answer(
         raise ValueError("max_messages must be positive")
     answer_raw = payload.get("answer")
     answer = _safe_markdown(str(answer_raw or "FinAgent chưa tạo được câu trả lời.").strip())
-    supplement = _supplement(payload)
+    supplement = _supplement(payload, answer)
     text = f"{answer}\n\n{supplement}" if supplement else answer
     split = split_telegram_text(text, limit=limit)
     trace_id = payload.get("trace_id")
@@ -661,7 +779,11 @@ def render_answer(
     omitted = len(split) > max_messages
     if evidence_url and len(answer_chunks) >= max_messages and len(split) > max_messages:
         metadata = ["Trạng thái: " + _status_label(payload.get("status"))]
-        metadata.extend(_warning_labels(payload.get("warnings"))[:8])
+        metadata.extend(_warning_labels(
+            payload.get("warnings"), payload=payload, answer=answer,
+        )[:8])
+        if source_notice := _source_update_notice(answer):
+            metadata.append(source_notice)
         notice = (
             "Câu trả lời dài. Mở bản đầy đủ và toàn bộ nguồn tại liên kết bên dưới; "
             "nội dung đã được giữ trong phiên phân tích.\n\n"

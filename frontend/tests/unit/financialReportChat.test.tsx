@@ -5,6 +5,7 @@ import { apiBase } from "../../src/api/apiBase";
 import { FinancialReportsError, financialReportsApi, type FinancialReportTurn } from "../../src/api/financialReportsApi";
 import { queryApi } from "../../src/api/queryApi";
 import { FinancialReportAnswer, FinancialReportResult, FinancialSourcePage, financialSourceErrorMessage } from "../../src/features/chat/FinancialReportChat";
+import { groupReadyReports } from "../../src/features/chat/FinancialReportCatalog";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -14,6 +15,51 @@ const TURN: FinancialReportTurn = {
 };
 
 describe("financial report chat", () => {
+  it("finds ready reports by ticker and accent-insensitive company name", () => {
+    const ready = { ticker: "TCB", company_name: "Ngân hàng Kỹ Thương Việt Nam",
+      sha256: "sha", title: "TCB · Báo cáo tài chính", period: "Quý II/2025",
+      provenance: "cafef", status: "ready", catalog_scope: "consolidated" } as const;
+    const documents = [
+      { ...ready, document_id: "tcb-old", period_end: "2025-03-31" },
+      { ...ready, document_id: "tcb-current", period_end: "2025-06-30" },
+      { ...ready, document_id: null, status: "pending_parse" as const },
+      { ...ready, document_id: "hpg-current", ticker: "HPG", company_name: "Hòa Phát", title: "BCTC HPG" },
+    ];
+    const tcbReports = groupReadyReports(documents, "ngan hang ky thuong");
+    expect(tcbReports).toHaveLength(1);
+    expect(tcbReports[0]?.reports.map((report) => report.document_id)).toEqual(["tcb-current", "tcb-old"]);
+    expect(groupReadyReports(documents, "hpg").map((group) => group.ticker)).toEqual(["HPG"]);
+    expect(groupReadyReports(documents, "pms")).toEqual([]);
+  });
+
+  it("hides confirmed predecessor PDFs while retaining current and older unversioned editions", () => {
+    const report = { ticker: "FPT", company_name: "FPT", sha256: "sha",
+      title: "FPT · Báo cáo riêng 6 tháng 2026", period: "6 tháng 2026",
+      provenance: "cafef", status: "ready" } as const;
+    const groups = groupReadyReports([
+      { ...report, document_id: "replaced-pdf", catalog_current: false },
+      { ...report, document_id: "corrected-pdf", catalog_current: true },
+      { ...report, document_id: "older-edition", period: "6 tháng 2025" },
+    ], "FPT");
+    expect(groups[0]?.reports.map((item) => item.document_id)).toEqual(["corrected-pdf", "older-edition"]);
+  });
+
+  it("sends the selected report id beside the original question", async () => {
+    const capability = "owned_report_capability_for_testing_0123456789";
+    vi.stubGlobal("localStorage", { getItem: () => capability });
+    const response = { trace_id: "trace-report", status: "success", answer: "Tổng tài sản", claims: [], warnings: [], dataset_snapshot_id: "" };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(`event: result\ndata: ${JSON.stringify(response)}\n\n`));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await queryApi.askStream("Tổng tài sản cuối kỳ?", undefined, {
+      conversationId: "conversation-a", clientTurnId: "new-turn", financialDocumentId: "tcb_approved_report",
+    });
+
+    const request = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string);
+    expect(request).toMatchObject({ question: "Tổng tài sản cuối kỳ?", context: { document_id: "tcb_approved_report" } });
+    expect(fetchMock.mock.calls[0]?.[1]?.headers["X-Conversation-Key"]).toBe(capability);
+  });
+
   it("shows options and a typed reply form only on the pending turn", () => {
     const clarification: FinancialReportTurn = {
       ...TURN, status: "clarify", answer: "Bạn muốn hỏi về công ty nào?", options: [{ id: "opt-1", label: "HPG" }],

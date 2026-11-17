@@ -8,6 +8,7 @@ import pytest
 from app.api.v1.news_query import unavailable
 from app.contexts.news.application.source_status import discovery_outcome, source_status_lines
 from app.contexts.query.application.news_synthesis import (
+    _final_source_status,
     _research_notices,
     compose_rules,
     evidence_facts,
@@ -32,7 +33,7 @@ def test_zero_new_articles_or_unknown_publication_is_not_provider_failure(warnin
     assert status["status"] == "complete"
     assert status["counts"]["new_urls"] == 0
     text = " ".join(source_status_lines(status))
-    assert "đã cập nhật web" in text
+    assert text == ""
     assert "không có tin mới" not in text
 
 
@@ -52,7 +53,7 @@ def test_source_failures_are_partial_even_when_saved_articles_can_answer(warning
     )
     assert status["status"] == "partial"
     assert status["counts"]["new_urls"] == 2
-    assert "chưa đầy đủ" in " ".join(source_status_lines(status))
+    assert "Một số nguồn chưa đọc được" in " ".join(source_status_lines(status))
 
 
 def test_revisions_reused_and_new_urls_remain_separate():
@@ -71,7 +72,7 @@ def test_all_provider_failure_is_failed_not_a_successful_empty_update():
         collector_stats={"attempted_discovery_provider_count": 6,
             "successful_discovery_provider_count": 0, "discovery_failures": 6})
     assert outcome["status"] == "failed"
-    assert "chưa thể kết luận" in " ".join(source_status_lines(outcome))
+    assert "Chưa cập nhật được tin trên web" in " ".join(source_status_lines(outcome))
 
 
 @pytest.mark.parametrize(
@@ -174,7 +175,7 @@ def test_annotation_update_is_not_misrepresented_as_a_new_article():
 
 
 @pytest.mark.asyncio
-async def test_llm_outage_preserves_sources_and_labels_both_partial_discovery_and_fallback():
+async def test_llm_outage_preserves_sources_and_keeps_method_failure_in_diagnostics():
     result = research_result()
     original = deepcopy(result["claims"])
     result["_news_discovery"] = discovery_outcome(
@@ -186,14 +187,16 @@ async def test_llm_outage_preserves_sources_and_labels_both_partial_discovery_an
     )
     final = await synthesize_news_result("Diễn biến FPT", result, gateway, user_id="test")
     assert final["claims"] == original
-    assert "cập nhật web chưa thực hiện được" in final["answer"]
-    assert "Mô hình đang gián đoạn" in final["answer"]
+    assert "Chưa cập nhật được tin trên web" not in final["answer"]
+    assert final["_news_discovery"]["status"] == "failed"
+    assert "news_final_synthesis_unavailable" in final["warnings"]
+    assert "Cách tổng hợp" not in final["answer"]
     assert "https://example.org/outcome" in final["answer"]
     assert "private error" not in final["answer"]
 
 
 @pytest.mark.asyncio
-async def test_rejected_ai_edit_is_visible_but_source_facts_are_not_discarded():
+async def test_rejected_ai_edit_remains_diagnostic_while_source_facts_are_retained():
     result = research_result()
     result["_news_discovery"] = discovery_outcome(
         mode="snapshot", historical=False, attempted=False
@@ -213,6 +216,131 @@ async def test_rejected_ai_edit_is_visible_but_source_facts_are_not_discarded():
         ),
     )
     final = await synthesize_news_result("Diễn biến FPT", result, gateway, user_id="test")
-    assert "Bản tổng hợp AI chưa đạt kiểm tra bằng chứng" in final["answer"]
+    assert "news_final_synthesis_rejected" in final["warnings"]
+    assert "Cách tổng hợp" not in final["answer"]
     assert "999999" not in final["answer"]
     assert "https://example.org/old" in final["answer"]
+
+
+def test_collection_telemetry_stays_in_trace_instead_of_answer():
+    result = research_result()
+    result["answer"] = "Thông tin có nguồn."
+    result["warnings"] = ["news_final_synthesis_rules"]
+    outcome = discovery_outcome(mode="live", historical=False, attempted=True)
+    outcome["cited_versions"] = {"total": 4, "collected_this_turn": 4, "previously_saved": 0}
+    result["_news_discovery"] = deepcopy(outcome)
+
+    final = _final_source_status(result)
+
+    assert final["answer"] == "Thông tin có nguồn."
+    assert final["_news_discovery"] == outcome
+    assert final["warnings"] == ["news_final_synthesis_rules"]
+
+
+def test_finished_verification_keeps_missing_amount_limit_without_running_heading():
+    result = research_result()
+    result["answer"] = "### Tin đáng chú ý\n\nCác nguồn liên quan."
+    result["_news_discovery"] = {"status": "complete"}
+    result["_news_search_focus"] = {
+        "verification": True, "unverified_amount_literals": ["15 tỷ đô"],
+    }
+
+    final = _final_source_status(result)
+
+    assert "Chưa xác minh được số tiền bạn nêu." in final["answer"]
+    assert "Nguồn liên quan đến thông tin cần kiểm chứng" in final["answer"]
+    assert "Đang đối chiếu" not in final["answer"]
+
+
+@pytest.mark.parametrize("discovery_status", ["partial", "failed"])
+def test_historical_supported_answer_keeps_auxiliary_source_errors_only_in_trace(discovery_status):
+    result = research_result()
+    answer = "Cổ tức năm 2024 là 20% bằng cổ phiếu."
+    result["answer"] = answer
+    result["_news_answer_coverage"] = {"dividend_amount": ["claim-old"]}
+    result["warnings"] = ["RSS discovery failed for Vietstock."]
+    result["_news_discovery"] = {"status": discovery_status, "attempted": True}
+    before = deepcopy(result)
+
+    final = _final_source_status(result, question="HPG đổi phương án cổ tức 2024 thế nào?")
+
+    assert final["answer"] == answer
+    assert final["claims"] == before["claims"]
+    assert final["warnings"] == before["warnings"]
+    assert final["_news_discovery"] == before["_news_discovery"]
+
+
+@pytest.mark.parametrize(("question", "scope"), [
+    ("FPT có tin gì trong 48 giờ qua?", "48 giờ qua"),
+    ("Tin FPT trong 48h", "48 giờ qua"),
+    ("FPT news in the last 2 days", "2 ngày qua"),
+    ("Hôm nay FPT có tin gì?", "hôm nay"),
+    ("Hôm qua FPT có tin gì?", "hôm qua"),
+    ("FPT news yesterday?", "hôm qua"),
+    ("Tin FPT đăng lúc 19 giờ hôm qua có gì?", "hôm qua"),
+    ("Tin mới nhất về FPT", "mới nhất"),
+])
+@pytest.mark.parametrize("discovery_status", ["partial", "failed"])
+def test_latest_news_keeps_exact_freshness_limit_even_with_supported_saved_facts(
+    question, scope, discovery_status,
+):
+    result = research_result()
+    result["answer"] = "Thông tin đã lưu có nguồn."
+    result["_news_discovery"] = {"status": discovery_status}
+
+    final = _final_source_status(result, question=question)
+
+    assert scope in final["answer"]
+    assert "Chưa" in final["answer"]
+    assert "Thông tin đã lưu có nguồn." in final["answer"]
+
+
+def test_failed_refresh_without_any_answer_keeps_failure_not_absence_of_news():
+    result = research_result()
+    result["claims"] = []
+    result["status"] = "insufficient_evidence"
+    result["answer"] = "Chưa tìm được bài phù hợp."
+    result["_news_discovery"] = {"status": "failed"}
+
+    final = _final_source_status(result, question="Cổ tức FPT năm 2024?")
+
+    assert "Chưa cập nhật được tin trên web" in final["answer"]
+    assert "không có tin mới" not in final["answer"]
+
+
+def test_market_fact_alone_cannot_hide_failure_to_collect_news():
+    result = research_result()
+    result["claims"] = [{
+        "claim_type": "market_metric", "statement": "Giá đã có nguồn.",
+        "evidence": [{"source_document_id": "market:ssi"}],
+    }]
+    result["answer"] = "Giá cổ phiếu đã có nguồn."
+    result["_news_discovery"] = {"status": "failed"}
+
+    final = _final_source_status(result, question="Giá và thông báo cổ tức 2024 của FPT?")
+
+    assert "Chưa cập nhật được tin trên web" in final["answer"]
+
+
+@pytest.mark.asyncio
+async def test_missing_actual_payment_stays_next_to_payment_date_without_general_source_notice():
+    result = research_result()
+    [payment] = result["claims"][:1]
+    payment["statement"] = "Ngày thanh toán dự kiến là 22/10/2025."
+    payment["evidence"][0]["quote"] = payment["statement"]
+    result["claims"] = [payment]
+    result["_news_discovery"] = {"status": "partial", "attempted": True}
+    result["_news_answer_coverage"] = {"payment_date": [payment["id"]], "actual_payment": []}
+    result["status"] = "partial"
+    result["warnings"] = ["news_answer_coverage_incomplete", "RSS discovery failed for Vietstock."]
+
+    final = await synthesize_news_result(
+        "Cổ tức năm 2024 dự kiến trả ngày nào và có xác nhận đã trả chưa?",
+        result, SimpleNamespace(enabled=lambda: False), user_id="test",
+    )
+
+    assert "22/10/2025" in final["answer"]
+    assert "chưa xác nhận cổ tức đã được thanh toán" in final["answer"]
+    assert "Một số nguồn chưa đọc được" not in final["answer"]
+    assert "news_answer_coverage_incomplete" in final["warnings"]
+    assert "RSS discovery failed for Vietstock." in final["warnings"]

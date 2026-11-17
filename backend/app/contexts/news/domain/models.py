@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -14,6 +14,7 @@ NewsEventStatus = Literal["announced", "active", "completed", "cancelled", "retr
 NewsClaimStatus = Literal["reported", "confirmed", "disputed", "insufficient"]
 NewsClaimType = Literal["fact", "hypothesis"]
 NewsRetention = Literal["excerpt", "full"]
+NewsWindowBasis = Literal["activity", "publication", "update"]
 
 
 def content_sha256(text: str) -> str:
@@ -282,6 +283,8 @@ class NewsQuery(BaseModel):
     window_start: datetime
     window_end: datetime
     explicit_window: bool = False
+    window_basis: NewsWindowBasis = "activity"
+    requested_day: date | None = None
     mode: Literal["live", "snapshot"] = "snapshot"
     snapshot_id: str | None = None
     top_k: int = Field(default=8, ge=1, le=50)
