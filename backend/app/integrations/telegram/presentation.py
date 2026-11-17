@@ -12,6 +12,8 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
+from .icons import icon_label
+
 _TELEGRAM_TEXT_LIMIT = 4096
 _VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _TRACE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -26,10 +28,10 @@ _VERIFICATION_LABELS = {
     "unverified": "Chưa đối chiếu",
 }
 _STATUS_LABELS = {
-    "success": "Đã hoàn tất",
-    "partial": "Kết quả một phần",
-    "insufficient_evidence": "Chưa đủ bằng chứng",
-    "error": "Chưa xử lý được",
+    "success": ("status_success", "Đã hoàn tất"),
+    "partial": ("status_partial", "Kết quả một phần"),
+    "insufficient_evidence": ("status_partial", "Chưa đủ bằng chứng"),
+    "error": ("status_error", "Chưa xử lý được"),
 }
 _WARNING_LABELS = {
     "cached_quote_only": "Báo giá SSI đã lưu; lệnh này không gọi lại nhà cung cấp.",
@@ -362,12 +364,12 @@ def _keyboard(trace_id: object, web_base_url: object) -> dict[str, Any] | None:
     evidence = _evidence_url(trace_id, base) if base else None
     rows: list[list[dict[str, str]]] = []
     if evidence:
-        rows.append([{"text": "Mở bằng chứng", "url": evidence}])
+        rows.append([{"text": icon_label("source", "Mở bằng chứng"), "url": evidence}])
     if base:
-        rows.append([{"text": "Astro Fi trên web", "url": base}])
+        rows.append([{"text": icon_label("brand", "Astro Fi trên web"), "url": base}])
     callbacks = [
-        {"text": "Hỏi câu khác", "callback_data": "astro:new_question"},
-        {"text": "Menu", "callback_data": "astro:menu"},
+        {"text": icon_label("new", "Hỏi câu khác"), "callback_data": "astro:new_question"},
+        {"text": icon_label("brand", "Menu"), "callback_data": "astro:menu"},
     ]
     if all(0 < len(button["callback_data"].encode("utf-8")) <= 64 for button in callbacks):
         rows.append(callbacks)
@@ -423,11 +425,11 @@ def _date_label(value: object) -> str | None:
         return raw[:80]
 
 
-def _status_label(status: object) -> str:
+def _status_line(status: object) -> str:
     normalized = str(status or "").strip().lower()
-    return _STATUS_LABELS.get(
-        normalized, "Chưa rõ trạng thái" if not normalized else "Kết quả cần đối chiếu"
-    )
+    default_label = "Kết quả cần đối chiếu" if normalized else "Chưa rõ trạng thái"
+    kind, label = _STATUS_LABELS.get(normalized, ("info", default_label))
+    return icon_label(kind, f"Trạng thái: {label}")
 
 
 def _warning_label(warning: object) -> str:
@@ -496,7 +498,7 @@ def _scalar(value: object) -> str:
 def _claim_lines(claims: object) -> list[str]:
     if not isinstance(claims, list):
         return []
-    lines: list[str] = ["Bằng chứng và nguồn:"]
+    lines: list[str] = [icon_label("source", "Bằng chứng và nguồn:")]
     seen_evidence: set[tuple[str, str, str, str]] = set()
     for claim in claims:
         if not isinstance(claim, dict):
@@ -574,13 +576,13 @@ def _claim_lines(claims: object) -> list[str]:
 
 
 def _supplement(payload: Mapping[str, Any]) -> str:
-    lines = ["Trạng thái: " + _status_label(payload.get("status"))]
+    lines = [_status_line(payload.get("status"))]
     as_of = _date_label(payload.get("as_of") or payload.get("current_as_of"))
     if as_of:
-        lines.append(f"Mốc dữ liệu: {as_of}")
+        lines.append(icon_label("calendar", f"Mốc dữ liệu: {as_of}"))
     warning_lines = _warning_labels(payload.get("warnings"))
     if warning_lines:
-        lines.append("Lưu ý:")
+        lines.append(icon_label("info", "Lưu ý:"))
         lines.extend(f"• {warning}" for warning in warning_lines)
     claim_lines = _claim_lines(payload.get("claims"))
     if claim_lines:
@@ -616,7 +618,7 @@ def render_answer(
     answer_chunks = split_telegram_text(answer, limit=limit)
     omitted = len(split) > max_messages
     if evidence_url and len(answer_chunks) >= max_messages and len(split) > max_messages:
-        metadata = ["Trạng thái: " + _status_label(payload.get("status"))]
+        metadata = [_status_line(payload.get("status"))]
         metadata.extend(_warning_labels(payload.get("warnings"))[:8])
         notice = (
             "Câu trả lời dài. Mở bản đầy đủ và toàn bộ nguồn tại liên kết bên dưới; "

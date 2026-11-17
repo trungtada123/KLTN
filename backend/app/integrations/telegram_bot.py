@@ -28,6 +28,7 @@ from app.integrations.telegram.backend_client import (
     query_backend,
 )
 from app.integrations.telegram.commands import parse_callback_data, parse_command
+from app.integrations.telegram.icons import icon_label
 from app.integrations.telegram.presentation import (
     format_query_response as format_query_response,
 )
@@ -58,23 +59,25 @@ from app.integrations.telegram.transport import (
 
 logger = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[3]
-_HELP_TEXT = (
-    "✦ Astro Fi · Trợ lý nghiên cứu tài chính\n\n"
-    "Hỏi bằng tiếng Việt, hoặc chọn một lệnh:\n"
-    "/ask Tin FPT tuần này ảnh hưởng thế nào?\n"
-    "/news FPT — tin và bằng chứng\n"
-    "/price FPT — giá gần nhất kèm thời điểm\n"
-    "/history FPT 1y — lịch sử giá\n"
-    "/technical FPT — chỉ báo có sẵn\n"
-    "/compare FPT VCB — so sánh dữ liệu\n"
-    "/watch FPT — lưu mã theo dõi; chưa gửi cảnh báo\n"
-    "/watch remove FPT · /watch clear\n"
-    "/cancel — hủy câu hỏi đang chạy\n"
-    "/new — xóa ngữ cảnh và bắt đầu phiên mới\n"
-    "/status · /source · /portfolio\n\n"
+_HELP_TEXT = "\n".join([
+    icon_label("brand", "Astro Fi · Trợ lý nghiên cứu tài chính"),
+    "",
+    "Hỏi bằng tiếng Việt, hoặc chọn một lệnh:",
+    icon_label("ask", "/ask Tin FPT tuần này ảnh hưởng thế nào?"),
+    icon_label("news", "/news FPT — tin và bằng chứng"),
+    icon_label("price", "/price FPT — giá gần nhất kèm thời điểm"),
+    icon_label("chart", "/history FPT 1y — lịch sử giá"),
+    icon_label("chart", "/technical FPT — chỉ báo có sẵn"),
+    icon_label("compare", "/compare FPT VCB — so sánh dữ liệu"),
+    icon_label("watch", "/watch FPT — lưu mã theo dõi; chưa gửi cảnh báo"),
+    "/watch remove FPT · /watch clear",
+    icon_label("cancel", "/cancel — hủy câu hỏi đang chạy"),
+    icon_label("new", "/new — xóa ngữ cảnh và bắt đầu phiên mới"),
+    icon_label("info", "/status · /source · /portfolio"),
+    "",
     "Câu trả lời dùng cùng agent với web, giữ nguồn và giới hạn bằng chứng. "
-    "Không gửi khóa API, OTP hoặc thông tin tài khoản vào bot."
-)
+    "Không gửi khóa API, OTP hoặc thông tin tài khoản vào bot.",
+])
 
 
 def format_ssc_filings(reports: list[dict[str, Any]], ticker: str) -> str:
@@ -275,8 +278,14 @@ class TelegramBot:
             markup={
                 "inline_keyboard": [
                     [
-                        {"text": "Mở Astro Fi ↗", "url": self.web_url + "/chat"},
-                        {"text": "Kho tin ↗", "url": self.web_url + "/news"},
+                        {
+                            "text": icon_label("brand", "Mở Astro Fi ↗"),
+                            "url": self.web_url + "/chat",
+                        },
+                        {
+                            "text": icon_label("news", "Kho tin ↗"),
+                            "url": self.web_url + "/news",
+                        },
                     ]
                 ]
             },
@@ -542,7 +551,10 @@ class TelegramBot:
                 command.reply or "Mở danh mục riêng tư trên web.",
                 markup={
                     "inline_keyboard": [
-                        [{"text": "Mở danh mục ↗", "url": self.web_url + "/portfolio"}]
+                        [{
+                            "text": icon_label("portfolio", "Mở danh mục ↗"),
+                            "url": self.web_url + "/portfolio",
+                        }]
                     ]
                 },
             )
@@ -920,14 +932,14 @@ class TelegramBot:
                             "commands": [
                                 {"command": command, "description": description}
                                 for command, description in (
-                                    ("start", "Mở hướng dẫn Astro Fi"),
-                                    ("ask", "Đặt câu hỏi nghiên cứu"),
-                                    ("news", "Tin tức có nguồn và thời điểm"),
-                                    ("price", "Giá gần nhất"),
-                                    ("watch", "Danh sách mã theo dõi"),
-                                    ("cancel", "Hủy câu hỏi"),
-                                    ("reset", "Xóa ngữ cảnh mã"),
-                                    ("status", "Trạng thái nguồn dữ liệu"),
+                                    ("start", icon_label("brand", "Mở hướng dẫn Astro Fi")),
+                                    ("ask", icon_label("ask", "Đặt câu hỏi nghiên cứu")),
+                                    ("news", icon_label("news", "Tin tức có nguồn và thời điểm")),
+                                    ("price", icon_label("price", "Giá gần nhất")),
+                                    ("watch", icon_label("watch", "Danh sách mã theo dõi")),
+                                    ("cancel", icon_label("cancel", "Hủy câu hỏi")),
+                                    ("reset", icon_label("new", "Xóa ngữ cảnh mã")),
+                                    ("status", icon_label("info", "Trạng thái nguồn dữ liệu")),
                                 )
                             ]
                         },
