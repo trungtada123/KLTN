@@ -102,8 +102,8 @@ Mã trên nhánh riêng đã chuyển sang tên đăng nhập/mật khẩu, khô
 Bằng chứng cục bộ trong `.runtime/auth-acceptance/` ghi nhận:
 
 - `ui/report.json`: 15 ca giao diện với backend/PostgreSQL thật đạt, gồm đăng ký, tên trùng, đổi mật khẩu, thu hồi phiên ở trình duyệt khác và khách vẫn vào các trang công khai.
-- `migration-proof.json`: diễn tập từ `0016` lên `0018` trên bản sao PostgreSQL giữ nguyên dữ liệu đã chốt, gồm 688 hội thoại và 952 lượt; chủ khách/Telegram cũ vẫn chưa gắn tài khoản.
-- `financial/browser-proof.json`: tài khoản hỏi được FPT cuối kỳ và đầu năm, trình duyệt thứ hai mở lại đúng PDF; khách và B bị từ chối ở các URL riêng. Ca khách hỏi tiếp có lượt thất bại do dịch vụ AI, cần kiểm lại và giữ kết quả trượt trong biên bản.
+- `migration-proof.json`: diễn tập từ `0016` lên `0018` trên bản sao PostgreSQL giữ nguyên dữ liệu đã chốt, gồm 689 hội thoại và 953 lượt; chủ khách/Telegram cũ vẫn chưa gắn tài khoản.
+- `financial/browser-proof.json`: tài khoản hỏi được FPT cuối kỳ và đầu năm, trình duyệt thứ hai mở lại đúng PDF; khách và B bị từ chối ở các URL riêng. Lượt đầu có lỗi dịch vụ AI hoặc phần diễn đạt; lượt kiểm lại khách trên 5173 đã trả đúng số và mở đúng ô. Giữ các lượt trượt trong biên bản.
 - `ssi-live-http.json`: kiểm lưu khóa, đăng nhập lại, khôi phục phiên, quyền A/B, đổi khóa và ngắt kết nối qua HTTP thật trên PostgreSQL riêng. Token SSI được tạo giả lập trong bước có ghi rõ; không có yêu cầu tới nhà cung cấp SSI thật.
 
-Các tệp `.runtime` là bằng chứng máy phát triển, không được commit và không thay cho biên bản nghiệm thu của commit cuối. Còn phải kiểm bản dùng hằng ngày, lượt Cash thật với chủ tài khoản, các ca công khai chưa đạt do dịch vụ ngoài, và bản kết hợp với thay đổi Thị trường được hai người thống nhất trước khi merge. Phần trạng thái này không tuyên bố toàn bộ ca nghiệm thu đã hoàn thành hoặc đã triển khai lên 5173.
+Các tệp `.runtime` là bằng chứng máy phát triển, không được commit và không thay cho biên bản nghiệm thu của commit cuối. Đã chuyển bản dùng hằng ngày sang 5173 và kiểm lại giao diện tài khoản, lịch sử, ô PDF, giá, tin và biểu đồ. Còn chờ lượt Cash thật với chủ tài khoản và bản Thị trường của bạn cùng nhóm (người dùng xác nhận đang làm dở, yêu cầu đợi). Chưa push hoặc merge. Xem [biên bản nghiệm thu và giới hạn](../acceptance/astrofi-accounts-20261118.md).

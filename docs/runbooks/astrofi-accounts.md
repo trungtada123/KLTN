@@ -51,7 +51,7 @@ Backend lưu phiên đăng nhập và giới hạn xác thực trong PostgreSQL.
 
 5. Đối chiếu head của checkout. Phần tài khoản bổ sung `0017_account_auth` và `0018_conversation_account_owner` sau `0016_market_query_scopes`: thêm tên đăng nhập, băm mật khẩu, phiên, giới hạn xác thực và `conversations.user_id`. Hội thoại khách/Telegram cũ có `user_id=NULL` và giữ khóa quyền cũ. Không tự nhận lịch sử `demo-user` cho một tài khoản đăng ký mới.
 
-Bản diễn tập PostgreSQL ngày 17/11/2026 đã giữ nguyên 688 hội thoại và 952 lượt trong lần nâng `0016` lên `0018`; đó là bằng chứng migration trên bản sao, không phải tuyên bố kho đang phục vụ đã được nâng cấp. Với mọi lần triển khai tiếp theo, kiểm lại số lượng và khả năng mở nguồn trên bản sao của chính kho đó.
+Bản diễn tập và chuyển kho ngày 18/11/2026 đã giữ nguyên 689 hội thoại và 953 lượt trong lần nâng `0016` lên `0018`; đó là bằng chứng migration trên bản sao, không phải tuyên bố kho đang phục vụ đã được nâng cấp. Với mọi lần triển khai tiếp theo, kiểm lại số lượng và khả năng mở nguồn trên bản sao của chính kho đó.
 
 ## Khởi động một bản dùng hằng ngày
 
@@ -122,3 +122,5 @@ Các test mã nằm ở `test_account_auth.py`, `test_account_chat_ownership.py`
 Trong checkout phát triển, `.runtime/auth-acceptance/` giữ bằng chứng cục bộ đã che bí mật: migration PostgreSQL, 15 ca giao diện với backend thật, lịch sử/PDF và HTTP SSI. Thư mục này không đóng vào Git. Bằng chứng SSI HTTP ghi rõ token nhà cung cấp là giả lập và không có yêu cầu tới SSI thật. Các lượt BCTC có cả thành công và lỗi AI 503/hết thời gian; không chấm lỗi nhà cung cấp thành thành công của luồng nghiệp vụ.
 
 Chỉ chốt nghiệm thu sau khi kiểm đủ [kế hoạch](../planning/ke_hoach_dang_nhap_lich_su_chat_va_ssi.md), gồm lượt Cash thật với chủ tài khoản và hồi quy trên bản đã tích hợp thay đổi Thị trường thống nhất với bạn cùng nhóm. Chưa có bằng chứng hai mục đó thì giữ trạng thái chờ nghiệm thu, không merge chỉ vì kiểm thử tự động đã xanh.
+
+[Biên bản bản dùng hằng ngày 18/11/2026](../acceptance/astrofi-accounts-20261118.md) ghi commit, phạm vi kiểm và hai cổng nghiệm thu còn chờ.
