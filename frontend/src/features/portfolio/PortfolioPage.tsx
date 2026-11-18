@@ -21,6 +21,8 @@ import { portfolioAnalysisApi, type PortfolioAnalysisSource, type SampleCase } f
 import type { Holding, PortfolioSnapshot, PortfolioValue, SsiAccount } from "../../types/api";
 import { numericValue, portfolioSummary, quoteDateLabel, quoteSourceLabel, unitPricePresentation } from "./portfolioPresentation";
 import { PortfolioAnalysisPanel } from "./PortfolioAnalysisPanel";
+import { restoreTradingSession } from "../../api/ssiSessionApi";
+import { useAuth } from "../auth/AuthSession";
 
 const money = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 6 });
 const quantity = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 });
@@ -271,6 +273,7 @@ function DerivativePositions({
 }
 
 export function PortfolioPage() {
+  const auth = useAuth();
   const queryClient = useQueryClient();
   const [sampleCase, setSampleCase] = useState<SampleCase | null>(null);
   const [privateSessionError, setPrivateSessionError] = useState("");
@@ -287,6 +290,19 @@ export function PortfolioPage() {
     typeof window === "undefined" ? "" : sessionStorage.getItem("ssiTradingSessionId") ?? "",
   );
   const [accountNo, setAccountNo] = useState("");
+  const restored = useQuery({
+    queryKey: ["portfolio-trading-session", actorId],
+    queryFn: ({ signal }) => restoreTradingSession(signal),
+    enabled: auth.enabled === true && Boolean(actorId),
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const restoringSession = auth.enabled === true && restored.isPending;
+  useEffect(() => {
+    if (!auth.enabled || restored.isPending) return;
+    setSessionId(restored.data?.session_id ?? "");
+  }, [auth.enabled, restored.data, restored.isPending]);
   useEffect(() => {
     function syncPrivateSession() {
       const nextActor = rememberedPrivateActor();
@@ -324,7 +340,7 @@ export function PortfolioPage() {
   const query = useQuery({
     queryKey: ["portfolio-overview", actorId],
     queryFn: marketApi.portfolio,
-    enabled: Boolean(actorId) && !hasSsiSelection && !sampleCase,
+    enabled: Boolean(actorId) && !hasSsiSelection && !sampleCase && !restoringSession && !restored.isError,
     retry: false,
   });
   const hasSavedSelection = !sampleCase && !hasSsiSelection && Boolean(query.data && query.data.provider !== "fixture");
@@ -356,6 +372,8 @@ export function PortfolioPage() {
   }
 
   if (identityQuery.isError) return <main className="page-shell portfolio-page"><section className="state-panel"><h1>Danh mục</h1><p role="alert">Chưa mở được phiên riêng cho Danh mục.</p><button type="button" onClick={() => void identityQuery.refetch()}>Thử lại</button></section></main>;
+  if (!sampleCase && auth.enabled && restored.isError) return <main className="page-shell portfolio-page"><section className="state-panel"><h1>Danh mục</h1><p role="alert">Chưa kiểm tra được kết nối SSI đã lưu. Vui lòng thử lại.</p><button type="button" onClick={() => void restored.refetch()}>Thử lại</button><Link to="/connections">Quản lý kết nối SSI</Link></section></main>;
+  if (!sampleCase && restoringSession) return <main className="page-shell portfolio-page"><p className="muted" role="status">Đang kiểm tra kết nối SSI đã lưu…</p></main>;
   if (identityQuery.isPending || !actorId || sampleCase && analysisQuery.isPending) return <main className="page-shell portfolio-page"><p className="muted" role="status">Đang mở danh mục…</p></main>;
   if (sampleCase && analysisQuery.isError) return <main className="page-shell portfolio-page"><section className="state-panel"><h1>Danh mục mẫu</h1><p role="alert">{analysisQuery.error.message}</p><button type="button" onClick={() => void analysisQuery.refetch()}>Thử lại</button><button type="button" className="secondary-button" onClick={() => setSampleCase(null)}>Quay lại</button></section></main>;
 
@@ -650,7 +668,8 @@ export function PortfolioPage() {
             ? "Dữ liệu mẫu"
             : "SSI Trading (Read-only)"}
         </span>
-        <button type="button" className="secondary-button" onClick={() => { setPrivateSessionError(""); void closePrivateSession().catch((error: unknown) => setPrivateSessionError(error instanceof Error ? error.message : "Chưa kết thúc được phiên.")); }}>Kết thúc phiên riêng</button>
+        {auth.enabled ? <Link className="secondary-button" to="/connections">Quản lý kết nối SSI</Link>
+          : <button type="button" className="secondary-button" onClick={() => { setPrivateSessionError(""); void closePrivateSession().catch((error: unknown) => setPrivateSessionError(error instanceof Error ? error.message : "Chưa kết thúc được phiên.")); }}>Kết thúc phiên riêng</button>}
       </header>
 
       {privateSessionError && <p className="error-banner" role="alert">{privateSessionError}</p>}

@@ -143,7 +143,11 @@ def boundary(monkeypatch):
     monkeypatch.setattr(
         api,
         "get_settings",
-        lambda: SimpleNamespace(ssi_live_enabled=True, ssi_stream_url="wss://test.invalid"),
+        lambda: SimpleNamespace(
+            ssi_live_enabled=True,
+            ssi_stream_url="wss://test.invalid",
+            account_auth_enabled=False,
+        ),
     )
     monkeypatch.setenv("SSI_CAPTURE_ENABLED", "false")
 

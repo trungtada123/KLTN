@@ -104,6 +104,14 @@ def _token_hash(token: str) -> str:
 
 
 def read_identity(request: Request) -> BrowserIdentity | None:
+    if get_settings().account_auth_enabled:
+        from app.core.account_identity import read_account_session
+
+        account = read_account_session(request)
+        if account is None:
+            return None
+        return BrowserIdentity(account.user_id, int(account.expires_at.timestamp()))
+
     token = request.cookies.get(SESSION_COOKIE)
     if not token or len(token) > 512:
         return None
@@ -136,19 +144,29 @@ def get_private_user(request: Request) -> str:
     """Resolve the private resource owner without trusting a claimed user ID."""
     validate_private_origin(request)
     settings = get_settings()
-    if not settings.portfolio_private_auth_enabled:
+    if not settings.account_auth_enabled and not settings.portfolio_private_auth_enabled:
         if settings.app_env.lower() not in _DEVELOPMENT_ENVS:
             raise HTTPException(status_code=503, detail="Private identity is required")
         return request.headers.get("x-user-id") or "demo-user"
     identity = read_identity(request)
     if identity is None:
-        raise HTTPException(status_code=401, detail="Open a private Astro Fi session first")
+        message = (
+            "Đăng nhập Astro Fi để mở Danh mục."
+            if settings.account_auth_enabled
+            else "Open a private Astro Fi session first"
+        )
+        raise HTTPException(status_code=401, detail=message)
     return identity.actor_id
 
 
 def open_identity(request: Request, response: Response) -> BrowserIdentity:
     validate_private_origin(request)
     identity = read_identity(request)
+    if get_settings().account_auth_enabled:
+        if identity is None:
+            raise HTTPException(status_code=401, detail="Đăng nhập Astro Fi để mở Danh mục.")
+        return identity
+
     if identity is None:
         identity = BrowserIdentity(
             str(uuid4()), int(time.time()) + get_settings().identity_session_seconds
@@ -178,6 +196,9 @@ def open_identity(request: Request, response: Response) -> BrowserIdentity:
 
 def revoke_identity(request: Request) -> BrowserIdentity | None:
     validate_private_origin(request)
+    if get_settings().account_auth_enabled:
+        return None
+
     identity = read_identity(request)
     token = request.cookies.get(SESSION_COOKIE)
     if identity is not None and token is not None:
@@ -197,3 +218,6 @@ def identity_payload(identity: BrowserIdentity) -> dict[str, str]:
 def private_response_headers(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Pragma"] = "no-cache"
+    vary = {part.strip().lower() for part in response.headers.get("Vary", "").split(",")}
+    if "cookie" not in vary:
+        response.headers.add_vary_header("Cookie")

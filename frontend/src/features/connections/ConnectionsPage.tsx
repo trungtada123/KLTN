@@ -13,6 +13,9 @@ import { apiBase } from "../../api/apiBase";
 import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath, privateSessionEvent, rememberedPrivateActor } from "../../api/privateSession";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
 import { TradingCredentialsForm, type TradingCredentials } from "./TradingCredentialsForm";
+import { restoreTradingSession } from "../../api/ssiSessionApi";
+import { useAuth } from "../auth/AuthSession";
+import { loginPath } from "../auth/authNavigation";
 
 type Service = "fcdata" | "trading";
 type ConnectionStatus = {
@@ -147,6 +150,8 @@ function sessionPresentation(session: Session, verifyState: VerifyState) {
 }
 
 export function ConnectionsPage() {
+  const auth = useAuth();
+  const accountUserId = auth.user?.id;
   const [statuses, setStatuses] = useState<Partial<Record<Service, ConnectionStatus>>>({});
   const [liveStatus, setLiveStatus] = useState<LiveStatus | null>(null);
   const [requestLoadState, setRequestLoadState] = useState<RequestLoadState>("loading");
@@ -155,6 +160,7 @@ export function ConnectionsPage() {
   const [session, setSession] = useState<Session | null>(null);
   const [sessionStarting, setSessionStarting] = useState(false);
   const [credentialsSaving, setCredentialsSaving] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [otpDialogOpen, setOtpDialogOpen] = useState(false);
   const [otp, setOtp] = useState("");
   const [verifyState, setVerifyState] = useState<VerifyState>("idle");
@@ -179,14 +185,25 @@ export function ConnectionsPage() {
     setRequestLoadState("loading");
     setRequestLoadMessage("");
     try {
+      if (auth.enabled !== false && !accountUserId) {
+        const fcdata = await jsonRequest<ConnectionStatus>("/connections/ssi/credentials/fcdata", { signal: pending.controller.signal });
+        if (pending.controller.signal.aborted || generation !== refreshGenerationRef.current) return;
+        setStatuses({ fcdata });
+        setLiveStatus(null);
+        setSession(null);
+        setRequestLoadState("loaded");
+        return;
+      }
       const [fcdata, trading, live] = await Promise.all([
         jsonRequest<ConnectionStatus>("/connections/ssi/credentials/fcdata", { signal: pending.controller.signal }),
         jsonRequest<ConnectionStatus>("/connections/ssi/credentials/trading", { signal: pending.controller.signal }),
         jsonRequest<LiveStatus>("/connections/ssi/live-status", { signal: pending.controller.signal }),
       ]);
+      const saved = auth.enabled ? await restoreTradingSession(pending.controller.signal) : null;
       if (pending.controller.signal.aborted || generation !== refreshGenerationRef.current) return;
       setStatuses({ fcdata, trading });
       setLiveStatus(live);
+      if (auth.enabled) setSession(saved);
       setRequestLoadState("loaded");
     } catch {
       if (generation !== refreshGenerationRef.current) return;
@@ -200,7 +217,7 @@ export function ConnectionsPage() {
     } finally {
       finishRequest(refreshRequestRef, pending);
     }
-  }, []);
+  }, [auth.enabled, accountUserId]);
 
   useEffect(() => {
     void refresh();
@@ -458,10 +475,36 @@ export function ConnectionsPage() {
       setVerifyMessage("");
       sessionStorage.removeItem("ssiTradingSessionId");
       setStatuses((current) => ({ ...current, trading: configured }));
-      setNotice({ tone: "success", text: "Đã lưu khóa Trading cho phiên riêng. Bạn có thể bắt đầu xác thực OTP." });
+      setNotice({ tone: "success", text: auth.enabled ? "Đã lưu khóa SSI cho tài khoản của bạn. Bạn có thể bắt đầu xác thực OTP." : "Đã lưu khóa Trading cho phiên riêng. Bạn có thể bắt đầu xác thực OTP." });
       await refresh();
     } finally {
       if (!signal.aborted) setCredentialsSaving(false);
+    }
+  }
+
+  async function disconnectTrading() {
+    if (disconnecting) return;
+    setDisconnecting(true);
+    try {
+      await jsonRequest<void>("/connections/ssi/credentials/trading", { method: "DELETE" });
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+      setSession(null);
+      setSessionStarting(false);
+      setOtp("");
+      setOtpDialogOpen(false);
+      setVerifyState("idle");
+      setVerifyMessage("");
+      sessionStorage.removeItem("ssiTradingSessionId");
+      window.dispatchEvent(new Event(privateSessionEvent));
+      setNotice({ tone: "success", text: "Đã ngắt kết nối SSI và thu hồi các phiên SSI đã lưu trong Astro Fi." });
+      await refresh();
+    } catch (error) {
+      setNotice({ tone: "error", text: error instanceof Error ? error.message : "Chưa ngắt được SSI. Vui lòng thử lại." });
+    } finally {
+      setDisconnecting(false);
     }
   }
 
@@ -472,6 +515,7 @@ export function ConnectionsPage() {
     && requestLoadState !== "loading"
     && !sessionStarting
     && !credentialsSaving
+    && !disconnecting
     && !sessionRequestRef.current
     && session?.status !== "otp_required";
 
@@ -578,6 +622,12 @@ export function ConnectionsPage() {
             )}
           </div>
 
+          {auth.enabled !== false && !auth.user ? (
+            <div className="connections-session-empty">
+              <p>Đăng nhập Astro Fi để lưu kết nối SSI và xem danh mục của bạn.</p>
+              <Link className="connections-portfolio-link" to={loginPath("/connections")}>Đăng nhập <ArrowRight size={15} aria-hidden="true" /></Link>
+            </div>
+          ) : <>
           <dl className="connections-facts">
             <div>
               <dt>Khóa SSI Trading</dt>
@@ -667,6 +717,12 @@ export function ConnectionsPage() {
               Mở Danh mục <ArrowRight size={15} aria-hidden="true" />
             </Link>
           )}
+          {statuses.trading?.configured && (
+            <button type="button" className="connections-inline-button" disabled={disconnecting || credentialsSaving || sessionStarting || verifyState === "verifying"} onClick={() => void disconnectTrading()}>
+              {disconnecting ? "Đang ngắt SSI…" : "Ngắt kết nối SSI"}
+            </button>
+          )}
+          </>}
         </section>
       </div>
 

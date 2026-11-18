@@ -82,7 +82,7 @@ Lệnh dừng chỉ dừng frontend/backend do chính launcher ghi nhận, gồm
   lược chữ “của”, phân biệt hỏi cách xác định giá trị hợp lý với hỏi số tiền.
   Không thay model, Top5 hoặc số liệu trong nguồn. Runtime lưu phiên bản/hash
   adapter riêng ở `service-adapters.json`; các assets R2 đã đo không bị sửa.
-- Database cần chạy sẵn và khớp đầu Alembic của bản clone. Đầu migration hiện tại là `0016_market_query_scopes`. Preflight chỉ kiểm kết nối và schema.
+- Database cần chạy sẵn và khớp đầu Alembic của bản clone. Phần tài khoản bổ sung `0017_account_auth` và `0018_conversation_account_owner` sau `0016_market_query_scopes`; dùng `alembic heads` của checkout để xác định đầu cần áp dụng. Preflight chỉ kiểm kết nối và schema. Khi bật tài khoản, làm theo [runbook tài khoản](../../docs/runbooks/astrofi-accounts.md) để sao lưu, migration và kiểm quyền trước khi chuyển bản.
 - Các virtualenv, model cache, assets đã staged, log riêng và credentials không được đóng vào commit. Máy khác cần dựng Python 3.12/3.11, dependencies backend/worker, Node và cache BGE theo gói bàn giao rồi đổi `machine.json`.
 
 Worker dùng stdin/stdout nội bộ, không có cổng HTTP riêng để mọi ứng dụng cùng gọi. Mỗi backend giữ worker và phiên làm rõ riêng; không chia sẻ worker giữa bản gốc và bản chụp.

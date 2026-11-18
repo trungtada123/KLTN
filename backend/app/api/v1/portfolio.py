@@ -10,7 +10,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.api.v1.credentials import request_vault
+from app.api.v1.conversation_access import PrivateConversationRoute
+from app.api.v1.credentials import request_vault, require_trading_vault
 from app.api.v1.market import provider as market_provider
 from app.contexts.identity.application.credential_vault import (
     InMemoryCredentialVault,
@@ -47,7 +48,9 @@ from app.core.config import get_settings
 from app.core.session_identity import get_private_user, private_response_headers
 from app.db.session import _session_factory, get_db
 
-router = APIRouter(prefix="/portfolio", tags=["portfolio"])
+router = APIRouter(
+    prefix="/portfolio", tags=["portfolio"], route_class=PrivateConversationRoute
+)
 logger = logging.getLogger(__name__)
 fixture = FixturePortfolioProvider()
 service = PortfolioService(fixture.transactions())
@@ -289,8 +292,7 @@ def overview(
     portfolio_id: str | None = Query(default=None, max_length=36),
     x_user_id: str | None = Header(default=None),
 ) -> dict[str, object]:
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
+    private_response_headers(response)
     if os.getenv("PORTFOLIO_DATA_MODE", "fixture").lower() == "database":
         try:
             return _decimal_wire(
@@ -305,6 +307,8 @@ def overview(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SQLAlchemyError as exc:
             raise HTTPException(status_code=503, detail="portfolio snapshot is not ready") from exc
+    if get_settings().account_auth_enabled:
+        get_private_user(http_request)
     tickers = {
         transaction.ticker for transaction in service.transactions if transaction.ticker is not None
     }
@@ -321,6 +325,7 @@ def overview(
 
 @router.get("/ssi/accounts", response_model=list[SsiAccount])
 async def ssi_accounts(
+    response: Response,
     session_id: str = Query(min_length=1, max_length=64),
     vault: Vault = Depends(request_vault),  # noqa: B008
     user_id: str = Depends(get_private_user),  # noqa: B008
@@ -332,6 +337,8 @@ async def ssi_accounts(
     """
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
+    private_response_headers(response)
+    require_trading_vault(vault)
     access_token = vault.access_token(session_id, user_id, ProviderService.TRADING)
     if access_token is None:
         raise HTTPException(status_code=401, detail="authenticated Trading session is required")
@@ -349,6 +356,7 @@ async def ssi_accounts(
 @router.post("/import/ssi")
 async def import_ssi_portfolio(
     request: SsiPortfolioImportRequest,
+    response: Response,
     db=Depends(get_db),  # noqa: B008
     vault: Vault = Depends(request_vault),  # noqa: B008
     user_id: str = Depends(get_private_user),  # noqa: B008
@@ -361,6 +369,8 @@ async def import_ssi_portfolio(
     """
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
+    private_response_headers(response)
+    require_trading_vault(vault)
     access_token = vault.access_token(request.session_id, user_id, ProviderService.TRADING)
     if access_token is None:
         raise HTTPException(status_code=401, detail="authenticated Trading session is required")
@@ -420,8 +430,8 @@ async def ssi_live_overview(
     """Return account-scoped provider facts and separately calculated values."""
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
+    private_response_headers(response)
+    require_trading_vault(vault)
     token = vault.access_token(request.session_id, user_id, ProviderService.TRADING)
     stored = vault.get(user_id, ProviderService.TRADING)
     if token is None or stored is None:
@@ -470,7 +480,9 @@ async def ssi_live_overview(
         )
         warnings = list(overview.get("warnings", []))
         capture_result = None
-        if os.getenv("SSI_CAPTURE_ENABLED", "false").lower() in {"1", "true", "yes", "on"}:
+        if not get_settings().account_auth_enabled and os.getenv(
+            "SSI_CAPTURE_ENABLED", "false"
+        ).lower() in {"1", "true", "yes", "on"}:
             try:
                 capture_result = capture_ssi_snapshot(
                     account=request.account_no,
@@ -650,6 +662,8 @@ async def portfolio_analysis(
 
 def _capture_debug_allowed(internal_key: str | None) -> bool:
     """Require an explicit server-side key before exposing raw captures."""
+    if get_settings().account_auth_enabled:
+        return False
     configured = os.getenv("SSI_CAPTURE_DEBUG_API_KEY", "").strip()
     return bool(configured and internal_key and secrets.compare_digest(internal_key, configured))
 

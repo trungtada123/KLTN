@@ -10,6 +10,8 @@ Danh mục dùng một bản chụp cho bảng số và câu trả lời. Khi h�
 
 ## Cấu hình
 
+Khi `ACCOUNT_AUTH_ENABLED=true`, dùng [runbook tài khoản Astro Fi](astrofi-accounts.md): người dùng đăng nhập bằng tên đăng nhập/mật khẩu, khóa và phiên SSI thuộc ID tài khoản cố định, có thể dùng lại trên thiết bị khác. Đăng xuất Astro Fi giữ kết nối đã lưu; **Ngắt kết nối SSI** mới thu hồi khóa và phiên SSI trong Astro Fi. Cấu hình registry trình duyệt và hành vi **Kết thúc phiên riêng** ở các đoạn dưới mô tả chế độ cũ khi tài khoản tắt, không phải luồng tài khoản mới.
+
 Backend cần các biến `PORTFOLIO_PRIVATE_AUTH_ENABLED=true`, `IDENTITY_SESSION_SECRET` từ 32 byte, `IDENTITY_SESSION_SECONDS` và `IDENTITY_SESSION_STORE`. Production phải có secret ổn định và đường dẫn lưu registry ổn định. Các worker của cùng máy dùng chung tệp này. Development tự tạo secret tiến trình nếu chưa cấu hình. Khởi động lại với secret mới làm các cookie trước đó hết hiệu lực.
 
 Kết nối SSI cần `SSI_LIVE_ENABLED=true`, `CREDENTIAL_ENCRYPTION_KEY` và cấu hình lưu vault hiện có. Chế độ riêng dùng kết nối do người dùng nhập. Kết nối Trading cấp hệ thống của bản thử cũ được giới hạn ở chế độ phát triển có chủ đích. Sau khi chuyển sang phiên riêng, người dùng cần kết nối lại bằng phiên mới. Token và OTP chỉ đi qua backend. `SSI_CAPTURE_ENABLED=false` là mặc định. Capture được bật cho đối soát chứa dữ liệu cá nhân và chỉ dùng tại nơi chủ tài khoản cho phép.
