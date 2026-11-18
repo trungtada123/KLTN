@@ -40,7 +40,7 @@ Bản sao trước triển khai nằm trong thư mục riêng của máy vận h
 - Các lượt kiểm đầu có lỗi AI 503/hết thời gian hoặc diễn đạt bị giữ lại. Trên bản 5173 đã có lượt hỏi tiếp đầu năm hiện đúng số và nguồn khi chạy lại; các lượt trượt vẫn được giữ trong bằng chứng. Đăng nhập không xử lý các lỗi dịch vụ AI này.
 - Hai lỗi phát hiện khi rà soát đã được sửa: phản hồi lỗi Danh mục thiếu chống cache/echo nội dung riêng, và giao diện lịch sử hiện trong lúc trạng thái tài khoản chưa xác định.
 - Chưa có tự khôi phục khi quên mật khẩu. Đổi mật khẩu bằng mật khẩu hiện tại đã hoạt động.
-- **Chờ chủ tài khoản kiểm SSI thật**: người dùng đã đồng ý thử trên 5173. Cần xác thực OTP, chọn Cash và đối chiếu số lượng, giá vốn, đơn vị, ngày giá; thử đăng xuất/đăng nhập lại. Không gửi khóa hay OTP vào biên bản.
+- **SSI thật chưa kết nối thành công**: ngày 18/11/2026 người dùng báo chưa kết nối được và chọn chốt phần hiện tại. Chưa có thông báo lỗi cụ thể để xác định nguyên nhân. Không tiếp tục yêu cầu lượt OTP/Cash trong đợt này và không coi SSI thật đã nghiệm thu đạt. Khi mở lại phần này, cần đối chiếu số lượng, giá vốn, đơn vị, ngày giá và thử đăng xuất/đăng nhập lại; không đưa khóa hay OTP vào biên bản.
 - **Chờ nhánh Thị trường của bạn cùng nhóm**: người dùng xác nhận phần đó chưa làm xong và yêu cầu đợi. Giữ nhánh hiện tại riêng; chỉ kiểm tích hợp và quyết định merge khi có đúng phiên bản được hai người thống nhất.
 
 Phần mã và các ca đã nêu đã có bằng chứng. Nghiệm thu SSI thật và cổng kiểm bản tích hợp cuối vẫn mở; tài liệu này không tuyên bố toàn hệ thống đã nghiệm thu đầy đủ.
@@ -57,3 +57,12 @@ Theo yêu cầu mới, `POST /auth/register` lưu tài khoản và phiên trong 
 - **5/5 ca Chrome bổ sung đạt**: đăng ký mặc định vào Chat, cookie nhận ngay quyền lịch sử, tải lại giữ đăng nhập, khách không mở được lịch sử vừa tạo và cookie có `HttpOnly`. Bằng chứng: `.runtime/auth-acceptance/auto-login/direct-chat.json`.
 
 Các số 3.099 backend/180 frontend trong bảng ban đầu là mốc kiểm trước thay đổi tự đăng nhập. Bản `2266d3d` đã có kết quả đầy đủ mới: 3.102 backend và 184 frontend đạt; 15 ca backend được bỏ qua, không coi là đã chạy thành công. Backend đã được nạp lại trên 5173; không thay schema, kho SSI, BCTC hoặc bộ xử lý Thị trường cho thay đổi này. Các cổng nghiệm thu SSI thật và bản Thị trường của bạn cùng nhóm vẫn còn chờ.
+
+
+## Chốt đợt triển khai theo phản hồi người dùng — 18/11/2026
+
+Người dùng xác nhận chưa kết nối được SSI thật và chọn chốt phần đang có, không tiếp tục lượt nghiệm thu SSI trong đợt này. Hoàn tất bàn giao phần đã triển khai và kiểm: đăng ký tự đăng nhập, đăng nhập/đăng xuất/đổi mật khẩu, lịch sử và quyền nguồn theo tài khoản, lưu và dùng lại khóa SSI theo các ca kiểm đã ghi.
+
+Việc chốt đợt này là chấp nhận bàn giao phạm vi hiện tại; không phải kết luận mọi kết nối SSI thật đã hoạt động. Lượt OTP/Cash thật chưa đạt, nguyên nhân chưa xác định. Kiểm tích hợp với phần Thị trường vẫn đợi bạn cùng nhóm hoàn thành theo yêu cầu trước đó. Hai mục này được giữ làm việc cần thực hiện khi mở lại nghiệm thu hoặc cân nhắc gộp/phát hành.
+
+Không thay mã ứng dụng hoặc dữ liệu SSI theo phản hồi chốt này. Nhánh `feature/dang-nhap-lich-su-chat-ssi` được giữ riêng; chưa push hoặc merge vào `main`.
