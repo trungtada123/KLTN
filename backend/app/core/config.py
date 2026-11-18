@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     query_mixed_financial_enabled: bool = False
     query_synthesis_enabled: bool = False
     credential_storage_mode: str = "memory"
+    account_auth_enabled: bool = False
+    account_session_seconds: int = Field(default=43200, ge=300, le=604800)
     portfolio_private_auth_enabled: bool = True
     identity_session_secret: SecretStr = Field(default_factory=lambda: SecretStr(""))
     identity_session_seconds: int = Field(default=43200, ge=300, le=604800)

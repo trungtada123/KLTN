@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { MessageSquare, TrendingUp, PieChart, ShieldCheck, FlaskConical, Newspaper, Sun, Moon, PanelLeftClose, PanelLeftOpen, Search, MoreHorizontal, ArrowUpRight, Sparkles } from "lucide-react";
+import { MessageSquare, TrendingUp, PieChart, ShieldCheck, FlaskConical, Newspaper, Sun, Moon, PanelLeftClose, PanelLeftOpen, Search, MoreHorizontal, ArrowUpRight, Sparkles, LogIn, LogOut, UserRound } from "lucide-react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { AstroFiLogo } from "./AstroFiLogo";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { marketApi } from "../api/marketApi";
 import { apiBase } from "../api/apiBase";
+import { useAuth } from "../features/auth/AuthSession";
+import { loginPath } from "../features/auth/authNavigation";
 
 const researchLinks = [
   { to: "/chat", label: "Hỏi đáp", icon: MessageSquare },
@@ -22,7 +24,7 @@ function savePreference(key: string, value: string) { try { localStorage.setItem
 function decodePathSegment(value: string) { try { return decodeURIComponent(value); } catch { return value; } }
 type LiveStatus = { ready_for_fcdata: boolean; fcdata_configured: boolean };
 async function readLiveStatus({ signal }: { signal: AbortSignal }): Promise<LiveStatus> {
-  const response = await fetch(`${apiBase}/connections/ssi/live-status`, { headers: { "X-User-ID": "demo-user" }, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
+  const response = await fetch(`${apiBase}/connections/ssi/live-status`, { credentials: "include", signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
   if (!response.ok) throw new Error("Chưa kiểm tra được cấu hình SSI");
   return response.json() as Promise<LiveStatus>;
 }
@@ -30,6 +32,9 @@ async function readLiveStatus({ signal }: { signal: AbortSignal }): Promise<Live
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const auth = useAuth();
+  const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = preference("astrofi_theme");
     return saved === "light" || saved === "dark" ? saved : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -58,13 +63,23 @@ export function AppShell({ children }: { children: ReactNode }) {
   const motionLabel = reducedMotion ? "Giảm chuyển động" : "Chuyển động theo thiết bị";
   const toggleMotion = () => setReducedMotion(value => !value);
   const pageTitle = [...researchLinks, ...toolLinks].find(item => location.pathname === item.to)?.label
-    ?? (location.pathname.startsWith("/asset/") ? `Cổ phiếu ${decodePathSegment(location.pathname.split("/").at(-1) ?? "")}` : location.pathname.startsWith("/evidence/") ? "Bằng chứng phân tích" : "Hỏi đáp");
+    ?? (location.pathname.startsWith("/asset/") ? `Cổ phiếu ${decodePathSegment(location.pathname.split("/").at(-1) ?? "")}` : location.pathname.startsWith("/evidence/") ? "Bằng chứng phân tích" : ["/login", "/register", "/account"].includes(location.pathname) ? "Tài khoản" : "Hỏi đáp");
   const suggestions = (securities.data?.items ?? []).filter(item => !tickerSearch.trim() || `${item.ticker} ${item.company_name ?? ""}`.toLocaleLowerCase("vi").includes(tickerSearch.trim().toLocaleLowerCase("vi"))).slice(0, 12);
   function openTicker(event: FormEvent) {
     event.preventDefault();
     const ticker = tickerSearch.trim().split(/\s+/)[0]?.toUpperCase() ?? "";
     if (!/^[A-Z0-9]{3,8}$/.test(ticker)) { setSearchError("Nhập mã cổ phiếu, ví dụ FPT."); return; }
     setSearchError(""); setTickerSearch(""); navigate(`/asset/${encodeURIComponent(ticker)}`);
+  }
+  async function signOut() {
+    if (signingOut) return;
+    setSigningOut(true); setLogoutError("");
+    try {
+      await auth.logout();
+      navigate("/chat", { replace: true });
+    } catch (cause) {
+      setLogoutError(cause instanceof Error ? cause.message : "Chưa đăng xuất được. Vui lòng thử lại.");
+    } finally { setSigningOut(false); }
   }
   function navLinks(items: typeof researchLinks, className = "rail-nav") {
     const activeIndex = items.findIndex(item => item.to === location.pathname || (item.to === "/chat" && location.pathname === "/"));
@@ -102,8 +117,15 @@ export function AppShell({ children }: { children: ReactNode }) {
             {searchError && <span id="ticker-search-error" role="alert" className="ticker-search-error">{searchError}</span>}
           </form>
           <Link to="/connections" className={`shell-ssi-status${status.data?.ready_for_fcdata ? " ready" : ""}`} title="Trạng thái cấu hình dữ liệu SSI; không biểu thị kết nối stream."><span aria-hidden="true" />SSI · {status.isPending ? "Đang kiểm tra" : status.isError ? "Chưa kiểm tra" : status.data?.ready_for_fcdata ? "Đã cấu hình" : status.data?.fcdata_configured ? "Chưa sẵn sàng" : "Chưa cấu hình"}</Link>
+          {auth.enabled !== false && <div className="shell-account-actions">
+            {auth.user ? <>
+              <Link className="shell-account-profile" to="/account" title="Tài khoản và mật khẩu" aria-label={`Tài khoản ${auth.user.username}`}><UserRound size={16} /><span className="shell-account-name">{auth.user.display_name || auth.user.username}</span></Link>
+              <button className="shell-account-logout" type="button" onClick={() => void signOut()} disabled={signingOut} aria-label="Đăng xuất"><LogOut size={16} /><span>{signingOut ? "Đang đăng xuất…" : "Đăng xuất"}</span></button>
+            </> : <Link className="shell-account-login" to={loginPath(location.pathname + location.search)}><LogIn size={16} />Đăng nhập</Link>}
+          </div>}
           <button type="button" className="shell-theme-button" onClick={toggleTheme} aria-label={themeLabel} title={themeLabel}>{theme === "light" ? <Moon size={18} /> : <Sun size={18} />}</button>
         </header>
+        {logoutError && <p className="auth-error" role="alert">{logoutError}</p>}
         <div id="research-content" tabIndex={-1}><div key={location.pathname} className="route-surface">{children}</div></div>
         <nav className="mobile-bottom-bar" aria-label="Điều hướng nhanh">
           {researchLinks.map(({ to, label, icon: Icon }) => <NavLink key={to} to={to} className={({ isActive }) => `mobile-tab${isActive || (to === "/chat" && location.pathname === "/") ? " active" : ""}`}><Icon size={20} aria-hidden="true" /><span>{to === "/news" ? "Tin tức" : label}</span></NavLink>)}

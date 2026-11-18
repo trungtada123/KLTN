@@ -40,6 +40,34 @@ class UserRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class AccountLoginRecord(Base):
+    __tablename__ = "account_logins"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    username: Mapped[str] = mapped_column(String(40), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+
+
+class AccountSessionRecord(Base):
+    __tablename__ = "account_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("account_logins.user_id", ondelete="CASCADE"), index=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class AccountRateRecord(Base):
+    __tablename__ = "account_rate_limits"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class ProviderCredentialRecord(Base):
     __tablename__ = "provider_credentials"
     __table_args__ = (
@@ -427,13 +455,20 @@ class QueryTraceRecord(Base):
 
 
 class ConversationRecord(Base):
-    """A browser-capability-scoped durable chat conversation."""
+    """A durable chat owned by an account or a browser/Telegram capability."""
 
     __tablename__ = "conversations"
-    __table_args__ = (Index("ix_conversations_owner_updated", "owner_hash", "updated_at"),)
+    __table_args__ = (
+        Index("ix_conversations_owner_updated", "owner_hash", "updated_at"),
+        Index("ix_conversations_user_updated", "user_id", "updated_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    # This is SHA-256 of the opaque X-Conversation-Key, never the capability itself.
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", name="fk_conversations_user_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    # A domain-scoped digest for account chats and a capability digest for guest chats.
     owner_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

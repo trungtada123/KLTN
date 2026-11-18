@@ -1,4 +1,5 @@
 import { apiBase } from "./apiBase";
+import { authSessionEvent } from "./authApi";
 
 export type PrivateSession = {
   actor_id: string;
@@ -37,6 +38,7 @@ function rememberSession(session: PrivateSession) {
 function clearLocalSession() {
   sessionVersion += 1;
   activeSession = null;
+  pendingSession = null;
   if (typeof window !== "undefined") {
     sessionStorage.removeItem("ssiTradingSessionId");
     sessionStorage.removeItem(actorStorageKey);
@@ -45,6 +47,7 @@ function clearLocalSession() {
 }
 
 if (typeof window !== "undefined") {
+  window.addEventListener(authSessionEvent, clearLocalSession);
   window.addEventListener("storage", (event) => {
     if (event.key === sharedActorStorageKey && event.newValue !== activeSession?.actor_id) {
       clearLocalSession();
@@ -65,7 +68,7 @@ export function ensurePrivateSession(force = false): Promise<PrivateSession> {
   }
   if (pendingSession) return pendingSession;
   const requestVersion = sessionVersion;
-  pendingSession = fetch(`${apiBase}/identity/session`, {
+  const request = fetch(`${apiBase}/identity/session`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -78,7 +81,8 @@ export function ensurePrivateSession(force = false): Promise<PrivateSession> {
     }
     if (requestVersion !== sessionVersion) throw new Error("Phiên riêng đã thay đổi. Hãy thử mở lại danh mục.");
     return rememberSession(session);
-  }).finally(() => { pendingSession = null; });
+  }).finally(() => { if (pendingSession === request) pendingSession = null; });
+  pendingSession = request;
   return pendingSession;
 }
 

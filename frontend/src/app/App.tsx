@@ -13,6 +13,8 @@ import { BacktestPage } from "../features/backtest/BacktestPage";
 import { EvidencePage } from "../features/evidence/EvidencePage";
 import { NewsLibraryPage } from "../features/news/NewsLibraryPage";
 import { marketApi } from "../api/marketApi";
+import { AuthProvider, RequireAccount, useAuth } from "../features/auth/AuthSession";
+import { AccountPage, LoginPage, RegisterPage } from "../features/auth/AuthPages";
 
 const queryClient = new QueryClient();
 
@@ -57,24 +59,33 @@ function LiveDataBootstrap() {
   return null;
 }
 
+function ApplicationRoutes() {
+  const auth = useAuth();
+  // Unmount private views and active chat streams whenever the owner changes.
+  return <Routes key={auth.user?.id ?? "guest"}>
+    <Route path="/" element={<ChatConversationPage />} />
+    <Route path="/chat" element={<ChatConversationPage />} />
+    <Route path="/market" element={<MarketDashboard />} />
+    <Route path="/news" element={<NewsLibraryPage />} />
+    <Route path="/asset/:ticker" element={<AssetPage />} />
+    <Route path="/portfolio" element={<RequireAccount><PortfolioPage /></RequireAccount>} />
+    <Route path="/connections" element={<ConnectionsPage />} />
+    <Route path="/backtest" element={<BacktestPage />} />
+    <Route path="/evidence/:traceId" element={<EvidencePage />} />
+    <Route path="/login" element={<LoginPage />} />
+    <Route path="/register" element={<RegisterPage />} />
+    <Route path="/account" element={<RequireAccount><AccountPage /></RequireAccount>} />
+  </Routes>;
+}
+
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <LiveDataBootstrap />
       <BrowserRouter>
-        <AppShell>
-          <Routes>
-            <Route path="/" element={<ChatConversationPage />} />
-            <Route path="/chat" element={<ChatConversationPage />} />
-            <Route path="/market" element={<MarketDashboard />} />
-            <Route path="/news" element={<NewsLibraryPage />} />
-            <Route path="/asset/:ticker" element={<AssetPage />} />
-            <Route path="/portfolio" element={<PortfolioPage />} />
-            <Route path="/connections" element={<ConnectionsPage />} />
-            <Route path="/backtest" element={<BacktestPage />} />
-            <Route path="/evidence/:traceId" element={<EvidencePage />} />
-          </Routes>
-        </AppShell>
+        <AuthProvider>
+          <AppShell><ApplicationRoutes /></AppShell>
+        </AuthProvider>
       </BrowserRouter>
     </QueryClientProvider>
   );
