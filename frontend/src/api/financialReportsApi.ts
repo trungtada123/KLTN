@@ -104,6 +104,7 @@ export class FinancialReportsError extends Error {
 async function request(path: string, signal?: AbortSignal, body?: object): Promise<Response> {
   const response = await fetch(`${apiBase}/financial-reports${path}`, {
     method: body === undefined ? "GET" : "POST",
+    credentials: "include",
     headers: { ...conversationKeyHeader(), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,

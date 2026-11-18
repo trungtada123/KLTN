@@ -1,9 +1,10 @@
 import os
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.v1.conversation_access import ConditionalPrivateConversationRoute
 from app.api.v1.query import QueryResponse, service
 from app.contexts.query.infrastructure.owned_query_traces import (
     OWNED_TRACE_HEADERS,
@@ -11,10 +12,11 @@ from app.contexts.query.infrastructure.owned_query_traces import (
     owned_query_trace,
 )
 from app.contexts.query.infrastructure.trace_repository import load_result
+from app.core.account_identity import account_user_id
 from app.core.config import get_settings
 from app.db.session import get_db
 
-router = APIRouter(tags=["traces"])
+router = APIRouter(tags=["traces"], route_class=ConditionalPrivateConversationRoute)
 
 
 @router.get(
@@ -22,6 +24,7 @@ router = APIRouter(tags=["traces"])
 )
 def get_trace(
     trace_id: str,
+    request: Request,
     response: Response,
     x_conversation_key: str | None = Header(default=None),
     db: Session = Depends(get_db),  # noqa: B008
@@ -29,7 +32,9 @@ def get_trace(
     if trace_id.startswith(OWNED_TRACE_PREFIX):
         response.headers.update(OWNED_TRACE_HEADERS)
         try:
-            return QueryResponse.model_validate(owned_query_trace(db, trace_id, x_conversation_key))
+            return QueryResponse.model_validate(
+                owned_query_trace(db, trace_id, x_conversation_key, account_user_id(request, db))
+            )
         except SQLAlchemyError as exc:
             db.rollback()
             raise HTTPException(
@@ -53,6 +58,7 @@ def get_trace(
 @router.get("/evidence/{trace_id}")
 def get_evidence(
     trace_id: str,
+    request: Request,
     response: Response,
     x_conversation_key: str | None = Header(default=None),
     db: Session = Depends(get_db),  # noqa: B008
@@ -60,7 +66,9 @@ def get_evidence(
     if trace_id.startswith(OWNED_TRACE_PREFIX):
         response.headers.update(OWNED_TRACE_HEADERS)
         try:
-            result = owned_query_trace(db, trace_id, x_conversation_key)
+            result = owned_query_trace(
+                db, trace_id, x_conversation_key, account_user_id(request, db)
+            )
         except SQLAlchemyError as exc:
             db.rollback()
             raise HTTPException(

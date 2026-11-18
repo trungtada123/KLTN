@@ -30,7 +30,7 @@ import { Link, useLocation, useNavigate } from "react-router";
 
 import { AccessibleDialog } from "../../components/AccessibleDialog";
 import { AstroFiLogo } from "../../components/AstroFiLogo";
-import { conversationApi, isConversationNotFound, readChatDraft, saveChatDraft, saveSelectedConversationId, selectedConversationId as readSelectedConversationId } from "../../api/conversationApi";
+import { conversationApi, conversationBrowserOwnerVersion, isConversationNotFound, readChatDraft, saveChatDraft, saveSelectedConversationId, selectedConversationId as readSelectedConversationId } from "../../api/conversationApi";
 import { financialReportsApi, type FinancialFollowup, type FinancialReportDocument, type FinancialReportTurn } from "../../api/financialReportsApi";
 import { queryApi } from "../../api/queryApi";
 import { FINANCIAL_STOP_LABELS, FinancialReportGroup, FinancialReportResult, relatedFinancialSources } from "./FinancialReportChat";
@@ -43,6 +43,7 @@ import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
 import { chatWarnings, finalSynthesisMode, hasSimulatedMarketClaims, newsAnswerText, newsAnswerWarnings, newsProcessingWarnings, processingWarnings, uniqueNewsCounts } from "../news/newsPresentation";
 import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
+import { useAuth } from "../auth/AuthSession";
 
 export { MarkdownAnswer } from "./AnswerMarkdown";
 
@@ -800,7 +801,56 @@ function ProgressPanel({ turn, now, active, onCancel }: {
   );
 }
 
+function ChatSessionState() {
+  const auth = useAuth();
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const catalogTrigger = useRef<HTMLButtonElement>(null);
+  const catalog = useQuery({
+    queryKey: ["financial-report-catalog"],
+    queryFn: ({ signal }) => financialReportsApi.catalog(signal),
+    staleTime: 60_000,
+    retry: false,
+  });
+  return <main className="page-shell chat-page chat-workspace">
+    <section className={`chat-restore-state${auth.error ? " is-error" : ""}`} role={auth.error ? "alert" : "status"}>
+      {auth.error ? <AlertCircle size={20} /> : <LoaderCircle className="chat-spin" size={20} />}
+      <div>
+        <h1>{auth.error ? "Chưa kiểm tra được phiên hỏi đáp" : "Đang mở phiên hỏi đáp…"}</h1>
+        {auth.error && <>
+          <p>Kiểm tra lại phiên để mở đúng lịch sử và tiếp tục hỏi đáp.</p>
+          <button type="button" onClick={() => void auth.refresh()}><RefreshCw size={14} /> Kiểm tra lại phiên</button>
+        </>}
+      </div>
+    </section>
+    <div className="chat-restore-actions">
+      <button type="button" ref={catalogTrigger} onClick={() => setCatalogOpen(true)}><FileText size={15} /> Báo cáo đang có</button>
+      <Link to="/market">Thị trường</Link>
+      <Link to="/news">Tin tức</Link>
+    </div>
+    <FinancialReportCatalogDialog
+      open={catalogOpen}
+      onClose={() => setCatalogOpen(false)}
+      returnFocusRef={catalogTrigger}
+      catalog={catalog.data}
+      loading={catalog.isPending}
+      refreshing={catalog.isFetching}
+      failed={catalog.isError}
+      onReload={() => void catalog.refetch()}
+      onSelect={() => undefined}
+      allowAsk={false}
+    />
+  </main>;
+}
+
 export function ChatConversationPage() {
+  const auth = useAuth();
+  // A cookie can identify an account before /auth/session has resolved. Mounting
+  // the workspace early would fetch that account's history under a guest shell.
+  if (auth.pending || auth.error || auth.enabled === null) return <ChatSessionState />;
+  return <ChatWorkspace />;
+}
+
+function ChatWorkspace() {
   const queryClient = useQueryClient();
   const gemini = useQuery({ queryKey: ["gemini-status"], queryFn: queryApi.geminiStatus, staleTime: 60_000 });
   const financialCatalog = useQuery({
@@ -1013,6 +1063,7 @@ export function ChatConversationPage() {
   ) {
     const prompt = queryText.trim();
     if (!prompt || activeTurnRef.current || preparingRef.current || restoringConversation || remoteTurnPending) return;
+    const ownerVersion = conversationBrowserOwnerVersion();
     preparingRef.current = true;
     let conversationId = selectedConversation;
     setSubmissionError(null);
@@ -1020,6 +1071,7 @@ export function ChatConversationPage() {
       if (!conversationId) {
         setPreparingConversation(true);
         const conversation = await conversationApi.create(prompt);
+        if (ownerVersion !== conversationBrowserOwnerVersion()) return;
         conversationId = conversation.id;
         saveSelectedConversationId(conversation.id);
         setSelectedConversation(conversation.id);
@@ -1027,6 +1079,7 @@ export function ChatConversationPage() {
         void queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
       }
     } catch (cause) {
+      if (ownerVersion !== conversationBrowserOwnerVersion()) return;
       if (!financialFollowup && !question.trim()) updateDraft(prompt);
       setSubmissionError(cause instanceof Error ? cause.message : "Không thể lưu cuộc trò chuyện.");
       return;
@@ -1034,7 +1087,7 @@ export function ChatConversationPage() {
       preparingRef.current = false;
       setPreparingConversation(false);
     }
-    if (!conversationId) return;
+    if (!conversationId || ownerVersion !== conversationBrowserOwnerVersion()) return;
 
     const id = makeTurnId();
     const controller = new AbortController();
@@ -1073,14 +1126,14 @@ export function ChatConversationPage() {
           planFollowup,
           financialNewQuestion: financialFollowup || planFollowup ? undefined : true,
           onProgress: (event) => {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted || ownerVersion !== conversationBrowserOwnerVersion()) return;
             sawProgress = true;
             if (!retry && !financialFollowup && question.trim() === prompt) updateDraft("");
             updateTurn(id, (current) => ({ ...current, status: "processing", progress: [...current.progress, event] }));
           },
         },
       );
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || ownerVersion !== conversationBrowserOwnerVersion()) return;
       if (!retry && !financialFollowup && question.trim() === prompt) updateDraft("");
       const savedResponse: QueryResponse = {
         ...response,
@@ -1094,6 +1147,7 @@ export function ChatConversationPage() {
         response: savedResponse,
       }));
     } catch (cause) {
+      if (ownerVersion !== conversationBrowserOwnerVersion()) return;
       const cancelled = controller.signal.aborted || (cause instanceof Error && cause.name === "AbortError");
       if (!financialFollowup && !cancelled && !sawProgress && !question.trim()) updateDraft(prompt);
       updateTurn(id, (current) => ({
@@ -1109,8 +1163,10 @@ export function ChatConversationPage() {
         setActiveTurnId(null);
         setNow(Date.now());
       }
-      void queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
-      void queryClient.invalidateQueries({ queryKey: ["conversation-history", "detail", conversationId] });
+      if (ownerVersion === conversationBrowserOwnerVersion()) {
+        void queryClient.invalidateQueries({ queryKey: ["conversation-history"] });
+        void queryClient.invalidateQueries({ queryKey: ["conversation-history", "detail", conversationId] });
+      }
     }
   }
 

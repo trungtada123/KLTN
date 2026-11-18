@@ -160,7 +160,7 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     response = ask(browser, conversation, "Giá Alpha", client_id=identity)
     assert response.status_code == 200, response.text
     assert "private" in response.headers["cache-control"]
-    assert response.headers["vary"] == "X-Conversation-Key"
+    assert response.headers["vary"] == "Cookie, X-Conversation-Key"
     body = response.json()
     assert body["owner_scoped"] is True
     assert body["trace_id"].startswith("aq_")

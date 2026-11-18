@@ -10,13 +10,13 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from app.contexts.market.application.price_request import parse_price_request
+from app.contexts.news.application.disclosure_intent import corporate_disclosure_requested
 from app.contexts.news.application.planner import (
     infer_news_mode,
     plan_news_query,
     requires_market,
     requires_news,
 )
-from app.contexts.news.application.disclosure_intent import corporate_disclosure_requested
 from app.contexts.news.application.research_intent import news_research_intent
 from app.db.models import ConversationRecord, ConversationTurnRecord, QueryTraceRecord
 from sqlalchemy import select
@@ -90,6 +90,27 @@ def owner_hash(capability: str | None) -> str:
     return hashlib.sha256(capability.encode("ascii")).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class ConversationOwner:
+    """An authenticated account or the holder of an existing guest capability."""
+
+    scope: str
+    user_id: str | None = None
+
+    @classmethod
+    def from_credentials(cls, key: str | None, user_id: str | None) -> ConversationOwner:
+        if user_id is not None:
+            scope = hashlib.sha256(f"astrofi-account-conversation:{user_id}".encode()).hexdigest()
+            return cls(scope, user_id)
+        return cls(owner_hash(key))
+
+    def conditions(self):
+        return (
+            ConversationRecord.owner_hash == self.scope,
+            ConversationRecord.user_id == self.user_id,
+        )
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -101,12 +122,12 @@ def _aware_utc(value: datetime) -> datetime:
 
 
 def _owned_conversation(
-    db: Session, conversation_id: str, capability_hash: str
+    db: Session, conversation_id: str, owner: ConversationOwner
 ) -> ConversationRecord:
     conversation = db.scalar(
         select(ConversationRecord).where(
             ConversationRecord.id == conversation_id,
-            ConversationRecord.owner_hash == capability_hash,
+            *owner.conditions(),
         )
     )
     if conversation is None:
@@ -114,8 +135,8 @@ def _owned_conversation(
     return conversation
 
 
-def ensure_owned_conversation(db: Session, capability_hash: str, conversation_id: str) -> None:
-    _owned_conversation(db, conversation_id, capability_hash)
+def ensure_owned_conversation(db: Session, owner: ConversationOwner, conversation_id: str) -> None:
+    _owned_conversation(db, conversation_id, owner)
 
 
 def _expire_stale_turns(db: Session, conversation: ConversationRecord) -> bool:
@@ -141,13 +162,14 @@ def _expire_stale_turns(db: Session, conversation: ConversationRecord) -> bool:
 
 
 def create_conversation(
-    db: Session, capability_hash: str, title: str | None = None
+    db: Session, owner: ConversationOwner, title: str | None = None
 ) -> ConversationRecord:
     now = _now()
     clean_title = (title or "").strip()[:160] or DEFAULT_TITLE
     conversation = ConversationRecord(
         id=str(uuid4()),
-        owner_hash=capability_hash,
+        owner_hash=owner.scope,
+        user_id=owner.user_id,
         title=clean_title,
         created_at=now,
         updated_at=now,
@@ -159,17 +181,17 @@ def create_conversation(
 
 
 def list_conversations(
-    db: Session, capability_hash: str, *, offset: int = 0, limit: int = 50
+    db: Session, owner: ConversationOwner, *, offset: int = 0, limit: int = 50
 ) -> tuple[list[ConversationRecord], int]:
     total = (
         db.query(ConversationRecord)
-        .filter(ConversationRecord.owner_hash == capability_hash)
+        .filter(*owner.conditions())
         .count()
     )
     conversations = list(
         db.scalars(
             select(ConversationRecord)
-            .where(ConversationRecord.owner_hash == capability_hash)
+            .where(*owner.conditions())
             .order_by(ConversationRecord.updated_at.desc(), ConversationRecord.id.desc())
             .offset(offset)
             .limit(limit)
@@ -185,13 +207,13 @@ def list_conversations(
 
 def get_conversation_detail(
     db: Session,
-    capability_hash: str,
+    owner: ConversationOwner,
     conversation_id: str,
     *,
     offset: int | None = None,
     limit: int = 200,
 ) -> dict[str, object]:
-    conversation = _owned_conversation(db, conversation_id, capability_hash)
+    conversation = _owned_conversation(db, conversation_id, owner)
     if _expire_stale_turns(db, conversation):
         db.commit()
     total_turns = db.query(ConversationTurnRecord).filter(
@@ -242,8 +264,8 @@ def turn_detail(turn: ConversationTurnRecord) -> dict[str, object]:
     }
 
 
-def delete_conversation(db: Session, capability_hash: str, conversation_id: str) -> None:
-    conversation = _owned_conversation(db, conversation_id, capability_hash)
+def delete_conversation(db: Session, owner: ConversationOwner, conversation_id: str) -> None:
+    conversation = _owned_conversation(db, conversation_id, owner)
     active = db.scalar(
         select(ConversationTurnRecord.id).where(
             ConversationTurnRecord.conversation_id == conversation_id,
@@ -783,7 +805,7 @@ def _stored_request_context(
 def begin_turn(
     db: Session,
     *,
-    capability_hash: str,
+    owner: ConversationOwner,
     conversation_id: str,
     client_turn_id: str,
     question: str,
@@ -793,7 +815,7 @@ def begin_turn(
     resolution: FollowupResolution,
 ) -> tuple[ConversationTurnRecord, bool]:
     """Insert accepted then running, returning (turn, is_new)."""
-    conversation = _owned_conversation(db, conversation_id, capability_hash)
+    conversation = _owned_conversation(db, conversation_id, owner)
     _expire_stale_turns(db, conversation)
     db.commit()
     existing = db.scalar(
@@ -835,9 +857,10 @@ def begin_turn(
     if latest_started is not None:
         # Keep confirmation revisions ordered even when the OS clock repeats or moves backwards.
         now = max(now, _aware_utc(latest_started) + timedelta(microseconds=1))
+    followup = resolution.context.get("followup", {})
     stored_context = _stored_request_context(
         context=context,
-        followup=resolution.context.get("followup", {}),
+        followup=followup if isinstance(followup, dict) else {},
         requested_snapshot_id=requested_snapshot_id,
         extra={
             "resolved_context": resolution.context.get("context", context),
@@ -902,14 +925,14 @@ def begin_turn(
 def finish_turn(
     db: Session,
     *,
-    capability_hash: str,
+    owner: ConversationOwner,
     conversation_id: str,
     turn_id: str,
     status: str,
     response: dict[str, object] | None,
     error: str | None = None,
 ) -> None:
-    conversation = _owned_conversation(db, conversation_id, capability_hash)
+    conversation = _owned_conversation(db, conversation_id, owner)
     turn = db.scalar(
         select(ConversationTurnRecord).where(
             ConversationTurnRecord.id == turn_id,

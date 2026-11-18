@@ -9,6 +9,7 @@ from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.application.service import _claim_type
 from app.contexts.query.application.conversation_history import (
     ConversationNotFound,
+    ConversationOwner,
     owner_hash,
     resolve_followup,
 )
@@ -74,7 +75,9 @@ def test_previous_read_uses_owned_snapshot_time_and_not_another_issuer(history_c
     with Session(engine) as db:
         cid, snapshot = prior_news(db, "a" * 64)
         request = QueryRequest(question="So với lần xem trước, FPT có gì mới?")
-        baseline = _owned_news_comparison_baseline(db, request, cid, owner_hash("a" * 64))
+        baseline = _owned_news_comparison_baseline(
+            db, request, cid, ConversationOwner(owner_hash("a" * 64))
+        )
         assert baseline["snapshot_id"] == snapshot
         assert baseline["as_of"] == "2026-11-07T12:00:00+00:00"
         assert baseline["document_ids"] == ["known-doc"]
@@ -83,12 +86,14 @@ def test_previous_read_uses_owned_snapshot_time_and_not_another_issuer(history_c
                 db,
                 QueryRequest(question="So với lần xem trước, HPG có gì mới?"),
                 cid,
-                owner_hash("a" * 64),
+                ConversationOwner(owner_hash("a" * 64)),
             )
             is None
         )
         with pytest.raises(ConversationNotFound):
-            _owned_news_comparison_baseline(db, request, cid, owner_hash("b" * 64))
+            _owned_news_comparison_baseline(
+                db, request, cid, ConversationOwner(owner_hash("b" * 64))
+            )
 
 
 def test_previous_read_does_not_cross_historical_cutoff(history_client):
@@ -99,7 +104,12 @@ def test_previous_read_does_not_cross_historical_cutoff(history_client):
             question="So với lần xem trước, FPT có gì mới?",
             context={"as_of": "2026-11-01T00:00:00Z"},
         )
-        assert _owned_news_comparison_baseline(db, request, cid, owner_hash("c" * 64)) is None
+        assert (
+            _owned_news_comparison_baseline(
+                db, request, cid, ConversationOwner(owner_hash("c" * 64))
+            )
+            is None
+        )
 
 
 def test_previous_read_followup_retains_task_and_entity_without_pinning_old_snapshot(

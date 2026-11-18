@@ -130,7 +130,7 @@ def test_private_routes_return_owned_evidence_and_cache_headers(client, kind):
     assert response.status_code == 200, response.text
     assert "PRIVATE_CITATION" in response.text and "PRIVATE_PDF" in response.text
     assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["vary"] == "X-Conversation-Key"
+    assert response.headers["vary"] == "Cookie, X-Conversation-Key"
     if kind == "traces":
         assert response.json()["answer"] == "PRIVATE_FINANCIAL_ANSWER"
 
@@ -149,7 +149,7 @@ def test_denied_private_trace_never_falls_back_to_public_sources(client, monkeyp
     assert response.status_code == 404
     assert "PRIVATE_" not in response.text
     assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["vary"] == "X-Conversation-Key"
+    assert response.headers["vary"] == "Cookie, X-Conversation-Key"
 
 
 @pytest.mark.parametrize("kind", ["traces", "evidence"])
@@ -175,7 +175,7 @@ def test_private_database_failure_keeps_no_store_headers_and_does_not_try_public
     response = client.get(f"/api/v1/{kind}/{TRACE}", headers={"X-Conversation-Key": OWNER})
     assert response.status_code == 503
     assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["vary"] == "X-Conversation-Key"
+    assert response.headers["vary"] == "Cookie, X-Conversation-Key"
     assert "PRIVATE_" not in response.text
 
 

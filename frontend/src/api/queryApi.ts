@@ -41,6 +41,7 @@ export const queryApi = {
   ): Promise<QueryResponse> {
     const response = await fetch(`${apiBase}/query`, {
       method: "POST",
+      credentials: "include",
       headers: queryHeaders(conversation),
       body: JSON.stringify({ question, channel: "web", context: { as_of: selection?.asOf }, dataset_snapshot_id: selection?.snapshotId, options: { include_trace: true, top_k: 8, news_mode: selection?.newsMode }, ...conversationFields(conversation) }),
     });
@@ -49,6 +50,7 @@ export const queryApi = {
   },
   async trace(traceId: string): Promise<QueryResponse> {
     const response = await fetch(`${apiBase}/traces/${encodeURIComponent(traceId)}`, {
+      credentials: "include",
       headers: conversationKeyHeader(),
     });
     if (!response.ok) throw new Error(`Trace failed with status ${response.status}`);
@@ -61,6 +63,7 @@ export const queryApi = {
   ): Promise<QueryResponse> {
     const response = await fetch(`${apiBase}/query/stream`, {
       method: "POST",
+      credentials: "include",
       headers: queryHeaders(options, "text/event-stream"),
       body: JSON.stringify({
         question,

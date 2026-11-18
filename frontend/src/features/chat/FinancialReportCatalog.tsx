@@ -38,7 +38,7 @@ export function groupReadyReports(documents: FinancialReportDocument[], search: 
 }
 
 function ReportCatalogList({
-  catalog, loading, refreshing, failed, onReload, onSelect, activeId,
+  catalog, loading, refreshing, failed, onReload, onSelect, activeId, allowAsk = true,
 }: {
   catalog?: FinancialReportCatalog;
   loading: boolean;
@@ -47,6 +47,7 @@ function ReportCatalogList({
   onReload: () => void;
   onSelect: (report: ReadyReport) => void;
   activeId?: string;
+  allowAsk?: boolean;
 }) {
   const [search, setSearch] = useState("");
   const groups = groupReadyReports(catalog?.documents ?? [], search);
@@ -69,7 +70,7 @@ function ReportCatalogList({
   if (!hasReports) {
     return <p className="chat-report-catalog-state" role="status">Chưa có báo cáo sẵn sàng trong kho.</p>;
   }
-  const canAsk = catalog.unified_chat_enabled === true;
+  const canAsk = catalog.unified_chat_enabled === true && allowAsk;
 
   return (
     <>
@@ -88,7 +89,7 @@ function ReportCatalogList({
           <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Nhập mã hoặc tên công ty" />
         </span>
       </label>
-      {!canAsk && <p className="chat-report-catalog-state" role="status">Chưa thể đặt câu hỏi từ danh mục trên phiên bản này.</p>}
+      {!canAsk && <p className="chat-report-catalog-state" role="status">{allowAsk ? "Chưa thể đặt câu hỏi từ danh mục trên phiên bản này." : "Bạn vẫn có thể xem kho báo cáo. Hãy kiểm tra lại phiên để tiếp tục hỏi đáp."}</p>}
       {!groups.length && <p className="chat-report-catalog-state" role="status">Không tìm thấy báo cáo phù hợp với tìm kiếm.</p>}
       {groups.map((group) => (
         <section className="chat-report-catalog-group" key={group.key}>
