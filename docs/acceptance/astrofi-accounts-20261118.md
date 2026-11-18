@@ -8,6 +8,7 @@ Nhánh `feature/dang-nhap-lich-su-chat-ssi`, từ nền `2a3bb44` của bản t�
 - `4b5e696`: lịch sử theo tài khoản, quyền nguồn/trace/PDF và đổi phiên khi đang xử lý.
 - `5466bf5`: khóa và phiên SSI riêng theo tài khoản; migration và runbook.
 - `59331e1`: hiện kết nối SSI đã lưu, chỉ mở ô khóa khi người dùng chọn đổi khóa.
+- `2266d3d`: đăng ký thành công tự đăng nhập bằng phiên tạo cùng giao dịch, vào thẳng trang nội bộ đã chọn.
 
 Backend của `59331e1` giống `5466bf5`; commit sau chỉ sửa giao diện kết nối và ca kiểm liên quan. Bản dùng hằng ngày chạy từ `D:/experiments/KLTN-astrofi-auth` tại **http://127.0.0.1:5173/chat**, API 8000. Các web thử 18901/18902 đã được dừng. Chưa push hoặc merge vào `main`.
 
@@ -49,9 +50,10 @@ Phần mã và các ca đã nêu đã có bằng chứng. Nghiệm thu SSI thậ
 
 Theo yêu cầu mới, `POST /auth/register` lưu tài khoản và phiên trong cùng giao dịch, trả cookie cùng trạng thái đã đăng nhập. Frontend nhận trực tiếp trạng thái này, chuyển về trang nội bộ đã chọn (mặc định Chat), không gọi thêm `/auth/login` và không yêu cầu nhập lại mật khẩu.
 
+- **3.102 kiểm thử backend đầy đủ đạt, 15 bỏ qua**, chạy từ Git archive sạch của đúng `2266d3d`, không kèm `.env` máy phát triển. Log và mã thoát ở `.runtime/auth-acceptance/backend-2266d3d.log` và `backend-2266d3d-status.json`.
 - **119 kiểm thử backend liên quan đạt**, gồm đăng ký, đăng nhập, đổi mật khẩu, phân quyền chat/SSI, stream và migration. Bổ sung ca lỗi tạo phiên phải rollback cả tài khoản, tên trùng không thay phiên hiện tại và đăng ký mới đổi mã phiên cũ. Log: `.runtime/auth-acceptance/auto-login/backend-targeted.log`.
 - **184 kiểm thử frontend đạt**, TypeScript và build production thành công. Bộ API bác phản hồi đăng ký không có phiên hợp lệ.
 - **15/15 ca Chrome đạt trên 5173 với PostgreSQL thật**, thay ca điền sẵn màn hình đăng nhập bằng ca đăng ký một lần vào thẳng Danh mục, không phát sinh API đăng nhập lần hai. Bằng chứng mới: `.runtime/auth-acceptance/auto-login/report.json`.
 - **5/5 ca Chrome bổ sung đạt**: đăng ký mặc định vào Chat, cookie nhận ngay quyền lịch sử, tải lại giữ đăng nhập, khách không mở được lịch sử vừa tạo và cookie có `HttpOnly`. Bằng chứng: `.runtime/auth-acceptance/auto-login/direct-chat.json`.
 
-Các số 3.099 backend/180 frontend trong bảng ban đầu là mốc kiểm trước thay đổi tự đăng nhập; kết quả mới ở phần bổ sung ghi đúng phạm vi đã chạy. Backend đã được nạp lại trên 5173; không thay schema, kho SSI, BCTC hoặc bộ xử lý Thị trường cho thay đổi này. Các cổng nghiệm thu SSI thật và bản Thị trường của bạn cùng nhóm vẫn còn chờ.
+Các số 3.099 backend/180 frontend trong bảng ban đầu là mốc kiểm trước thay đổi tự đăng nhập. Bản `2266d3d` đã có kết quả đầy đủ mới: 3.102 backend và 184 frontend đạt; 15 ca backend được bỏ qua, không coi là đã chạy thành công. Backend đã được nạp lại trên 5173; không thay schema, kho SSI, BCTC hoặc bộ xử lý Thị trường cho thay đổi này. Các cổng nghiệm thu SSI thật và bản Thị trường của bạn cùng nhóm vẫn còn chờ.
