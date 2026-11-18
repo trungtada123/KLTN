@@ -30,17 +30,35 @@ describe("account authentication API", () => {
     expect(JSON.parse(options.body)).toEqual({ username: "sample_lan", password: "sample-password-only" });
   });
 
-  it.each([
-    ["register", () => authApi.register("Sample_Lan", "sample-password-only", "sample-password-only"), { username: "Sample_Lan", password: "sample-password-only", password_confirmation: "sample-password-only" }],
-    ["change-password", () => authApi.changePassword("old-test-password", " new-password-with-spaces ", " new-password-with-spaces "), { current_password: "old-test-password", password: " new-password-with-spaces ", password_confirmation: " new-password-with-spaces " }],
-  ] as const)("submits %s through the authenticated same-origin contract", async (path, send, expected) => {
-    const fetchMock = vi.fn().mockResolvedValue(json({ message: "Yêu cầu đã được tiếp nhận.", username: "sample_lan" }, 201));
+  it("opens the server-issued session from registration without a second login request", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(json({ enabled: true, user: account, message: "Đã tạo tài khoản.", username: "sample_lan" }, 201));
     vi.stubGlobal("fetch", fetchMock);
-    expect((await send()).message).toBe("Yêu cầu đã được tiếp nhận.");
+    expect((await authApi.register("Sample_Lan", "sample-password-only", "sample-password-only")).user).toEqual(account);
+    expect(fetchMock).toHaveBeenCalledOnce();
     const [url, options] = fetchMock.mock.calls[0]!;
-    expect(url).toBe(`${apiBase}/auth/${path}`);
+    expect(url).toBe(`${apiBase}/auth/register`);
     expect(options).toMatchObject({ method: "POST", credentials: "include", cache: "no-store" });
-    expect(JSON.parse(options.body)).toEqual(expected);
+    expect(JSON.parse(options.body)).toEqual({ username: "Sample_Lan", password: "sample-password-only", password_confirmation: "sample-password-only" });
+  });
+
+  it.each([
+    { enabled: true, user: null },
+    { enabled: false, user: account },
+    { message: "Created", username: "sample_lan" },
+    { enabled: true, user: { id: "account-a" } },
+  ])("rejects registration replies without a valid active account session: %j", async reply => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json(reply, 201)));
+    await expect(authApi.register("sample_lan", "sample-password-only", "sample-password-only")).rejects.toThrow(/phiên đăng nhập/);
+  });
+
+  it("submits password changes through the authenticated same-origin contract", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(json({ message: "Yêu cầu đã được tiếp nhận." }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect((await authApi.changePassword("old-test-password", " new-password-with-spaces ", " new-password-with-spaces ")).message).toBe("Yêu cầu đã được tiếp nhận.");
+    const [url, options] = fetchMock.mock.calls[0]!;
+    expect(url).toBe(`${apiBase}/auth/change-password`);
+    expect(options).toMatchObject({ method: "POST", credentials: "include", cache: "no-store" });
+    expect(JSON.parse(options.body)).toEqual({ current_password: "old-test-password", password: " new-password-with-spaces ", password_confirmation: " new-password-with-spaces " });
   });
 
   it("supports a bodyless 204 logout response", async () => {

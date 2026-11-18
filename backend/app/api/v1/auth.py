@@ -169,6 +169,51 @@ def _delete_cookie(request: Request, response: Response, settings: Settings) -> 
     )
 
 
+def _create_session(db: Session, request: Request, settings: Settings, user_id: str) -> str:
+    """Stage a fresh login in the caller's transaction before setting any cookie."""
+    now = datetime.now(UTC)
+    db.execute(delete(AccountSessionRecord).where(AccountSessionRecord.expires_at <= now))
+    old_digest = token_digest(request.cookies.get(ACCOUNT_COOKIE, ""))
+    if old_digest is not None:
+        db.execute(
+            delete(AccountSessionRecord).where(AccountSessionRecord.token_hash == old_digest)
+        )
+    token = secrets.token_urlsafe(32)
+    digest = token_digest(token)
+    assert digest is not None
+    db.add(
+        AccountSessionRecord(
+            token_hash=digest,
+            user_id=user_id,
+            expires_at=now + timedelta(seconds=settings.account_session_seconds),
+        )
+    )
+    return token
+
+
+def _set_cookie(request: Request, response: Response, settings: Settings, token: str) -> None:
+    response.set_cookie(
+        ACCOUNT_COOKIE,
+        token,
+        path=ACCOUNT_COOKIE_PATH,
+        httponly=True,
+        secure=_secure_cookie(request, settings),
+        samesite="lax",
+        max_age=settings.account_session_seconds,
+    )
+
+
+def _session_payload(user: UserRecord, username: str) -> dict:
+    return {
+        "enabled": True,
+        "user": {
+            "id": user.id,
+            "username": username,
+            "display_name": user.display_name,
+        },
+    }
+
+
 @router.get("/session")
 def current_session(request: Request, db: Database) -> dict:
     session = read_account_session(request, db)
@@ -185,8 +230,8 @@ def current_session(request: Request, db: Database) -> dict:
 
 
 @router.post("/register", status_code=201)
-def register(form: RegisterForm, request: Request, db: Database) -> dict:
-    _enabled(request)
+def register(form: RegisterForm, request: Request, response: Response, db: Database) -> dict:
+    settings = _enabled(request)
     _limit(db, request, "register", form.username)
     user = UserRecord(
         id=new_id(),
@@ -204,12 +249,16 @@ def register(form: RegisterForm, request: Request, db: Database) -> dict:
                 password_hash=_hasher.hash(form.password.get_secret_value()),
             )
         )
+        db.flush()
+        token = _create_session(db, request, settings, user.id)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "Tên đăng nhập đã được sử dụng. Bạn chọn tên khác nhé.") from None
+    _set_cookie(request, response, settings, token)
     return {
-        "message": "Đã tạo tài khoản. Bạn có thể đăng nhập Astro Fi.",
+        **_session_payload(user, form.username),
+        "message": "Đã tạo tài khoản và đăng nhập Astro Fi.",
         "username": form.username,
     }
 
@@ -252,41 +301,10 @@ def login(form: LoginForm, request: Request, response: Response, db: Database) -
     )
     if locked is None:
         raise HTTPException(401, _BAD_LOGIN)
-    now = datetime.now(UTC)
-    db.execute(delete(AccountSessionRecord).where(AccountSessionRecord.expires_at <= now))
-    old_digest = token_digest(request.cookies.get(ACCOUNT_COOKIE, ""))
-    if old_digest is not None:
-        db.execute(
-            delete(AccountSessionRecord).where(AccountSessionRecord.token_hash == old_digest)
-        )
-    token = secrets.token_urlsafe(32)
-    digest = token_digest(token)
-    assert digest is not None
-    db.add(
-        AccountSessionRecord(
-            token_hash=digest,
-            user_id=user.id,
-            expires_at=now + timedelta(seconds=settings.account_session_seconds),
-        )
-    )
+    token = _create_session(db, request, settings, user.id)
     db.commit()
-    response.set_cookie(
-        ACCOUNT_COOKIE,
-        token,
-        path=ACCOUNT_COOKIE_PATH,
-        httponly=True,
-        secure=_secure_cookie(request, settings),
-        samesite="lax",
-        max_age=settings.account_session_seconds,
-    )
-    return {
-        "enabled": True,
-        "user": {
-            "id": user.id,
-            "username": credentials.username,
-            "display_name": user.display_name,
-        },
-    }
+    _set_cookie(request, response, settings, token)
+    return _session_payload(user, credentials.username)
 
 
 @router.post("/logout", status_code=204)

@@ -43,3 +43,15 @@ Bản sao trước triển khai nằm trong thư mục riêng của máy vận h
 - **Chờ nhánh Thị trường của bạn cùng nhóm**: người dùng xác nhận phần đó chưa làm xong và yêu cầu đợi. Giữ nhánh hiện tại riêng; chỉ kiểm tích hợp và quyết định merge khi có đúng phiên bản được hai người thống nhất.
 
 Phần mã và các ca đã nêu đã có bằng chứng. Nghiệm thu SSI thật và cổng kiểm bản tích hợp cuối vẫn mở; tài liệu này không tuyên bố toàn hệ thống đã nghiệm thu đầy đủ.
+
+
+## Bổ sung: đăng ký tự đăng nhập — 18/11/2026
+
+Theo yêu cầu mới, `POST /auth/register` lưu tài khoản và phiên trong cùng giao dịch, trả cookie cùng trạng thái đã đăng nhập. Frontend nhận trực tiếp trạng thái này, chuyển về trang nội bộ đã chọn (mặc định Chat), không gọi thêm `/auth/login` và không yêu cầu nhập lại mật khẩu.
+
+- **119 kiểm thử backend liên quan đạt**, gồm đăng ký, đăng nhập, đổi mật khẩu, phân quyền chat/SSI, stream và migration. Bổ sung ca lỗi tạo phiên phải rollback cả tài khoản, tên trùng không thay phiên hiện tại và đăng ký mới đổi mã phiên cũ. Log: `.runtime/auth-acceptance/auto-login/backend-targeted.log`.
+- **184 kiểm thử frontend đạt**, TypeScript và build production thành công. Bộ API bác phản hồi đăng ký không có phiên hợp lệ.
+- **15/15 ca Chrome đạt trên 5173 với PostgreSQL thật**, thay ca điền sẵn màn hình đăng nhập bằng ca đăng ký một lần vào thẳng Danh mục, không phát sinh API đăng nhập lần hai. Bằng chứng mới: `.runtime/auth-acceptance/auto-login/report.json`.
+- **5/5 ca Chrome bổ sung đạt**: đăng ký mặc định vào Chat, cookie nhận ngay quyền lịch sử, tải lại giữ đăng nhập, khách không mở được lịch sử vừa tạo và cookie có `HttpOnly`. Bằng chứng: `.runtime/auth-acceptance/auto-login/direct-chat.json`.
+
+Các số 3.099 backend/180 frontend trong bảng ban đầu là mốc kiểm trước thay đổi tự đăng nhập; kết quả mới ở phần bổ sung ghi đúng phạm vi đã chạy. Backend đã được nạp lại trên 5173; không thay schema, kho SSI, BCTC hoặc bộ xử lý Thị trường cho thay đổi này. Các cổng nghiệm thu SSI thật và bản Thị trường của bạn cùng nhóm vẫn còn chờ.

@@ -12,6 +12,7 @@ type AuthContextValue = SessionState & {
   pending: boolean;
   error: string | null;
   refresh: () => Promise<void>;
+  register: (username: string, password: string, passwordConfirmation: string) => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   changePassword: (currentPassword: string, password: string, passwordConfirmation: string) => Promise<string>;
@@ -86,6 +87,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [apply, refresh]);
 
+  async function register(username: string, password: string, passwordConfirmation: string) {
+    const operation = ++version.current;
+    mutation.current = operation;
+    try {
+      const session = await authApi.register(username, password, passwordConfirmation);
+      if (operation !== version.current) {
+        await refresh();
+        return;
+      }
+      apply(session);
+      setError(null);
+      announceAccountChange();
+    } finally {
+      if (operation === mutation.current) mutation.current = null;
+      if (operation === version.current) setPending(false);
+    }
+  }
+
   async function login(username: string, password: string) {
     const operation = ++version.current;
     mutation.current = operation;
@@ -142,7 +161,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  return <AuthContext.Provider value={{ ...state, pending, error, refresh, login, logout, changePassword }}>
+  return <AuthContext.Provider value={{ ...state, pending, error, refresh, register, login, logout, changePassword }}>
     {children}
   </AuthContext.Provider>;
 }

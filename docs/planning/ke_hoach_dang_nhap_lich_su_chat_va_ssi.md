@@ -1,6 +1,6 @@
 # Kế hoạch tài khoản Astro Fi, lịch sử chat và SSI — bản đơn giản
 
-Cập nhật yêu cầu ngày 17/11/2026: đăng ký, đăng nhập thông thường, không phụ thuộc dịch vụ gửi email hay ứng dụng xác thực bên ngoài. Tài liệu này thay thế phương án email có xác nhận trước đây. Trạng thái triển khai và phần chưa nghiệm thu được ghi ở mục 8.
+Cập nhật yêu cầu ngày 18/11/2026: đăng ký, đăng nhập thông thường, không phụ thuộc dịch vụ gửi email hay ứng dụng xác thực bên ngoài. **Đăng ký thành công phải tự đăng nhập và vào ứng dụng ngay**, không yêu cầu nhập lại mật khẩu. Tài liệu này thay thế phương án email có xác nhận và bước chuyển sang đăng nhập sau đăng ký trước đây. Trạng thái triển khai và phần chưa nghiệm thu được ghi ở mục 8.
 
 ## 1. Mục tiêu và phạm vi
 
@@ -15,7 +15,7 @@ Nền phát triển là ứng dụng tích hợp đang dùng ở **5173**, đã 
 | Tình huống | Thao tác và kết quả |
 | --- | --- |
 | Chưa đăng nhập | Hỏi Thị trường, Tin tức và BCTC, hỏi tiếp, chọn **Báo cáo đang có**, mở nguồn như hiện tại. Lịch sử khách thuộc trình duyệt đang dùng. Danh mục cá nhân mời đăng nhập. |
-| Đăng ký | Nhập **Tên đăng nhập**, **Mật khẩu**, **Nhập lại mật khẩu** → **Tạo tài khoản** → chuyển sang đăng nhập, điền sẵn tên đăng nhập. Tài khoản dùng được ngay, không chờ email. |
+| Đăng ký | Nhập **Tên đăng nhập**, **Mật khẩu**, **Nhập lại mật khẩu** → **Tạo tài khoản** → tự đăng nhập và vào ứng dụng ngay. Nếu bắt đầu từ Danh mục thì quay lại Danh mục; chỉ chấp nhận đường quay lại nội bộ hợp lệ. Không yêu cầu nhập mật khẩu lần nữa. |
 | Đăng nhập | Nhập tên đăng nhập và mật khẩu. Nếu trước đó đang mở Danh mục thì quay lại Danh mục. |
 | Chat sau đăng nhập | Cuộc trò chuyện mới lưu theo tài khoản. Cùng tài khoản đăng nhập ở trình duyệt khác sẽ thấy lịch sử và mở lại được nguồn. |
 | Kết nối SSI lần đầu | Vào **Danh mục → Kết nối SSI**, nhập API Key và API Secret của mình, rồi xác thực SSI theo yêu cầu. Astro Fi lưu cặp khóa đã mã hóa theo tài khoản. |
@@ -24,7 +24,7 @@ Nền phát triển là ứng dụng tích hợp đang dùng ở **5173**, đã 
 | Đăng xuất | Kết thúc phiên Astro Fi trên thiết bị và dọn dữ liệu riêng trên giao diện; giữ lịch sử và kết nối SSI đã lưu. |
 | Ngắt SSI | Thu hồi kết nối và các phiên SSI đã lưu trong Astro Fi; giữ tài khoản và lịch sử chat. |
 
-Ví dụ: Lan tạo `lan_nguyen`, đăng nhập và hỏi hai câu BCTC. Hôm sau Lan đăng nhập trên máy khác, thấy lại hai câu và mở được ô PDF. Khi cần xem Danh mục, Lan mới nhập khóa SSI một lần. Những lần sau dùng lại khóa đã lưu và xác thực SSI theo trạng thái phiên thực tế.
+Ví dụ: Lan tạo `lan_nguyen`, được đăng nhập tự động và hỏi ngay hai câu BCTC. Hôm sau Lan đăng nhập bằng tên/mật khẩu trên máy khác, thấy lại hai câu và mở được ô PDF. Khi cần xem Danh mục, Lan mới nhập khóa SSI một lần. Những lần sau dùng lại khóa đã lưu và xác thực SSI theo trạng thái phiên thực tế.
 
 ## 3. Điều chỉnh so với kế hoạch cũ
 
@@ -47,6 +47,7 @@ Giới hạn cần hiểu: khi quên hẳn mật khẩu, phiên bản này **ch�
 - Tận dụng `users.id` làm ID cố định. Tên đăng nhập là trường riêng, chuẩn hóa và kiểm trùng tại cơ sở dữ liệu; không tạo email giả để thay tên đăng nhập.
 - Đề xuất tên đăng nhập 3–40 ký tự, dùng chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang; không phân biệt hoa/thường. Mật khẩu tối thiểu 12 ký tự, chấp nhận khoảng trắng, không ép công thức hoa/thường/ký hiệu. Trường nhập lại mật khẩu chỉ dùng kiểm khớp.
 - Backend lưu bản băm mật khẩu bằng thư viện hiện có, cấp phiên bằng cookie `HttpOnly`, dùng `Secure` khi triển khai HTTPS và giới hạn lượt đăng nhập sai. Không lưu mật khẩu trong trình duyệt hoặc log.
+- Đăng ký tạo tài khoản và phiên đăng nhập trong cùng giao dịch. Chỉ trả thành công khi đã lưu đủ tài khoản và phiên, đồng thời cấp cookie theo chính sách đăng nhập. Frontend nhận trạng thái đã đăng nhập từ phản hồi đăng ký, cập nhật chủ lịch sử/cache và chuyển về đường nội bộ hợp lệ. Tên trùng hoặc đăng ký thất bại không được cấp phiên cho tài khoản đã tồn tại.
 - Đổi mật khẩu kiểm mật khẩu hiện tại. Đăng xuất và thu hồi phiên có hiệu lực cả khi gọi API trực tiếp. Đây là phần bên trong của đăng nhập, người dùng không phải cài thêm công cụ.
 
 ### Lịch sử và quyền truy cập
@@ -68,7 +69,7 @@ Giới hạn cần hiểu: khi quên hẳn mật khẩu, phiên bản này **ch�
 
 | Bước | Làm gì | Điều kiện chuyển bước |
 | --- | --- | --- |
-| **1. Tài khoản cơ bản** | Điều chỉnh mã nháp sang tên đăng nhập/mật khẩu; bỏ phụ thuộc xác nhận email. Làm đăng ký, đăng nhập, đăng xuất, đổi mật khẩu và lời mời đăng nhập ở Danh mục. | Tạo tài khoản xong đăng nhập được ngay. Tên trùng, mật khẩu sai được xử lý đúng. Khách vẫn dùng trang công khai. Không phát sinh yêu cầu SMTP. |
+| **1. Tài khoản cơ bản** | Dùng tên đăng nhập/mật khẩu; đăng ký đồng thời tạo phiên và vào ứng dụng. Làm đăng nhập cho lần quay lại, đăng xuất, đổi mật khẩu và lời mời đăng nhập ở Danh mục. | Đăng ký thành công tự đăng nhập, không nhập lại mật khẩu. Quay về đúng trang nội bộ; tên trùng/thất bại không cấp phiên. Khách vẫn dùng trang công khai. Không phát sinh yêu cầu SMTP. |
 | **2. Lịch sử theo tài khoản** | Gắn hội thoại mới với tài khoản và giữ quyền mở nguồn, xử lý đổi phiên. | A mở cùng chat và ô PDF ở hai trình duyệt. B/khách không mở được dữ liệu A. Hỏi tiếp và tải lại trang vẫn đúng. |
 | **3. SSI theo tài khoản** | Lưu khóa riêng, khôi phục phiên còn hiệu lực, xác thực lại khi cần, đổi khóa và ngắt kết nối. | A đăng nhập lại vẫn có kết nối. B không dùng được kết nối A. Đăng xuất và ngắt SSI có đúng hai tác dụng đã mô tả. |
 | **4. Kiểm bản tích hợp** | Kiểm migration trên bản sao dữ liệu, thử khách và tài khoản; kiểm cùng bản Thị trường đã thống nhất với bạn cùng nhóm. | Các ca dưới đây đạt trên đúng commit ứng viên. Ghi riêng lỗi có sẵn và lỗi phát sinh. |
@@ -78,7 +79,7 @@ Mã trên nhánh riêng đã chuyển sang tên đăng nhập/mật khẩu, khô
 ## 6. Ca kiểm bắt buộc trước khi gộp
 
 1. Khách hỏi BCTC và hỏi tiếp đổi kỳ, mở danh sách báo cáo và đúng ô PDF; hỏi tin có nguồn, tra giá và mở biểu đồ. Không bị ép đăng nhập.
-2. Tạo tài khoản mới rồi đăng nhập ngay. Thử tên trùng, hai mật khẩu không khớp và đăng nhập sai.
+2. Tạo tài khoản mới: đã có cookie phiên hợp lệ, trạng thái tài khoản hiện ngay và chuyển đúng trang nội bộ, không ghé mẫu đăng nhập. Thử đường quay lại bên ngoài để xác nhận bị loại; tên trùng, hai mật khẩu không khớp và đăng ký thất bại không được cấp phiên. Đăng xuất rồi kiểm đăng nhập thông thường với mật khẩu đúng/sai.
 3. A đăng nhập hai trình duyệt, thấy cùng lịch sử và mở được nguồn. B/khách gọi trực tiếp tài nguyên của A bị từ chối.
 4. A đang chờ câu trả lời thì đăng xuất rồi B đăng nhập: kết quả cũ không xuất hiện trong phiên B. Sau đăng xuất vẫn chat như khách.
 5. Đổi mật khẩu yêu cầu mật khẩu hiện tại đúng. Mật khẩu và phiên cũ hết hiệu lực; đăng nhập lại vẫn thấy lịch sử và kết nối SSI.
@@ -101,9 +102,11 @@ Mã trên nhánh riêng đã chuyển sang tên đăng nhập/mật khẩu, khô
 
 Bằng chứng cục bộ trong `.runtime/auth-acceptance/` ghi nhận:
 
-- `ui/report.json`: 15 ca giao diện với backend/PostgreSQL thật đạt, gồm đăng ký, tên trùng, đổi mật khẩu, thu hồi phiên ở trình duyệt khác và khách vẫn vào các trang công khai.
+- `ui/report.json`: 15 ca giao diện với backend/PostgreSQL thật đạt theo luồng cũ đăng ký rồi chuyển đến đăng nhập, gồm tên trùng, đổi mật khẩu, thu hồi phiên ở trình duyệt khác và khách vẫn vào các trang công khai. Đây là bằng chứng lịch sử; chưa chứng minh yêu cầu mới tự đăng nhập sau đăng ký.
 - `migration-proof.json`: diễn tập từ `0016` lên `0018` trên bản sao PostgreSQL giữ nguyên dữ liệu đã chốt, gồm 689 hội thoại và 953 lượt; chủ khách/Telegram cũ vẫn chưa gắn tài khoản.
 - `financial/browser-proof.json`: tài khoản hỏi được FPT cuối kỳ và đầu năm, trình duyệt thứ hai mở lại đúng PDF; khách và B bị từ chối ở các URL riêng. Lượt đầu có lỗi dịch vụ AI hoặc phần diễn đạt; lượt kiểm lại khách trên 5173 đã trả đúng số và mở đúng ô. Giữ các lượt trượt trong biên bản.
 - `ssi-live-http.json`: kiểm lưu khóa, đăng nhập lại, khôi phục phiên, quyền A/B, đổi khóa và ngắt kết nối qua HTTP thật trên PostgreSQL riêng. Token SSI được tạo giả lập trong bước có ghi rõ; không có yêu cầu tới nhà cung cấp SSI thật.
 
 Các tệp `.runtime` là bằng chứng máy phát triển, không được commit và không thay cho biên bản nghiệm thu của commit cuối. Đã chuyển bản dùng hằng ngày sang 5173 và kiểm lại giao diện tài khoản, lịch sử, ô PDF, giá, tin và biểu đồ. Còn chờ lượt Cash thật với chủ tài khoản và bản Thị trường của bạn cùng nhóm (người dùng xác nhận đang làm dở, yêu cầu đợi). Chưa push hoặc merge. Xem [biên bản nghiệm thu và giới hạn](../acceptance/astrofi-accounts-20261118.md).
+
+Yêu cầu tự đăng nhập sau đăng ký được bổ sung ngày 18/11/2026. Cần kiểm lại API đăng ký cấp phiên trong cùng giao dịch, giao diện chuyển đúng trang nội bộ, chủ lịch sử đổi từ khách sang tài khoản và trường hợp thất bại không cấp phiên. Lịch sử khách vẫn không tự nhập vào tài khoản mới. Chưa dùng kết quả 15 ca cũ để chốt thay đổi này; biên bản ứng viên mới phải ghi riêng bằng chứng sau sửa.

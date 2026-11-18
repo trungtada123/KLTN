@@ -2,7 +2,7 @@
 
 ## Phạm vi
 
-Tài khoản Astro Fi dùng **tên đăng nhập và mật khẩu**. Đăng ký xong dùng được ngay, không cần email, SMTP hoặc dịch vụ đăng nhập bên ngoài. Đường dẫn người dùng là `/register`, `/login` và `/account`. Trang tài khoản cho đổi mật khẩu bằng mật khẩu hiện tại; đợt này chưa có tự khôi phục khi quên hẳn mật khẩu.
+Tài khoản Astro Fi dùng **tên đăng nhập và mật khẩu**. Đăng ký thành công tự đăng nhập và vào ứng dụng ngay, không yêu cầu nhập lại mật khẩu, email, SMTP hoặc dịch vụ đăng nhập bên ngoài. Đường dẫn người dùng là `/register`, `/login` và `/account`. Trang tài khoản cho đổi mật khẩu bằng mật khẩu hiện tại; đợt này chưa có tự khôi phục khi quên hẳn mật khẩu.
 
 Khách vẫn dùng Thị trường, Tin tức, BCTC và nguồn dẫn. Danh mục cá nhân yêu cầu đăng nhập. Lịch sử tạo sau khi đăng nhập thuộc tài khoản và mở lại được trên thiết bị khác. Lịch sử khách, Telegram và dữ liệu thử cũ giữ quyền sở hữu cũ; không tự chuyển vào tài khoản vừa tạo.
 
@@ -78,7 +78,7 @@ Không đóng tiến trình khác chỉ vì trùng cổng. Nếu cổng bị chi
 
 | Thao tác | Kết quả |
 | --- | --- |
-| Đăng ký | Kiểm hai mật khẩu khớp, backend lưu tài khoản và trả thành công; chuyển đến đăng nhập với tên chuẩn hóa. Không tự đăng nhập hoặc chờ thư. |
+| Đăng ký | Kiểm hai mật khẩu khớp, backend lưu tài khoản và phiên trong cùng giao dịch, cấp cookie rồi trả trạng thái đã đăng nhập. Giao diện vào đường nội bộ hợp lệ đã yêu cầu, mặc định `/chat`; không chuyển qua mẫu đăng nhập. Tên trùng hoặc lỗi không cấp phiên cho tài khoản đã có. |
 | Đăng nhập | Backend xác minh mật khẩu và cấp cookie ngẫu nhiên. Không dùng `X-User-ID` để chọn chủ dữ liệu riêng. |
 | Đăng xuất | Thu hồi cookie hiện tại ở backend, dọn chat/danh mục riêng trên giao diện. Các thiết bị khác vẫn giữ phiên của chúng nếu chưa hết hạn. |
 | Đổi mật khẩu | Yêu cầu mật khẩu hiện tại. Đổi thành công thu hồi mọi phiên Astro Fi, yêu cầu đăng nhập lại; chat và khóa SSI vẫn thuộc cùng tài khoản. |
@@ -86,6 +86,8 @@ Không đóng tiến trình khác chỉ vì trùng cổng. Nếu cổng bị chi
 | Khách hoặc B mở URL riêng của A | Bị từ chối; không được trả nội dung chat, truy vết hoặc ảnh/PDF riêng của A. |
 
 Nếu đổi tài khoản giữa lúc đang phát câu trả lời, giao diện hủy luồng cũ và dọn cache. Backend kiểm lại phiên trước khi trả dữ liệu riêng, kể cả kết quả xử lý dài và ảnh/PDF. Một yêu cầu dịch vụ AI thất bại vẫn có thể xuất hiện trong lịch sử như lượt chưa hoàn tất; điều này không đồng nghĩa mất quyền hội thoại.
+
+Sau đăng ký, lịch sử tài khoản mới bắt đầu với các cuộc trò chuyện của tài khoản đó; lịch sử khách vẫn ở phạm vi khách và không tự nhập. Kiểm cả trường hợp đăng ký từ lời mời ở Danh mục: sau thành công đã đăng nhập và quay lại Danh mục, trong khi đường `next` trỏ ra ngoài ứng dụng phải bị loại. Các lần quay lại hoặc sau đăng xuất vẫn dùng mẫu đăng nhập thông thường.
 
 ## SSI: đăng nhập lại và ngắt kết nối
 
@@ -100,7 +102,7 @@ Ca dùng token SSI giả lập trong kho SQL chỉ chứng minh lưu trữ, khô
 ## Kiểm nhanh và chẩn đoán
 
 - `GET /api/v1/auth/session` trả `{enabled,user}`; khách có `user:null`. Không cần đăng nhập để đọc trạng thái này.
-- `POST /api/v1/auth/register` thành công trả 201; tên đã dùng trả 409; dữ liệu không hợp lệ trả 422 mà không lặp lại mật khẩu.
+- `POST /api/v1/auth/register` thành công trả 201 kèm trạng thái tài khoản, tên chuẩn hóa, thông báo và cookie phiên. `GET /api/v1/auth/session` ngay sau đó phải nhận đúng người dùng mà không gọi thêm `/login`. Tên đã dùng trả 409; dữ liệu không hợp lệ trả 422 mà không lặp lại mật khẩu hoặc cấp phiên.
 - `POST /api/v1/auth/login` sai tên/mật khẩu trả 401; vượt lượt trả 429 kèm `Retry-After`. Bộ giới hạn hiện dùng cửa sổ 15 phút và lưu trong PostgreSQL, không bỏ qua bằng cách mở tab mới.
 - `GET /api/v1/connections/ssi/trading/session` trả metadata phiên hợp lệ, 401 khi chưa đăng nhập, 404 khi chưa có phiên dùng được, 503 khi kho Trading riêng chưa cấu hình bền vững.
 - Nếu đăng nhập thành công nhưng yêu cầu sau vẫn là khách, kiểm cookie, hostname đang mở, HTTPS/proxy và frontend đang trỏ đúng backend; tránh dùng xen kẽ `localhost` với `127.0.0.1`.
@@ -119,7 +121,7 @@ Tắt `ACCOUNT_AUTH_ENABLED` không phải cách chuyển chat tài khoản thà
 
 Các test mã nằm ở `test_account_auth.py`, `test_account_chat_ownership.py`, `test_account_ssi.py` và `tests/integration/test_account_migrations.py`; frontend có bộ kiểm API, điều hướng và chủ hội thoại. Chạy backend trên Linux/WSL theo môi trường CI, rồi frontend lint/test/build. Kiểm lại trên đúng commit dự kiến bàn giao, không dùng log của commit khác để kết luận.
 
-Trong checkout phát triển, `.runtime/auth-acceptance/` giữ bằng chứng cục bộ đã che bí mật: migration PostgreSQL, 15 ca giao diện với backend thật, lịch sử/PDF và HTTP SSI. Thư mục này không đóng vào Git. Bằng chứng SSI HTTP ghi rõ token nhà cung cấp là giả lập và không có yêu cầu tới SSI thật. Các lượt BCTC có cả thành công và lỗi AI 503/hết thời gian; không chấm lỗi nhà cung cấp thành thành công của luồng nghiệp vụ.
+Trong checkout phát triển, `.runtime/auth-acceptance/` giữ bằng chứng cục bộ đã che bí mật: migration PostgreSQL, 15 ca giao diện với backend thật, lịch sử/PDF và HTTP SSI. **15 ca giao diện cũ kiểm luồng đăng ký rồi chuyển đến đăng nhập**; chúng là bằng chứng lịch sử, chưa chứng minh yêu cầu mới tự đăng nhập sau đăng ký. Cần bổ sung kết quả mới cho cookie sau đăng ký, chuyển trang nội bộ, đổi chủ lịch sử/cache và không cấp phiên khi đăng ký thất bại. Thư mục này không đóng vào Git. Bằng chứng SSI HTTP ghi rõ token nhà cung cấp là giả lập và không có yêu cầu tới SSI thật. Các lượt BCTC có cả thành công và lỗi AI 503/hết thời gian; không chấm lỗi nhà cung cấp thành thành công của luồng nghiệp vụ.
 
 Chỉ chốt nghiệm thu sau khi kiểm đủ [kế hoạch](../planning/ke_hoach_dang_nhap_lich_su_chat_va_ssi.md), gồm lượt Cash thật với chủ tài khoản và hồi quy trên bản đã tích hợp thay đổi Thị trường thống nhất với bạn cùng nhóm. Chưa có bằng chứng hai mục đó thì giữ trạng thái chờ nghiệm thu, không merge chỉ vì kiểm thử tự động đã xanh.
 

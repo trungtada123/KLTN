@@ -46,7 +46,10 @@ type Notice = { message: string };
 export const authApi = {
   session: () => sessionRequest("session"),
   register: (username: string, password: string, passwordConfirmation: string) =>
-    authRequest<Notice & { username: string }>("register", { username, password, password_confirmation: passwordConfirmation }),
+    sessionRequest("register", { username, password, password_confirmation: passwordConfirmation }).then(session => {
+      if (!session.enabled || !session.user) throw new Error("Chưa mở được phiên đăng nhập sau khi tạo tài khoản.");
+      return session;
+    }),
   login: (username: string, password: string) => sessionRequest("login", { username, password }),
   logout: () => authRequest<void>("logout", {}),
   changePassword: (currentPassword: string, password: string, passwordConfirmation: string) =>

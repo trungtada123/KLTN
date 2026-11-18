@@ -2,7 +2,6 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, KeyRound, UserRound } from "lucide-react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
 
-import { authApi } from "../../api/authApi";
 import { useAuth } from "./AuthSession";
 import { safeAuthNext } from "./authNavigation";
 
@@ -111,8 +110,8 @@ export function RegisterPage() {
     const submittedConfirmation = confirmation;
     setPassword(""); setConfirmation("");
     try {
-      const result = await authApi.register(username.trim(), submittedPassword, submittedConfirmation);
-      navigate(`/login?${new URLSearchParams({ next, username: result.username })}`, { replace: true, state: { notice: result.message } });
+      await auth.register(username.trim(), submittedPassword, submittedConfirmation);
+      navigate(next, { replace: true });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Chưa đăng ký được tài khoản.");
     } finally { setBusy(false); }

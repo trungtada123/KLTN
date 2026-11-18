@@ -10,6 +10,7 @@ from app.db.session import get_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
@@ -59,17 +60,14 @@ def login(client, username="lan_nguyen", password=PASSWORD):
     return client.post("/api/v1/auth/login", json={"username": username, "password": password})
 
 
-def test_register_login_logout_and_second_browser_without_email_service(accounts):
+def test_register_auto_login_logout_and_second_browser_without_email_service(accounts):
     client = accounts.client
     assert client.get("/api/v1/auth/session").json() == {"enabled": True, "user": None}
     created = register(accounts, " LAN_NGUYEN ")
     assert created.status_code == 201 and created.json()["username"] == "lan_nguyen"
-    assert client.get("/api/v1/auth/session").json()["user"] is None
-    reply = login(client)
-    assert reply.status_code == 200, reply.text
-    cookie = reply.headers["set-cookie"]
+    cookie = created.headers["set-cookie"]
     assert "HttpOnly" in cookie and "SameSite=lax" in cookie and "Path=/api/v1" in cookie
-    owner = reply.json()["user"]
+    owner = created.json()["user"]
     assert owner["username"] == "lan_nguyen" and "email" not in owner
     assert client.get("/api/v1/auth/session").json()["user"] == owner
     second = TestClient(accounts.app)
@@ -108,6 +106,7 @@ def test_password_change_requires_current_password_revokes_all_sessions(accounts
 
 def test_password_change_cannot_be_claimed_by_guest_or_spoofed_header(accounts):
     assert register(accounts).status_code == 201
+    assert accounts.client.post("/api/v1/auth/logout").status_code == 204
     payload = {
         "current_password": PASSWORD,
         "password": PASSWORD,
@@ -241,15 +240,66 @@ def test_invalid_cookie_and_feature_off(accounts):
 
 
 def test_https_cookie_secure_and_login_rotates_existing_session(accounts):
-    assert register(accounts).status_code == 201
     secure = TestClient(accounts.app, base_url="https://testserver")
+    created = secure.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "lan_nguyen",
+            "password": PASSWORD,
+            "password_confirmation": PASSWORD,
+        },
+    )
+    assert created.status_code == 201 and "Secure" in created.headers["set-cookie"]
+    registration_cookie = secure.cookies.get(account_identity.ACCOUNT_COOKIE)
     reply = login(secure)
     assert reply.status_code == 200 and "Secure" in reply.headers["set-cookie"]
     old = secure.cookies.get(account_identity.ACCOUNT_COOKIE)
+    assert old != registration_cookie
     assert login(secure).status_code == 200
     assert secure.cookies.get(account_identity.ACCOUNT_COOKIE) != old
     with accounts.db() as db:
         assert len(list(db.scalars(select(AccountSessionRecord)))) == 1
+
+
+def test_failed_session_creation_rolls_back_signup_and_never_sets_cookie(accounts, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise SQLAlchemyError("synthetic storage unavailable")
+
+    monkeypatch.setattr(auth, "_create_session", unavailable)
+    reply = register(accounts)
+    assert reply.status_code == 503
+    assert "set-cookie" not in reply.headers
+    with accounts.db() as db:
+        assert db.scalar(select(UserRecord)) is None
+        assert db.scalar(select(AccountLoginRecord)) is None
+        assert db.scalar(select(AccountSessionRecord)) is None
+
+
+def test_duplicate_signup_does_not_replace_the_existing_login(accounts):
+    assert register(accounts).status_code == 201
+    original = accounts.client.cookies.get(account_identity.ACCOUNT_COOKIE)
+    owner = accounts.client.get("/api/v1/auth/session").json()["user"]
+    duplicate = register(accounts, "LAN_NGUYEN")
+    assert duplicate.status_code == 409
+    assert "set-cookie" not in duplicate.headers
+    assert accounts.client.cookies.get(account_identity.ACCOUNT_COOKIE) == original
+    assert accounts.client.get("/api/v1/auth/session").json()["user"] == owner
+
+
+def test_new_registration_rotates_an_existing_browser_session(accounts):
+    assert register(accounts).status_code == 201
+    old_cookie = accounts.client.cookies.get(account_identity.ACCOUNT_COOKIE)
+    old_owner = accounts.client.get("/api/v1/auth/session").json()["user"]["id"]
+    created = register(accounts, "second_account")
+    assert created.status_code == 201
+    assert created.json()["user"]["id"] != old_owner
+    assert accounts.client.cookies.get(account_identity.ACCOUNT_COOKIE) != old_cookie
+    with accounts.db() as db:
+        assert len(list(db.scalars(select(UserRecord)))) == 2
+        assert len(list(db.scalars(select(AccountSessionRecord)))) == 1
+    replay = TestClient(accounts.app)
+    replay.cookies.set(account_identity.ACCOUNT_COOKIE, old_cookie, path="/api/v1")
+    assert replay.get("/api/v1/auth/session").json()["user"] is None
 
 
 def test_refresh_rechecks_revocation_within_long_running_request(accounts):
