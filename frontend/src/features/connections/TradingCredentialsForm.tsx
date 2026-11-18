@@ -5,9 +5,10 @@ import { privateSessionEvent } from "../../api/privateSession";
 
 export type TradingCredentials = { api_key: string; api_secret: string; consumer_id?: string };
 
-export function TradingCredentialsForm({ configured, encryptionConfigured, onSave }: {
+export function TradingCredentialsForm({ configured, encryptionConfigured, onSave, accountMode = false }: {
   configured: boolean;
   encryptionConfigured: boolean;
+  accountMode?: boolean;
   onSave: (credentials: TradingCredentials, signal: AbortSignal) => Promise<void>;
 }) {
   const [apiKey, setApiKey] = useState("");
@@ -15,6 +16,7 @@ export function TradingCredentialsForm({ configured, encryptionConfigured, onSav
   const [consumerId, setConsumerId] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [editing, setEditing] = useState(false);
   const controller = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -25,6 +27,7 @@ export function TradingCredentialsForm({ configured, encryptionConfigured, onSav
       setConsumerId("");
       setSaving(false);
       setError("");
+      setEditing(false);
     }
     window.addEventListener(privateSessionEvent, clearCredentials);
     return () => {
@@ -47,6 +50,7 @@ export function TradingCredentialsForm({ configured, encryptionConfigured, onSav
     setConsumerId("");
     try {
       await onSave(credentials, pending.signal);
+      if (!pending.signal.aborted) setEditing(false);
     } catch (cause) {
       if (!pending.signal.aborted) setError(cause instanceof Error ? cause.message : "Chưa lưu được kết nối SSI.");
     } finally {
@@ -54,9 +58,15 @@ export function TradingCredentialsForm({ configured, encryptionConfigured, onSav
     }
   }
 
+  if (accountMode && configured && !editing) return <div className="connections-credentials-form">
+    <h3><KeyRound size={16} aria-hidden="true" />Đã lưu kết nối SSI của bạn</h3>
+    <p>Khóa được mã hóa và lưu theo tài khoản Astro Fi. Bạn có thể dùng lại để xác thực SSI mà không nhập lại khóa.</p>
+    <button type="button" className="connections-secondary-button" onClick={() => setEditing(true)}>Đổi khóa SSI</button>
+  </div>;
+
   return <form className="connections-credentials-form" onSubmit={submit} autoComplete="off">
     <h3><KeyRound size={16} aria-hidden="true" />{configured ? "Cập nhật khóa SSI Trading của bạn" : "Kết nối tài khoản SSI của bạn"}</h3>
-    <p>Nhập cặp API Key và API Secret SSI Trading. Khóa được mã hóa ở máy chủ và gắn với phiên riêng của trình duyệt này.</p>
+    <p>Nhập cặp API Key và API Secret SSI Trading. {accountMode ? "Khóa được mã hóa ở máy chủ và lưu theo tài khoản Astro Fi của bạn." : "Khóa được mã hóa ở máy chủ và gắn với phiên riêng của trình duyệt này."}</p>
     <div className="connections-credentials-fields">
       <label htmlFor="ssi-trading-api-key">API Key<input id="ssi-trading-api-key" type="password" autoComplete="off" spellCheck={false} autoCapitalize="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} required disabled={saving || !encryptionConfigured} /></label>
       <label htmlFor="ssi-trading-api-secret">API Secret<input id="ssi-trading-api-secret" type="password" autoComplete="off" spellCheck={false} autoCapitalize="off" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} required disabled={saving || !encryptionConfigured} /></label>

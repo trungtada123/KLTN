@@ -7,6 +7,31 @@ import { TradingCredentialsForm } from "../../src/features/connections/TradingCr
 afterEach(() => vi.unstubAllGlobals());
 
 describe("private SSI Trading connection", () => {
+  it("offers reuse and an explicit edit action for an account's saved keys", () => {
+    const markup = renderToStaticMarkup(createElement(TradingCredentialsForm, {
+      accountMode: true,
+      configured: true,
+      encryptionConfigured: true,
+      onSave: async () => undefined,
+    }));
+    expect(markup).toContain("Đã lưu kết nối SSI của bạn");
+    expect(markup).toContain("Đổi khóa SSI");
+    expect(markup).not.toContain("<input");
+    expect(markup).not.toContain("phiên riêng của trình duyệt này");
+  });
+
+  it("asks for masked keys once when the signed-in account has no saved connection", () => {
+    const markup = renderToStaticMarkup(createElement(TradingCredentialsForm, {
+      accountMode: true,
+      configured: false,
+      encryptionConfigured: true,
+      onSave: async () => undefined,
+    }));
+    expect(markup.match(/type="password"/g)).toHaveLength(2);
+    expect(markup).toContain("lưu theo tài khoản Astro Fi của bạn");
+    expect(markup).not.toContain("Đã lưu kết nối SSI của bạn");
+  });
+
   it("provides masked key inputs and explains the separate OTP action", () => {
     const markup = renderToStaticMarkup(createElement(TradingCredentialsForm, {
       configured: false,

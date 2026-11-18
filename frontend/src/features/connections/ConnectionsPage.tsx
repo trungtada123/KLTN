@@ -653,6 +653,7 @@ export function ConnectionsPage() {
             </p>
           ) : (
             <TradingCredentialsForm
+              accountMode={auth.enabled === true}
               configured={statuses.trading?.configured === true}
               encryptionConfigured={statuses.trading?.encryption_configured === true}
               onSave={savePrivateTradingCredentials}
