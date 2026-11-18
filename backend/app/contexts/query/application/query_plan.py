@@ -7,6 +7,7 @@ The original utterance and confirmed context remain authoritative.
 from __future__ import annotations
 
 import re
+from calendar import monthrange
 from copy import deepcopy
 from datetime import date as CalendarDate
 from typing import Literal
@@ -111,14 +112,41 @@ class TimeScope(PlanModel):
 
 
 FINANCIAL_FACTOR_PATTERN = r"^[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?$"
+FINANCIAL_TWO_PERIOD_FORMULAS = {
+    "compare_absolute_changes", "percent_of_total_change", "magnitude_share_change",
+}
+
+
+def _ordered_growth_windows(intervals: list[TimeInterval]) -> bool:
+    """Require separate quarter and YTD spans with their exact prior-year periods."""
+    if len(intervals) != 4 or any(span.start is None or span.end is None for span in intervals):
+        return False
+    quarter, previous_quarter, accumulated, previous_accumulated = intervals
+    start, end = quarter.start, quarter.end
+    if start is None or end is None or end.year < 2 or end.month not in {6, 9, 12}:
+        return False
+    if (
+        start != CalendarDate(end.year, end.month - 2, 1)
+        or end.day != monthrange(end.year, end.month)[1]
+    ):
+        return False
+    prior_start = start.replace(year=end.year - 1)
+    prior_end = end.replace(year=end.year - 1)
+    return (
+        (previous_quarter.start, previous_quarter.end) == (prior_start, prior_end)
+        and (accumulated.start, accumulated.end) == (CalendarDate(end.year, 1, 1), end)
+        and (previous_accumulated.start, previous_accumulated.end)
+        == (CalendarDate(end.year - 1, 1, 1), prior_end)
+    )
 
 
 class TaskParameters(PlanModel):
     period: int | None = Field(default=None, ge=1, le=10000)
     top_n: int | None = Field(default=None, ge=1, le=100)
     formula: Literal[
-        "subtract", "add", "multiply", "mean", "ratio", "percent_change", "percent_of_total",
-        "loss_margin",
+        "subtract", "add", "sum_minus", "multiply", "mean", "ratio", "percent_change",
+        "percent_of_total", "loss_margin", "compare_absolute_changes", "percent_of_total_change",
+        "magnitude_share_change", "compare_growth_windows",
     ] | None = None
     factor: str | None = Field(default=None, max_length=32, pattern=FINANCIAL_FACTOR_PATTERN)
     adjustment: Literal["unadjusted", "adjusted", "unspecified"] = "unspecified"
@@ -159,6 +187,77 @@ class SourceConstraints(PlanModel):
         return value
 
 
+ExpressionReference = str
+FinancialExpressionOperation = Literal[
+    "add", "subtract", "mean", "ratio", "percent_of_total", "percent_change",
+    "cagr", "period_difference", "percentage_point_difference",
+]
+FinancialExpressionUnit = Literal["vnd", "million_vnd", "percent", "ratio", "percentage_point"]
+_EXPRESSION_REFERENCE_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,23}$"
+
+
+class FinancialExpressionInput(PlanModel):
+    id: ExpressionReference = Field(pattern=_EXPRESSION_REFERENCE_PATTERN)
+    metric: str = Field(min_length=1, max_length=200)
+    time_scope: TimeScope
+    table: str | None = Field(default=None, min_length=1, max_length=200)
+    row_code: str | None = Field(default=None, pattern=r"^[A-Za-z0-9.-]{1,24}$")
+    source_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,200}$")
+
+    @model_validator(mode="after")
+    def exact_cell(self):
+        scope = self.time_scope
+        if (
+            not self.metric.strip() or scope.kind not in {"date", "date_range"}
+            or (scope.kind == "date" and scope.start is not None)
+            or (scope.kind == "date_range" and scope.date is not None)
+            or scope.intervals or scope.count or scope.unit or scope.expression or scope.clock_time
+        ):
+            raise ValueError("Financial expression input needs one metric and one exact date or range")
+        return self
+
+
+class FinancialExpressionStep(PlanModel):
+    id: ExpressionReference = Field(pattern=_EXPRESSION_REFERENCE_PATTERN)
+    op: FinancialExpressionOperation
+    args: list[ExpressionReference] = Field(min_length=2, max_length=4)
+
+    @model_validator(mode="after")
+    def valid_arguments(self):
+        if self.op not in {"add", "mean"} and len(self.args) != 2:
+            raise ValueError("Financial expression operation needs exactly two inputs")
+        if len(set(self.args)) != len(self.args):
+            raise ValueError("Financial expression operation needs distinct inputs")
+        return self
+
+
+class FinancialExpression(PlanModel):
+    inputs: list[FinancialExpressionInput] = Field(min_length=2, max_length=8)
+    steps: list[FinancialExpressionStep] = Field(min_length=1, max_length=8)
+    result: ExpressionReference = Field(pattern=_EXPRESSION_REFERENCE_PATTERN)
+    result_unit: FinancialExpressionUnit
+
+    @model_validator(mode="after")
+    def connected_expression(self):
+        input_ids = {item.id for item in self.inputs}
+        if len(input_ids) != len(self.inputs):
+            raise ValueError("Financial expression IDs must be unique")
+        known = input_ids.copy()
+        for step in self.steps:
+            if step.id in known or any(arg not in known for arg in step.args):
+                raise ValueError("Financial expression steps require new IDs and earlier inputs")
+            known.add(step.id)
+        if self.result not in known - input_ids:
+            raise ValueError("Financial expression result must select a step")
+        used = {self.result}
+        for step in reversed(self.steps):
+            if step.id in used:
+                used.update(step.args)
+        if used != known:
+            raise ValueError("Financial expression must use every input and step in the result")
+        return self
+
+
 class QueryTask(PlanModel):
     task_id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
     service: Service
@@ -177,6 +276,8 @@ class QueryTask(PlanModel):
         "evolution",
         "impact",
         "calculate",
+        "reported_comparison",
+        "reported_attribution",
         "narrative",
         "explain",
         "general",
@@ -200,6 +301,7 @@ class QueryTask(PlanModel):
     missing_fields: list[str] = Field(default_factory=list, max_length=8)
     field_provenance: list[FieldProvenance] = Field(default_factory=list, max_length=24)
     depends_on: list[str] = Field(default_factory=list, max_length=4)
+    expression: FinancialExpression | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -354,6 +456,13 @@ class QueryTask(PlanModel):
             raise ValueError("An aggregation must remain aggregate or compare")
         if self.task_id in self.depends_on:
             raise ValueError("Task cannot depend on itself")
+        if self.expression is not None and (
+            self.service != "financial" or self.operation != "calculate"
+            or self.depends_on or self.parameters.formula or self.parameters.factor
+            or self.parameters.operands or self.parameters.comparison != "none"
+            or self.constraints.row_code or self.constraints.column
+        ):
+            raise ValueError("Financial expression needs a standalone calculation with input-specific row codes")
         if self.parameters.factor is not None and (
             self.service != "financial" or self.operation != "calculate"
             or self.parameters.formula != "multiply"
@@ -364,6 +473,65 @@ class QueryTask(PlanModel):
             or self.parameters.formula != "subtract" or len(self.parameters.operands) != 3
         ):
             raise ValueError("Financial equality requires three ordered subtraction inputs")
+        if self.parameters.formula == "sum_minus":
+            operands = self.parameters.operands
+            if (
+                self.service != "financial" or self.operation != "calculate"
+                or self.parameters.comparison not in {"none", "difference"}
+                or len(operands) != 3 or len(set(operands)) != 3
+            ):
+                raise ValueError("Sum minus requires three ordered financial inputs")
+            if self.depends_on:
+                if set(operands) != set(self.depends_on):
+                    raise ValueError("Sum minus must reference all three dependencies")
+            elif (
+                self.time_scope.kind not in {"date", "date_range"} or self.time_scope.intervals
+                or len(self.metrics) != 3 or len(set(map(str.casefold, operands))) != 3
+                or set(map(str.casefold, operands)) != set(map(str.casefold, self.metrics))
+            ):
+                raise ValueError("Sum minus needs three metric labels in the same date or date range")
+        if self.parameters.formula in FINANCIAL_TWO_PERIOD_FORMULAS and (
+            self.service != "financial" or self.operation != "calculate" or self.depends_on
+            or self.aggregation != "none" or self.parameters.comparison != "none"
+            or len(self.metrics) != 2 or len(set(map(str.casefold, self.metrics))) != 2
+            or self.parameters.operands != self.metrics or self.constraints.row_code
+            or self.constraints.column or self.time_scope.kind != "comparison"
+            or self.time_scope.date or self.time_scope.start or self.time_scope.end
+            or len(self.time_scope.intervals) != 2
+        ):
+            raise ValueError("Grouped financial comparison needs two ordered metrics and two periods")
+        if self.parameters.formula in FINANCIAL_TWO_PERIOD_FORMULAS:
+            recent, previous = self.time_scope.intervals
+            if (bool(recent.date) != bool(previous.date)
+                    or (recent.date or recent.end) <= (previous.date or previous.end)):
+                raise ValueError("Grouped financial comparison needs the newer period first")
+        if self.parameters.formula == "compare_growth_windows" and (
+            self.service != "financial" or self.operation != "calculate" or self.depends_on
+            or self.aggregation != "none" or self.parameters.comparison != "none"
+            or len(self.metrics) != 1 or self.parameters.operands != self.metrics
+            or self.constraints.column or self.time_scope.kind != "comparison"
+            or self.time_scope.date or self.time_scope.start or self.time_scope.end
+            or not _ordered_growth_windows(self.time_scope.intervals)
+        ):
+            raise ValueError(
+                "Growth comparison needs one metric and four ordered quarter and YTD windows"
+            )
+        if self.operation == "reported_comparison" and (
+            self.service != "financial" or len(self.metrics) != 1 or self.depends_on
+            or self.parameters.formula or self.parameters.operands or self.aggregation != "none"
+            or self.time_scope.kind not in {"date_range", "calendar_period"}
+            or not (self.time_scope.start and self.time_scope.end) or self.time_scope.intervals
+        ):
+            raise ValueError("Reported comparison needs one metric and an explicit reporting period")
+        if self.operation == "reported_attribution" and (
+            self.service != "financial" or len(self.entities) != 1
+            or self.metrics != ["aftertax_profit"] or self.depends_on
+            or self.constraints.scope != "consolidated" or self.constraints.table != "income_statement"
+            or self.parameters.formula or self.parameters.operands
+            or self.parameters.comparison not in {"none", "side_by_side"}
+            or self.time_scope.kind != "date_range" or self.time_scope.intervals
+        ):
+            raise ValueError("Reported profit attribution needs one company and an explicit reporting period")
         return self
 
 

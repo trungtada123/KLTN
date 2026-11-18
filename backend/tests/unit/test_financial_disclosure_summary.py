@@ -1,0 +1,258 @@
+import json
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from app.contexts.query.application.financial_disclosure_summary import (
+    compose_financial_disclosures,
+)
+
+PASSAGE = "Tài sản và nợ phải trả được quy đổi theo tỷ giá giao dịch thực tế cuối kỳ."
+
+
+def report():
+    public = {
+        "answer": f"Báo cáo ghi nguyên văn.\n\n{PASSAGE}",
+        "turn_id": "source-turn", "document_id": "report-1", "revision": 1, "status": "draft",
+        "report_title": "Báo cáo hợp nhất 2026",
+        "citations": [{"source_id": "original-source-id", "page": 15, "quote": PASSAGE}],
+    }
+    return public, {"task_id": "read", "service": "financial", "status": "complete",
+                    "answer": public["answer"], "financial": public}
+
+
+def gateway(text, ref="P1", quote="theo tỷ giá giao dịch thực tế cuối kỳ"):
+    draft = {"answers": [{"id": "read", "points": [{
+        "text": text, "evidence": [{"ref": ref, "quote": quote}],
+    }]}]}
+    return SimpleNamespace(_allow=Mock(), _generate=AsyncMock(return_value=json.dumps(draft)))
+
+
+@pytest.mark.asyncio
+async def test_verified_disclosure_is_synthesized_without_replacing_the_owner_bound_source():
+    public, section = report()
+    answer = "Doanh nghiệp dùng tỷ giá thực tế cuối kỳ để đổi các khoản tài sản và nợ."
+    transport = gateway(answer)
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    assert await compose_financial_disclosures(
+        "Đổi các khoản tài sản thế nào?", [section], reports, "owner", transport,
+        user_id="guest", deadline=monotonic() + 10,
+    )
+    assert section["answer"] == answer
+    assert section["financial"]["answer"] == answer
+    assert section["financial"]["citations"] == public["citations"]
+    assert section["financial"]["turn_id"] == public["turn_id"]
+    assert public["answer"].startswith("Báo cáo ghi nguyên văn.")
+    assert section["financial"]["request_context"]["summary_source_ids"] == [
+        "original-source-id",
+    ]
+    assert section["financial"]["request_context"]["summary_point_sources"] == [["original-source-id"]]
+    reports.verified_disclosure_excerpts.assert_called_once_with("owner", public)
+    prompt = transport._generate.await_args.args[0]
+    assert PASSAGE in prompt
+    assert "original-source-id" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,ref,quote", [
+    ("Doanh nghiệp dùng tỷ giá thực tế cuối kỳ.", "P2", "theo tỷ giá giao dịch thực tế cuối kỳ"),
+    ("Doanh nghiệp dùng tỷ giá thực tế cuối kỳ.", "P1", "theo tỷ giá giao dịch tại ngày mua"),
+    ("Tỷ giá cuối kỳ tăng 15% so với tỷ giá trước.", "P1", "theo tỷ giá giao dịch thực tế cuối kỳ"),
+])
+async def test_summary_keeps_source_when_citation_or_number_is_unverified(text, ref, quote):
+    public, section = report()
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    assert await compose_financial_disclosures(
+        "Đổi tài sản thế nào?", [section], reports, "owner", gateway(text, ref, quote),
+        user_id="guest", deadline=monotonic() + 10,
+    )
+    assert section["status"] == "partial"
+    assert section["financial_stop"] == "draft_unverified"
+    assert section["financial"]["citations"] == public["citations"]
+    assert "Báo cáo ghi nguyên văn" not in section["answer"]
+
+
+@pytest.mark.asyncio
+async def test_partial_narrative_keeps_the_missing_aspect_next_to_the_supported_answer():
+    public, section = report()
+    section["status"] = public["status"] = "partial"
+    public["coverage"] = {"verified_parts": 1, "unverified_requested_parts": ["tỷ giá doanh thu"]}
+    transport = gateway("Doanh nghiệp dùng tỷ giá thực tế cuối kỳ cho tài sản và nợ.")
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    assert await compose_financial_disclosures(
+        "Cả tài sản và doanh thu dùng tỷ giá nào?", [section], reports, "owner", transport,
+        user_id="guest", deadline=monotonic() + 10,
+    )
+    assert section["status"] == "partial"
+    assert section["answer"].endswith("Nguồn hiện có chưa xác nhận được phần tỷ giá doanh thu.")
+
+
+@pytest.mark.asyncio
+async def test_summary_cannot_replace_depreciation_timing_with_end_of_capitalization():
+    public, section = report()
+    public["citations"] = [
+        {"source_id": "borrowing", "page": 20,
+         "quote": "Vốn hóa lãi vay kết thúc khi tài sản được đưa vào sử dụng."},
+        {"source_id": "asset", "page": 18,
+         "quote": "Khấu hao bắt đầu khi tài sản ở trạng thái sẵn sàng sử dụng."},
+    ]
+    public["request_context"] = {"disclosure_required_sources": {
+        "thời điểm bắt đầu khấu hao": ["asset"],
+    }}
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    query = "Vốn hóa lãi vay thế nào, và khi nào bắt đầu khấu hao?"
+    incorrect = gateway("Vốn hóa kết thúc khi tài sản được đưa vào sử dụng.",
+                        "P1", "tài sản được đưa vào sử dụng")
+    rejected = section.copy()
+    await compose_financial_disclosures(
+        query, [rejected], reports, "owner", incorrect, user_id="guest", deadline=monotonic() + 10,
+    )
+    assert rejected["financial_stop"] == "draft_unverified"
+    correct = gateway("Bắt đầu khấu hao khi tài sản đã sẵn sàng sử dụng.",
+                      "P2", "ở trạng thái sẵn sàng sử dụng")
+    assert await compose_financial_disclosures(
+        query, [section], reports, "owner", correct, user_id="guest", deadline=monotonic() + 10,
+    )
+    assert section["financial"]["request_context"]["summary_source_ids"] == ["asset"]
+
+
+@pytest.mark.asyncio
+async def test_summary_cannot_omit_which_exchange_rate_applies_to_revenue():
+    public, section = report()
+    public["citations"].append({"source_id": "revenue", "page": 16, "quote": (
+        "Doanh thu được quy đổi theo tỷ giá tại thời điểm phát sinh giao dịch."
+    )})
+    public["request_context"] = {
+        "disclosure_required_sources": {"tỷ giá áp dụng cho doanh thu": ["revenue"]},
+    }
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    query = "Có dùng cùng tỷ giá chuyển đổi cho tài sản và doanh thu không?"
+    incorrect = gateway("Tài sản và doanh thu được trình bày theo những quy tắc khác nhau.",
+                        "P2", "theo tỷ giá tại thời điểm phát sinh giao dịch")
+    rejected = section.copy()
+    await compose_financial_disclosures(
+        query, [rejected], reports, "owner", incorrect, user_id="guest", deadline=monotonic() + 10,
+    )
+    assert rejected["financial_stop"] == "draft_unverified"
+    correct = gateway("Doanh thu được quy đổi theo tỷ giá tại ngày giao dịch.",
+                      "P2", "theo tỷ giá tại thời điểm phát sinh giao dịch")
+    assert await compose_financial_disclosures(
+        query, [section], reports, "owner", correct, user_id="guest", deadline=monotonic() + 10,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "synthesized"), [
+    ("Khoản gửi giả định thuộc đầu tư tài chính ngắn hạn vì kỳ hạn gốc 5 tháng vượt 3 tháng, "
+     "còn kỳ hạn còn lại 2 tháng nằm trong giới hạn 12 tháng.", True),
+    ("Khoản gửi được xếp vào đầu tư tài chính ngắn hạn với lãi suất 5%/năm.", False),
+    ("Khoản gửi được xếp vào đầu tư tài chính ngắn hạn với số tiền 2 tỷ đồng.", False),
+    ("Khoản gửi có kỳ hạn gốc 7 tháng thuộc đầu tư tài chính ngắn hạn.", False),
+    ("Kỳ hạn gốc trên 3 tháng và kỳ hạn còn lại không quá 12 tháng.", False),
+])
+async def test_hypothetical_terms_are_preserved_without_accepting_uncited_facts(answer, synthesized):
+    public, section = report()
+    rule = "Tiền gửi có kỳ hạn gốc trên 3 tháng và kỳ hạn còn lại không quá 12 tháng, lãi suất 5,7%/năm."
+    public["citations"] = [
+        {"source_id": "heading", "page": 21, "quote": "5. Các khoản đầu tư tài chính\na. Đầu tư tài chính ngắn hạn"},
+        {"source_id": "term", "page": 21, "quote": rule},
+    ]
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    response = {"answers": [{"id": "read", "points": [{"text": answer, "evidence": [
+        {"ref": "P1", "quote": "Đầu tư tài chính ngắn hạn"},
+        {"ref": "P2", "quote": "kỳ hạn gốc trên 3 tháng"},
+    ]}]}]}
+    transport = SimpleNamespace(_allow=Mock(), _generate=AsyncMock(return_value=json.dumps(response)))
+    await compose_financial_disclosures(
+        "Nếu khoản tiền gửi kỳ hạn gốc 5 tháng mà cuối kỳ còn 2 tháng thì xếp vào khoản nào?",
+        [section], reports, "owner", transport, user_id="guest", deadline=monotonic() + 10,
+    )
+    assert (section["answer"] == answer) is synthesized
+    assert section["status"] == ("complete" if synthesized else "partial")
+    assert section["financial"]["citations"] == public["citations"]
+
+
+@pytest.mark.asyncio
+async def test_deposit_summary_cannot_ignore_the_remaining_term_requirement():
+    public, section = report()
+    public["citations"] = [
+        {"source_id": "cash", "page": 21, "quote": "Tiền gửi có kỳ hạn gốc không quá 3 tháng là khoản tương đương tiền."},
+        {"source_id": "investment", "page": 21,
+         "quote": "Đầu tư tài chính ngắn hạn có kỳ hạn gốc trên 3 tháng và kỳ hạn còn lại không quá 12 tháng."},
+    ]
+    public["request_context"] = {"disclosure_required_sources": {
+        "điều kiện xếp tiền gửi vào tương đương tiền": ["cash"],
+        "điều kiện về kỳ hạn còn lại của đầu tư ngắn hạn": ["investment"],
+    }}
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    await compose_financial_disclosures(
+        "Nếu tiền gửi kỳ hạn gốc 5 tháng mà chỉ còn 2 tháng thì xếp vào tương đương tiền hay đầu tư ngắn hạn?",
+        [section], reports, "owner", gateway(
+            "Khoản gửi thuộc đầu tư ngắn hạn bất kể thời gian còn lại, vì kỳ hạn gốc vượt 3 tháng của tương đương tiền.",
+            quote="kỳ hạn gốc không quá 3 tháng",
+        ), user_id="guest", deadline=monotonic() + 10,
+    )
+    assert section["status"] == "partial"
+    assert "bất kể" not in section["answer"]
+
+    answer = "Khoản gửi giả định thuộc tương đương tiền vì kỳ hạn gốc đúng 3 tháng, trong giới hạn của báo cáo."
+    boundary = {**section, "answer": public["answer"], "status": "complete", "financial": public}
+    await compose_financial_disclosures(
+        "Giả sử tiền gửi kỳ hạn gốc 3 tháng, còn 1 tháng thì xếp vào đâu?",
+        [boundary], reports, "owner", gateway(answer, quote="kỳ hạn gốc không quá 3 tháng"),
+        user_id="guest", deadline=monotonic() + 10,
+    )
+    assert boundary["status"] == "complete"
+    assert boundary["answer"] == answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["deadline", "provider", "source"])
+async def test_raw_disclosure_never_becomes_the_answer_when_ai_cannot_finish(failure):
+    public, section = report()
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=[] if failure == "source" else public["citations"],
+    ))
+    transport = SimpleNamespace(_allow=Mock(), _generate=AsyncMock(side_effect=TimeoutError))
+    assert await compose_financial_disclosures(
+        "Đổi các khoản tài sản thế nào?", [section], reports, "owner", transport,
+        user_id="guest", deadline=monotonic() + (0 if failure == "deadline" else 10),
+    )
+    assert section["status"] == "partial"
+    assert section["financial"]["request_context"]["answer_path"] == "verified_passage_only"
+    assert section["financial"]["citations"] == public["citations"]
+    assert PASSAGE not in section["answer"]
+    assert PASSAGE in public["answer"]
+
+
+@pytest.mark.asyncio
+async def test_disclosure_gets_one_correction_for_a_rejected_ai_answer():
+    public, section = report()
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(
+        return_value=public["citations"],
+    ))
+    answer = "Khi đổi tài sản và nợ, doanh nghiệp áp dụng tỷ giá thực tế tại thời điểm cuối kỳ."
+    transport = gateway(answer)
+    transport._generate.side_effect = ["{}", transport._generate.return_value]
+    await compose_financial_disclosures(
+        "Tài sản được quy đổi theo tỷ giá nào?", [section], reports, "owner", transport,
+        user_id="guest", deadline=monotonic() + 10,
+    )
+    assert section["answer"] == answer
+    assert section["status"] == "complete"
+    assert transport._generate.await_count == 2

@@ -193,6 +193,8 @@ def _financial(section, task):
         )
     elif formula in ("add", "mean"):
         valid_operands = 2 <= len(operands) <= 4
+    elif formula == "sum_minus":
+        valid_operands = len(operands) == 3 and all(operands) and len({cell[0] for cell in operands}) == 3
     else:
         valid_operands = (
             formula in ("subtract", "ratio", "percent_change", "percent_of_total", "loss_margin")

@@ -2,13 +2,20 @@
 
 import asyncio
 from copy import deepcopy
-from datetime import date
+from datetime import UTC, date, datetime
 from threading import Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
-from app.contexts.query.application.query_plan import QueryTask
+from app.api.v1.query import (
+    FinancialFollowup,
+    QueryRequest,
+    QueryResponse,
+    _guard_worker_clarification,
+    _resume_verified_financial_comparison,
+)
+from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
 from app.integrations.financial_query_tasks import FinancialTaskExecutor, _bind_document
 from app.integrations.financial_reports import ReportError, report_wait
@@ -944,6 +951,263 @@ def pinned_report(rows):
 
 
 @pytest.mark.asyncio
+async def test_dynamic_expression_binds_every_named_cell_and_rejects_a_source_substitution():
+    rows = [
+        cell("primary", period_start="2025-01-01", quote="1.200"),
+        cell("prior", day="2024-06-30", period_start="2024-01-01", quote="1.000", col=4),
+    ]
+    reports = pinned_report(rows)
+    inputs = [
+        {"id": key, "source_id": row["source_id"], "metric": row["label"],
+         "time_scope": {"kind": "date_range", "start": row["period_start"], "end": row["day"]}}
+        for key, row in zip(("first", "second"), rows, strict=True)
+    ]
+    request = task(operation="calculate", constraints={}, expression={
+        "inputs": inputs, "steps": [{"id": "growth", "op": "percent_change", "args": ["first", "second"]}],
+        "result": "growth", "result_unit": "percent",
+    })
+    result = await executor(reports)(request, {})
+    assert result["status"] == "complete"
+    assert result["calculation"]["value"] == "20.0"
+    assert result["publication_validation"]["source_ids"] == ["primary", "prior"]
+    assert reports._exact.pdf_reads == 2
+
+    publish = reports.answer_registered_cell
+
+    def wrong_source(owner, document_id, source_id, **options):
+        return publish(owner, document_id, "primary", **options)
+
+    reports.answer_registered_cell = wrong_source
+    result = await executor(reports)(request, {})
+    assert result["status"] == "partial"
+    assert "calculation" not in result
+    assert result["warnings"] == ["financial_expression_inputs_unverified"]
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("formula", [
+    "compare_absolute_changes", "percent_of_total_change", "magnitude_share_change",
+])
+async def test_grouped_financial_calculation_reuses_four_verified_cells(formula):
+    days = ("2025-06-30", "2024-12-31")
+    rows = [
+        cell(source, day, label=label, quote=value, duration_months=None, row=row, col=col)
+        for label, row, sources, values in (
+            ("First amount", 8, ("a_c", "a_p"), ("(10)", "(20)")),
+            ("Second amount", 9, ("b_c", "b_p"), ("200", "200")),
+        )
+        for source, day, value, col in zip(sources, days, values, (3, 4), strict=True)
+    ]
+    reports = pinned_report(rows)
+    labels = ["First amount", "Second amount"]
+    request = task(
+        operation="calculate", metrics=labels, constraints={},
+        time_scope={"kind": "comparison", "intervals": [{"date": day} for day in days]},
+        parameters={"formula": formula, "operands": labels},
+    )
+    result = await executor(reports)(request, {})
+    assert result["status"] == "complete"
+    assert result["publication_validation"]["source_ids"] == ["a_c", "a_p", "b_c", "b_p"]
+    assert [p["value"] for p in result["verified_numerics"]] == ["-10", "-20", "200", "200"]
+    if formula == "compare_absolute_changes":
+        assert result["calculation"]["changes"] == ["10", "0"]
+        assert "First amount biến động nhiều hơn" in result["answer"]
+    else:
+        assert result["calculation"]["unit"] == "percentage_point"
+        assert result["calculation"]["value"] == ("5" if formula == "percent_of_total_change" else "-5")
+        assert "5,0000 điểm phần trăm" in result["answer"]
+    assert len(result["source_turns"]) == 4 and not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_acronym_in_question_and_plan_refines_to_the_registered_specific_row():
+    rows = [
+        cell("total", label="Tài sản tài chính", quote="9.000", row=9),
+        cell("specific", label="Các tài sản tài chính ghi nhận thông qua lãi/lỗ (FVTPL)", row=10),
+    ]
+    reports = pinned_report(rows)
+    request = task(
+        metrics=["Tài sản tài chính"], constraints={},
+        financial_search_query="Các tài sản tài chính ghi nhận thông qua lãi/lỗ FVTPL",
+    )
+    questions = [
+        ("Tài sản tài chính loại fvtpl là bao nhiêu?", "specific"),
+        ("Tài sản tài chính là bao nhiêu?", "total"),
+    ]
+    for question, expected in questions:
+        run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)
+        result = await run(request, {})
+        assert result["verified_numeric"]["source_id"] == expected
+    assert not reports.calls
+
+
+@pytest.mark.parametrize(
+    ("comparison", "formula", "unit", "order", "expected"),
+    [
+        ("difference", "subtract", None, ["2025-06-30", "2024-06-30"], ["1200", "1000"]),
+        ("percent_change", "percent_change", "%", ["2025-06-30", "2024-06-30"], ["1200", "1000"]),
+        ("ratio", "ratio", "lần", ["2024-06-30", "2025-06-30"], ["1000", "1200"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_typed_compare_uses_ordered_input_cells_with_redundant_formula(
+    comparison, formula, unit, order, expected,
+):
+    reports = pinned_report([cell(), cell("prior", day="2024-06-30", quote="1.000", col=4)])
+    requested = task(
+        operation="compare",
+        time_scope={"kind": "comparison", "intervals": [
+            {"start": "2025-01-01", "end": "2025-06-30"},
+            {"start": "2024-01-01", "end": "2024-06-30"},
+        ]},
+        parameters={"comparison": comparison, "formula": formula, "operands": order},
+        constraints={"document_id": reports.document["document_id"], "unit": unit},
+    )
+    result = await executor(reports)(requested, {})
+    assert result["status"] == "complete"
+    assert [proof["value"] for proof in result["verified_numerics"]] == expected
+    assert not reports.calls
+
+
+@pytest.mark.parametrize(
+    "step", ["metric", "period", "default_period", "already_chosen", "explicit_metric_period"],
+)
+@pytest.mark.asyncio
+async def test_archived_comparison_resumes_verified_periods_and_preserves_metric_choice(step):
+    label = "Doanh thu hoạt động tài chính"
+    document = "report-AAA"
+    turn_id = "same-owned-turn"
+    refs = {
+        "statement": "income_statement", "table_id": "page-9", "label": label, "code": "21",
+        "heading": "Báo cáo kết quả hoạt động kinh doanh",
+    }
+    reports = pinned_report([
+        cell("income-current", quote="1.200", **refs),
+        cell("income-prior", day="2024-06-30", quote="1.000", col=4, **refs),
+        cell("cash-current", label="Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia"),
+        cell("cash-prior", day="2024-06-30", label="Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia"),
+    ])
+    explicit_metric = step == "explicit_metric_period"
+    requested = task(
+        operation="compare", metrics=["financial_income" if explicit_metric else "revenue"],
+        time_scope={"kind": "comparison", "intervals": [
+            {"start": "2025-01-01", "end": "2025-06-30"},
+            {"start": "2024-01-01", "end": "2024-06-30"},
+        ]},
+        parameters={
+            "comparison": "percent_change", "formula": "percent_change",
+            "operands": ["2025-06-30", "2024-06-30"],
+        },
+        constraints={"document_id": document, "scope": "separate", "unit": "%"},
+    )
+    plan = QueryPlan(
+        original_question="doanh thu so với cùng kì năm trước như thế nào",
+        action="execute", tasks=[requested],
+    )
+    metric_source = {
+        "status": "clarify", "turn_id": turn_id, "document_id": document, "revision": 1,
+        "answer": "Bạn muốn xem chỉ tiêu nào? Các mục dưới đây có ý nghĩa khác nhau.",
+        "options": [{"id": "metric-2", "label": label}],
+    }
+    period_source = {
+        **metric_source, "revision": 2,
+        "answer": "Bạn muốn xem kỳ hoặc ngày nào? Mốc này cần được xác nhận.",
+        "options": [{"id": "primary-period", "label": "6 tháng đầu năm 2025"}],
+    }
+    duplicate_source = {
+        **period_source, "revision": 3, "options": [],
+        "answer": "Mình đang hỏi lại một phần đã được bạn chọn.",
+    }
+    source = {"metric": metric_source, "already_chosen": duplicate_source}.get(step, period_source)
+    section = {"task_id": requested.task_id, "financial": source, "status": "clarify"}
+    unrelated = {"task_id": "other", "status": "complete", "answer": "Tin tức đã hoàn tất."}
+    saved = {"query_plan": plan.model_dump(mode="json"), "sections": [section, unrelated]}
+    metric_click = {"turn_id": turn_id, "revision": 1, "option_id": "metric-2"}
+    period_click = {"turn_id": turn_id, "revision": 2, "option_id": "primary-period"}
+    archived = [
+        SimpleNamespace(
+            response={"sections": [{"financial": period_source}]}, question=label,
+            request_context={"resolved_options": {"financial_followup": metric_click}},
+        ),
+        SimpleNamespace(response={"sections": [{"financial": metric_source}]}, request_context={}),
+    ]
+    if step == "already_chosen":
+        archived.insert(0, SimpleNamespace(
+            response={"sections": [{"financial": duplicate_source}]},
+            question="6 tháng đầu năm 2025",
+            request_context={"resolved_options": {"financial_followup": period_click}},
+        ))
+    db = SimpleNamespace(scalars=lambda _query: SimpleNamespace(
+        all=lambda: [] if explicit_metric else archived,
+    ))
+    followup = {
+        "metric": metric_click,
+        "period": period_click,
+        "default_period": {"turn_id": turn_id, "revision": 2},
+        "already_chosen": {"turn_id": turn_id, "revision": 3},
+        "explicit_metric_period": period_click,
+    }[step]
+    request = QueryRequest(
+        question="nào cũng được" if step.endswith("period") or step == "already_chosen"
+        else "Không dùng nội dung ô nhập",
+        options={"financial_followup": followup},
+    )
+    result = await _resume_verified_financial_comparison(
+        request, db, reports, "owner", saved, section, source,
+        FinancialFollowup.model_validate(followup), now=datetime(2026, 11, 18, tzinfo=UTC),
+    )
+    assert result.status == "success"
+    assert result.sections[1] == unrelated
+    assert result.query_plan["tasks"][0]["metrics"] == [
+        "financial_income" if explicit_metric else label,
+    ]
+    assert [proof["source_id"] for proof in result.sections[0]["verified_numerics"]] == [
+        "income-current", "income-prior",
+    ]
+    assert not reports.calls
+
+
+@pytest.mark.parametrize("mode", ["repeat", "changed_period", "wrong_row"])
+def test_unresolved_legacy_worker_comparison_cannot_repeat_period_or_publish_draft(mode):
+    period = "6 tháng đầu năm 2025"
+    question = "Bạn muốn xem kỳ hoặc ngày nào?"
+    current = {
+        "status": "clarify", "answer": question, "options": [{"id": "period-1", "label": period}],
+    }
+    next_answer = {
+        "status": "clarify", "answer": question, "options": [{
+            "id": "period-2",
+            "label": "Bán niên 2025" if mode == "repeat" else "Quý II/2025",
+        }],
+    }
+    if mode == "wrong_row":
+        next_answer = {
+            "status": "draft", "answer": "Doanh thu đạt 9.999 đồng.",
+            "citations": [{"page": 10, "source_id": "wrong-cash-flow", "quote": "9.999"}],
+        }
+    response = QueryResponse(
+        trace_id="trace", status="success" if mode == "wrong_row" else "partial",
+        answer=next_answer["answer"], financial=next_answer, dataset_snapshot_id="financial_report",
+        warnings=[], claims=[],
+    )
+    followup = FinancialFollowup(turn_id="owned-turn", revision=1, option_id="period-1")
+    section = {"task_id": "a"}
+    saved = {"query_plan": {"tasks": [{"task_id": "a", "operation": "compare"}]}}
+    _guard_worker_clarification(response, saved, section, current, followup, period)
+    if mode == "repeat":
+        assert response.financial["status"] == "review_required"
+        assert period in response.answer and response.financial["options"] == []
+    elif mode == "changed_period":
+        assert response.financial["status"] == "clarify"
+        assert response.financial["options"] == next_answer["options"]
+    else:
+        assert response.financial["status"] == "review_required" and response.status == "partial"
+        assert "9.999" not in response.answer and response.financial["citations"] == []
+        assert response.financial["candidate_sources"][0]["source_id"] == "wrong-cash-flow"
+
+
+@pytest.mark.asyncio
 async def test_cash_shorthand_keeps_both_report_scopes_before_calculating_difference():
     balance = "statement_of_financial_position"
     label = "Tiền và các khoản tương đương tiền"
@@ -1015,6 +1279,64 @@ async def test_cash_shortfall_answers_the_question_in_either_operand_order(cash_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dependencies", [False, True])
+async def test_sum_minus_calculates_three_verified_cells_in_order(dependencies):
+    balance = "statement_of_financial_position"
+    labels = ["fvtpl_financial_assets", "Tiền và các khoản tương đương tiền", "Nợ ngắn hạn"]
+    ids = ["assets", "cash", "debt"]
+    reports = pinned_report([
+        cell(ids[0], label="Các tài sản tài chính ghi nhận thông qua lãi/lỗ (FVTPL)",
+             duration_months=None, statement=balance, code="112", quote="900"),
+        cell(ids[1], label=labels[1], duration_months=None, statement=balance, code="111", quote="200"),
+        cell(ids[2], label="Nợ phải trả ngắn hạn", duration_months=None,
+             statement=balance, code="310", quote="800", page=8),
+    ])
+    time_scope = {"kind": "date", "date": "2025-06-30"}
+    constraints = {"scope": "separate", "table": balance}
+    question = "Giả sử bán tài sản FVTPL rồi cộng với tiền và trả hết nợ ngắn hạn, dư hay thiếu bao nhiêu?"
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)
+    inputs = {}
+    if dependencies:
+        for identity, label in zip(ids, labels, strict=True):
+            lookup = task(task_id=identity, metrics=[label], time_scope=time_scope, constraints=constraints)
+            inputs[identity] = await run(lookup, {})
+    result = await run(task(
+        operation="calculate", metrics=labels, time_scope=time_scope, constraints=constraints,
+        depends_on=list(inputs), parameters={"formula": "sum_minus", "comparison": "difference",
+                                           "operands": ids if dependencies else labels},
+    ), inputs)
+
+    assert result["status"] == "complete"
+    assert result["calculation"]["formula"] == "sum_minus"
+    assert result["calculation"]["value"] == "300"
+    assert [proof["source_id"] for proof in result["calculation"]["operand_proofs"]] == ids
+    assert [source["citations"][0]["source_id"] for source in result["source_turns"]] == ids
+    assert "Theo giả định đã nêu, tổng hai khoản đầu là 1.100 đồng." in result["answer"]
+    assert "còn dư 300 đồng" in result["answer"]
+    assert reports.calls == []
+
+
+@pytest.mark.parametrize(("field", "altered"), [
+    ("day", "2024-12-31"), ("scope", "combined"), ("source_id", "cash"),
+    ("document_id", "other-report"), ("period_start", "2025-01-01"), ("unit", None),
+])
+def test_sum_minus_cannot_mix_or_duplicate_source_cells(field, altered):
+    order = ["assets", "cash", "debt"]
+    calculation = task(operation="calculate", metrics=order,
+                       time_scope={"kind": "date", "date": "2025-06-30"},
+                       parameters={"formula": "sum_minus", "operands": order})
+    proofs = [
+        {"value": "20", "unit": "vnd", "ticker": "AAA", "source_id": identity,
+         "document_id": "report", "document_sha256": "a" * 64, "scope": "separate",
+         "period_start": None, "day": "2025-06-30"}
+        for identity in order
+    ]
+    proofs[-1][field] = altered
+
+    assert FinancialTaskExecutor._arithmetic(calculation, proofs) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("equity, matches", [("900.000.000", True), ("899.999.999", False)])
 async def test_bound_subtraction_checks_third_verified_cell_across_pages_and_units(equity, matches):
     statement = "statement_of_financial_position"
@@ -1052,7 +1374,8 @@ async def test_bound_subtraction_checks_third_verified_cell_across_pages_and_uni
 
 
 @pytest.mark.asyncio
-async def test_bound_two_period_subtraction_uses_explicit_order_without_dependencies():
+@pytest.mark.parametrize("full_range", [False, True])
+async def test_bound_two_period_subtraction_uses_explicit_order_without_dependencies(full_range):
     reports = pinned_report([cell(), cell("prior", "2024-06-30", quote="(300)")])
     time_scope = {
         "kind": "comparison", "intervals": [
@@ -1060,7 +1383,8 @@ async def test_bound_two_period_subtraction_uses_explicit_order_without_dependen
             {"start": "2024-01-01", "end": "2024-06-30"},
         ],
     }
-    order = ["2024-06-30", "2025-06-30"]
+    days = ["2024-06-30", "2025-06-30"]
+    order = [f"{day[:4]}-01-01..{day}" for day in days] if full_range else days
     run = executor(reports)
     result = await run(task(
         operation="calculate", time_scope=time_scope,
@@ -1069,12 +1393,19 @@ async def test_bound_two_period_subtraction_uses_explicit_order_without_dependen
 
     assert result["status"] == "complete"
     assert result["calculation"]["value"] == "-1500"
-    assert [p["day"] for p in result["calculation"]["operand_proofs"]] == order
+    assert [p["day"] for p in result["calculation"]["operand_proofs"]] == days
     assert reports.calls == []
 
     result = await run(task(
         operation="calculate", time_scope=time_scope,
         parameters={"formula": "subtract", "operands": ["2024-12-31", "2025-06-30"]},
+    ), {})
+    assert result["status"] == "review_required" and "calculation" not in result
+    assert reports.calls == []
+
+    result = await run(task(
+        operation="calculate", time_scope=time_scope,
+        parameters={"formula": "subtract", "operands": ["2025-06-30", "2025-01-01..2025-06-30"]},
     ), {})
     assert result["status"] == "review_required" and "calculation" not in result
     assert reports.calls == []

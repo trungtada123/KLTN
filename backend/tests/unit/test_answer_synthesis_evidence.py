@@ -105,6 +105,7 @@ def test_financial_uses_validated_cells_and_reuses_ordered_operand_refs():
     ("multiply", 1, "1.5", True), ("multiply", 1, None, False),
     ("multiply", 2, "1.5", False), ("multiply", 1, "1e5", False),
     ("mean", 3, None, True), ("add", 4, None, True),
+    ("sum_minus", 3, None, True), ("sum_minus", 2, None, False),
     ("mean", 5, None, False), ("loss_margin", 2, None, True),
 ])
 def test_synthesis_keeps_new_financial_formula_arity_and_operand_evidence(

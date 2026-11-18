@@ -1009,6 +1009,10 @@
 }
 .financial-verified-value { color: var(--text-main); font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .financial-report-answer, .financial-source-detail blockquote { white-space: pre-wrap; overflow-wrap: anywhere; }
+.financial-report-answer > p + p { margin-block-start: 0.65em; }
+.financial-source-number { color: var(--brand-primary); font-variant-numeric: tabular-nums; }
+.financial-report-sources { display: grid; gap: 8px; border-block-start: 1px solid var(--border-main); padding-block-start: 10px; }
+.financial-report-sources > h3 { margin: 0; font-size: 0.875rem; }
 .financial-report-citations, .financial-clarification-history { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .financial-related-excerpts > summary { cursor: pointer; }
 .financial-related-excerpts > p { margin-block: 8px; }

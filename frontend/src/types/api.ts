@@ -14,6 +14,7 @@ export type QueryResponse = {
   query_plan?: Record<string, unknown>;
   sections?: QuerySection[];
   synthesis?: { answer: string; source_refs: string[] } | null;
+  financial_summary?: { answer: string; mode: "ai" | "fallback"; elapsed_ms: number; task_ids?: string[] } | null;
   clarification?: PlanClarification | null;
 };
 
@@ -25,6 +26,7 @@ export type PlanClarification = {
   options: Array<{ label: string; value: string }>;
   supported_option_indices?: number[];
 };
+type FinancialCellProof = { kind: string; source_id: string };
 export type QuerySection = {
   task_id: string;
   service: "market" | "news" | "financial" | "general";
@@ -39,6 +41,14 @@ export type QuerySection = {
   financial_stop?: FinancialStop;
   financial_alternative?: { title: string; period_end: string; document_id: string; question: string };
   calculation?: Record<string, unknown>;
+  verified_numeric?: FinancialCellProof;
+  verified_numerics?: FinancialCellProof[];
+  publication_validation?: { valid: boolean; source_ids?: string[] };
+  comparison_proof?: {
+    reason_source_id: string;
+    adjustment_source_id: string;
+    bases: { basis: string; cell_source_ids: string[] }[];
+  };
   sql_trace?: Record<string, unknown>;
 };
 

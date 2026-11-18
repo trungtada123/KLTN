@@ -50,6 +50,7 @@ _MARKET_LABELS = {
 _AGGREGATE_LABELS = {"mean": "bình quân", "min": "thấp nhất", "max": "cao nhất", "sum": "tổng"}
 _FORMULA_LABELS = {
     "subtract": "Chênh lệch", "add": "Tổng", "multiply": "Tích", "mean": "Bình quân",
+    "sum_minus": "Kết quả sau khi cộng rồi trừ",
     "ratio": "Tỷ số", "percent_change": "Tỷ lệ thay đổi", "percent_of_total": "Tỷ trọng",
     "loss_margin": "Tỷ lệ lỗ",
 }

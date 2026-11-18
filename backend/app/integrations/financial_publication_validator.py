@@ -23,7 +23,9 @@ from pathlib import Path
 from time import monotonic
 
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
-from app.integrations.financial_interim_primary_rows import recover_interim_rows
+from app.integrations.financial_exact_lookup import _COMMA_GROUPED_NUMBER, _amount
+from app.integrations.financial_exact_lookup import _NUMBER as _SOURCE_INTEGER
+from app.integrations.financial_interim_primary_rows import _canonical, recover_interim_rows
 from app.integrations.financial_statement_continuation import continuation_unit_witness
 
 _TABLE_ALIASES = {
@@ -79,6 +81,8 @@ _EXPLICIT_COLUMN_INTERVAL = re.compile(
     r"tu(?: ngay)? (\d{1,2}) (\d{1,2}) (\d{4}) (?:den|toi)(?: ngay)? (\d{1,2}) (\d{1,2}) (\d{4})"
 )
 _UNSTATED_UNIT = "MISSING_SOURCE_UNIT_OWNERSHIP"
+_STATEMENT_FORM_UNIT = re.compile(r"mau (?:so |bieu )?b ?(0[23])a? dn don vi(?: tinh)? (.+)")
+_ROW_ORDINAL = re.compile(r"^\d{1,2}\s+(?=[^\W\d_])")
 _STATED_QUANTITY = re.compile(
     r"\b(?:balance|amount|profit|loss|revenue|value|earnings|income|cash|assets?|equity|"
     r"liabilities|ratio|số dư|giá trị|lợi nhuận|doanh thu|tài sản|nợ phải trả|tỷ lệ)\b"
@@ -179,7 +183,14 @@ def metric_names(value: object) -> set[str]:
         name = "vay ngan han"
     name = re.sub(r"^(?:gia tri )?(?:hao mon|khau hao) luy ke\b", "hao mon luy ke", name)
     name = re.sub(r"^ln sau thue\b", "loi nhuan sau thue", name)
+    name = re.sub(
+        r"^doanh thu thuan (?:ve|tu) ban hang va cung cap dich vu$",
+        "doanh thu thuan ban hang va cung cap dich vu",
+        name,
+    )
     names = {name} - {""}
+    if "_" in name:
+        names.add(" ".join(name.split("_")))
     if names & {"tong tai san", "tong cong tai san", "total_assets"}:
         names.update({"tong tai san", "tong cong tai san", "total_assets"})
     for concept, aliases in FINANCIAL_METRIC_ALIASES.items():
@@ -252,6 +263,20 @@ def printed_metric_names(value: object) -> set[str]:
 
 _ASSET_GROUP = re.compile(r"\b(?:tai san co dinh (?:huu hinh|vo hinh|thue tai chinh)|bat dong san dau tu)\b")
 _ASSET_ACCUMULATED = re.compile(r"(?:gia tri )?(?:hao mon|khau hao) luy ke")
+_CUSTOMER_LOAN_LABELS = {"cho vay khach hang", "du no cho vay khach hang", "du no khach hang"}
+_CUSTOMER_LOAN_PROVISION = re.compile(r"du phong (?:rui ro )?(?:cho vay |du no )khach hang")
+_GROSS_LOAN_LABELS = {
+    "gross_customer_loans", "gross customer loans", "gross loans to customers",
+    *(
+        f"{label} {qualification}"
+        for label in _CUSTOMER_LOAN_LABELS
+        for qualification in ("gop", "truoc du phong", "truoc khi tru du phong")
+    ),
+}
+
+
+def qualified_gross_customer_loans(value: object) -> bool:
+    return bool(metric_names(value) & _GROSS_LOAN_LABELS)
 
 
 def qualified_asset_metric(value: str) -> bool:
@@ -291,6 +316,79 @@ def _asset_breakdown_parents(index, table, positions, metrics):
         ):
             parents[cost["id"]] = parents[accumulated["id"]] = parent
     return parents
+
+
+def _prove_gross_loan_rows(index, table, positions, metrics, rows) -> None:
+    """Verify the numbered gross and provision children of a customer-loan total."""
+    by_address = defaultdict(list)
+    for row in rows:
+        by_address[row["row"], row["col"]].append(row)
+
+    def label_at(position):
+        labels = [cell for cell in positions.get(position, ()) if cell["id"] in metrics]
+        return labels[0] if len(labels) == 1 and _canonical(index, table, labels[0]) else None
+
+    def ordinal(label):
+        candidates = [
+            cell for cell in positions[label["row"]]
+            if cell["col"] == label["col"] - 1 and cell.get("colspan", 1) == 1
+            and cell.get("rowspan", 1) == 1
+        ]
+        if len(candidates) == 1 and _canonical(index, table, candidates[0]):
+            return candidates[0]
+        return None
+
+    for position, gross_col in by_address:
+        gross = label_at(position)
+        if not gross or fold(gross["markdown"]) not in _CUSTOMER_LOAN_LABELS:
+            continue
+        total, provision = label_at(position - 1), label_at(position + 1)
+        if not (
+            total and provision and total["col"] == gross["col"] == provision["col"] < gross_col
+            and fold(total["markdown"]) == fold(gross["markdown"])
+            and _CUSTOMER_LOAN_PROVISION.fullmatch(fold(provision["markdown"]))
+        ):
+            continue
+        labels = [total, gross, provision]
+        ordinals = [ordinal(label) for label in labels]
+        if not all(ordinals):
+            continue
+        section, first, second = (fold(cell["markdown"]) for cell in ordinals)
+        if not re.fullmatch(r"[ivxlcdm]+", section) or (first, second) != ("1", "2"):
+            continue
+        value_rows = [by_address.get((label["row"], gross_col), ()) for label in labels]
+        if any(len(candidates) != 1 for candidates in value_rows):
+            continue
+        net_row, gross_row, provision_row = (candidates[0] for candidates in value_rows)
+        triplet = (net_row, gross_row, provision_row)
+        if not (gross_row.get("day") and gross_row.get("scope") and unit_name(gross_row.get("unit"))):
+            continue
+        if any(
+            row.get("period_status") != "VERIFIED" or row.get("period_kind") != "instant"
+            or row.get("scope") != gross_row["scope"] or row.get("unit") != gross_row["unit"]
+            or row.get("day") != gross_row["day"] for row in triplet
+        ):
+            continue
+        value_cells = [index["cells"].get(row["source_id"], (None, None))[1] for row in triplet]
+        if any(
+            not cell or not _canonical(index, table, cell)
+            or (cell["row"], cell["col"], cell["markdown"]) != (row["row"], row["col"], row["quote"])
+            for cell, row in zip(value_cells, triplet, strict=True)
+        ):
+            continue
+        quotes = [cell["markdown"] for cell in value_cells]
+        if any(not (_SOURCE_INTEGER.fullmatch(quote) or _COMMA_GROUPED_NUMBER.fullmatch(quote))
+               for quote in quotes):
+            continue
+        net_value, gross_value, provision_value = (int(_amount(quote)) for quote in quotes)
+        # Arithmetic only corroborates the source-proved structure and role.
+        if not (0 <= net_value < gross_value and provision_value < 0
+                and net_value == gross_value + provision_value):
+            continue
+        gross_row.update(
+            loan_balance_basis="gross",
+            loan_balance_source_ids=[cell["id"] for cell in (*labels, *ordinals, *value_cells)],
+        )
 
 
 def note_section_reference(heading: str) -> str | None:
@@ -339,6 +437,42 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             }
         )
         names = names_for(requested)
+        if names & {"inventory_net", "net_inventory", "hang ton kho sau du phong",
+                    "hang ton kho sau khi tru du phong"}:
+            printed = names_for(row.get("label", ""))
+            if not table_matches("statement_of_financial_position", row) or not (
+                printed & names
+                or str(row.get("code") or row.get("row_code")) == "140" and "hang ton kho" in printed
+            ):
+                return False
+            names |= printed
+        if qualified_gross_customer_loans(requested):
+            if not table_matches("statement_of_financial_position", row):
+                return False
+            if not (
+                qualified_gross_customer_loans(row.get("label", ""))
+                or row.get("loan_balance_basis") == "gross" and row.get("loan_balance_source_ids")
+            ):
+                return False
+            names |= names_for(row.get("label", ""))
+        if "financial_income" in names and (
+            table_matches("cash_flow", row) or not names & names_for(row.get("label", ""))
+        ):
+            return False
+        if "operating_cash_flow" in names and (
+            not table_matches("cash_flow", row) or not names & names_for(row.get("label", ""))
+        ):
+            return False
+        if names <= {"doanh thu thuan", "doanh_thu_thuan"} and "doanh thu thuan" in names and any(
+            re.fullmatch(r"doanh thu thuan (?:ve |tu )?(?:ban hang va )?cung cap dich vu", label)
+            for label in labels
+        ):
+            names |= labels
+        if "gross_profit" in names and table_matches("income_statement", row):
+            names |= {
+                label for label in printed_metric_names(row.get("label", ""))
+                if re.fullmatch(r"loi nhuan gop ve (?:ban hang va )?cung cap dich vu", label)
+            }
         if constraints.row_code and (
             constraints.table or row.get("source_kind") == "registered_split_cell"
         ):
@@ -395,9 +529,8 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
 
 def preferred_candidates(task, rows, *, printed_names: bool = False) -> list[Mapping]:
     candidates = [row for row in rows if row_matches(task, row, printed_names=printed_names)]
-    # A primary income-statement profit and its cash-flow reconciliation input
-    # are distinct addresses. Prefer the primary role for an unconstrained
-    # profit lookup; an explicit requested table/code always takes precedence.
+    # An income-statement measure and its cash-flow reconciliation input are
+    # distinct addresses. Prefer the primary role for unconstrained lookups.
     if not task.constraints.table and not task.constraints.row_code and len(task.metrics) == 1:
         names = metric_names(task.metrics[0])
         if names & set(FINANCIAL_METRIC_ALIASES):
@@ -900,6 +1033,35 @@ def _table_presentation_unit(unit: Mapping, index: Mapping, table_id: str, headi
     return {"unit": name, "unit_source_id": source_id}
 
 
+def _primary_statement_headers(index, table, item, heading):
+    """Recover a statement form's declaration and a two-line code label."""
+    statement = {"heading": heading}
+    form = ("02" if table_matches("income_statement", statement)
+            else "03" if table_matches("cash_flow", statement) else None)
+    boundary = (item.get("period_revision_proof") or {}).get("header_band_end_row_exclusive")
+    if not form or type(boundary) is not int or not 2 <= boundary <= 4:
+        return {}, {}
+    headers = {
+        (cell["row"], cell["col"]): cell for cell in table["cells"]
+        if cell["row"] < boundary and _canonical(index, table, cell)
+    }
+    top_text = [cell for cell in table["cells"] if cell["row"] == 0 and cell["markdown"].strip()]
+    declaration = {}
+    if len(top_text) == 1:
+        cell = top_text[0]
+        quote = fold(re.sub(r"<br\s*/?>", " ", cell["markdown"], flags=re.I))
+        if ((match := _STATEMENT_FORM_UNIT.fullmatch(quote)) and match[1] == form
+                and (0, cell["col"]) in headers and (unit := unit_name(match[2]))):
+            declaration = {"unit": unit, "unit_source_id": cell["id"]}
+    split_codes = {}
+    for (row, col), cell in headers.items():
+        below = headers.get((row + 1, col))
+        if (below and fold(cell["markdown"]) == "ma" and fold(below["markdown"]) == "so"
+                and cell.get("colspan", 1) == below.get("colspan", 1) == 1):
+            split_codes[col] = row + 1
+    return declaration, split_codes
+
+
 def _split_source_rows(source, reviewed_units):
     """Project verified split rows without replacing either original cell address."""
     index = source.index
@@ -1050,12 +1212,16 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
         heading = " ".join(dict.fromkeys(
             h["proof"]["exact_quote"] for h in item.get("headings", [])
         ))
+        statement_unit, split_codes = _primary_statement_headers(index, table, item, heading)
+        for col, position in split_codes.items():
+            code_header_rows.setdefault(col, position)
         note_heading = _note_heading(index, table, item)
         asset_parents = (
             _asset_breakdown_parents(index, table, rows_by_position, metrics)
             if table_matches("statement_of_financial_position", {"heading": heading}) else {}
         )
         statement_period = _statement_period_witness(index, item, table)
+        table_start = len(rows)
         for sid in item.get("numeric_source_ids", []):
             table_id, cell = index["cells"][sid]
             if table_id != table["table_id"]:
@@ -1090,8 +1256,14 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
                 c for c in rows_by_position[cell["row"]]
                 if code_header_rows.get(c["col"], cell["row"]) < cell["row"]
             ]
+            label = labels[0]["markdown"]
+            if (len(code_cells) == 1 and code_cells[0]["col"] in split_codes
+                    and re.fullmatch(r"\d{2,3}", code_cells[0]["markdown"].strip())
+                    and _canonical(index, table, code_cells[0])
+                    and _canonical(index, table, labels[0])):
+                label = _ROW_ORDINAL.sub("", label)
             row = dict(
-                source_id=sid, quote=registry["text"], label=labels[0]["markdown"],
+                source_id=sid, quote=registry["text"], label=label,
                 code=code_cells[0]["markdown"] if len(code_cells) == 1 else None, scope=scope_value,
                 unit=unit.get("value") if unit.get("status") == "VERIFIED" else None,
                 day=period_value.get("period_end"), period_start=period_value.get("period_start"),
@@ -1105,6 +1277,9 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
                 table_box=(index["registry"][table_id].get("grounding") or {}).get("box"),
                 table_presentation_unit=_table_presentation_unit(unit, index, table_id, heading),
             )
+            if (statement_unit and unit.get("reason") == _UNSTATED_UNIT
+                    and row["period_status"] == "VERIFIED" and row["period_kind"] == "duration"):
+                row.update(statement_unit)
             if note_heading and index["registry"][labels[0]["id"]]["text"] == row["label"]:
                 row.update(note_heading, row_source_id=labels[0]["id"], unit_reason=unit.get("reason"))
                 if header_id := _note_period_header(index, table, cell, period):
@@ -1138,6 +1313,8 @@ def _build_snapshot(bundle: Path, document_id: str) -> dict:
                     and index["registry"][code_cell["id"]]["text"] == row["code"]
                 ):
                     merged_candidates.append((row, labels[0], code_cell))
+        if table_matches("statement_of_financial_position", {"heading": heading}):
+            _prove_gross_loan_rows(index, table, rows_by_position, metrics, rows[table_start:])
     _note_comparison_scales(rows, document_id)
     rows = recover_interim_rows(index, rows, source.metadata["candidates"].values(), resolve_source_context)
     if merged_candidates:

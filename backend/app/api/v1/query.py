@@ -11,10 +11,11 @@ from pathlib import Path
 from threading import Event, get_ident
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -68,6 +69,7 @@ from app.contexts.query.application.conversation_history import (
 )
 from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.application.progress import progress_sink, report_progress
+from app.contexts.query.application.query_plan import QueryPlan, TimeInterval
 from app.contexts.query.application.service import QueryService
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     QUERY_SCHEMA,
@@ -92,7 +94,14 @@ from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.db.session import get_db
 from app.integrations.financial_exact_lookup import exact_date_option
 from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
-from app.integrations.financial_report_selection import ANY_EDITION, FOLLOWUP, fold
+from app.integrations.financial_publication_validator import has_numeric_claim, hold_publication
+from app.integrations.financial_query_tasks import FinancialTaskExecutor, has_comparison_targets
+from app.integrations.financial_report_selection import (
+    ANY_EDITION,
+    FOLLOWUP,
+    fold,
+    report_period_label_dates,
+)
 from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
 
 router = APIRouter(
@@ -457,6 +466,13 @@ class QuerySynthesis(BaseModel):
     source_refs: list[str]
 
 
+class FinancialCalculationSummary(BaseModel):
+    answer: str
+    mode: Literal["ai", "fallback"]
+    elapsed_ms: int
+    task_ids: list[str]
+
+
 class QueryResponse(BaseModel):
     trace_id: str
     status: str
@@ -472,6 +488,7 @@ class QueryResponse(BaseModel):
     sections: list[dict] | None = None
     clarification: dict | None = None
     synthesis: QuerySynthesis | None = None
+    financial_summary: FinancialCalculationSummary | None = None
 
 
 async def _query_market(
@@ -1235,6 +1252,214 @@ def _owned_news_comparison_baseline(
     return None
 
 
+def _financial_clarification_source(
+    saved: dict, followup: FinancialFollowup,
+) -> tuple[dict | None, dict | None]:
+    sections = saved.get("sections") or []
+    sources = [(None, saved.get("financial"))]
+    for section in sections:
+        sources.extend(
+            (section, source) for source in (
+                section.get("financial"), *(section.get("source_turns") or []),
+            )
+        )
+    return next((
+        (section, source) for section, source in sources
+        if isinstance(source, dict)
+        and source.get("status") == "clarify"
+        and source.get("turn_id") == followup.turn_id
+        and source.get("revision") == followup.revision
+    ), (None, None))
+
+
+def _financial_option_label(source: dict, followup: FinancialFollowup, text: str) -> str | None:
+    options = source.get("options") or []
+    if followup.option_id is not None:
+        # Read the displayed value from the saved capability. Request prose is
+        # never authoritative when an explicit option ID was sent.
+        return next((
+            option["label"] for option in options if option.get("id") == followup.option_id
+        ), None)
+    reply = " ".join(fold(text).strip(" .?!").split())
+    return next((
+        option["label"] for option in options
+        if " ".join(fold(option["label"]).strip(" .?!").split()) == reply
+    ), None)
+
+
+def _financial_clarification_field(source: dict) -> str | None:
+    field = source.get("clarification_field")
+    if field in {"metric", "primary_period"}:
+        return field
+    # Older saved worker results do not record a semantic field.
+    prompt = fold(source.get("answer", ""))
+    if prompt.startswith("ban muon xem chi tieu nao?"):
+        return "metric"
+    if prompt.startswith("ban muon xem ky hoac ngay nao?"):
+        return "primary_period"
+    if prompt.startswith("minh dang hoi lai mot phan da duoc ban chon."):
+        return "already_chosen"
+    return None
+
+
+def _same_period_option(first: str, second: str) -> bool:
+    if dates := report_period_label_dates(first):
+        return dates == report_period_label_dates(second)
+    if day := exact_date_option(first):
+        return day == exact_date_option(second)
+    return fold(first).strip(" .?!") == fold(second).strip(" .?!")
+
+
+def _guard_worker_clarification(
+    response: QueryResponse, saved: dict, section: dict | None,
+    source: dict, followup: FinancialFollowup, question: str,
+) -> None:
+    result = response.financial
+    if result is None:
+        return
+    if (
+        section and saved.get("query_plan")
+        and any(task.get("task_id") == section.get("task_id") and task.get("operation") == "compare"
+                for task in saved["query_plan"].get("tasks", []))
+        and result.get("status") in {"draft", "partial"} and has_numeric_claim(result)
+    ):
+        result = deepcopy(result)
+        hold_publication(result, "financial_comparison_continuation_unverified")
+    elif (
+        result.get("status") == "clarify"
+        and _financial_clarification_field(result) == "primary_period"
+        and _financial_clarification_field(source) == "primary_period"
+        and (label := _financial_option_label(source, followup, question))
+        and (options := result.get("options"))
+        and all(_same_period_option(label, option["label"]) for option in options)
+    ):
+        result = {
+            **result,
+            "status": "review_required",
+            "answer": (
+                f"Đã ghi nhận kỳ {label}. Mình chưa xác định được cách đối chiếu số liệu "
+                "cho yêu cầu này."
+            ),
+            "options": [],
+        }
+    else:
+        return
+    response.financial = result
+    response.answer = result["answer"]
+    response.status = "partial"
+
+
+def _confirmed_financial_slots(
+    db: Session, conversation_id: str, followup: FinancialFollowup,
+) -> dict[str, str]:
+    """Recover archived options only from the same owned worker exchange."""
+    turns = db.scalars(
+        select(ConversationTurnRecord)
+        .where(
+            ConversationTurnRecord.conversation_id == conversation_id,
+            ConversationTurnRecord.status.in_(("success", "partial")),
+        )
+        .order_by(ConversationTurnRecord.started_at.desc(), ConversationTurnRecord.id.desc())
+        .limit(12)
+    ).all()
+    replies = {}
+    confirmed = {}
+    for previous in turns:
+        options = (previous.request_context or {}).get("resolved_options", {})
+        if raw := options.get("financial_followup"):
+            try:
+                choice = FinancialFollowup.model_validate(raw)
+            except ValidationError:
+                continue
+            if choice.turn_id == followup.turn_id and choice.revision < followup.revision:
+                replies[choice.revision] = (choice, previous.question)
+        for choice, answer in replies.values():
+            _, source = _financial_clarification_source(previous.response or {}, choice)
+            field = _financial_clarification_field(source) if source else None
+            if field in {"metric", "primary_period"} and field not in confirmed:
+                if label := _financial_option_label(source, choice, answer):
+                    confirmed[field] = label
+    return confirmed
+
+
+def _matches_confirmed_period(label: str, interval: TimeInterval) -> bool:
+    if dates := report_period_label_dates(label):
+        return dates == (interval.start, interval.end)
+    if day := exact_date_option(label):
+        picked = datetime.strptime(day, "%d/%m/%Y").date()
+        return picked in {interval.date, interval.end}
+    return False
+
+
+async def _resume_verified_financial_comparison(
+    request: QueryRequest, db: Session, reports: FinancialReports, owner: str,
+    saved: dict, section: dict | None, source: dict, followup: FinancialFollowup,
+    *, now: datetime,
+) -> QueryResponse | None:
+    if not section or not saved.get("query_plan"):
+        return None
+    field = _financial_clarification_field(source)
+    if field is None:
+        return None
+    try:
+        plan = QueryPlan.model_validate(saved["query_plan"])
+    except ValidationError:
+        return None
+    task = next((task for task in plan.tasks if task.task_id == section.get("task_id")), None)
+    if (
+        task is None or task.service != "financial" or task.operation != "compare"
+        or task.depends_on or task.missing_fields or len(task.metrics) != 1
+        or len(task.time_scope.intervals) != 2 or not task.constraints.document_id
+        or task.constraints.document_id != source.get("document_id")
+        or request.context.document_id not in {None, task.constraints.document_id}
+    ):
+        return None
+    label = _financial_option_label(source, followup, request.question)
+    if field in {"primary_period", "already_chosen"}:
+        confirmed = _confirmed_financial_slots(db, str(request.conversation_id), followup)
+        options = source.get("options") or []
+        if not label and not followup.option_id and ANY_EDITION.fullmatch(
+            fold(request.question).strip(" .?!"),
+        ):
+            label = (options[0]["label"] if len(options) == 1 else
+                     confirmed.get("primary_period") if field == "already_chosen" else None)
+        primary, *_ = task.time_scope.intervals
+        if not label or not _matches_confirmed_period(label, primary):
+            return None
+        metric = confirmed.get("metric")
+    elif label:
+        metric = label
+    else:
+        return None
+    if metric:
+        task = task.model_copy(update={"metrics": [metric], "financial_search_query": None})
+    if not has_comparison_targets(task):
+        return None
+    as_of = min(now, request.context.as_of or now).astimezone(ZoneInfo("Asia/Ho_Chi_Minh"))
+    executor = FinancialTaskExecutor(
+        reports, owner, time.monotonic() + reports.settings.financial_reports_answer_wait_seconds,
+        as_of=as_of.date(),
+        original_question=plan.original_question,
+    )
+    result = await executor(task, {})
+    sections = [result if item["task_id"] == task.task_id else item for item in saved["sections"]]
+    updated = plan.model_copy(update={
+        "request_relation": "clarification_reply",
+        "tasks": [task if item.task_id == task.task_id else item for item in plan.tasks],
+    })
+    return QueryResponse(
+        trace_id=f"aq_{uuid4().hex}", owner_scoped=True,
+        status="success" if all(item["status"] == "complete" for item in sections) else "partial",
+        answer="\n\n".join(item.get("answer", "") for item in sections),
+        claims=[claim for item in sections for claim in item.get("claims", [])],
+        warnings=list(dict.fromkeys(
+            warning for item in sections for warning in item.get("warnings", [])
+        )),
+        dataset_snapshot_id=saved.get("dataset_snapshot_id") or "owned-multi-source",
+        query_plan=updated.model_dump(mode="json"), sections=sections,
+    )
+
+
 async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_id, http_request):
     from app.contexts.query.infrastructure.ai_query_runtime import execute_owned_ai_query
     from app.contexts.query.infrastructure.market_task_service import (
@@ -1261,17 +1486,18 @@ async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_
             .limit(1)
         )
         saved = latest.response if latest and isinstance(latest.response, dict) else {}
-        sources = [saved.get("financial")]
-        for section in saved.get("sections", []):
-            sources.extend([section.get("financial"), *section.get("source_turns", [])])
-        if not any(
-            isinstance(source, dict)
-            and source.get("status") == "clarify"
-            and source.get("turn_id") == followup.turn_id
-            and source.get("revision") == followup.revision
-            for source in sources
-        ):
+        section, source = _financial_clarification_source(saved, followup)
+        if source is None:
             raise HTTPException(status_code=409, detail="Lượt làm rõ báo cáo đã thay đổi.")
+        if followup.option_id and not _financial_option_label(source, followup, request.question):
+            raise _FinancialQueryError(422, _REPORT_ERRORS[422])
+        state = http_request.app.state if http_request is not None else None
+        clock = getattr(state, "ai_calendar_clock", None) if state else None
+        if verified := await _resume_verified_financial_comparison(
+            request, db, reports, owner, saved, section, source, followup,
+            now=clock() if callable(clock) else datetime.now(UTC),
+        ):
+            return verified
         response = await _execute_financial(
             reports,
             _FinancialRoute(
@@ -1284,6 +1510,7 @@ async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_
             request.question,
             owner,
         )
+        _guard_worker_clarification(response, saved, section, source, followup, request.question)
         response.trace_id, response.owner_scoped = f"aq_{uuid4().hex}", True
         response.query_plan = saved.get("query_plan")
         if saved.get("sections") and response.financial is not None:

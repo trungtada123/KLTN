@@ -187,3 +187,17 @@ def test_explicit_reviewed_semiannual_requires_that_edition_and_assurance(title)
     assert filter_requested_report_editions([*docs, reviewed], annual_question) == [docs[0]]
     assert filter_requested_report_editions(docs, f"{question} Còn HPG thì sao?") is None
     assert filter_requested_report_editions(docs, "Xem tổng tài sản TCB sáu tháng 2025.") is None
+
+
+def test_explicit_interim_date_only_uses_the_requested_edition_and_scope():
+    docs = [
+        dict(document_id=doc, ticker="AAA", period=period, status="ready")
+        for doc, period in (
+            ("quarter", "Báo cáo hợp nhất quý 3 2026"),
+            ("separate", "Báo cáo riêng bán niên 2026"),
+        )
+    ]
+    question = "Theo đúng báo cáo hợp nhất giữa niên độ của AAA tại 30/06/2026, hàng tồn kho bao nhiêu?"
+    assert filter_requested_report_editions(docs, question) == []
+    interim = {**docs[0], "document_id": "interim", "period": "Báo cáo hợp nhất 6 tháng 2026"}
+    assert filter_requested_report_editions([*docs, interim], question) == [interim]

@@ -417,6 +417,12 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
   );
 }
 
+function isVerifiedFinancialCell(proof: unknown): boolean {
+  return proof !== null && typeof proof === "object" && "kind" in proof
+    && (proof.kind === "registered_source_cell" || proof.kind === "pinned_exact_cell"
+      || proof.kind === "registered_split_cell" || proof.kind === "registered_note_amount");
+}
+
 function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
   if (section.status !== "complete" || !section.calculation) return false;
   const { operand_proofs: proofs, comparison, formula, factor } = section.calculation;
@@ -426,22 +432,64 @@ function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
   )) return false;
 
   if (!Array.isArray(proofs)) return false;
-  if (comparison !== undefined) {
+  if (formula === "expression") {
+    const operandIds = new Set(proofs.map((proof) => proof?.source_id));
+    const verifiedIds = section.verified_numerics?.map((proof) => proof.source_id);
+    return comparison === undefined && operandIds.size === proofs.length && proofs.every(isVerifiedFinancialCell)
+      && verifiedIds?.length === proofs.length && verifiedIds.every((id) => operandIds.has(id))
+      && hasVerifiedFinancialComparison(section);
+  }
+  if (comparison !== undefined || formula === "sum_minus") {
     if (proofs.length !== 3) return false;
   } else if (formula === "multiply") {
     if (proofs.length !== 1 || typeof factor !== "string" || !/^[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?$/.test(factor)) return false;
   } else if (formula === "add" || formula === "mean") {
     if (proofs.length < 2 || proofs.length > 4) return false;
+  } else if (formula === "compare_absolute_changes" || formula === "percent_of_total_change"
+    || formula === "magnitude_share_change" || formula === "compare_growth_windows") {
+    if (proofs.length !== 4) return false;
+    return hasVerifiedFinancialComparison(section);
   } else if (proofs.length !== 2) return false;
 
-  return proofs.every((proof: unknown) => (
-    proof !== null && typeof proof === "object" && "kind" in proof
-    && (proof.kind === "registered_source_cell" || proof.kind === "pinned_exact_cell" || proof.kind === "registered_split_cell")
-  ));
+  return proofs.every(isVerifiedFinancialCell);
 }
 
 function financialSectionSources(section: QuerySection): FinancialReportTurn[] {
   return section.source_turns?.length ? section.source_turns : section.financial ? [section.financial] : [];
+}
+
+function hasVerifiedFinancialLookup(section: QuerySection): boolean {
+  const proof = section.verified_numeric;
+  const source = section.financial;
+  return section.status === "complete" && !!proof?.source_id && isVerifiedFinancialCell(proof)
+    && source?.status === "draft" && source.publication_validation?.valid === true
+    && source.publication_validation.source_id === proof.source_id
+    && source.citations.some((citation) => citation.source_id === proof.source_id);
+}
+
+function hasVerifiedFinancialComparison(section: QuerySection): boolean {
+  const validation = section.publication_validation;
+  const proofs = section.verified_numerics;
+  if (section.status !== "complete" || validation?.valid !== true || !Array.isArray(validation.source_ids)
+    || !Array.isArray(proofs) || proofs.length < 2 || !proofs.every(isVerifiedFinancialCell)) return false;
+  const sourceIds = new Set(proofs.map((proof) => proof.source_id));
+  const citations = new Set(financialSectionSources(section).flatMap((source) => source.citations.map((citation) => citation.source_id)));
+  const publicationIds = new Set(validation.source_ids);
+  return sourceIds.size === proofs.length && publicationIds.size === proofs.length
+    && [...sourceIds].every((id) => publicationIds.has(id) && citations.has(id));
+}
+
+function hasVerifiedReportedComparison(section: QuerySection): boolean {
+  const source = section.financial;
+  const proof = section.comparison_proof;
+  if (section.status !== "complete" || source?.status !== "draft" || proof?.bases?.length !== 2) return false;
+  const [published, comparable] = proof.bases;
+  if (published?.basis !== "published" || comparable?.basis !== "comparable") return false;
+  if (published.cell_source_ids.length !== 4 || comparable.cell_source_ids.length !== 4) return false;
+  const ids = new Set([...published.cell_source_ids, ...comparable.cell_source_ids,
+    proof.reason_source_id, proof.adjustment_source_id]);
+  const citations = new Set(source.citations.map((citation) => citation.source_id));
+  return ids.size === 10 && [...ids].every((id) => citations.has(id));
 }
 
 function responseFinancialSources(response?: QueryResponse): FinancialReportTurn[] {
@@ -453,6 +501,10 @@ type PlannedResultBlock = {
   sources?: FinancialReportTurn[];
   documentId?: string | null;
 };
+
+function sameFinancialTurn(left: FinancialReportTurn, right: FinancialReportTurn): boolean {
+  return left.turn_id === right.turn_id && left.revision === right.revision;
+}
 
 function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
   const blocks: PlannedResultBlock[] = [];
@@ -469,7 +521,7 @@ function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
     const sources = financialSectionSources(section);
     const first = sources[0];
     if (!first) {
-      if (section.reason === "dependency_not_complete" && Array.isArray(plan)) {
+      if (section.status !== "complete" && Array.isArray(plan)) {
         const task = plan.find((candidate) => candidate?.task_id === section.task_id);
         if (task?.operation === "calculate" && Array.isArray(task.depends_on)) {
           const inputs = task.depends_on.map((id: string) => taskBlocks.get(id));
@@ -486,6 +538,30 @@ function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
     const documentId = first.document_id;
     const sameReport = documentId && sources.every((source) => source.document_id === documentId);
     let block = sameReport ? reportBlocks.get(documentId) : undefined;
+    if (!sameReport && section.calculation) {
+      const operandBlocks = [...new Set(taskBlocks.values())].filter((candidate) =>
+        candidate.sources?.some((source) => sources.some((operand) => sameFinancialTurn(source, operand))),
+      );
+      const [firstOperand, ...remainingOperands] = operandBlocks;
+      if (firstOperand) {
+        block = firstOperand;
+        block.documentId = null;
+        const blockSources = block.sources ?? (block.sources = []);
+        for (const operand of remainingOperands) {
+          block.sections.push(...operand.sections);
+          for (const source of operand.sources ?? []) {
+            if (!blockSources.some((item) => sameFinancialTurn(item, source))) blockSources.push(source);
+          }
+          blocks.splice(blocks.indexOf(operand), 1);
+        }
+        for (const [id, candidate] of reportBlocks) {
+          if (operandBlocks.includes(candidate)) reportBlocks.set(id, block);
+        }
+        for (const [id, candidate] of taskBlocks) {
+          if (operandBlocks.includes(candidate)) taskBlocks.set(id, block);
+        }
+      }
+    }
     if (!block) {
       block = { sections: [section], sources: [], documentId: sameReport ? documentId : null };
       blocks.push(block);
@@ -495,7 +571,7 @@ function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
     }
     const blockSources = block.sources ?? (block.sources = []);
     for (const source of sources) {
-      if (!blockSources.some((item) => item.turn_id === source.turn_id && item.revision === source.revision)) {
+      if (!blockSources.some((item) => sameFinancialTurn(item, source))) {
         blockSources.push(source);
       }
     }
@@ -511,17 +587,35 @@ function financialGroupStatus(sections: QuerySection[], sources: FinancialReport
   return "partial";
 }
 
-function financialConclusions(sections: QuerySection[], sources: FinancialReportTurn[]): string[] {
+function financialStopTitle(section: QuerySection): string | undefined {
+  const stop = section.financial_stop;
+  if (!stop) return undefined;
+  const title = FINANCIAL_STOP_LABELS[stop];
+  if (stop === "insufficient_evidence" && section.answer?.trim() && section.answer.trim() !== title) {
+    return undefined;
+  }
+  return title;
+}
+
+function financialConclusions(
+  sections: QuerySection[], sources: FinancialReportTurn[], plan: QueryResponse["query_plan"],
+): string[] {
   const normalize = (answer: string) => answer.trim().replace(/\r\n/g, "\n");
-  const sourceParagraphs = new Set(sources.flatMap((source) => normalize(source.answer).split(/\n\s*\n/)));
+  const sourceAnswers = new Set(sources.map((source) => normalize(source.answer)).filter(Boolean));
+  const sourceParagraphs = new Set([...sourceAnswers].flatMap((answer) => answer.split(/\n\s*\n/)));
   const added = new Set<string>();
   const conclusions: string[] = [];
   for (const section of sections) {
     if (section.reason === "dependency_not_complete") continue;
-    const text = normalize(section.answer ?? "");
-    const sectionSources = financialSectionSources(section);
-    if (text === sectionSources.map((source) => normalize(source.answer)).join("\n")) continue;
-    const answer = text.split(/\n\s*\n/).filter((paragraph) => paragraph && !sourceParagraphs.has(paragraph)).join("\n\n");
+    const task = Array.isArray(plan?.tasks)
+      ? plan.tasks.find((item) => item?.task_id === section.task_id) : undefined;
+    if (task?.operation === "compare" && task.parameters?.comparison === "side_by_side"
+      && !section.calculation && hasVerifiedFinancialComparison(section)) continue;
+    let text = `\n${normalize(section.answer ?? "")}\n`;
+    for (const sourceAnswer of sourceAnswers) {
+      text = text.replaceAll(`\n${sourceAnswer}\n`, "\n");
+    }
+    const answer = text.trim().split(/\n\s*\n/).filter((paragraph) => paragraph && !sourceParagraphs.has(paragraph)).join("\n\n");
     if (answer && !added.has(answer)) {
       added.add(answer);
       conclusions.push(answer);
@@ -542,11 +636,20 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
   financialRetry?: (source: FinancialReportTurn) => FinancialRetry | undefined;
 }) {
   const synthesisAnswer = result.synthesis?.answer.trim();
+  const summarizedTasks = result.financial_summary?.task_ids;
+  const isSummarizedCalculation = (section: QuerySection) =>
+    (summarizedTasks === undefined || summarizedTasks.includes(section.task_id)) && hasVerifiedFinancialCalculation(section);
+  const financialSummary = result.financial_summary?.answer.trim();
   const synthesisUsesFixture = hasSimulatedMarketClaims(result.claims)
     || (result.sections ?? []).some((section) => section.service === "market" && hasSimulatedMarketClaims(section.claims));
   const plannerPartialFallback = "ai_query_planner_partial_fallback";
   const shownFinancialOutages = new Set<string>();
   const blocks = plannedResultBlocks(result);
+  const summarySections = (result.sections ?? []).filter(isSummarizedCalculation);
+  const summaryBlock = financialSummary && summarySections.length > 0
+    && (summarizedTasks === undefined || summarizedTasks.every((id) => summarySections.some((section) => section.task_id === id)))
+    ? blocks.find((block) => block.sources?.length && summarySections.every((section) => block.sections.includes(section)))
+    : undefined;
   let remainingRelated = relatedFinancialSources(blocks.flatMap((block) => block.sources ?? [])).slice(0, 3);
   const reportFor = (id: string | null) => id ? documents.find((item) => item.document_id === id) : undefined;
   return <>
@@ -561,7 +664,8 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       <AlertCircle size={16} aria-hidden="true" />
       {newsWarningLabel(plannerPartialFallback)}
     </div>}
-    {blocks.map(({ sections, sources, documentId }) => {
+    {blocks.map((block) => {
+      const { sections, sources, documentId } = block;
       const section = sections[0];
       const warnings = sectionWarnings(section);
       if (section.service === "financial" && section.status === "unavailable" && !sources?.length && !section.claims?.length) {
@@ -571,17 +675,21 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       }
       if (result.conversation_id && sources?.length) {
         const stopTitle = section.financial_stop && sections.every((item) => item.financial_stop === section.financial_stop)
-          ? FINANCIAL_STOP_LABELS[section.financial_stop] : undefined;
+          ? financialStopTitle(section) : undefined;
         const calculations = sections.filter((item) => item.calculation);
         const verifiedCalculation = calculations.length > 0
           && sections.every((item) => item.status === "complete")
           && calculations.every(hasVerifiedFinancialCalculation);
+        const verifiedPublication = sections.every((item) => (
+          hasVerifiedFinancialComparison(item) || hasVerifiedFinancialLookup(item) || hasVerifiedReportedComparison(item)
+        ));
         const notices = new Set<string>();
         for (const item of sections) {
           if (item.reason === "dependency_not_complete") {
             notices.add("Chưa thể hoàn tất phép tính vì chưa xác minh đủ số liệu nguồn.");
           } else if (item.financial_stop) {
-            if (!stopTitle) notices.add(FINANCIAL_STOP_LABELS[item.financial_stop]);
+            const title = financialStopTitle(item);
+            if (title && title !== stopTitle) notices.add(title);
           } else {
             const issue = primaryQueryIssue(sectionWarnings(item));
             if (issue) notices.add(issue.detail);
@@ -590,7 +698,9 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
             }
           }
         }
-        const conclusions = financialConclusions(sections, sources);
+        const inlineSummary = block === summaryBlock ? financialSummary : undefined;
+        const conclusions = financialConclusions(inlineSummary
+          ? sections.filter((item) => !isSummarizedCalculation(item)) : sections, sources, result.query_plan);
         const relatedSources = remainingRelated.filter((item) => sources.includes(item.result));
         remainingRelated = remainingRelated.filter((item) => !relatedSources.includes(item));
         return <FinancialReportGroup key={section.task_id}
@@ -599,19 +709,23 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
           reportTitleFor={(source) => reportFor(source.document_id)?.title}
           reportPeriodFor={(source) => reportFor(source.document_id)?.period ?? undefined}
           status={financialGroupStatus(sections, sources)}
-          statusTitle={stopTitle ?? (verifiedCalculation ? "Đã đối chiếu nguồn PDF" : undefined)}
+          statusTitle={stopTitle ?? (verifiedCalculation || verifiedPublication ? "Đã đối chiếu nguồn PDF" : undefined)}
           pending={current} disabled={disabled} onReply={onFinancialReply}
           retryFor={current ? financialRetry : undefined}
           notices={[...notices].map((notice) => <p key={notice} className="financial-report-status" role="note">{notice}</p>)}
-          conclusion={conclusions.map((answer) => <MarkdownAnswer key={answer} text={answer} />)}
+          conclusion={<>
+            {inlineSummary && <MarkdownAnswer text={inlineSummary} />}
+            {conclusions.map((answer) => <MarkdownAnswer key={answer} text={answer} />)}
+          </>}
           relatedSources={relatedSources}
         />;
       }
       if (section.service === "financial" && section.financial_stop) {
         const alternative = section.financial_stop === "report_missing" ? section.financial_alternative : undefined;
         const alternativeQuestion = alternative?.question ?? "";
+        const title = financialStopTitle(section);
         return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label="Kết quả báo cáo tài chính">
-          <p className="financial-report-status">{FINANCIAL_STOP_LABELS[section.financial_stop]}</p>
+          {title && <p className="financial-report-status">{title}</p>}
           <div className="financial-report-answer">{queryProgressLabel(section.answer)}</div>
           {alternative && alternativeQuestion && onFinancialAlternative && (
             <button type="button" className="chat-history-button financial-alternative" disabled={disabled}

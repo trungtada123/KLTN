@@ -29,6 +29,7 @@ class Exact:
                 "duration_rows": [
                     {"label": "Lợi nhuận trước thuế", "amount": "NUMERIC_ANSWER_SENTINEL"},
                     {"label": "Lợi nhuận sau thuế"},
+                    {"label": "Doanh thu hoạt động tài chính", "statement": "income_statement"},
                 ],
             }
         }

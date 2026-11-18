@@ -54,12 +54,14 @@ export type FinancialReportTurn = {
     pdf_passages?: number;
   };
   coverage?: { verified_parts: number; unverified_requested_parts: string[] };
+  request_context?: { answer_path?: string; summary_point_sources?: string[][] };
   clarification_kind?: "report_selection" | "ai_report_dialogue";
   revision: number;
   answer: string;
   options: FinancialReportOption[];
   citations: FinancialReportCitation[];
   verified_fact?: FinancialVerifiedFact;
+  publication_validation?: { valid: boolean; source_id?: string };
   candidate_sources?: FinancialReportCitation[];
   candidate_pdf_available?: boolean;
   retry_followup?: FinancialFollowup;

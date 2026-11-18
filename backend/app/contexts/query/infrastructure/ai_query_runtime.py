@@ -19,6 +19,15 @@ from app.contexts.news.application.disclosure_intent import corporate_disclosure
 from app.contexts.query.application.answer_synthesis import synthesize_answer
 from app.contexts.query.application.clarification_reply import pending_clarification
 from app.contexts.query.application.domain_requests import news_request_from_task
+from app.contexts.query.application.financial_attribution_plan import bind_reported_profit_attribution
+from app.contexts.query.application.financial_calculation_summary import compose_financial_calculations
+from app.contexts.query.application.financial_disclosure_summary import compose_financial_disclosures
+from app.contexts.query.application.financial_scope import (
+    bind_component_scope_followup,
+    bind_missing_annual_report_operands,
+    require_financial_scope_choice,
+    unproven_financial_component_scope,
+)
 from app.contexts.query.application.market_sql_results import (
     is_opening_gap,
     value_of_market_inputs,
@@ -34,7 +43,11 @@ from app.contexts.query.application.plan_continuation import (
 from app.contexts.query.application.plan_execution import execute_query_plan
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
-from app.contexts.query.application.query_recovery import recover_financial_equality
+from app.contexts.query.application.query_recovery import (
+    bind_catalog_period_comparison,
+    recover_financial_equality,
+    recover_revenue_choice,
+)
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
     GeminiUnavailable,
@@ -196,6 +209,9 @@ def owned_plan_history(db: Session, conversation_id: str, current_turn_id: str) 
     for turn in turns:
         response = turn.response or {}
         item = {"question": turn.question, "plan": response.get("query_plan")}
+        selected = (turn.request_context or {}).get("context", {}).get("document_id")
+        if selected:
+            item["selected_financial_report_id"] = selected
         if item["plan"] is None and _PLANNER_WARNING_CODES.intersection(response.get("warnings") or ()):
             item["planner_failed"] = True
         sections = response.get("sections") or []
@@ -777,6 +793,17 @@ async def execute_owned_ai_query(
         continued_news = False
         recovered_news = False
         pending = pending_clarification(context) if plan is None else None
+        if plan is None and reports is not None and reports.unified_chat_enabled:
+            if pending:
+                plan = recover_revenue_choice(request.question, pending, context)
+            if plan is None and pending is None:
+                plan = bind_component_scope_followup(request.question, context)
+            if plan is None and pending is None:
+                plan = bind_reported_profit_attribution(request.question, context)
+            if plan is None and pending is None:
+                plan = bind_missing_annual_report_operands(request.question, context)
+            if plan is None:
+                plan = bind_catalog_period_comparison(request.question, context)
         if (
             plan is None and pending is None and settings.news_enabled
             and not context.get("selected_report")
@@ -832,6 +859,8 @@ async def execute_owned_ai_query(
                     else:
                         plan = ground_disclosure_plan(plan, literal)
         recover_financial_equality(plan)
+        if interpreted_by_ai:
+            plan = require_financial_scope_choice(plan, context)
         resolve_plan_news_source_modes(plan, context)
         # The channel's explicit refresh control must not depend on whether
         # the planner repeated that request in its natural-language rewrite.
@@ -1032,11 +1061,21 @@ async def execute_owned_ai_query(
             financial_as_of = min(clock, request.context.as_of or clock).astimezone(
                 ZoneInfo("Asia/Ho_Chi_Minh"),
             ).date()
-            executors["financial"] = FinancialTaskExecutor(
+            financial_executor = FinancialTaskExecutor(
                 reports, owner, deadline, as_of=financial_as_of,
                 defer_scalar_composition=compose_scalar,
                 original_question=plan.original_question,
             )
+            async def financial(task, dependencies):
+                if message := unproven_financial_component_scope(task, plan.original_question, context):
+                    return {
+                        "status": "source_limited", "answer": message, "claims": [],
+                        "warnings": ["financial_component_scope_unverified"],
+                        "financial_stop": "insufficient_evidence",
+                    }
+                return await financial_executor(task, dependencies)
+
+            executors["financial"] = financial
         outcome = await execute_query_plan(plan, executors, deadline=deadline)
         sections = outcome["sections"]
         financial_context = {}
@@ -1090,6 +1129,19 @@ async def execute_owned_ai_query(
                     or proof.get("parent_source_id")
                 ):
                     continue
+                public = section["financial"]
+                validation = public.get("publication_validation") or {}
+                if (
+                    task.time_scope.kind in {"date", "date_range"}
+                    and validation.get("valid") is True
+                    and validation.get("source_id") == proof.get("source_id")
+                    and section["answer"] == public.get("answer")
+                    and any(c.get("source_id") == proof["source_id"]
+                            for c in public.get("citations", []))
+                ):
+                    section.setdefault("dataset_snapshot_id", "financial_report")
+                    composed_financial = True
+                    continue
                 text = plan.original_question if len(sections) == 1 else task.interpreted_question
                 dialogue = [{"role": "user", "text": text}]
                 if (plan.request_relation == "clarification_reply" and pending
@@ -1102,6 +1154,12 @@ async def execute_owned_ai_query(
                 if interpreted_by_ai and (processing := section["financial"].get("ai_processing")):
                     processing["interpretation"] = "gemini"
                 composed_financial = True
+        handled_disclosure = False
+        if financial_ai and not clarification:
+            handled_disclosure = await compose_financial_disclosures(
+                plan.original_question, sections, reports, owner, gateway,
+                user_id=user_id, deadline=deadline,
+            )
         labels = {
             "market": "Thị trường",
             "news": "Tin tức",
@@ -1116,7 +1174,7 @@ async def execute_owned_ai_query(
         if clarification:
             answer += "\n\n" + clarification["question"]
         complete = outcome["status"] == "complete"
-        if composed_financial:
+        if composed_financial or handled_disclosure:
             complete = complete and all(section["status"] == "complete" for section in sections)
         base.update(
             status="success" if complete else "partial",
@@ -1138,8 +1196,31 @@ async def execute_owned_ai_query(
             base["dataset_snapshot_id"] = (
                 next(iter(snapshots)) if len(snapshots) == 1 else "owned-multi-source"
             )
+        financial_summary = None
+        if financial_ai and not clarification:
+            question = plan.original_question
+            if plan.request_relation == "clarification_reply":
+                question = "\n".join(task.interpreted_question for task in plan.tasks)
+            financial_summary, summarized = await compose_financial_calculations(
+                question, sections, gateway, user_id=user_id, deadline=deadline,
+                settings=getattr(reports, "settings", settings),
+            )
+            if financial_summary:
+                base["financial_summary"] = financial_summary
+                calculation_sources = {
+                    proof["source_id"] for section in sections if section["task_id"] in summarized
+                    for proof in section["calculation"]["operand_proofs"]
+                }
+                other_answers = [
+                    section["answer"] for section in sections
+                    if section["task_id"] not in summarized
+                    and (section.get("verified_numeric") or {}).get("source_id") not in calculation_sources
+                ]
+                base["answer"] = "\n\n".join([financial_summary["answer"], *filter(None, other_answers)])
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
-                and not clarification and not (composed_financial and len(sections) == 1)):
+                and not clarification and not financial_summary
+                and not (handled_disclosure and plan.services == ["financial"])
+                and not (composed_financial and len(sections) == 1)):
             synthesis_question = plan.original_question
             if plan.request_relation == "clarification_reply":
                 synthesis_question = "\n".join(task.interpreted_question for task in plan.tasks)

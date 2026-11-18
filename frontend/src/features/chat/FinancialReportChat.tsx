@@ -156,25 +156,29 @@ function citationButtonLabel(citation: FinancialReportCitation, metric = citatio
   ].filter(Boolean).join(" · ");
 }
 
-type CitationGroup = [FinancialReportCitation, ...FinancialReportCitation[]];
+type NumberedSource = FinancialSourceSelection & { number: number };
+type CitationGroup = [NumberedSource, ...NumberedSource[]];
 
-function groupVerifiedCitations(citations: FinancialReportCitation[]): CitationGroup[] {
+function citationIdentity(result: FinancialReportTurn, sourceId: string) {
+  return JSON.stringify([result.turn_id, result.revision, sourceId]);
+}
+
+function groupVerifiedCitations(sources: NumberedSource[]): CitationGroup[] {
   const groups: CitationGroup[] = [];
-  const narrativePages = new Map<number, CitationGroup>();
-  const seenSources = new Set<string>();
-  for (const citation of citations) {
-    if (seenSources.has(citation.source_id)) continue;
-    seenSources.add(citation.source_id);
+  const narrativePages = new Map<string, CitationGroup>();
+  for (const source of sources) {
+    const { result, citation } = source;
     if (!citation.page || citation.table_id || citation.row != null || citation.col != null) {
-      groups.push([citation]);
+      groups.push([source]);
       continue;
     }
-    const pageGroup = narrativePages.get(citation.page);
+    const key = JSON.stringify([sourceDocumentKey(result), citation.page]);
+    const pageGroup = narrativePages.get(key);
     if (pageGroup) {
-      pageGroup.push(citation);
+      pageGroup.push(source);
     } else {
-      const first: CitationGroup = [citation];
-      narrativePages.set(citation.page, first);
+      const first: CitationGroup = [source];
+      narrativePages.set(key, first);
       groups.push(first);
     }
   }
@@ -377,6 +381,17 @@ export function FinancialReportGroup({
   }
   const shownAnswers = new Set<string>();
   const shownReports = new Set<string>();
+  const verifiedSources = new Map<string, NumberedSource>();
+  for (const result of results) {
+    for (const citation of result.citations) {
+      const key = citationIdentity(result, citation.source_id);
+      if (!verifiedSources.has(key)) {
+        verifiedSources.set(key, { result, citation, number: verifiedSources.size + 1 });
+      }
+    }
+  }
+  const sourceGroups = groupVerifiedCitations([...verifiedSources.values()]);
+  const multipleReports = new Set(results.filter((item) => item.citations.length > 0).map(sourceDocumentKey)).size > 1;
   const candidates = (relatedSources ?? relatedFinancialSources(results)).slice(0, 3);
   const candidatesByPage = new Map<string, FinancialSourceSelection[]>();
   for (const entry of candidates) {
@@ -386,10 +401,30 @@ export function FinancialReportGroup({
     candidatesByPage.set(key, entries);
   }
 
-  function citationLink(result: FinancialReportTurn, citation: FinancialReportCitation, label: string) {
+  function citationLink({ result, citation, number }: NumberedSource, label: string) {
     return <button type="button" className="chat-history-button" aria-haspopup="dialog" onClick={() => openSource(result, citation)}>
-      <FileText size={15} aria-hidden="true" /> {label}
+      <FileText size={15} aria-hidden="true" /> <span className="financial-source-number">[{number}]</span> {label}
     </button>;
+  }
+
+  function answerParagraphs(result: FinancialReportTurn) {
+    const paragraphs = publicReportAnswer(result).trim().split(/\n\s*\n/);
+    const context = result.request_context;
+    const reviewedPoints = context?.answer_path === "verified_passage_synthesis" ? context.summary_point_sources : undefined;
+    const missingParagraph = result.coverage?.unverified_requested_parts?.length ? 1 : 0;
+    const usePointSources = reviewedPoints?.length === paragraphs.length - missingParagraph;
+    return paragraphs.map((paragraph, index) => {
+      const sourceIds = usePointSources ? reviewedPoints?.[index] ?? []
+        : result.status === "draft" && index === paragraphs.length - 1
+          ? result.citations.map((citation) => citation.source_id) : [];
+      const numbers = [...new Set(sourceIds.flatMap((sourceId) => {
+        const source = verifiedSources.get(citationIdentity(result, sourceId));
+        return source ? [source.number] : [];
+      }))].sort((left, right) => left - right);
+      return <p key={index}>{paragraph}{numbers.length > 0 && (
+        <sup className="financial-source-number" aria-label={`Nguồn PDF ${numbers.join(", ")}`}> [{numbers.join(", ")}]</sup>
+      )}</p>;
+    });
   }
 
   const sourceChecked = status === "draft" && results.length > 0 && results.every(
@@ -400,6 +435,7 @@ export function FinancialReportGroup({
       {reportTitle && <p className="muted"><strong>Báo cáo đã chọn:</strong> {reportTitle}</p>}
       <p className="financial-report-status">{statusTitle ?? (sourceChecked ? "Đã đối chiếu nguồn PDF" : STATUS_LABELS[status])}</p>
       {notices}
+      {conclusion}
       {results.map((result) => {
         const answer = result.answer.trim();
         const answerKey = JSON.stringify([result.document_id ?? result.turn_id, answer]);
@@ -415,29 +451,35 @@ export function FinancialReportGroup({
         if (!showAnswer && !clarify && !retry && !result.citations.length && !sourceTitle) return null;
         return <div className="financial-report-item" key={`${result.turn_id}:${result.revision}`}>
           {sourceTitle && <p className="muted"><strong>Báo cáo đã chọn:</strong> {sourceTitle}</p>}
-          {showAnswer && <div className="financial-report-answer" aria-live={clarify || result.status === "temporarily_unavailable" ? "polite" : undefined}>{publicReportAnswer(result)}</div>}
+          {showAnswer && <div className="financial-report-answer" aria-live={clarify || result.status === "temporarily_unavailable" ? "polite" : undefined}>{answerParagraphs(result)}</div>}
           {verifiedFact && <FinancialFactEvidence fact={verifiedFact} />}
           {clarify && <FinancialClarificationForm result={result} disabled={disabled} onReply={onReply} />}
           {retry && <button className="chat-history-button" type="button" disabled={disabled} onClick={retry.submit}>{retry.label}</button>}
-          {result.citations.length > 0 && <ul className="financial-report-citations" aria-label="Trích dẫn PDF">
-            {groupVerifiedCitations(result.citations).map((group) => {
-              const [first] = group;
-              const metric = verifiedFact?.source_id === first.source_id ? verifiedFact.metric : first.metric;
-              return <li key={first.source_id}>{group.length === 1 ? citationLink(result, first, citationButtonLabel(first, metric)) : (
-                <details className="financial-citation-page">
-                  <summary>Trang {first.page} · {group.length} đoạn trích</summary>
-                  <ul className="financial-report-citations" aria-label={`Trích dẫn trang ${first.page}`}>
-                    {group.map((citation, index) => (
-                      <li key={citation.source_id}>{citationLink(result, citation, `Mở nguồn PDF · Đoạn ${index + 1}`)}</li>
-                    ))}
-                  </ul>
-                </details>
-              )}</li>;
-            })}
-          </ul>}
         </div>;
       })}
-      {conclusion}
+      {sourceGroups.length > 0 && <section className="financial-report-sources" aria-label="Nguồn đối chiếu từ PDF">
+        <h3>Nguồn đối chiếu từ PDF</h3>
+        <ul className="financial-report-citations" aria-label="Trích dẫn PDF">
+          {sourceGroups.map((group) => {
+            const [entry] = group;
+            const { result, citation } = entry;
+            const fact = verifiedFactWithSource(result);
+            const metric = fact?.source_id === citation.source_id ? fact.metric : citation.metric;
+            const title = multipleReports ? result.report_title || reportTitleFor?.(result) : undefined;
+            const reportSuffix = title ? ` · ${title}` : "";
+            return <li key={entry.number}>{group.length === 1
+              ? citationLink(entry, citationButtonLabel(citation, metric) + reportSuffix)
+              : <details className="financial-citation-page">
+                <summary>Trang {citation.page} · {group.length} đoạn trích{reportSuffix}</summary>
+                <ul className="financial-report-citations" aria-label={`Trích dẫn trang ${citation.page}`}>
+                  {group.map((source, index) => (
+                    <li key={source.number}>{citationLink(source, `Mở nguồn PDF · Đoạn ${index + 1}`)}</li>
+                  ))}
+                </ul>
+              </details>}</li>;
+          })}
+        </ul>
+      </section>}
       {candidates.length > 0 && (
         <details className="financial-related-excerpts">
           <summary>Đoạn tham khảo trong PDF ({candidates.length})</summary>

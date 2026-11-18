@@ -295,7 +295,7 @@ def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one
     assert "0,001234 triệu đồng" in body["answer"] and "Kỳ mới nhất" in body["answer"]
 
 
-@pytest.mark.parametrize("failure", [None, "invalid_answer", "no_passages"])
+@pytest.mark.parametrize("failure", [None, "invalid_answer", "no_passages", "verified_answer"])
 def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -336,12 +336,16 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         assert defer_scalar_composition
 
         async def execute(task, _dependencies):
+            answer = ("Tổng tài sản AAA tại ngày 30/06/2025 là 1.234 đồng."
+                      if failure == "verified_answer" else "Mẫu chưa được diễn đạt.")
             return {
-                "status": "complete", "answer": "Mẫu chưa được diễn đạt.",
+                "status": "complete", "answer": answer,
                 "task": task.model_dump(mode="json"),
                 "financial": {
-                    "answer": "Mẫu chưa được diễn đạt.",
+                    "answer": answer,
                     "citations": [{"source_id": "cell-a", "claim_text": "Mẫu cũ", "page": 9}],
+                    **({"publication_validation": {"valid": True, "source_id": "cell-a"}}
+                       if failure == "verified_answer" else {}),
                 },
                 "verified_numeric": {
                     "document_id": "report-a", "source_id": "cell-a", "ticker": "AAA",
@@ -353,7 +357,7 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         return execute
 
     def write(provider_settings, dialogue, facts, sources, *, timeout):
-        assert failure != "no_passages"
+        assert failure not in {"no_passages", "verified_answer"}
         assert provider_settings is settings
         assert dialogue == [{"role": "user", "text": question}]
         assert facts["amount"] == "1.234" and facts["date"] == "30/06/2025"
@@ -373,7 +377,11 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
     financial = section["financial"]
     assert financial["citations"][0]["source_id"] == "cell-a"
     assert financial["answer"] == body["answer"]
-    if failure:
+    if failure == "verified_answer":
+        assert body["status"] == "success" and "1.234 đồng" in body["answer"]
+        assert body["dataset_snapshot_id"] == "financial_report"
+        assert "financial_stop" not in section
+    elif failure:
         assert body["status"] == "partial" and "mở ô số đã xác minh" in body["answer"]
         assert section["financial_stop"] == "draft_unverified"
         assert financial["citations"][0]["claim_text"] == ""
@@ -388,7 +396,59 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         }
 
 
-def test_complete_calculation_reuses_verified_operand_answers_without_composition(
+def test_ambiguous_financial_scope_is_clarified_before_opening_a_pdf(client, monkeypatch):
+    from types import SimpleNamespace
+
+    browser, _market, _calls = client
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=False, _exact=None,
+        catalog=lambda: {"documents": [
+            {"document_id": scope, "ticker": "AAA", "title": title, "status": "ready",
+             "report_scope": scope, "period_end": "2026-09-30"}
+            for scope, title in (("separate", "AAA riêng"), ("consolidated", "AAA hợp nhất"))
+        ]},
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    question = "AAA còn bao nhiêu tiền vào cuối tháng 9/2026?"
+    interpreted = []
+
+    async def interpret(text, *_args):
+        interpreted.append(text)
+        return QueryPlan.model_validate({"original_question": text, "action": "execute", "tasks": [{
+            "task_id": "lookup", "service": "financial", "operation": "lookup",
+            "interpreted_question": "Tra báo cáo riêng AAA",
+            "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+            "metrics": ["Tiền và các khoản tương đương tiền"],
+            "time_scope": {"kind": "date", "date": "2026-09-30"},
+            "constraints": {"document_id": "separate", "scope": "separate"},
+        }]})
+
+    executed = []
+
+    def financial_executor(*_args, original_question, **_kwargs):
+        async def execute(task, dependencies):
+            executed.append((task.constraints.scope, task.time_scope.date.isoformat(), original_question))
+            return {"status": "complete", "answer": "Kết quả đã xác minh."}
+
+        return execute
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
+    conversation = new_conversation(browser)
+    started = ask(browser, conversation, question).json()
+    assert started["status"] == "partial"
+    assert started["clarification"]["supported_option_indices"] == [0, 1]
+    assert executed == []
+
+    selected = ask(browser, conversation, "Báo cáo hợp nhất", options={
+        "plan_followup": {"turn_id": started["turn_id"], "option_index": 1},
+    }).json()
+    assert selected["status"] == "success"
+    assert interpreted == [question]
+    assert executed == [("consolidated", "2026-09-30", question)]
+
+
+def test_complete_calculation_composes_once_without_rewriting_its_operand_answers(
     client, monkeypatch,
 ):
     from types import SimpleNamespace
@@ -462,14 +522,23 @@ def test_complete_calculation_reuses_verified_operand_answers_without_compositio
     async def unexpected_composition(*_args, **_kwargs):
         pytest.fail("The completed calculation already uses these verified operands")
 
+    calls = []
+
+    async def generate(prompt, **_kwargs):
+        calls.append(prompt)
+        return json.dumps({"answer": "Tổng tài sản của AAA {result1} so với đầu năm."})
+
     monkeypatch.setattr(runtime, "interpret_question", interpret)
     monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
     monkeypatch.setattr(runtime, "_write_financial_lookup", unexpected_composition)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
     response = ask(browser, new_conversation(browser), question)
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "success"
-    assert "Chênh lệch là -60 đồng." in body["answer"]
+    assert body["financial_summary"]["mode"] == "ai"
+    assert body["answer"] == "Tổng tài sản của AAA giảm 60 đồng so với đầu năm."
+    assert len(calls) == 1
     *lookups, calculated = body["sections"]
     assert all(section["status"] == "complete" for section in body["sections"])
     assert [section["verified_numeric"]["value"] for section in lookups] == ["40", "100"]

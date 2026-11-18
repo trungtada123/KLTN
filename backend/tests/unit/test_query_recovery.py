@@ -1,5 +1,6 @@
 import pytest
 from app.contexts.query.application.query_recovery import (
+    bind_catalog_period_comparison,
     bind_literal_news_categories,
     recover_company_reply,
     recover_explicit_plan,
@@ -7,6 +8,7 @@ from app.contexts.query.application.query_recovery import (
     recover_literal_financial_plan,
     recover_literal_market_quote,
     recover_named_news_plan,
+    recover_revenue_choice,
     recover_saved_award_plan,
     restore_missing_lookup_metrics,
 )
@@ -27,6 +29,112 @@ CONTEXT = {
         )
     ],
 }
+
+PINNED_REPORT = {
+    **CONTEXT,
+    "selected_report": {
+        "document_id": "report", "ticker": "HPG", "scope": "separate",
+        "metadata_status": "verified",
+        "report_period": {"kind": "duration", "start": "2025-01-01", "end": "2025-06-30"},
+    },
+    "metric_ambiguities": [{
+        "field": "revenue_type", "document_id": "report", "entity_id": "HPG",
+        "question": "Bạn muốn xem dòng doanh thu nào?",
+        "candidates": [
+            {"label": name, "value": name}
+            for name in ("Doanh thu cung cấp dịch vụ", "Doanh thu thuần về cung cấp dịch vụ",
+                         "Doanh thu hoạt động tài chính")
+        ],
+    }],
+}
+
+
+@pytest.mark.parametrize("question,metric,table,start", [
+    ("Doanh thu hoạt động tài chính so với cùng kì năm trước như thế nào?",
+     "Doanh thu hoạt động tài chính", "income_statement", "2025-01-01"),
+    ("Doanh thu tài chính nửa đầu năm 2025 tăng hay giảm so với cùng kỳ năm trước?",
+     "Doanh thu hoạt động tài chính", "income_statement", "2025-01-01"),
+    ("Bản riêng HPG nửa đầu 2025 ghi nhận doanh thu từ hoạt động tài chính tăng hay giảm "
+     "so với cùng kỳ? Cỡ bao nhiêu phần trăm?",
+     "Doanh thu hoạt động tài chính", "income_statement", "2025-01-01"),
+    ("Doanh thu thuần của Hòa Phát so với cùng kỳ năm trước ra sao? Dẫn hai ô.",
+     "Doanh thu thuần về cung cấp dịch vụ", "income_statement", "2025-01-01"),
+    ("Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia so với cùng kỳ năm trước thế nào?",
+     "Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia", "cash_flow", "2025-01-01"),
+    ("Tiền thực thu từ lãi cho vay, cổ tức và lợi nhuận được chia ở công ty mẹ HPG "
+     "nửa đầu 2025 tăng bao nhiêu so với cùng kỳ?",
+     "Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia", "cash_flow", "2025-01-01"),
+    ("Lợi nhuận sau thuế quý II/2025 tăng bao nhiêu so với cùng kỳ năm trước?",
+     "lợi nhuận sau thuế", "income_statement", "2025-04-01"),
+])
+def test_selected_report_comparison_keeps_metric_table_and_periods(question, metric, table, start):
+    plan = bind_catalog_period_comparison(question, PINNED_REPORT)
+    assert plan.action == "execute"
+    task, = plan.tasks
+    assert task.metrics == [metric]
+    assert task.constraints.table == table
+    assert task.constraints.document_id == "report"
+    assert str(task.time_scope.intervals[0].start) == start
+    assert str(task.time_scope.intervals[1].start) == "2024" + start[4:]
+    assert [str(interval.end) for interval in task.time_scope.intervals] == ["2025-06-30", "2024-06-30"]
+
+
+def test_selected_report_metric_reply_preserves_both_periods_and_comparison():
+    original = "Doanh thu so với cùng kì năm trước như thế nào?"
+    pending = bind_catalog_period_comparison(original, PINNED_REPORT)
+    assert pending.clarification.fields == ["revenue_type"]
+    resumed = recover_revenue_choice("doanh thu hoat dong tai chinh", pending, PINNED_REPORT)
+    assert resumed.action == "execute"
+    assert resumed.original_question == original
+    assert resumed.tasks[0].metrics == ["Doanh thu hoạt động tài chính"]
+    assert resumed.tasks[0].time_scope == pending.tasks[0].time_scope
+    assert recover_revenue_choice("nào cũng được", pending, PINNED_REPORT) is None
+    changed = {**PINNED_REPORT, "selected_report": {"document_id": "another-report"}}
+    assert recover_revenue_choice("Doanh thu hoạt động tài chính", pending, changed) is None
+
+
+@pytest.mark.parametrize("question", [
+    "Báo cáo hợp nhất, doanh thu tài chính so với cùng kỳ năm trước?",
+    "Doanh thu tài chính và tiền mặt so với cùng kỳ năm trước?",
+    "Doanh thu tài chính so với cùng kỳ năm trước, vì sao thay đổi?",
+    "Doanh thu tài chính quý II/2025 và quý I/2025 so với cùng kỳ năm trước?",
+    "Doanh thu tài chính của SHS so với cùng kỳ năm trước?",
+])
+def test_selected_report_recovery_declines_conflicting_or_extra_requests(question):
+    assert bind_catalog_period_comparison(question, PINNED_REPORT) is None
+
+
+def test_automatic_comparison_reads_the_latest_matching_half_year_for_a_named_company():
+    document = {
+        "id": "bank-h1", "ticker": "ACB", "scope": "separate", "title": "Báo cáo riêng 6 tháng",
+        "report_period": {"kind": "duration", "start": "2025-01-01", "end": "2025-06-30"},
+    }
+    other = {**document, "id": "bank-q3", "report_period": {
+        "kind": "duration", "start": "2025-07-01", "end": "2025-09-30",
+    }}
+    context = {**CONTEXT, "documents": [document, other]}
+    question = "Tiền lãi thuần của ACB giảm hay tăng so với nửa đầu năm trước?"
+    task, = bind_catalog_period_comparison(question, context).tasks
+    assert task.constraints.document_id == "bank-h1"
+    assert task.metrics == ["Thu nhập lãi thuần"]
+    assert [item.end.isoformat() for item in task.time_scope.intervals] == ["2025-06-30", "2024-06-30"]
+    assert task.field_provenance[0].source == "verified_catalog"
+    assert bind_catalog_period_comparison(
+        "Tiền lãi thuần của ACB nửa đầu 2026 giảm hay tăng so với cùng kỳ?", context,
+    ) is None
+
+
+def test_automatic_comparison_leaves_same_period_editions_ambiguous_until_scope_is_given():
+    common = {"ticker": "HPG", "edition_end": "2025-06-30", "title": "6 tháng 2025"}
+    context = {**CONTEXT, "documents": [
+        {**common, "id": "parent", "scope": "separate"},
+        {**common, "id": "group", "scope": "consolidated"},
+    ]}
+    question = "HPG nửa đầu 2025 doanh thu tài chính thế nào so với cùng kỳ?"
+    assert bind_catalog_period_comparison(question, context) is None
+    task, = bind_catalog_period_comparison("Bản riêng HPG nửa đầu 2025 doanh thu tài chính "
+                                           "thay đổi thế nào so với cùng kỳ?", context).tasks
+    assert task.constraints.document_id == "parent" and task.constraints.scope == "separate"
 
 
 @pytest.mark.parametrize("question,ticker", [

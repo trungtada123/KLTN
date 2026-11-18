@@ -49,7 +49,7 @@ _PERIOD_BASE = (
 _PERIOD_YEAR = r"\s*(?:[/.-]\s*|(?:nam\s+)?)\s*(?P<year>20\d\d)\b"
 PERIOD = re.compile(rf"\b(?:{_PERIOD_BASE}|(?P<year_only>nam)){_PERIOD_YEAR}")
 _EDITION_PERIOD = re.compile(
-    rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien|nua dau(?: nam)?)|(?P<year_only>nam))"
+    rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien|giua nien do|nua dau(?: nam)?)|(?P<year_only>nam))"
     r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
     rf"(?:\s+\(?{_ASSURANCE}\)?)?{_PERIOD_YEAR}"
 )
@@ -95,6 +95,18 @@ def edition_period(match: re.Match) -> tuple[int, str, int]:
     return year, "annual", 12
 
 
+def report_period_label_dates(label: str) -> tuple[date, date] | None:
+    """Read explicit calendar bounds from a complete period option label."""
+    match = _EDITION_PERIOD.fullmatch(" ".join(fold(label).strip(" .?!").split()))
+    return _edition_dates(*edition_period(match)) if match else None
+
+
+def _edition_dates(year: int, kind: str, length: int) -> tuple[date, date]:
+    first = (length - 1) * 3 + 1 if kind == "quarter" else 1
+    last = length * 3 if kind == "quarter" else length
+    return date(year, first, 1), date(year, last, monthrange(year, last)[1])
+
+
 def _assurance_terms(text: str) -> set[tuple[str, bool]]:
     return {
         ("review" if match[0].endswith("soat xet") else "audit", not match[0].startswith("chua "))
@@ -107,8 +119,15 @@ def _requested_editions(positive, aliases):
     company = rf"(?:\s+(?:cua\s+)?(?:{'|'.join(names)}))?" if names else ""
     prefix = re.compile(EDITION_PREFIX + company + rf"(?:\s+{_ASSURANCE})?\s*$")
     suffix = re.compile(rf"^{company}\s*\(?{_ASSURANCE}\b")
+    interim_close = re.compile(
+        EDITION_PREFIX + rf"\s+(?:ban nien|giua nien do){company}"
+        r"\s+(?:tai |den |ket thuc )?(?:ngay )?30[/.-]0?6[/.-](?P<year>20\d{2})\b"
+    )
     versions, assurance, scopes = set(), set(), set()
     for clause in positive:
+        if interim := interim_close.search(clause):
+            versions.add((int(interim["year"]), "months", 6))
+            scopes |= _scope_set(interim[0], catalog=True)
         for match in _EDITION_PERIOD.finditer(clause):
             leading = prefix.search(clause[:match.start()])
             if leading is None:
@@ -234,11 +253,8 @@ def requested_edition_dates(document: dict, question: str) -> tuple[date, date] 
         scopes and _scope_set(label, catalog=True) != scopes
     ):
         return None
-    year, kind, length = next(iter(versions))
-    start_month = (length - 1) * 3 + 1 if kind == "quarter" else 1
-    end_month = length * 3 if kind == "quarter" else length
-    end = date(year, end_month, monthrange(year, end_month)[1])
-    return (date(year, start_month, 1), end) if end == _closing_date(document) else None
+    start, end = _edition_dates(*next(iter(versions)))
+    return (start, end) if end == _closing_date(document) else None
 
 
 def _scope_set(text: str, *, catalog: bool = False) -> set[str]:

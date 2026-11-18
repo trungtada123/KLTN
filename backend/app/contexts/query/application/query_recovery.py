@@ -87,7 +87,7 @@ _EXPLICIT_ROW_METRICS = (
 )
 _STATEMENT_PERIOD = re.compile(
     r"\b(?:(?:rieng )?quy\s*(?P<quarter>iv|iii|ii|i|[1-4])"
-    r"|(?:luy ke )?(?P<months>6|9|sau|chin) thang(?: dau)?)"
+    r"|(?:luy ke )?(?P<months>6|9|sau|chin) thang(?: dau)?|nua dau|ban nien)"
     r"(?:\s*[/.-]\s*|\s+(?:nam )?)(?P<year>20\d{2})\b"
 )
 _VERBAL_DATE = re.compile(r"\b(?:ngay )?(\d{1,2}) thang (\d{1,2}) (?:nam )?(20\d{2})\b")
@@ -101,6 +101,205 @@ _STATEMENT_NAMES = {
     "ket qua hoat dong kinh doanh": "income_statement",
     "luu chuyen tien te": "cash_flow",
 }
+_YOY = r"(?:so voi |voi )?(?:cung k[yi](?: nam (?:truoc|ngoai))?|nua dau nam (?:truoc|ngoai))"
+_YOY_SCOPE = re.compile(
+    r"\b(?:(?:theo |trong )?(?:ban|bctc|bao cao(?: tai chinh)?) "
+    r"(nay|rieng|cong ty me|hop nhat|tong hop)|(?:cua|o|tai) (rieng|cong ty me))\b"
+)
+_YOY_METRICS = (
+    (r"doanh thu (?:tu )?hoat dong tai chinh|doanh thu tai chinh",
+     "Doanh thu hoạt động tài chính", "income_statement"),
+    (r"doanh thu thuan(?: (?:ve |tu )?(?:ban hang va )?cung cap dich vu)?",
+     "Doanh thu thuần", "income_statement"),
+    (r"doanh thu ban hang va (?:cung cap )?dich vu sau (?:khi tru )?(?:cac khoan )?giam tru",
+     "Doanh thu thuần", "income_statement"),
+    (r"(?:tien )?(?:thuc )?thu (?:tu )?lai cho vay,? co tuc va loi nhuan duoc chia",
+     "Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia", "cash_flow"),
+    (r"doanh thu dich vu sau khi tru (?:cac khoan )?giam tru",
+     "Doanh thu thuần về cung cấp dịch vụ", "income_statement"),
+    (r"doanh thu (?:dich vu|cung cap dich vu) truoc khi tru (?:cac khoan )?giam tru",
+     "Doanh thu cung cấp dịch vụ", "income_statement"),
+    (r"(?:tien lai thuan|thu nhap lai thuan)", "Thu nhập lãi thuần", "income_statement"),
+    (r"truoc khi tru chi phi lai,? thu nhap lai|thu nhap lai truoc khi tru chi phi lai",
+     "Thu nhập lãi và các khoản thu nhập tương tự", "income_statement"),
+    (r"(?:loi nhuan|lai) gop(?: ve cung cap dich vu)?", "Lợi nhuận gộp", "income_statement"),
+    (r"(?:loi nhuan|lai) truoc thue", "Lợi nhuận trước thuế", "income_statement"),
+    *((pattern, metric, table) for pattern, metric, table, _ in _EXPLICIT_ROW_METRICS),
+)
+
+
+def _comparison_catalog_document(documents, ticker, scopes, end, *, half_year, as_of):
+    candidates = []
+    for doc in documents:
+        if doc.get("ticker") != ticker or (scopes and doc.get("scope") not in scopes):
+            continue
+        cover = doc.get("report_period") or {}
+        closing = cover.get("end") or doc.get("edition_end")
+        if not closing or (as_of and closing > as_of):
+            continue
+        if end:
+            if end.isoformat() != closing:
+                continue
+        elif cover.get("kind") != "duration" or not cover.get("start"):
+            continue
+        if half_year and not end and (cover["start"][5:], closing[5:]) != ("01-01", "06-30"):
+            continue
+        candidates.append((closing, doc))
+    if not candidates:
+        return None
+    latest = max(closing for closing, _ in candidates)
+    matches = [doc for closing, doc in candidates if closing == latest]
+    return matches[0] if len(matches) == 1 else None
+
+
+def bind_catalog_period_comparison(question: str, context: dict) -> QueryPlan | None:
+    """Bind a standalone same-period comparison to an unambiguous catalog report."""
+    selected = context.get("selected_report") or {}
+    if selected and selected.get("metadata_status") != "verified":
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    if not re.search(rf"\b{_YOY}\b", text):
+        return None
+    entities = _entity(text, context, "financial")
+    if entities is None or (not selected and len(entities) != 1):
+        return None
+    if selected and any(entity["ticker"] != selected.get("ticker") for entity in entities):
+        return None
+    if entities:
+        mention = re.escape(fold_price_text(entities[0]["mention"]))
+        text = re.sub(rf"\b(?:cua )?{mention}\b", " ", text)
+    scope_names = {"rieng": "separate", "cong ty me": "separate",
+                   "hop nhat": "consolidated", "tong hop": "combined"}
+    requested_scopes = {scope_names[scope] for match in _YOY_SCOPE.finditer(text)
+                        if (scope := match[1] or match[2]) in scope_names}
+    if len(requested_scopes) > 1 or (selected and requested_scopes - {selected.get("scope")}):
+        return None
+    text = _YOY_SCOPE.sub(" ", text)
+    text = re.sub(rf"\b(?:trong|vao|o) +(?={_STATEMENT_PERIOD.pattern})", " ", text)
+    periods, remainder = _literal_row_periods(text)
+    if len(periods) > 1 or periods and "date" in periods[0]:
+        return None
+    half_year = bool(re.search(r"\bnua dau nam (?:truoc|ngoai)\b", text))
+    automatic = not selected
+    if automatic:
+        if context.get("as_of") or context.get("snapshot_id"):
+            return None
+        anchor = context.get("calendar_anchor")
+        boundary = (
+            datetime.fromisoformat(anchor).astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date().isoformat()
+            if anchor else ""
+        )
+        document = _comparison_catalog_document(
+            context.get("documents", []), entities[0]["ticker"], requested_scopes,
+            periods[0]["end"] if periods else None, half_year=half_year,
+            as_of=boundary,
+        )
+        if not document:
+            return None
+        selected = {**document, "document_id": document["id"]}
+    cover = selected.get("report_period") or {}
+    if not selected.get("ticker") or not selected.get("document_id"):
+        return None
+    if not periods and cover.get("kind") != "duration":
+        return None
+    start, end = (
+        (periods[0]["start"], periods[0]["end"]) if periods
+        else (date.fromisoformat(cover["start"]), date.fromisoformat(cover["end"]))
+    )
+    if half_year and (start.month, start.day, end.month, end.day) != (1, 1, 6, 30):
+        return None
+    prior_start = start.replace(year=start.year - 1, day=min(
+        start.day, monthrange(start.year - 1, start.month)[1],
+    ))
+    prior_end = end.replace(year=end.year - 1, day=min(
+        end.day, monthrange(end.year - 1, end.month)[1],
+    ))
+    remainder = " ".join(remainder.split()).strip(" ,")
+    if not re.search(r"\b(?:so voi|so sanh|thay doi|tang|giam|hon|chenh|lech)\b", remainder):
+        return None
+    # A full match leaves exclusions, other measures, and competing periods to the planner.
+    match = re.fullmatch(
+        rf"(?:(?:cho (?:tui|minh|toi) (?:biet|xem)|(?:tui|minh|toi) muon biet|"
+        rf"xem giup (?:tui|minh|toi)|so sanh|con|ghi nhan) )?(?:khoan )?"
+        rf"(?P<label>.+?)(?: dang)?(?:,? (?:tang hay giam|giam hay tang|thay doi|tang giam|"
+        rf"tang|giam|chenh|lech|nhieu hon|it hon|lon hon|nho hon)"
+        rf"(?: (?:bao nhieu(?: %| phan tram)?|the nao|ra sao|may phan tram))?)?"
+        rf"[, ]+{_YOY}"
+        rf"(?:,? (?:nhu the nao|the nao|ra sao|bao nhieu(?: %| phan tram)?|tang hay giam|"
+        rf"(?:tang|giam|thay doi|chenh|lech)"
+        rf"(?: (?:bao nhieu(?: %| phan tram)?|the nao|ra sao|may phan tram))?))?"
+        rf"(?: (?:nha|nhe|vay|a|voi|ban oi))?"
+        rf"(?:[.,?!] (?:(?:co )?(?:bao nhieu|may) phan tram|"
+        rf"dan (?:ca |tung )?(?:hai )?o(?: nguon)?|dan nguon))?",
+        remainder,
+    )
+    if not match:
+        return None
+    label = match["label"]
+    available = next((group for group in context.get("metric_ambiguities", [])
+                      if group.get("document_id") == selected["document_id"]
+                      and group.get("field") == "revenue_type"), {})
+    choices = available.get("candidates", [])
+    clarification = None
+    table = "income_statement"
+    metric = next((option["value"] for option in choices
+                   if fold_price_text(option["label"]) == label), None)
+    if metric is None and label == "doanh thu thuan":
+        net = [choice["value"] for choice in choices
+               if fold_price_text(choice["label"]).startswith("doanh thu thuan ")]
+        if len(net) == 1:
+            metric = net[0]
+    if label == "doanh thu" and choices:
+        clarification = dict(
+            fields=["revenue_type"], question=available["question"],
+            options=choices, task_ids=["report_yoy"],
+        )
+        metric = "Doanh thu"
+    elif metric is None:
+        named = next(((name, statement) for pattern, name, statement in _YOY_METRICS
+                      if re.fullmatch(pattern, label)), None)
+        if named is None:
+            return None
+        metric, table = named
+    task = QueryTask(
+        task_id="report_yoy", service="financial", operation="compare",
+        interpreted_question=question, metrics=[metric],
+        entities=entities or [dict(mention=selected["ticker"], ticker=selected["ticker"],
+                                  entity_id=selected["ticker"], provenance="confirmed_turn")],
+        constraints=dict(document_id=selected["document_id"],
+                         scope=selected.get("scope") or "unspecified", table=table),
+        time_scope=dict(kind="comparison", intervals=[dict(start=start, end=end),
+                                                       dict(start=prior_start, end=prior_end)]),
+        parameters=dict(comparison="percent_change", baseline="comparison_interval"),
+        missing_fields=["revenue_type"] if clarification else [],
+        field_provenance=[dict(field="time_scope", source="verified_catalog",
+                               evidence=selected["title"][:400])] if automatic and not periods else [],
+    )
+    return QueryPlan(original_question=question, action="clarify" if clarification else "execute",
+                     tasks=[task], clarification=clarification)
+
+
+def recover_revenue_choice(question: str, pending: QueryPlan, context: dict) -> QueryPlan | None:
+    """Accept a typed choice from the same options available as buttons."""
+    clarification = pending.clarification
+    if not clarification or clarification.fields != ["revenue_type"]:
+        return None
+    selected_id = (context.get("selected_report") or {}).get("document_id")
+    if selected_id and any(
+        task.constraints.document_id != selected_id for task in pending.tasks
+        if task.task_id in clarification.task_ids
+    ):
+        return None
+    reply = fold_price_text(question).strip(" .?!")
+    matches = [index for index, option in enumerate(clarification.options)
+               if reply in {fold_price_text(option.label), fold_price_text(option.value)}]
+    if len(matches) != 1:
+        return None
+    index = matches[0]
+    try:
+        return apply_plan_choice(pending, index, context, clarification.options[index].label)
+    except InvalidPlanChoice:
+        return None
 
 
 def _kind(text: str) -> str | None:
@@ -221,7 +420,7 @@ def _literal_row_periods(text: str) -> tuple[list[dict], str]:
             number = int(quarter) if quarter.isdigit() else quarters[quarter]
             first, last = number * 3 - 2, number * 3
         else:
-            first, last = 1, 6 if match["months"] in {"sau", "6"} else 9
+            first, last = 1, 9 if match["months"] in {"chin", "9"} else 6
         periods.append({"start": date(year, first, 1),
                         "end": date(year, last, monthrange(year, last)[1])})
     return periods, _STATEMENT_PERIOD.sub(" ", text)

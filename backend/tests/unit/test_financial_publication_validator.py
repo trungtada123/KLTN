@@ -1,6 +1,7 @@
 """Source-positive and hostile publication controls; no live quality measurement."""
 
 from copy import deepcopy
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,8 @@ from app.integrations.financial_publication_validator import (
     _note_comparison_scales,
     _note_heading,
     _note_period_header,
+    _primary_statement_headers,
+    _prove_gross_loan_rows,
     _statement_period_witness,
     _table_presentation_unit,
     has_numeric_claim,
@@ -57,6 +60,143 @@ def test_bank_income_heading_matches_primary_statement():
     assert not table_matches(
         "income_statement", {"heading": "BÁO CÁO LƯU CHUYỂN TIỀN TỆ RIÊNG GIỮA NIÊN ĐỘ"},
     )
+
+
+def test_operating_cash_flow_matches_cash_flow_statement_only():
+    request = task(metrics=["operating_cash_flow"], constraints={})
+    source = cell(label="Lưu chuyển tiền thuần từ hoạt động kinh doanh")
+    assert row_matches(request, source)
+    assert not row_matches(request, {**source, "label": "Lưu chuyển tiền thuần trong kỳ"})
+    assert not row_matches(request, {**source, "statement": "income_statement", "heading": ""})
+
+
+def test_inventory_after_provision_requires_net_row_even_when_amounts_match():
+    request = task(metrics=["Hàng tồn kho sau dự phòng"], constraints={})
+    total = cell(label="IV. Hàng tồn kho", code="140", amount="100",
+                 statement="statement_of_financial_position")
+    gross = {**total, "label": "Hàng tồn kho", "code": "141"}
+    assert row_matches(request, total, printed_names=True)
+    assert not row_matches(request, gross, printed_names=True)
+    assert not row_matches(request, {**total, "statement": "income_statement", "heading": ""})
+
+
+def test_metric_slug_keeps_income_distinct_from_cash_inflows():
+    request = task(metrics=["doanh_thu_tai_chinh"], constraints={})
+    revenue = cell(label="Doanh thu hoạt động tài chính", statement="income_statement", heading="")
+    assert row_matches(request, revenue, printed_names=True)
+    money = {**revenue, "label": "Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia",
+             "statement": "cash_flow"}
+    assert not row_matches(request, money, printed_names=True)
+
+
+def _numbered_customer_loan_rows():
+    positions, registry, cells, values = {}, {}, {}, []
+    columns = {
+        7: ("VI", "Cho vay khách hàng", "90.000", "110.000"),
+        8: ("1", "Cho vay khách hàng", "100.000", "120.000"),
+        9: ("2", "Dự phòng rủi ro cho vay khách hàng", "(10.000)", "(10.000)"),
+    }
+    box = {"xmin": .2, "ymin": .2, "xmax": .3, "ymax": .3}
+    for position, content in columns.items():
+        positions[position] = []
+        for col, quote in enumerate(content):
+            identity = f"r{position}c{col}"
+            entry = dict(id=identity, row=position, col=col, markdown=quote)
+            positions[position].append(entry)
+            cells[identity] = ("balance", entry)
+            registry[identity] = {
+                "source_document_id": "pdf", "source_type": "table_cell", "page": 9, "text": quote,
+                "table": {"table_id": "balance", "row": position, "col": col},
+                "grounding": {"page": 9, "box": box},
+            }
+            if col >= 2:
+                values.append(dict(
+                    source_id=identity, label=content[1], row=position, col=col, quote=quote,
+                    page=9, table_id="balance", day="2025-06-30" if col == 3 else "2024-12-31",
+                    scope="separate", unit="million_vnd", period_kind="instant",
+                    period_status="VERIFIED", statement="statement_of_financial_position",
+                ))
+    return {"registry": registry, "cells": cells, "source_document_id": "pdf"}, positions, values
+
+
+@pytest.mark.parametrize("damage", [None, "source_id", "child", "period", "scope", "unit", "value"])
+def test_gross_loan_matches_only_with_same_column_registered_breakdown(damage):
+    index, positions, values = _numbered_customer_loan_rows()
+    current = values[-1]
+    if damage == "source_id":
+        index["registry"]["r8c3"]["source_document_id"] = "another-pdf"
+    elif damage == "child":
+        positions[9][0]["markdown"] = index["registry"]["r9c0"]["text"] = "3"
+    elif damage == "period":
+        current["day"] = "2024-12-31"
+    elif damage in {"scope", "unit"}:
+        current[damage] = "consolidated" if damage == "scope" else "vnd"
+    elif damage == "value":
+        current["quote"] = "(10.001)"
+        index["registry"]["r9c3"]["text"] = index["cells"]["r9c3"][1]["markdown"] = current["quote"]
+    _prove_gross_loan_rows(index, {"table_id": "balance", "page": 9}, positions,
+                           {"r7c1", "r8c1", "r9c1"}, values)
+    net, gross, allowance = values[1::2]
+    request = task(metrics=["gross_customer_loans"], constraints={},
+                   time_scope={"kind": "date", "date": "2025-06-30"})
+    assert not row_matches(request, net)
+    assert not row_matches(request, allowance)
+    assert row_matches(request, gross) == (damage is None)
+    assert net["source_id"] == "r7c3" and gross["source_id"] == "r8c3"
+    if damage is None:
+        assert gross["loan_balance_source_ids"] == [
+            "r7c1", "r8c1", "r9c1", "r7c0", "r8c0", "r9c0", "r7c3", "r8c3", "r9c3",
+        ]
+        prior = request.model_copy(update={"time_scope": request.time_scope.model_copy(
+            update={"date": date(2024, 12, 31)},
+        )})
+        assert row_matches(prior, values[2])
+        assert not row_matches(prior, gross)
+
+
+def test_explicit_printed_gross_loan_label_qualifies_without_a_breakdown():
+    request = task(metrics=["Dư nợ cho vay khách hàng trước khi trừ dự phòng"], constraints={})
+    source = cell(label="Cho vay khách hàng gộp", statement="statement_of_financial_position", heading="")
+    assert row_matches(request, source)
+    assert not row_matches(request, {**source, "label": "Dư nợ khách hàng"})
+
+
+def test_primary_statement_form_unit_owns_both_periods_from_canonical_top_band():
+    cells = [
+        dict(id=key, markdown=quote, row=row, col=col)
+        for key, quote, row, col in (
+            ("form", "MẪU SỐ B 02a-DN<br>Đơn vị: VND", 0, 4),
+            ("ma", "Mã", 1, 1), ("so", "số", 2, 1),
+            ("period", "Từ ngày 01/01/2026", 1, 3),
+        )
+    ]
+    table = {"table_id": "income", "page": 10, "cells": cells}
+    index = {"source_document_id": "pdf", "registry": {
+        cell["id"]: {
+            "source_document_id": "pdf", "source_type": "table_cell", "page": 10,
+            "text": cell["markdown"],
+            "table": {"table_id": "income", "row": cell["row"], "col": cell["col"]},
+            "grounding": {"page": 10, "box": {"xmin": .1, "xmax": .2, "ymin": .2, "ymax": .3}},
+        }
+        for cell in cells
+    }}
+    item = {"period_revision_proof": {"header_band_end_row_exclusive": 3}}
+    heading = "BÁO CÁO KẾT QUẢ HOẠT ĐỘNG KINH DOANH RIÊNG GIỮA NIÊN ĐỘ"
+    assert _primary_statement_headers(index, table, item, heading) == (
+        {"unit": "vnd", "unit_source_id": "form"}, {1: 2},
+    )
+    assert _primary_statement_headers(index, table, item, "Thuyết minh báo cáo tài chính") == (
+        {}, {},
+    )
+    assert _primary_statement_headers(index, table, item, "Báo cáo lưu chuyển tiền tệ")[0] == {}
+
+    competing = {"id": "usd", "row": 0, "col": 3, "markdown": "USD"}
+    mixed_top_band = {**table, "cells": [*cells, competing]}
+    assert _primary_statement_headers(index, mixed_top_band, item, heading)[0] == {}
+    index["registry"]["form"]["page"] = 9
+    assert _primary_statement_headers(index, table, item, heading) == ({}, {1: 2})
+    index["registry"]["so"]["text"] = "Số lỗi OCR"
+    assert _primary_statement_headers(index, table, item, heading) == ({}, {})
 
 
 def test_note_section_is_bound_to_its_own_registered_header():
@@ -760,6 +900,12 @@ def test_scalar_metric_prefix_does_not_relax_the_remaining_source_label(metric, 
 
 @pytest.mark.parametrize("printed_names", [False, True])
 @pytest.mark.parametrize("metric,label,expected", [
+    ("Giá vốn", "Giá vốn hàng bán", True),
+    ("Giá vốn", "Chi phí bán hàng", False),
+    ("Doanh thu thuần về bán hàng và cung cấp dịch vụ",
+     "Doanh thu thuần bán hàng và cung cấp dịch vụ", True),
+    ("Doanh thu thuần về bán hàng và cung cấp dịch vụ",
+     "Doanh thu bán hàng và cung cấp dịch vụ", False),
     ("Đầu tư giữ đến đáo hạn", "Đầu tư nắm giữ đến ngày đáo hạn", True),
     ("Đầu tư nắm giữ đến đáo hạn", "Đầu tư tài chính ngắn hạn", False),
     ("Đầu tư giữ đến đáo hạn ngắn hạn", "Đầu tư nắm giữ đến ngày đáo hạn dài hạn", False),
@@ -804,6 +950,20 @@ def test_lookup_spelling_variants_preserve_printed_labels_table_and_code(
     row = cell(label=label, statement=statement, code=code)
     requested = task(metrics=[metric], constraints={"table": table, "row_code": "50"})
     assert row_matches(requested, row) is expected
+
+
+@pytest.mark.parametrize("metric", ["financial_income", "financial_revenue", "Doanh thu tài chính"])
+def test_financial_revenue_names_require_the_printed_income_line(metric):
+    requested = task(metrics=[metric], constraints={})
+    label = "Doanh thu hoạt động tài chính"
+    income = cell(
+        label=label, statement="income_statement", heading="Báo cáo kết quả hoạt động kinh doanh",
+    )
+    assert row_matches(requested, income)
+    cash = cell(label="Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia", metric=metric)
+    assert not row_matches(requested, cash)
+    assert not row_matches(requested, {**cash, "label": label})
+    assert not row_matches(requested, {**income, "label": "Doanh thu thuần", "metric": metric})
 
 
 def comparison(**changes):

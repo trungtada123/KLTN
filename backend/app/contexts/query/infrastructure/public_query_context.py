@@ -13,9 +13,14 @@ from datetime import datetime
 
 from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.news.application.planner import _COMPANY_ALIASES, _TICKER_NAMES, resolve_tickers
-from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
+from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_PROFIT_ALIASES
 from app.db.models import InstrumentRecord
-from app.integrations.financial_report_selection import COMPANY_ALIASES, current_report_documents
+from app.integrations.financial_publication_validator import table_matches
+from app.integrations.financial_report_selection import (
+    COMPANY_ALIASES,
+    catalog_report_scope,
+    current_report_documents,
+)
 from sqlalchemy import select
 
 
@@ -82,8 +87,10 @@ def build_public_query_context(
                 id=doc_id,
                 ticker=ticker,
                 title=public["title"],
-                scope=public.get("report_scope") or (next(iter(scopes)) if len(scopes) == 1 else None),
+                scope=(public.get("report_scope") or (next(iter(scopes)) if len(scopes) == 1 else None)
+                       or catalog_report_scope(public["title"])),
                 report_period=period.get("value"),
+                edition_end=public.get("period_end"),
                 instant_dates=sorted({row["day"] for row in rows if row.get("day")}),
                 metadata_note="Report cover is not evidence that every metric has every period.",
             )
@@ -120,7 +127,7 @@ def build_public_query_context(
                 dict.fromkeys(row.get("label", "") for row in entry.get("duration_rows", []))
             )
             choices = []
-            for concept, aliases in FINANCIAL_METRIC_ALIASES.items():
+            for concept, aliases in FINANCIAL_PROFIT_ALIASES.items():
                 label = next(
                     (
                         label
@@ -144,6 +151,23 @@ def build_public_query_context(
                         question="Bạn muốn xem chỉ tiêu lợi nhuận nào trong báo cáo?",
                     )
                 )
+            if period.get("value"):
+                revenues = {}
+                for row in entry.get("duration_rows", []):
+                    if not table_matches("income_statement", row):
+                        continue
+                    label = re.sub(r"<br\s*/?>", " ", row.get("label", ""), flags=re.IGNORECASE)
+                    label = re.sub(r"\s*\([^)]*=.*\)$", "", label).strip()
+                    if re.match(r"^doanh thu\b", _fold(label)):
+                        revenues.setdefault(label, dict(label=label, value=label))
+                if 1 < len(revenues) <= 3:
+                    groups.append(dict(
+                        group_id="reported-revenue-types-" + doc_id,
+                        service="financial", field="revenue_type", entity_id=ticker,
+                        document_id=doc_id, aliases=["doanh thu"],
+                        candidates=list(revenues.values()),
+                        question="Bạn muốn so sánh dòng doanh thu nào trong báo cáo?",
+                    ))
     # Foreign news entities come from public sources, never fabricated stock IDs.
     from app.contexts.news.infrastructure.sources import NEWS_SOURCES
 
