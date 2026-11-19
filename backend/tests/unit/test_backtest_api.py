@@ -2,7 +2,11 @@ from app.main import app
 from fastapi.testclient import TestClient
 
 
-def test_backtest_api_returns_reproducible_market_only_result() -> None:
+def test_backtest_api_returns_reproducible_market_only_result(monkeypatch) -> None:
+    # API accounting oracle uses a controlled synthetic calendar. A local
+    # historical cache must not change dates underneath this fixture test.
+    from app.contexts.market.infrastructure import fixture_provider
+    monkeypatch.setattr(fixture_provider, "_REAL_CHAT_CACHE", {})
     client = TestClient(app)
     payload = {
         "strategy_id": "BKT-0",

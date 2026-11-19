@@ -273,3 +273,34 @@ async def test_expired_turn_does_not_start_another_provider_attempt(tmp_path, mo
         assert post.await_count == 0
     finally:
         budget._deadline.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_provider_read_timeout_respects_configured_request_budget(tmp_path, monkeypatch):
+    settings = settings_for(tmp_path, gemini_pool_request_timeout_seconds=24)
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+    original_init = httpx.AsyncClient.__init__
+    timeouts = []
+
+    def observe_init(self, *args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", observe_init)
+    with patch("httpx.AsyncClient.post", AsyncMock(return_value=response(200, GOOD))):
+        assert await gateway.GeminiTextToSql()._generate("Compute a multi-column SQL query") == "sourced answer"
+    assert 12 < timeouts[0].read <= 24
+    assert timeouts[0].connect <= 5
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_exposes_status_only_not_raw_error_body(tmp_path, monkeypatch):
+    settings = settings_for(tmp_path)
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+    with patch("httpx.AsyncClient.post", AsyncMock(return_value=response(400,
+               {"error": {"message": "private-provider-body PRIVATE_SENTINEL"}}))):
+        with pytest.raises(gateway.GeminiUnavailable) as failure:
+            await gateway.GeminiTextToSql()._generate("question")
+    assert failure.value.provider_status_codes == (400,)
+    assert failure.value.provider_transport_errors == ()
+    assert "PRIVATE_SENTINEL" not in str(failure.value)

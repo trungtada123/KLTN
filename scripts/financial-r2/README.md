@@ -1,6 +1,6 @@
 # Chạy bản tích hợp có Báo cáo tài chính R2
 
-Các script chạy mã nguồn từ thư mục Git đang mở. Chat dùng cổng 5173, backend dùng cổng 8000. Backend Python 3.12 và worker Python 3.11 cùng chạy trong WSL để mở được cùng PDF và vùng nguồn. Frontend dùng Node trên Windows.
+Các script chạy mã nguồn từ thư mục Git đang mở. Chat mặc định dùng cổng 5173, backend dùng cổng 8000. Backend Python 3.12 và worker Python 3.11 cùng chạy trong WSL để mở được cùng PDF và vùng nguồn. Frontend dùng Node trên Windows.
 
 ## Chuẩn bị từ bản clone
 
@@ -29,7 +29,10 @@ Các script chạy mã nguồn từ thư mục Git đang mở. Chat dùng cổng
 
 ## Nạp dữ liệu cho database mới
 
-Trong WSL ở thư mục `backend`, với cấu hình riêng của bản clone, chạy một lượt đồng bộ SSI để tạo tập mã và dữ liệu giá cho Text-to-SQL:
+Luồng market hiện tại tự khám phá toàn danh mục và nạp lịch sử khi API chạy ở
+live/database với `MARKET_AUTO_ENABLED=true`. Dùng `Setup.ps1` và `Start.ps1`
+ở gốc repository; xem [runbook toàn thị trường](../../docs/runbooks/full-market.md).
+Lệnh pilot dưới đây chỉ dành cho kiểm tra phạm vi 5 mã riêng biệt:
 
 ```bash
 .venv/bin/python -m app.workers --market --once --history-days 400 --tickers HPG FPT TCB ACB VCB
@@ -45,13 +48,13 @@ Kho mới chỉ có những bài thu được trên máy nhận. Nếu cần ki�
 
 ## Khởi động và dừng
 
-Trước lần chuyển launcher, dừng đúng bản chính đang dùng cổng 8000/5173 bằng script dừng của bản đó. Dừng bản chụp R2 nếu đang chạy để tránh hai worker cùng nạp BGE lên GPU 4 GB. Không tắt PostgreSQL. Script dưới đây từ chối chiếm cổng của ứng dụng khác, không tự tắt ứng dụng theo tên.
+Nếu chạy luân phiên trên cổng mặc định, dừng đúng bản đang dùng cổng 8000/5173 bằng script dừng của bản đó. Với bản thử chạy song song, đặt `frontend_port` và `backend_port` riêng trong `machine.json`, ví dụ `15173` và `18000`. Đặt `home`, DB trong `.env` và thư mục ghi dữ liệu riêng cho bản thử. Nếu máy thiếu bộ nhớ BGE cho hai worker, chạy luân phiên. Launcher từ chối chiếm cổng của ứng dụng khác.
 
 ```powershell
-& .\scripts\financial-r2\Start.ps1
+& .\Start.ps1
 ```
 
-Mở `http://127.0.0.1:5173/chat`. Mặc định worker nạp model khi có câu hỏi BCTC đầu tiên. Có thể đặt `prewarm: true` trong `machine.json` khi máy có đủ bộ nhớ. Health check xác nhận web gọi được API; câu hỏi có dữ liệu thật giúp kiểm tra Gemini và worker.
+Mở `http://127.0.0.1:5173/chat`, hoặc cổng `frontend_port` đã đặt. Launcher ở gốc chạy migration cho DB đã cấu hình và bật BCTC mặc định. Dùng `-DisableFinancialReports` trong ca chỉ chạy Thị trường/Tin tức. Khi DB đã đúng revision, `scripts/financial-r2/Start.ps1` cũng có thể khởi động trực tiếp web và API. Mặc định worker nạp model khi có câu hỏi BCTC đầu tiên. Có thể đặt `prewarm: true` trong `machine.json` khi máy có đủ bộ nhớ. Health check xác nhận web gọi được API. Câu hỏi có dữ liệu thật giúp kiểm tra Gemini và worker.
 
 Để dùng tìm tin mới trên máy này, khởi động thêm helper riêng (đã cài):
 
@@ -82,7 +85,7 @@ Lệnh dừng chỉ dừng frontend/backend do chính launcher ghi nhận, gồm
   lược chữ “của”, phân biệt hỏi cách xác định giá trị hợp lý với hỏi số tiền.
   Không thay model, Top5 hoặc số liệu trong nguồn. Runtime lưu phiên bản/hash
   adapter riêng ở `service-adapters.json`; các assets R2 đã đo không bị sửa.
-- Database cần chạy sẵn và khớp đầu Alembic của bản clone. Phần tài khoản bổ sung `0017_account_auth` và `0018_conversation_account_owner` sau `0016_market_query_scopes`; dùng `alembic heads` của checkout để xác định đầu cần áp dụng. Preflight chỉ kiểm kết nối và schema. Khi bật tài khoản, làm theo [runbook tài khoản](../../docs/runbooks/astrofi-accounts.md) để sao lưu, migration và kiểm quyền trước khi chuyển bản.
+- Hai chuỗi migration tài khoản và Thị trường cùng xuất phát từ `0016_market_query_scopes`. Revision `0021_merge_account_market` nối `0018_conversation_account_owner` và `0020_admin_console`. Dùng `alembic heads` của checkout để xác nhận revision cuối. Preflight kiểm kết nối và schema. Làm theo [runbook tài khoản](../../docs/runbooks/astrofi-accounts.md) để sao lưu, migration và kiểm quyền trước khi chuyển bản.
 - Các virtualenv, model cache, assets đã staged, log riêng và credentials không được đóng vào commit. Máy khác cần dựng Python 3.12/3.11, dependencies backend/worker, Node và cache BGE theo gói bàn giao rồi đổi `machine.json`.
 
 Worker dùng stdin/stdout nội bộ, không có cổng HTTP riêng để mọi ứng dụng cùng gọi. Mỗi backend giữ worker và phiên làm rõ riêng; không chia sẻ worker giữa bản gốc và bản chụp.
@@ -112,7 +115,7 @@ Lệnh này dừng đúng bản đang quản lý rồi mở lại **cùng source
 
 Nếu frontend mới khởi động thất bại, Start dọn các process vừa tạo trong chính lượt đó. Backend/frontend đang được tái sử dụng từ lượt trước không bị dừng như một phần dọn lỗi này.
 
-Launcher không bật Telegram, Cloudflare Tunnel, worker thu thập định kỳ, gửi OTP hoặc giao dịch. Những phần đó cần quy trình riêng; sự hiện diện của cấu hình SSI không chứng minh đã có phiên Trading.
+Tiến trình API quản lý collector Thị trường theo `MARKET_AUTO_ENABLED` và `MARKET_DATA_MODE`. Telegram, Cloudflare Tunnel và worker RSS hoặc ETL BCTC định kỳ có quy trình riêng. Phiên SSI Trading chỉ được mở khi người dùng thực hiện luồng kết nối tương ứng.
 
 ## Trước khi bàn giao
 

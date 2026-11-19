@@ -26,6 +26,54 @@ def _cell(source_id, value, day):
     }
 
 
+def test_question_led_market_table_projects_each_numeric_column_with_row_context():
+    section = _section("market", "screen", operation="query", market_query={
+        "verification": "read_only_sql_execution",
+        "columns": [{"name": "ticker", "description": "Mã", "kind": "text", "unit": ""},
+                    {"name": "amplitude", "description": "Biên độ", "kind": "number", "unit": "VND"},
+                    {"name": "sessions", "description": "Số phiên", "kind": "number", "unit": "phiên"}],
+        "rows": [{"ticker": "HPG", "amplitude": Decimal(300), "sessions": 5}],
+    })
+    evidence = synthesis_evidence([section])
+    assert [(row["metric"], row["value"]) for row in evidence] == [("Biên độ", "300"), ("Số phiên", "5")]
+    assert all(row["ticker"] == "HPG" and row["row_context"] is None for row in evidence)
+    assert all(row["verification"] == "read_only_sql_execution" for row in evidence)
+    assert "private-owner" not in json.dumps(evidence)
+
+
+def test_empty_sql_result_still_provides_grounded_final_answer_evidence():
+    evidence = synthesis_evidence([_section("market", "empty", operation="query",
+        market_query={"columns": [], "rows": []})])
+    assert len(evidence) == 1
+    assert evidence[0]["kind"] == "passage" and evidence[0]["required"] is True
+    assert "không tìm thấy" in evidence[0]["text"]
+
+
+def test_missing_sql_column_is_not_dropped_when_another_column_has_a_value():
+    evidence = synthesis_evidence([_section("market", "join", operation="query", market_query={
+        "columns": [{"name": "ticker", "description": "Mã", "kind": "text", "unit": ""},
+                    {"name": "close", "description": "Giá", "kind": "number", "unit": "VND"},
+                    {"name": "pe", "description": "P/E", "kind": "number", "unit": "lần"}],
+        "rows": [{"ticker": "HPG", "close": 21000, "pe": None}],
+    })])
+    assert any(row.get("required") and "P/E" in row["text"] and "NULL" in row["text"] for row in evidence)
+    assert [row["value"] for row in evidence if row["kind"] == "number"] == ["21000"]
+
+
+def test_model_written_constant_labels_are_not_used_as_market_source_evidence():
+    section = _section("market", "source", operation="query", market_query={
+        "columns": [{"name": "ticker", "description": "Mã", "kind": "text", "unit": ""},
+                    {"name": "price", "description": "Giá", "kind": "number", "unit": "VND"},
+                    {"name": "claim", "description": "Diễn giải", "kind": "text", "unit": ""},
+                    {"name": "date_label", "description": "Ngày", "kind": "date", "unit": ""}],
+        "rows": [{"ticker": "HPG", "price": 21000, "claim": "Giá tăng 9999%", "date_label": "2099-01-01"}],
+    }, sql_trace={"column_lineage": {"ticker": ["instruments.ticker"], "price": ["price_bars.close"],
+                                     "claim": [], "date_label": []}})
+    evidence = synthesis_evidence([section])
+    assert evidence[0]["value"] == "21000" and evidence[0]["ticker"] == "HPG"
+    assert "9999" not in json.dumps(evidence) and "2099" not in json.dumps(evidence)
+
+
 def _market_claim(ticker, inputs, value):
     return {
         "claim_type": "market_metric", "support_status": "supported", "ticker": ticker,
@@ -174,3 +222,17 @@ def test_news_only_uses_timed_fact_evidence_and_removes_links_or_keys():
     assert row["published_at"] == "2026-11-08T10:30:00+07:00"
     assert row["source"] == {"name": "Publisher"}
     assert "private-" not in json.dumps(row)
+
+
+def test_long_history_summary_is_explicitly_limited_instead_of_implying_full_coverage():
+    from app.contexts.query.application.answer_synthesis_evidence import summary_is_limited
+
+    inputs = [{"date": f"2026-10-{day:02d}", "value": str(100+day)} for day in range(1, 21)]
+    history = _section("market", "history", operation="history",
+                       claims=[_market_claim("HPG", inputs, "0")])
+    evidence = synthesis_evidence([history])
+    assert len(evidence) == 8
+    assert summary_is_limited([history], evidence)
+    short = _section("market", "short", operation="history",
+                    claims=[_market_claim("HPG", inputs[:2], "0")])
+    assert not summary_is_limited([short], synthesis_evidence([short]))

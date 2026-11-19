@@ -25,7 +25,8 @@ function Start-DataWorker([string]$Name, [string[]]$WorkerArgs, [string]$PidFile
     $process.Id | Set-Content -LiteralPath $pidPath
     Write-Host "$Name worker started (PID $($process.Id))."
 }
-Start-DataWorker 'market' @('-m','app.workers','--market','--interval-seconds',"$MarketIntervalSeconds",'--history-days',"$HistoryDays",'--status-path',(Join-Path $runtimeRoot 'ssi-market.status.json')) 'launch-ssi-market.pid'
+Start-DataWorker 'market-full' @('-m','app.workers','--market-full') 'launch-ssi-market.pid'
+Write-Host 'Whole-market settings come from MARKET_* in .env; database election prevents duplicate collectors.'
 Start-DataWorker 'news' @('-m','app.workers','--news','--interval-seconds',"$NewsIntervalSeconds") 'launch-news.pid'
 Write-Host 'SSI credentials are required for real market data. Missing credentials never trigger fixture fallback.'
 Write-Host 'News uses live approved RSS and persisted evidence.'

@@ -73,6 +73,37 @@ def test_boolean_filter_does_not_hide_unsafe_function():
         prepare("SELECT close FROM price_bars WHERE close > 1 AND pg_sleep(10) IS NULL")
 
 
+@pytest.mark.parametrize("sql,output,sources", [
+    ("SELECT TO_CHAR(ts, 'YYYY-MM') AS month FROM price_bars", "month", {"price_bars.ts"}),
+    ("SELECT CONCAT(ticker, ':', ticker) AS label FROM instruments", "label", {"instruments.ticker"}),
+    ("SELECT SUBSTRING(ticker, 1, 2) AS prefix FROM instruments", "prefix", {"instruments.ticker"}),
+    ("SELECT LENGTH(ticker) AS length FROM instruments", "length", {"instruments.ticker"}),
+    ("SELECT BOOL_AND(close > 0) AS positive FROM price_bars", "positive", {"price_bars.close"}),
+    ("SELECT BOOL_OR(close > 0) AS positive FROM price_bars", "positive", {"price_bars.close"}),
+    ("SELECT STRING_AGG(ticker, ',') AS tickers FROM instruments", "tickers", {"instruments.ticker"}),
+])
+def test_public_market_formatting_and_summary_functions_retain_lineage(sql, output, sources):
+    result = prepare(sql)
+    assert set(result.column_lineage[output]) == sources
+    assert result.referenced_tables
+
+
+def test_allowed_string_function_does_not_hide_private_source_or_unsafe_nested_function():
+    for sql in (
+        "SELECT CONCAT(account_no, '') AS label FROM private_accounts",
+        "SELECT CONCAT(ticker, pg_read_file('/etc/passwd')) AS label FROM instruments",
+    ):
+        with pytest.raises(ValueError):
+            prepare(sql)
+
+
+def test_repair_diagnostic_identifies_missing_cte_output_before_projection_expansion():
+    with pytest.raises(ValueError, match="Unknown column: ticker") as error:
+        prepare("WITH ids AS (SELECT id FROM instruments) SELECT ticker FROM ids")
+    assert "raw_instruments" not in str(error.value)
+    assert "permitted" not in str(error.value)
+
+
 def test_model_window_return_formula_survives_scope_substitution():
     raw = """SELECT ts, (close / LAG(close) OVER (ORDER BY ts) - 1) * 100 AS pct
              FROM price_bars ORDER BY ts"""

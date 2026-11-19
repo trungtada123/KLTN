@@ -26,6 +26,7 @@ _PRICE_SUBJECT = (
     r"(?: \((?P<ticker>[a-z][a-z0-9&]{1,11})\))?"
 )
 _PLAIN_PRICE = (
+    re.compile(r"cap nhat gia dong cua phien gan nhat cua " + _PRICE_SUBJECT + _PRICE_POLITENESS),
     re.compile(
         r"(?:(?:cho (?:minh|toi|tui)(?: xem| biet)?|xem|tra) )?gia "
         + rf"(?:{_PRICE_RECENCY} )?(?:cua )?"

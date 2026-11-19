@@ -20,7 +20,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 def new_id() -> str:
@@ -29,6 +29,74 @@ def new_id() -> str:
 
 class Base(DeclarativeBase):
     pass
+
+
+class AdminSessionRecord(Base):
+    __tablename__ = "admin_sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    csrf_token: Mapped[str] = mapped_column(String(64))
+    auth_version: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class AdminAuditRecord(Base):
+    __tablename__ = "admin_audit"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    actor: Mapped[str | None] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(40))
+    outcome: Mapped[str] = mapped_column(String(24))
+    targets: Mapped[list[str]] = mapped_column(JSON, default=list)
+
+
+class AdminLoginGateRecord(Base):
+    __tablename__ = "admin_login_gate"
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class MarketRuntimeRecord(Base):
+    __tablename__ = "market_runtime"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class MarketSymbolSyncRecord(Base):
+    __tablename__ = "market_symbol_sync"
+    instrument_id: Mapped[str] = mapped_column(ForeignKey("instruments.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_full_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_history_end: Mapped[str | None] = mapped_column(String(10))
+    error_code: Mapped[str | None] = mapped_column(String(80))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    rows: Mapped[int] = mapped_column(Integer, default=0)
+    revision_id: Mapped[str | None] = mapped_column(ForeignKey("market_data_revisions.id"))
+    feature_build_id: Mapped[str | None] = mapped_column(ForeignKey("market_feature_builds.id"))
+    quality: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class MarketFullSnapshotRecord(Base):
+    __tablename__ = "market_full_snapshots"
+    snapshot_id: Mapped[str] = mapped_column(ForeignKey("dataset_snapshots.id"), primary_key=True)
+    universe_id: Mapped[str] = mapped_column(ForeignKey("universe_versions.id"))
+    manifest: Mapped[dict] = mapped_column(JSON)
+
+
+class MarketLatestQuoteRecord(Base):
+    __tablename__ = "market_latest_quotes"
+    instrument_id: Mapped[str] = mapped_column(ForeignKey("instruments.id"), primary_key=True)
+    event_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    price: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    volume: Mapped[int] = mapped_column(BigInteger)
+    ref_price: Mapped[Decimal | None] = mapped_column(Numeric(24, 6))
+    channel: Mapped[str] = mapped_column(String(24))
 
 
 class UserRecord(Base):
@@ -126,6 +194,9 @@ class InstrumentRecord(Base):
     sector: Mapped[str] = mapped_column(String(120))
     currency: Mapped[str] = mapped_column(String(3), default="VND")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    market_sync: Mapped[MarketSymbolSyncRecord | None] = relationship(
+        'MarketSymbolSyncRecord',uselist=False,viewonly=True,lazy='raise'
+    )
 
 
 class UniverseVersionRecord(Base):
@@ -168,6 +239,31 @@ class MarketDataRevisionRecord(Base):
     status: Mapped[str] = mapped_column(String(24))
 
 
+class MarketEtlRunRecord(Base):
+    __tablename__ = "market_etl_runs"
+    __table_args__ = (
+        CheckConstraint("status IN ('running','complete','partial','failed')", name="ck_market_etl_status"),
+        Index("ix_market_etl_started", "started_at"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    provider: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    requested_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    requested_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    requested_tickers: Mapped[list] = mapped_column(JSON)
+    quality: Mapped[dict] = mapped_column(JSON, default=dict)
+    received_count: Mapped[int] = mapped_column(Integer, default=0)
+    accepted_count: Mapped[int] = mapped_column(Integer, default=0)
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0)
+    duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    bars_inserted: Mapped[int] = mapped_column(Integer, default=0)
+    revision_id: Mapped[str | None] = mapped_column(ForeignKey("market_data_revisions.id"))
+    snapshot_id: Mapped[str | None] = mapped_column(ForeignKey("dataset_snapshots.id"))
+    error_code: Mapped[str | None] = mapped_column(String(80))
+
+
 class PriceBarRecord(Base):
     __tablename__ = "price_bars"
     __table_args__ = (
@@ -205,6 +301,7 @@ class QuoteEventRecord(Base):
         UniqueConstraint("provider", "event_id"),
         CheckConstraint("price > 0 AND volume >= 0", name="ck_quote_event_values"),
         Index("ix_quote_events_instrument_time", "instrument_id", "event_time"),
+        Index("ix_quote_events_retention", "revision_id", "available_at"),
     )
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     event_id: Mapped[str] = mapped_column(String(128))

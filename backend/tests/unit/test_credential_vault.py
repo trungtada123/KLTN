@@ -267,6 +267,8 @@ def test_sqlalchemy_live_session_encrypts_both_tokens() -> None:
 
 def test_sqlalchemy_fcdata_system_session_has_no_user_credential_dependency() -> None:
     engine = create_engine("sqlite://")
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     cipher = CredentialCipher(Fernet.generate_key().decode())

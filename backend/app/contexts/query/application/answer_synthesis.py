@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from time import monotonic
 
-from app.contexts.query.application.answer_synthesis_evidence import synthesis_evidence
+from app.contexts.query.application.answer_synthesis_evidence import (
+    summary_is_limited,
+    synthesis_evidence,
+)
 
-_KINDS = ["number", "excerpt", "compare", "sign_change"]
+_KINDS = ["number", "excerpt", "compare", "sign_change", "explanation"]
 _SCHEMA = {
     "type": "OBJECT",
     "required": ["paragraphs"],
@@ -35,8 +38,16 @@ Chỉ trả JSON theo schema. Mỗi đoạn cần dẫn ref của bằng chứng
 - number: một ref số. Hệ thống tự điền tên chỉ tiêu, giá trị, kỳ, đơn vị và nguồn.
 - excerpt: một ref đoạn văn và excerpt là một câu hoặc đoạn LIỀN MẠCH trong text
   gốc, chép đúng chữ. Chọn phần trực tiếp trả lời câu hỏi.
+- explanation: một ref kind=explanation từ general, excerpt chép đúng phần giải thích.
+  Đây là kiến thức khái niệm, không phải số liệu quan sát hoặc nguồn đã xác minh.
 - compare: hai ref số thị trường cùng tác vụ, chỉ tiêu, đơn vị và cùng tập phiên.
   Hệ thống tính chênh lệch và nói mã nào cao hơn, hoặc bằng nhau.
+- Với bằng chứng operation=query từ bảng SQL tổng quát: dùng number cho từng ref
+  số, không dùng compare/sign_change và không tự tính thêm. Phép tính/so sánh do
+  SQL thực hiện; row_context xác định dòng kết quả. Không suy ra các dòng có cùng
+  tập phiên chỉ vì câu hỏi cùng nói N phiên. Bao phủ mọi ref số được cung cấp.
+- Bằng chứng required=true mô tả dữ liệu thiếu hoặc kết quả rỗng: bắt buộc có
+  đoạn excerpt trích đúng thông báo đó, không được bỏ qua để chỉ nêu số có sẵn.
 - sign_change: một ref kết quả trừ BCTC có hai operand_refs, chỉ dùng khi cần
   giải thích hai kỳ cùng chỉ tiêu và số đổi dấu. Hệ thống kiểm và diễn đạt.
 Nếu câu hỏi gồm các ý độc lập, chọn đoạn cho từng ý. Không suy ra nguyên nhân,
@@ -76,9 +87,11 @@ def _display_amount(value: str | Decimal, unit: str) -> str:
 
 
 def _display_unit(value: str) -> str:
-    return {"vnd": "đồng", "million_vnd": "triệu đồng", "percent": "%", "ratio": "lần"}.get(
-        value, value,
-    )
+    return {
+        "vnd": "đồng", "million_vnd": "triệu đồng", "percent": "%", "ratio": "lần",
+        "shares": "cổ phiếu", "none": "",
+        "instrument.currency per share": "đơn vị tiền tệ/cổ phiếu",
+    }.get(value, value)
 
 
 def _day(value: str) -> str:
@@ -97,9 +110,18 @@ def _number(fact: dict) -> str:
     label = fact.get("metric") or "Kết quả"
     source = fact.get("source", {})
     channel = source.get("channel")
+    display_value = fact["value"]
     if fact["service"] == "market":
         key = label.rsplit(".", 1)[-1]
         label = _MARKET_LABELS.get(key, label)
+        if fact.get("operation") == "indicator" and key in {"sma", "rsi"}:
+            period = fact.get("indicator_period")
+            label = f"{key.upper()} {period}" if period else key.upper()
+            if key == "rsi":
+                label += " (trung bình lãi/lỗ đơn giản)"
+            with localcontext() as context:
+                context.prec = 40
+                display_value = Decimal(fact["value"]).quantize(Decimal("0.01"))
         if fact.get("operation") == "return":
             label = "Mức thay đổi giá"
         elif (agg := _AGGREGATE_LABELS.get(fact.get("aggregation"))) and not label.endswith(agg):
@@ -113,7 +135,9 @@ def _number(fact: dict) -> str:
         if fact.get("formula") == "multiply" and (factor := fact.get("factor")) is not None:
             label += f" với hệ số {_display_amount(factor, '')}"
     issuer = f" của {fact['ticker']}" if fact.get("ticker") else ""
-    amount = _display_amount(fact["value"], _display_unit(fact["unit"]))
+    if fact.get("operation") == "query" and fact.get("row_context"):
+        issuer += " [" + fact["row_context"] + "]"
+    amount = _display_amount(display_value, _display_unit(fact["unit"]))
     when = _period(fact)
     if stamp := fact.get("event_time"):
         if fact.get("quote_kind") == "matched_trade" and channel != "daily_summary_snapshot":
@@ -234,6 +258,12 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
             line = f"Theo {name}{page}{day}, “{quote}”"
             if first.get("support_status") == "disputed":
                 line += " Thông tin này còn có nguồn đưa khác nhau."
+        elif kind == "explanation" and first["kind"] == "explanation":
+            excerpt = block.get("excerpt")
+            if (not isinstance(excerpt, str) or not 2 <= len(excerpt) <= 1000
+                    or _compact(excerpt) not in _compact(first["text"])):
+                raise ValueError("explanation must match the conceptual draft")
+            line = "Giải thích chung: " + _compact(excerpt)
         elif kind == "compare":
             line = _compare(*facts)
             covered_numbers.update(refs)
@@ -249,6 +279,8 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         raise ValueError("synthesis omitted a task with verified evidence")
     if {row["ref"] for row in evidence if row["kind"] == "number"} - covered_numbers:
         raise ValueError("synthesis omitted a verified figure")
+    if {row["ref"] for row in evidence if row.get("required")} - set(used):
+        raise ValueError("synthesis omitted a required data limitation")
     answer = "\n\n".join(paragraphs)
     if len(answer) > 2200:
         raise ValueError("synthesis exceeds display budget")
@@ -258,16 +290,18 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
 async def synthesize_answer(
     question: str, sections: list[dict], gateway, *, user_id: str, deadline: float,
     financial_context: dict[str, list[dict]] | None = None,
+    request_timeout_seconds: float = 24.0,
 ) -> tuple[dict | None, str | None]:
     """Make one bounded call. Preserve the verified branch output on failure."""
     try:
         evidence = synthesis_evidence(sections)
         if not evidence:
             return None, None
-        remaining = min(8.0, deadline - monotonic())
+        remaining = min(request_timeout_seconds, deadline - monotonic())
         if remaining <= 0.2:
             return None, "query_synthesis_budget"
-        payload = {"question": question[:2200], "evidence": evidence}
+        limited = summary_is_limited(sections, evidence)
+        payload = {"question": question[:2200], "evidence": evidence, "coverage_limited": limited}
         instructions = _PROMPT
         if financial_context:
             payload["financial_context"] = financial_context
@@ -281,6 +315,11 @@ async def synthesize_answer(
             gateway._allow(user_id, calls=1)
             draft = await gateway._generate(prompt, response_schema=_SCHEMA, max_output_tokens=1200)
         result = _render_draft(draft, evidence)
+        if limited:
+            result["answer"] += (
+                "\n\nPhần tổng hợp chỉ trình bày một phần dữ kiện; "
+                "xem đầy đủ bảng, chuỗi dữ liệu và nguồn ở các kết quả bên dưới."
+            )
         evidence_tasks = {fact["task_id"] for fact in evidence}
         if any(section.get("status") != "complete" or section.get("task_id") not in evidence_tasks
                for section in sections):

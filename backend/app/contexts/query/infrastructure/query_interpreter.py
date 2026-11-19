@@ -222,14 +222,9 @@ _TASK_SCHEMA = _object(
         "service": _string(values=["market", "news", "financial", "general"]),
         "operation": _string(
             values=[
-                "quote",
+                "query",
                 "lookup",
-                "history",
-                "return",
-                "aggregate",
                 "compare",
-                "indicator",
-                "fundamental",
                 "latest",
                 "compare_previous_read",
                 "verify",
@@ -284,7 +279,12 @@ _TASK_SCHEMA = _object(
                 "adjustment": _string(values=["unadjusted", "adjusted", "unspecified"]),
                 "comparison": _string(
                     values=[
-                        "none", "difference", "percent_change", "ratio", "side_by_side", "equals",
+                        "none",
+                        "difference",
+                        "percent_change",
+                        "ratio",
+                        "side_by_side",
+                        "equals",
                     ]
                 ),
                 "baseline": _string(
@@ -334,13 +334,6 @@ _TASK_SCHEMA = _object(
         "service",
         "operation",
         "interpreted_question",
-        "entities",
-        "metrics",
-        "aggregation",
-        "parameters",
-        "time_scope",
-        "quote_kind",
-        "constraints",
         "missing_fields",
         "depends_on",
     ],
@@ -417,6 +410,10 @@ QUERY_PLAN_PROVIDER_SCHEMA = compile_provider_schema(QUERY_PLAN_RESPONSE_SCHEMA)
 
 _INSTRUCTIONS = """Bạn là bộ hiểu yêu cầu duy nhất của FinAgent. Đọc câu hỏi gốc,
 history và catalog do server cung cấp, rồi xuất QueryPlan JSON theo schema.
+Market nhận interpreted_question đầy đủ bằng ngôn ngữ tự nhiên để tự sinh SQL;
+không ép các phép tính hoặc bộ lọc Market vào một DSL metric/ngày. News và
+Financial vẫn giữ các slots nguồn có kiểu cần thiết cho executor của chúng.
+Không bỏ qua điều kiện người dùng đã nêu để trả lời một câu hỏi rộng hơn.
 Kế hoạch mô tả yêu cầu, KHÔNG phải đáp án: không sinh SQL, số liệu, nguồn, URL hay
 quyền truy cập. original_question và normalizations do server giữ, không xuất các trường này.
 Trích đầy đủ slots trong tasks trước; sau đó mới quyết định operation, missing_fields
@@ -454,60 +451,18 @@ Chỉ dùng news cho phần lý do nếu người dùng yêu cầu tìm báo ch�
 
 2. MỖI TASK LÀ MỘT KẾT QUẢ NGƯỜI DÙNG YÊU CẦU
 Không tạo task riêng chỉ để dẫn nguồn, ghi ngày/phiên, trình bày ô tính, hoặc tra
-toán hạng có thể lấy trực tiếp trong cùng task. So sánh nhiều mã cùng chỉ tiêu/kỳ
-là một task compare với tất cả entities. Không thêm chuỗi phiên hoặc phép so
+toán hạng có thể lấy trực tiếp trong cùng task. Market gộp các phép so sánh có
+thể tính trong cùng SQL thành một task query. Không thêm chuỗi phiên hoặc phép so
 sánh người dùng chưa hỏi. Những từ đệm và cách viết nhiễu không tạo nhu cầu mới.
 
 Market operations:
-- Mỗi task Market chỉ có một metric và một aggregation. Nếu người dùng hỏi
-  cao nhất của high và thấp nhất của low thì tạo hai task: max(high), min(low),
-  cùng giữ entities/thời gian/ràng buộc. Không gộp hai metric vào một max.
-  So sánh nhiều doanh nghiệp trên cùng metric vẫn là một task compare.
-- quote: một giá/quan sát theo kỳ yêu cầu. history: liệt kê từng phiên, aggregation=none.
-- aggregate: trung bình/tổng/thấp nhất/cao nhất/count của dữ liệu trong cửa sổ;
-  điền aggregation=mean/sum/min/max/count. Trung bình khối lượng là aggregate,
-  không phải indicator và không phải history chỉ liệt kê.
-- return: phần trăm thay đổi; giữ đủ hai đầu và baseline. Chênh lệch tuyệt đối
-  thì calculate với formula=subtract, không đổi thành phần trăm.
-- Trừ hai giá cùng loại tại hai ngày cụ thể: giữ đúng một metric đã hỏi và dùng
-  time_scope.kind=comparison, intervals=[ngày bị trừ, ngày trừ], mỗi interval
-  có date, không sắp xếp lại theo lịch. Chênh lệch từ ngày đầu đến ngày cuối
-  dùng date_range; hệ thống lấy giá ngày cuối trừ ngày đầu. Hai loại giá khác
-  nhau không được ép về cùng metric. Không suy ra ngày nếu người dùng đã ghi rõ.
-- compare: đặt các mã/kỳ cạnh nhau; nếu so cao/thấp nhất trong khoảng thì vẫn
-  giữ aggregation=max/min cho từng bên, không lấy một giá cuối kỳ.
-  So khối lượng bình quân cùng N phiên là một task compare, metrics=["price_bars.volume"],
-  aggregation=mean, time_scope.kind=rolling, count=N, unit=trading_sessions.
-  Khi hỏi mã nào cao hơn và chênh bao nhiêu, điền parameters.comparison=difference.
-  Nếu câu thống kê thiếu mã thì giữ toàn bộ phép tính và kỳ, hỏi field entity.
-- So sánh giá mở cửa của nhiều mã trong cùng phiên: một task compare với tất cả
-  mã, metrics=["price_bars.open"], aggregation=none, parameters.comparison=side_by_side
-  và baseline=unspecified. Ví dụ 'so sánh giá mở cửa của hai mã hôm nay' dùng
-  một ngày chung là calendar_reference.today.
-- 'Mã nào mở cửa mạnh hơn', 'mã nào tăng/giảm mạnh hơn lúc mở cửa' và yêu cầu
-  so giá mở cửa với giá đóng cửa phiên trước: một task compare, giữ tất cả mã
-  được hỏi, metrics=["price_bars.open"], aggregation=none, parameters.comparison=percent_change
-  và parameters.baseline=previous_trading_session. Tỷ lệ là (giá mở cửa phiên đích
-  / giá đóng cửa phiên giao dịch liền trước của cùng mã - 1) * 100. Dùng một ngày
-  đích chung nếu người dùng nêu ngày hoặc ngữ cảnh đã xác nhận. Nếu chưa có ngày,
-  dùng latest_available. Executor tra giá đóng cửa làm đầu vào từ nguồn, nên chỉ
-  giữ một metric và một task.
-- indicator: tên chỉ báo cùng parameters.period (SMA/RSI); fundamental: P/E,
-  P/B, EPS, ROE, vốn hóa, tỷ suất cổ tức từ nguồn Market.
-Metrics Market dùng ID trong catalog; chỉ báo có kỳ tùy chọn dùng sma/rsi và
-period, không bịa cột vật lý theo tham số. quote_kind chỉ loại giá, còn time_scope
-chỉ thời gian: giá đóng cửa bảng ngày là daily_close kể cả khi hỏi gần nhất;
-latest_available không có nghĩa giá đóng cửa. Giá nến phút và giá khớp lệnh phải
-được phân biệt. Giữ điều kiện không lấy một loại giá khác.
-Khi chỉ hỏi giá cổ phiếu mà không nêu loại giá hay kỳ, dùng operation=quote,
-metrics=["price_bars.close"], quote_kind=daily_close và time_scope.kind=latest_available.
-“Giá khớp hiện tại” dùng operation=quote, quote_kind=matched_trade,
-metrics=["quote_events.price"], time_scope.kind=date với calendar_reference.today.
-“Giá khớp gần nhất” dùng matched_trade và latest_available nếu không nêu ngày.
-SMA/RSI với parameters.period bất kỳ dùng metric logic sma hoặc rsi trong
-metrics.market. Các persisted_market_features chỉ là cột đã lưu với kỳ cố định;
-không dùng sma20 để đại diện SMA5/SMA10 rồi điền một period khác. Chỉ dùng
-cột đã lưu khi người dùng yêu cầu đúng giá trị persisted đó, không tính lại.
+- Chỉ dùng query. Giữ mọi chỉ tiêu, công thức, điều kiện, mốc thời gian, loại giá,
+  yêu cầu xếp hạng, so sánh và ngữ cảnh hỏi tiếp trong interpreted_question.
+- Một task có thể trả nhiều chỉ tiêu/nhiều mã hoặc lọc cả thị trường. Không
+  cần một mã khi yêu cầu là thống kê/xếp hạng toàn thị trường.
+- Không sinh SQL tại Orchestrator. Market Agent nhận đầy đủ schema và dữ liệu
+  Market công khai để tự viết truy vấn; không cần điền slots metric/parameters/
+  time_scope/quote_kind/constraints cho tác vụ query.
 
 Financial operations: lookup tra số; narrative đọc chính sách, phương pháp,
 việc công bố và lý do trong PDF; calculate tính; compare đối chiếu. Không dùng
@@ -736,6 +691,8 @@ Yêu cầu kiểm chứng một điều nghe nói vẫn phải giữ operation=v
 chưa nói sự kiện xảy ra khi nào, giữ unspecified, không tự giới hạn latest_available.
 
 3. THỜI GIAN PHẢI ĐỦ ĐỂ THỰC THI
+Với Market, giữ đúng nghĩa thời gian trong interpreted_question cho SQL Agent.
+Các slots thời gian dưới đây áp dụng khi executor News/Financial cần chúng.
 Chỉ calendar_anchor (theo timezone) là mốc hiểu từ chỉ thời gian; knowledge_scope,
 ngày thu nguồn và thời gian ngoài history không thay mốc đó. Calendar_reference
 do server tính là ngày lịch, không xác nhận ngày có giao dịch.
@@ -750,17 +707,6 @@ Chúng không xác nhận vai trò bắt đầu/kết thúc, kỳ báo cáo hay 
 - Tuần/tháng/quý/năm này hoặc trước là calendar_period với đúng start/end và
   expression. Cửa sổ N phiên/N ngày gần nhất là rolling với count và unit đúng.
   Không đổi 'tuần này' thành bảy ngày lùi từ bây giờ.
-- Hỏi diễn biến giá đóng cửa trong N phiên trước, ví dụ 'mã này đóng cửa 3 phiên
-  trước thế nào?', dùng operation=history, metrics=["price_bars.close"],
-  quote_kind=daily_close, aggregation=none và time_scope.kind=rolling, count=N,
-  unit=trading_sessions, end=calendar_reference.yesterday. Ngày cuối là cận trên
-  của cửa sổ, executor chọn N phiên có dữ liệu trước hôm nay. 'N phiên gần nhất'
-  không có mốc kết thúc riêng thì để end=null. 'Phiên cách đây N phiên' hoặc
-  'phiên thứ N tính lùi' chỉ một phiên. Nếu chưa thể xác định ngày cho yêu cầu
-  chỉ một phiên, hỏi làm rõ ngày thay vì tạo chuỗi N phiên.
-- N phiên kết thúc tại ngày chỉ rõ: rolling, count=N,
-  unit=trading_sessions, end=ngày đó. Không đổi N phiên thành N ngày lịch
-  hoặc bỏ ngày kết thúc. Thiếu N phiên nguồn là thiếu coverage, không đổi ý.
 - Ngày chính xác: kind=date +date. Khoảng ngày/duration: date_range +CẢ start/end.
   Đầu/cuối năm, quý, nửa năm, lũy kế đều phải phân biệt và giữ đúng năm.
 - comparison chỉ dành cho từ hai kỳ số liệu có date hoặc cặp start/end đầy đủ,
@@ -832,6 +778,28 @@ Trả JSON, không Markdown, không điền số đáp án trong bất kỳ trư
 """
 
 
+_MARKET_QUERY_INSTRUCTIONS = """
+HƯỚNG DẪN GIAO YÊU CẦU MARKET:
+Market hiện là Text-to-SQL tổng quát. Luôn dùng operation=query cho Market.
+Market cũng xử lý truy vấn dữ liệu nguồn Market đang lưu: provider, revision,
+retrieved_at, available_at, độ đầy đủ và thời điểm quan sát. Đây là truy vấn dữ
+liệu thực tế, không phải general chỉ vì không nhắc giá hoặc một mã cổ phiếu.
+Trường interpreted_question phải giữ toàn bộ yêu cầu Market
+bằng ngôn ngữ tự nhiên: điều kiện lọc, nhiều chỉ tiêu, phép tính, xếp hạng, thời
+gian và tham chiếu hội thoại đã rõ. Không giới hạn vào chỉ tiêu catalog có sẵn.
+Giữ các ý Market có thể tính trong một SQL ở cùng một task, không tách một task
+cho mỗi metric. Chỉ cần task_id, service, operation, interpreted_question,
+missing_fields và depends_on; bỏ các slots metric/parameters/time_scope cũ.
+AI SQL sẽ đọc nguyên yêu cầu cùng schema và tự viết SQL truy xuất/tính toán.
+Lọc/xếp hạng toàn thị trường không cần một mã cụ thể: entities=[] hợp lệ,
+không hỏi lại mã. Không yêu cầu làm rõ chỉ vì slots cũ không biểu diễn được phép
+tính. Chỉ hỏi lại khi chính yêu cầu người dùng còn mơ hồ quan trọng.
+Không đưa nội dung tài khoản/danh mục, khóa, dữ liệu PDF hoặc tác nhân khác vào
+diễn giải Market. Với câu hỗn hợp, chỉ đưa phần yêu cầu Market và ngữ cảnh công
+khai cần thiết. Các quy tắc News/Financial/General vẫn giữ nguyên.
+"""
+
+
 def _fold(value: str) -> str:
     value = unicodedata.normalize("NFKD", value.casefold().replace("đ", "d"))
     return " ".join(re.findall(r"\w+", "".join(c for c in value if not unicodedata.combining(c))))
@@ -878,12 +846,12 @@ def _catalog_entities(context: Mapping[str, Any]) -> list[dict[str, Any]]:
             for key, value in rows.items()
         ]
     entities = []
-    for row in rows[:500] if isinstance(rows, list) else []:
+    for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, Mapping) or not str(row.get("id", row.get("ticker", ""))).strip():
             continue
         item = {
             key: row[key]
-            for key in ("id", "ticker", "name", "exchange", "aliases", "services")
+            for key in ("id", "ticker", "name", "exchange", "asset_type", "aliases", "services")
             if key in row
         }
         item["id"] = str(row.get("id", row.get("ticker")))
@@ -937,7 +905,7 @@ def _calendar_reference(context: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def interpreter_context(context: Mapping[str, Any]) -> dict[str, Any]:
+def interpreter_context(context: Mapping[str, Any], question: str | None = None) -> dict[str, Any]:
     """Project public context; previous answers and secrets never become intent facts."""
     result = {
         key: _bounded(context[key])
@@ -957,7 +925,28 @@ def interpreter_context(context: Mapping[str, Any]) -> dict[str, Any]:
         )
         if key in context
     }
-    result["entities"] = _bounded(_catalog_entities(context))
+    catalog = _catalog_entities(context)
+    if question is not None:
+        mentions = question + " " + _trusted_history_text(context)
+        selected = context.get("selected_report") or {}
+        if isinstance(selected, Mapping):
+            mentions += " " + str(selected.get("ticker") or "")
+        relevant = [
+            entity
+            for entity in catalog
+            if any(
+                _contains(mentions, str(alias))
+                for alias in [entity["id"], entity.get("name", ""), *entity.get("aliases", [])]
+                if alias
+            )
+        ]
+        result["entity_catalog_count"] = len(catalog)
+        result["entity_scope_note"] = (
+            "Only request/history matches are shown; full registry is checked server-side."
+        )
+        result["entities"] = _bounded(relevant)
+    else:
+        result["entities"] = _bounded(catalog)
     metrics = deepcopy(context.get("metrics", {}))
     market = metrics.get("market") if isinstance(metrics, dict) else None
     if isinstance(market, dict):
@@ -1126,10 +1115,13 @@ def _dates(value: Any) -> set[str]:
 
 _STATEMENT_TERMS = {
     "statement_of_financial_position": (
-        "báo cáo tình hình tài chính", "bảng cân đối kế toán", "bảng cân đối",
+        "báo cáo tình hình tài chính",
+        "bảng cân đối kế toán",
+        "bảng cân đối",
     ),
     "income_statement": (
-        "báo cáo kết quả hoạt động kinh doanh", "báo cáo kết quả kinh doanh",
+        "báo cáo kết quả hoạt động kinh doanh",
+        "báo cáo kết quả kinh doanh",
         "báo cáo KQKD",
     ),
     "cash_flow": ("báo cáo lưu chuyển tiền tệ", "bảng lưu chuyển tiền tệ"),
@@ -1137,10 +1129,16 @@ _STATEMENT_TERMS = {
 }
 _STATEMENT_NAMES = {
     "statement_of_financial_position": (
-        "tình hình tài chính", "cân đối kế toán", "bảng cân đối", "financial position",
+        "tình hình tài chính",
+        "cân đối kế toán",
+        "bảng cân đối",
+        "financial position",
     ),
     "income_statement": (
-        "kết quả hoạt động kinh doanh", "kết quả kinh doanh", "KQKD", "income",
+        "kết quả hoạt động kinh doanh",
+        "kết quả kinh doanh",
+        "KQKD",
+        "income",
     ),
     "cash_flow": ("lưu chuyển tiền tệ", "LCTT"),
     "currency_risk": ("rủi ro tiền tệ", "rủi ro ngoại tệ"),
@@ -1329,9 +1327,15 @@ def _normalize_financial_sources(plan: QueryPlan, documents: Mapping[str, Mappin
             task.constraints.table = identity
             continue
         scope = _REPORT_SCOPE_ONLY.get(label)
-        if scope is None or named_scopes != {scope} or task.constraints.scope not in {
-            "unspecified", scope,
-        }:
+        if (
+            scope is None
+            or named_scopes != {scope}
+            or task.constraints.scope
+            not in {
+                "unspecified",
+                scope,
+            }
+        ):
             continue
         task.constraints.scope = scope
         task.constraints.table = None
@@ -1340,7 +1344,8 @@ def _normalize_financial_sources(plan: QueryPlan, documents: Mapping[str, Mappin
         )
         task.field_provenance = [
             item.model_copy(update={"field": "constraints.scope"})
-            if item.field == "constraints.table" else item
+            if item.field == "constraints.table"
+            else item
             for item in task.field_provenance
             if item.field != "constraints.table" or not has_scope_provenance
         ]
@@ -1368,34 +1373,42 @@ def _bind_balance_column_followup(plan: QueryPlan, context: Mapping[str, Any]) -
     current, prior = plan.tasks[0], previous.tasks[0]
     if (
         any(t.service != "financial" or t.operation != "lookup" for t in (current, prior))
-        or len(prior.entities) != 1 or not prior.entities[0].ticker
+        or len(prior.entities) != 1
+        or not prior.entities[0].ticker
         or prior.time_scope.kind not in {"date", "unspecified"}
         or [entity.ticker for entity in current.entities] != [prior.entities[0].ticker]
-        or _STATEMENT_LABELS.get(
-            _fold(prior.constraints.table or "").replace("_", " ")
-        ) != "statement_of_financial_position"
+        or _STATEMENT_LABELS.get(_fold(prior.constraints.table or "").replace("_", " "))
+        != "statement_of_financial_position"
     ):
         return plan
     column = "Số đầu kỳ" if switch[1] == "dau ky" else "Số cuối kỳ"
-    task = current.model_copy(update={
-        "interpreted_question": plan.original_question,
-        "metrics": prior.metrics,
-        "time_scope": TimeScope(),
-        "constraints": prior.constraints.model_copy(update={
-            "column": column, "table": "statement_of_financial_position",
-        }),
-        "field_provenance": [
-            FieldProvenance(
-                field="constraints.column", source="explicit_user", evidence=plan.original_question,
+    task = current.model_copy(
+        update={
+            "interpreted_question": plan.original_question,
+            "metrics": prior.metrics,
+            "time_scope": TimeScope(),
+            "constraints": prior.constraints.model_copy(
+                update={
+                    "column": column,
+                    "table": "statement_of_financial_position",
+                }
             ),
-            *[
-                item.model_copy(update={"source": "confirmed_turn"})
-                if item.source == "explicit_user" else item
-                for item in prior.field_provenance
-                if item.field not in {"constraints.column", "time_scope"}
-            ][:23],
-        ],
-    })
+            "field_provenance": [
+                FieldProvenance(
+                    field="constraints.column",
+                    source="explicit_user",
+                    evidence=plan.original_question,
+                ),
+                *[
+                    item.model_copy(update={"source": "confirmed_turn"})
+                    if item.source == "explicit_user"
+                    else item
+                    for item in prior.field_provenance
+                    if item.field not in {"constraints.column", "time_scope"}
+                ][:23],
+            ],
+        }
+    )
     return plan.model_copy(update={"tasks": [task]})
 
 
@@ -1535,9 +1548,7 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         if task.service != "news":
             continue
         configured = context.get("source_mode")
-        question = (
-            plan.original_question if len(plan.tasks) == 1 else task.interpreted_question
-        )
+        question = plan.original_question if len(plan.tasks) == 1 else task.interpreted_question
         stated = infer_news_mode(question, assume_news=True)
         proposed = task.constraints.source_mode
         if context.get("snapshot_id") or context.get("as_of"):
@@ -1551,7 +1562,8 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         elif task.constraints.compare_previous:
             mode = (
                 _previous_news_source_mode(context, task) or proposed
-                if proposed == "auto" else proposed
+                if proposed == "auto"
+                else proposed
             )
         else:
             mode = proposed
@@ -1755,8 +1767,10 @@ def _bind_explicit_trade_price(plan: QueryPlan, context: Mapping[str, Any]) -> N
     quotes = [task for task in plan.tasks if task.service == "market" and task.operation == "quote"]
     match = _TRADE_PRICE.search(question)
     if (
-        len(quotes) != 1 or not match or _DAILY_OR_OTHER_PRICE.search(question)
-        or re.search(r"\b(?:khong|dung|loai tru)\b", question[:match.start()])
+        len(quotes) != 1
+        or not match
+        or _DAILY_OR_OTHER_PRICE.search(question)
+        or re.search(r"\b(?:khong|dung|loai tru)\b", question[: match.start()])
     ):
         return
     task = quotes[0]
@@ -1766,7 +1780,8 @@ def _bind_explicit_trade_price(plan: QueryPlan, context: Mapping[str, Any]) -> N
         task.time_scope.kind in {"date", "unspecified", "latest_available"}
         and not _dates(plan.original_question)
         and re.search(
-            r"\b(?:hien tai|luc nay|bay gio|hom nay|vua khop|right now)\b", question,
+            r"\b(?:hien tai|luc nay|bay gio|hom nay|vua khop|right now)\b",
+            question,
         )
         and not re.search(r"\b(?:hom qua|phien truoc|ngay truoc)\b", question)
         and (today := _calendar_reference(context).get("today"))
@@ -1799,12 +1814,48 @@ def _bind_catalog_entity_reply(
     if len(matches) != 1:
         return None
     entity = matches[0]
-    return merge_clarification_reply(pending, {"tasks": [{
-        "task_id": task.task_id, "service": task.service,
-        "entities": [{
-            "mention": question.strip(), "entity_id": entity["id"], "ticker": entity["ticker"],
-        }],
-    }]}, question)
+    return merge_clarification_reply(
+        pending,
+        {
+            "tasks": [
+                {
+                    "task_id": task.task_id,
+                    "service": task.service,
+                    "entities": [
+                        {
+                            "mention": question.strip(),
+                            "entity_id": entity["id"],
+                            "ticker": entity["ticker"],
+                        }
+                    ],
+                }
+            ]
+        },
+        question,
+    )
+
+
+def _bind_month_start_return(plan: QueryPlan, context: Mapping[str, Any]) -> None:
+    """Resolve an explicit current-month price comparison, not a literal date."""
+    if plan.action != "execute" or len(plan.tasks) != 1:
+        return
+    task = plan.tasks[0]
+    question = _fold(plan.original_question)
+    if (task.service != "market" or task.operation != "return"
+            or task.metrics != ["price_bars.close"]
+            or "dau thang" not in question
+            or not any(term in question for term in ("hom nay", "den nay", "hien tai"))
+            or any(term in question for term in ("truoc", "thang sau", "cung ky", "nam ngoai"))
+            or re.search(r"thang\s+\d", question)
+            or _dates(plan.original_question)):
+        return
+    today = _calendar_reference(context).get("today")
+    if today is None:
+        return
+    target = date.fromisoformat(today)
+    task.time_scope = TimeScope(kind="calendar_period", start=target.replace(day=1),
+                                end=target, expression="đầu tháng đến hôm nay")
+    task.parameters.baseline = "interval_start"
 
 
 def _bind_explicit_market_subtraction(plan: QueryPlan) -> None:
@@ -1812,8 +1863,10 @@ def _bind_explicit_market_subtraction(plan: QueryPlan) -> None:
     if plan.action != "execute" or len(plan.tasks) != 1:
         return
     task = plan.tasks[0]
-    if task.service != "market" or task.operation != "calculate" or (
-        task.parameters.formula != "subtract"
+    if (
+        task.service != "market"
+        or task.operation != "calculate"
+        or (task.parameters.formula != "subtract")
     ):
         return
     parts = re.split(r"\b(?:trừ|tru|minus)\b", plan.original_question, flags=re.IGNORECASE)
@@ -1824,7 +1877,9 @@ def _bind_explicit_market_subtraction(plan: QueryPlan) -> None:
         return
     left_issuers, right_issuers = (
         {
-            entity.ticker for entity in task.entities if entity.ticker
+            entity.ticker
+            for entity in task.entities
+            if entity.ticker
             and any(_contains(part, label) for label in (entity.mention, entity.ticker))
         }
         for part in parts
@@ -1832,7 +1887,8 @@ def _bind_explicit_market_subtraction(plan: QueryPlan) -> None:
     if left_issuers and right_issuers and left_issuers != right_issuers:
         raise InterpretationError("Market subtraction has different issuers for its operands")
     explicit_columns = {
-        column for column, aliases in {
+        column
+        for column, aliases in {
             "open": ("giá mở cửa", "opening price", "giá mở phiên"),
             "close": ("giá đóng cửa", "closing price", "giá chốt phiên"),
             "high": ("giá cao nhất", "highest price"),
@@ -1844,7 +1900,8 @@ def _bind_explicit_market_subtraction(plan: QueryPlan) -> None:
     if explicit_columns and explicit_columns != requested_columns:
         raise InterpretationError("Market subtraction changed an explicit operand metric")
     task.time_scope = TimeScope(
-        kind="comparison", intervals=[{"date": next(iter(left))}, {"date": next(iter(right))}],
+        kind="comparison",
+        intervals=[{"date": next(iter(left))}, {"date": next(iter(right))}],
     )
 
 
@@ -3255,6 +3312,7 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
         plan = QueryPlan.model_validate(payload)
     _bind_explicit_trade_price(plan, context)
     _bind_explicit_market_subtraction(plan)
+    _bind_month_start_return(plan, context)
     plan = _bind_asset_breakdown_followup(plan, context)
     plan = _bind_financial_dependency_operands(plan)
     plan = _bind_per_hundred_financial_share(plan)
@@ -4121,7 +4179,7 @@ async def interpret_question(
     """Interpret with the injected transport and correct a grounded financial error once."""
     if not isinstance(question, str) or not question.strip() or len(question) > 4000:
         raise InterpretationError("A nonempty question up to 4000 characters is required")
-    public_context = interpreter_context(context)
+    public_context = interpreter_context(context, question)
     pending = pending_clarification(context)
     if pending and (bound := _bind_catalog_entity_reply(question, pending, context)):
         return _ground_plan(bound, context)
@@ -4191,7 +4249,7 @@ trả lời làm rõ. Lịch sử và catalog không được thay cho một l�
 
     async def generate_plan(correction_instruction: str = "") -> QueryPlan:
         prompt = (
-            _INSTRUCTIONS + reply_instructions + correction_instruction
+            _INSTRUCTIONS + _MARKET_QUERY_INSTRUCTIONS + reply_instructions + correction_instruction
             + "\nINPUT_DATA_JSON:\n"
             + json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), default=str)
         )

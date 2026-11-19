@@ -72,6 +72,9 @@ class SqlAlchemyMarketDataProvider:
 
     def list_instruments(self) -> list[Instrument]:
         with self._session_factory() as session:
+            if self.snapshot_id is not None:
+                return [Instrument(row.ticker,row.exchange,row.company_name,row.sector,row.currency)
+                        for row in self._snapshot_instruments(session)]
             universe_id = self._universe_id(session)
             rows = session.scalars(
                 select(InstrumentRecord)
@@ -94,6 +97,11 @@ class SqlAlchemyMarketDataProvider:
             ]
 
     def _instrument(self, session: Session, ticker: str) -> InstrumentRecord:
+        if self.snapshot_id is not None:
+            row = next((r for r in self._snapshot_instruments(session) if r.ticker == ticker.upper()),None)
+            if row is None:
+                raise KeyError(ticker.upper())
+            return row
         universe_id = self._universe_id(session)
         row = session.scalar(
             select(InstrumentRecord)
@@ -109,6 +117,15 @@ class SqlAlchemyMarketDataProvider:
         if row is None:
             raise KeyError(ticker.upper())
         return row
+
+    def _snapshot_instruments(self, session: Session) -> list[InstrumentRecord]:
+        cutoff, revision_ids, _ = self._scope(session)
+        covered = select(PriceBarRecord.instrument_id).where(
+            PriceBarRecord.revision_id.in_(revision_ids or set()),
+            PriceBarRecord.timeframe == '1D',
+            PriceBarRecord.available_at <= cutoff, PriceBarRecord.ts <= cutoff)
+        return list(session.scalars(select(InstrumentRecord).where(
+            InstrumentRecord.id.in_(covered)).order_by(InstrumentRecord.ticker)).all())
 
     def _scope(self, session: Session) -> tuple[datetime, set[str] | None, set[str] | None]:
         """Resolve one immutable PIT scope for every read in this session."""
@@ -132,7 +149,9 @@ class SqlAlchemyMarketDataProvider:
             effective_as_of, revision_ids, _ = self._scope(session)
             conditions = [
                 PriceBarRecord.instrument_id == instrument.id,
+                PriceBarRecord.timeframe == '1D',
                 PriceBarRecord.available_at <= effective_as_of,
+                PriceBarRecord.ts <= effective_as_of,
                 MarketDataRevisionRecord.status == "published",
             ]
             if revision_ids is not None:

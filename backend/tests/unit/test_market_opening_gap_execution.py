@@ -150,7 +150,7 @@ async def test_opening_gap_runs_scoped_read_only_sql_without_model_generation(mo
 
     result = await execution.execute_market_sql_task(
         task(9), engine=engine, scope=scope, gateway=None, user_id="owner", calendar_anchor=AS_OF,
-        trace=trace,
+        trace=trace, prefer_scoped_sql=True,
     )
 
     generate.assert_not_awaited()
@@ -198,7 +198,7 @@ async def test_typed_daily_close_uses_scoped_sql_and_keeps_source_gaps(
 
     result = await execution.execute_market_sql_task(
         requested, engine=engine, scope=scope, gateway=None, user_id="owner", calendar_anchor=AS_OF,
-        trace=trace,
+        trace=trace, prefer_scoped_sql=True,
     )
 
     generate.assert_not_awaited()
@@ -284,3 +284,36 @@ async def test_matched_quote_bounds_reference_read_to_latest_exchange_minute(mon
     assert trace["column_lineage"]["event_time"] == ("quote_events.event_time",)
     assert result["entities"]["HPG"]["value"] == Decimal(104)
     assert result["entities"]["HPG"]["inputs"][0]["source_row"] == trade
+
+
+async def test_default_daily_close_executes_the_generated_sql_and_checks_its_rows(monkeypatch):
+    requested = QueryTask.model_validate({
+        **task(9).model_dump(), "operation": "quote", "metrics": ["price_bars.close"],
+        "quote_kind": "daily_close", "parameters": {},
+    })
+    engine = MagicMock()
+    connection = engine.connect.return_value.__aenter__.return_value
+    connection.begin = MagicMock()
+    connection.exec_driver_sql = AsyncMock()
+    connection.scalar = AsyncMock(side_effect=["public", "on", "repeatable read", "5s"])
+    rows = AsyncMock(side_effect=[
+        [bar("HPG", 9, close="104")], [{"id": "revision-1"}],
+        [{"ticker": "HPG", "date": date(2026, 11, 9), "value": Decimal("104")}],
+    ])
+    sql = ("SELECT i.ticker, p.ts::date AS date, p.close AS value "
+           "FROM price_bars p JOIN instruments i ON i.id=p.instrument_id "
+           "WHERE i.ticker IN ('HPG','FPT') AND p.ts::date=DATE '2026-11-09'")
+    generate = AsyncMock(return_value=sql)
+    monkeypatch.setattr(execution, "_bounded_rows", rows)
+    monkeypatch.setattr(execution, "generate_market_sql", generate)
+    scope = MarketDataScope(AS_OF, ("ssi-test",), ("revision-1",), (), "universe-1")
+    trace = {}
+    result = await execution.execute_market_sql_task(
+        requested, engine=engine, scope=scope, gateway=object(), user_id="owner",
+        calendar_anchor=AS_OF, trace=trace,
+    )
+    generate.assert_awaited_once()
+    assert trace["raw_sql"] == sql
+    assert trace["column_lineage"]["value"] == ("price_bars.close",)
+    assert result["entities"]["HPG"]["value"] == Decimal("104")
+    assert rows.await_count == 3

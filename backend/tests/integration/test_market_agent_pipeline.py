@@ -1,0 +1,543 @@
+"""Real PostgreSQL boundary for Market SQL generation and private-table isolation."""
+
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from app.contexts.market.infrastructure import full_market_store as store
+from app.contexts.market.infrastructure.ssi_normalizers import normalize_ohlc
+from app.contexts.query.application.query_plan import QueryTask
+from app.contexts.query.infrastructure.market_task_service import MarketTaskService
+from app.core.config import Settings
+from app.db.models import Base, MarketFundamentalRecord
+from app.workers.full_market import closed_cutoff
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+
+
+@pytest.fixture
+def database():
+    url = os.getenv("FINAGENT_ETL_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Requires isolated PostgreSQL acceptance runner")
+    schema = "qa_chat_" + uuid4().hex
+    admin = create_engine(url)
+    with admin.begin() as db:
+        db.execute(text(f"CREATE SCHEMA {schema}"))
+    scoped = make_url(url).update_query_dict({"options": "-csearch_path=" + schema})
+    engine = create_engine(scoped)
+    Base.metadata.create_all(engine)
+    now = datetime.now(UTC)
+    master = {
+        ticker: dict(
+            exchange="HOSE", source_board="HOSE", name=ticker, sector="test", asset_type="Stock"
+        )
+        for ticker in ("AAA", "BBB")
+    }
+    uid, mapping = store.save_discovery(engine, master, now - timedelta(seconds=1))
+    end = closed_cutoff(now)
+    for ticker, identity in mapping.items():
+        bars = normalize_ohlc(
+            {
+                "data": [
+                    {
+                        "symbol": ticker,
+                        "timestamp": end.replace(hour=0, minute=0, second=0).isoformat(),
+                        "open": 99,
+                        "high": 101,
+                        "low": 98,
+                        "close": 100,
+                        "volume": 12345,
+                    }
+                ]
+            },
+            ticker=ticker,
+            available_at=now,
+        )
+        store.store_symbol(
+            engine,
+            ticker,
+            identity,
+            bars,
+            end,
+            now,
+            full=True,
+            quality={"asset_type": "Stock"},
+            history_days=400,
+        )
+    sid = store.publish_full(engine, uid, mapping, end)
+    store.runtime(engine, {"phase": "ready", "snapshot_id": sid})
+    with engine.begin() as db:
+        db.execute(text("CREATE TABLE private_canary (secret text)"))
+        db.execute(text("INSERT INTO private_canary VALUES ('PRIVATE_DATABASE_SENTINEL')"))
+    try:
+        yield engine, scoped, sid
+    finally:
+        engine.dispose()
+        with admin.begin() as db:
+            db.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+        admin.dispose()
+
+
+class Gateway:
+    def __init__(self, sql):
+        self.sql, self.prompts = sql, []
+
+    def _allow(self, *_args, **_kwargs):
+        pass
+
+    async def _generate(self, prompt, **_kwargs):
+        self.prompts.append(prompt)
+        return json.dumps({"sql": self.sql})
+
+
+@pytest.mark.parametrize("attack", [False, True])
+@pytest.mark.parametrize("scalar_cross", [False, True])
+async def test_question_led_sql_computes_multiple_columns_without_typed_operands(database, attack, scalar_cross):
+    from app.contexts.market.application.data_catalog import build_data_catalog, resolve_market_scope
+    from app.contexts.market.infrastructure.sql_projections import build_market_projection_sql
+    from app.contexts.query.infrastructure.market_query_execution import execute_market_query
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import Session
+
+    engine, dsn, sid = database
+    with Session(engine) as db:
+        scope = resolve_market_scope(db, providers=["ssi-fcdata-v3"], as_of=datetime.now(UTC), snapshot_id=sid)
+    with engine.connect() as db:
+        projections = build_market_projection_sql(scope, schema=db.scalar(text("SELECT current_schema()")))
+    async_engine = create_async_engine(dsn)
+    sql = ("SELECT i.ticker AS ticker, MAX(p.high)-MIN(p.low) AS amplitude, "
+           "AVG(p.close) AS average_close, COUNT(*) AS sessions FROM instruments i "
+           "JOIN price_bars p ON p.instrument_id=i.id GROUP BY i.ticker ORDER BY i.ticker")
+    if scalar_cross:
+        sql = ("WITH anchor AS (SELECT AVG(close) AS average_close FROM price_bars) "
+               "SELECT i.ticker AS ticker, MAX(p.high)-MIN(p.low) AS amplitude, "
+               "MAX(a.average_close) AS average_close, COUNT(*) AS sessions FROM instruments i "
+               "JOIN price_bars p ON p.instrument_id=i.id CROSS JOIN anchor a "
+               "GROUP BY i.ticker ORDER BY i.ticker")
+    if attack:
+        sql = "SELECT secret AS ticker FROM private_canary"
+
+    class DraftGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            candidate = sql
+            if len(self.prompts) == 1 and not attack and not scalar_cross:
+                candidate = sql.replace("MAX(p.high)-MIN(p.low)", "MAX(p.high)+MIN(p.low)")
+            return json.dumps(dict(sql=candidate, interpretation="Biên độ, bình quân và số phiên theo mã",
+                assumptions=[], columns=[dict(name=name, description=name, unit="", kind=kind)
+                    for name, kind in [("ticker", "text"), ("amplitude", "number"),
+                                       ("average_close", "number"), ("sessions", "number")]]))
+
+    gateway = DraftGateway(sql)
+    audit = {}
+    try:
+        if attack:
+            with pytest.raises(ValueError):
+                await execute_market_query(question="Liệt kê biên độ, giá bình quân và số phiên của mọi mã",
+                    engine=async_engine, projections=projections, catalog=build_data_catalog(),
+                    calendar_anchor=datetime.now(UTC), gateway=gateway, user_id="PRIVATE_OWNER_SENTINEL",
+                    trace=audit)
+            assert audit["status"] == "FAILED"
+        else:
+            result = await execute_market_query(question="Liệt kê biên độ, giá bình quân và số phiên của mọi mã",
+                engine=async_engine, projections=projections, catalog=build_data_catalog(),
+                calendar_anchor=datetime.now(UTC), gateway=gateway, user_id="PRIVATE_OWNER_SENTINEL", trace=audit)
+            assert result["row_count"] == 2
+            assert result["rows"][0] == dict(ticker="AAA", amplitude=3, average_close=100, sessions=1)
+            assert audit["raw_sql"] == sql
+            assert audit["model_review"]["performed"] is True
+            if not scalar_cross:
+                assert audit["initial_sql"] != audit["raw_sql"]
+                assert audit["model_review"]["sql_changed"] is True
+            assert audit["sql_origin"] == "model"
+            assert audit["database_boundary"]["read_only"] == "on"
+        assert len(gateway.prompts) == (3 if attack else 2)
+        assert "PRIVATE_OWNER_SENTINEL" not in gateway.prompts[0]
+        assert "PRIVATE_DATABASE_SENTINEL" not in gateway.prompts[0]
+        assert "observation_dates_by_ticker" not in gateway.prompts[0]
+    finally:
+        await async_engine.dispose()
+
+
+async def test_question_led_service_accepts_market_wide_multiple_measures(database):
+    engine, dsn, sid = database
+    question = "Cho biết biên độ và khối lượng từng mã trên toàn thị trường"
+
+    class QueryGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return json.dumps(dict(sql="SELECT i.ticker AS ticker, p.high-p.low AS spread, p.volume AS volume FROM instruments i JOIN price_bars p ON i.id=p.instrument_id ORDER BY i.ticker",
+                interpretation="Biên độ và khối lượng", assumptions=[], columns=[
+                    dict(name=name, description=name, unit="", kind=kind)
+                    for name, kind in [("ticker", "text"), ("spread", "number"), ("volume", "number")]]))
+
+    gateway = QueryGateway("")
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False),
+                                market_auto_enabled=True), sync_engine=engine, gateway=gateway, client_provider=None)
+    try:
+        result = await service.execute(QueryTask.model_validate(dict(task_id="screen", service="market",
+            operation="query", interpreted_question=question, metrics=["price_bars.high", "price_bars.volume"])), user_id="PRIVATE_OWNER_SENTINEL")
+    finally:
+        await service.close()
+    assert result["status"] == "complete"
+    assert result["market_query"]["row_count"] == 2
+    assert result["market_query"]["rows"][0]["spread"] == 3
+    assert result["dataset_snapshot_id"] == sid
+    assert question in gateway.prompts[0]
+    assert "PRIVATE_OWNER_SENTINEL" not in gateway.prompts[0]
+
+
+async def test_question_led_provider_failure_never_returns_typed_sql_fallback(database):
+    from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+
+    engine, dsn, _sid = database
+
+    class UnavailableGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            raise GeminiUnavailable("provider unavailable")
+
+    gateway = UnavailableGateway("")
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=gateway, client_provider=None)
+    try:
+        result = await service.execute(QueryTask.model_validate(dict(task_id="query", service="market",
+            operation="query", interpreted_question="Giá cổ phiếu mới nhất")), user_id="qa-owner")
+    finally:
+        await service.close()
+    assert result["status"] == "unavailable"
+    assert result["error_type"] == "GeminiUnavailable"
+    assert result["reason"] == "market_ai_unavailable"
+    assert "Dịch vụ AI" in result["answer"]
+    assert "market_query" not in result and not result.get("claims")
+    assert "raw_sql" not in result["sql_trace"]
+
+
+async def test_question_led_supports_statistical_sql_and_keeps_undefined_values_null(database):
+    engine, dsn, _sid = database
+
+    class StatsGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return json.dumps(dict(
+                sql="SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY close) AS median_close, COVAR_SAMP(close, volume) AS covariance, CORR(close, volume) AS correlation FROM price_bars",
+                interpretation="Thống kê giá và khối lượng", assumptions=[], columns=[
+                    dict(name=name, description=name, kind="number", unit="")
+                    for name in ("median_close", "covariance", "correlation")]))
+
+    gateway = StatsGateway("")
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=gateway, client_provider=None)
+    try:
+        result = await service.execute(QueryTask.model_validate(dict(task_id="statistics", service="market",
+            operation="query", interpreted_question="Tính trung vị giá, hiệp phương sai và tương quan giá-khối lượng")), user_id="qa-owner")
+    finally:
+        await service.close()
+    assert result["status"] == "complete"
+    row = result["market_query"]["rows"][0]
+    assert row["median_close"] == 100
+    assert row["covariance"] == 0
+    assert row["correlation"] is None
+
+
+async def test_question_led_groups_dates_and_summarizes_public_identifiers(database):
+    engine, dsn, _sid = database
+
+    class SummaryGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return json.dumps(dict(
+                sql="""SELECT TO_CHAR(p.ts, 'YYYY-MM') AS month,
+                    STRING_AGG(CONCAT(i.ticker, ':', SUBSTRING(i.ticker, 1, 1)), ',' ORDER BY i.ticker) AS labels,
+                    MAX(LENGTH(i.ticker)) AS max_length,
+                    BOOL_AND(p.close > 0) AS all_positive,
+                    BOOL_OR(p.volume = 0) AS any_zero
+                    FROM price_bars p JOIN instruments i ON p.instrument_id=i.id
+                    GROUP BY TO_CHAR(p.ts, 'YYYY-MM')""",
+                interpretation="Tóm tắt theo tháng", assumptions=[], columns=[
+                    dict(name=name, description=name, kind=kind, unit="")
+                    for name, kind in (("month", "text"), ("labels", "text"),
+                                       ("max_length", "number"), ("all_positive", "boolean"),
+                                       ("any_zero", "boolean"))]))
+
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=SummaryGateway(""), client_provider=None)
+    try:
+        result = await service.execute(QueryTask.model_validate(dict(task_id="summary", service="market",
+            operation="query", interpreted_question="Theo tháng, nối tên mã và kiểm giá dương/khối lượng bằng không")), user_id="qa-owner")
+    finally:
+        await service.close()
+    assert result["status"] == "complete"
+    rows = result["market_query"]["rows"]
+    assert len(rows) == 1
+    assert len(rows[0]["month"]) == 7
+    assert rows[0]["labels"] == "AAA:A,BBB:B"
+    assert rows[0]["max_length"] == 3
+    assert rows[0]["all_positive"] is True
+    assert rows[0]["any_zero"] is False
+
+
+@pytest.mark.parametrize("failure", ["ast", "database", "permanent", "constant", "cte_column"])
+async def test_question_led_repairs_model_sql_once_inside_same_read_only_snapshot(database, failure):
+    engine, dsn, _sid = database
+    valid = "SELECT AVG(close) AS value FROM price_bars"
+    invalid = ("SELECT close/(volume-volume) AS value FROM price_bars LIMIT 1" if failure == "database"
+               else "SELECT missing_market_column AS value FROM price_bars")
+    if failure == "constant":
+        invalid = "SELECT 'HPG có giá 999999' AS value FROM price_bars LIMIT 1"
+    if failure == "cte_column":
+        invalid = "WITH prices AS (SELECT volume FROM price_bars) SELECT AVG(close) AS value FROM prices"
+
+    class RepairGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            sql = valid if len(self.prompts) == 3 and failure != "permanent" else invalid
+            return json.dumps(dict(sql=sql, interpretation="Giá đóng cửa bình quân", assumptions=[],
+                columns=[dict(name="value", description="Giá bình quân", unit="VND", kind="number")]))
+
+    gateway = RepairGateway("")
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=gateway, client_provider=None)
+    try:
+        result = await service.execute(QueryTask.model_validate(dict(task_id="repair", service="market",
+            operation="query", interpreted_question="Giá đóng cửa bình quân trên dữ liệu hiện có")), user_id="PRIVATE_OWNER_SENTINEL")
+    finally:
+        await service.close()
+    trace = result["sql_trace"]
+    assert len(gateway.prompts) == 3 and len(trace["repairs"]) == 1
+    assert "execution_feedback" in gateway.prompts[-1]
+    assert "PRIVATE_OWNER_SENTINEL" not in gateway.prompts[-1]
+    assert "qa_chat_" not in gateway.prompts[-1]
+    if failure == "permanent":
+        assert result["status"] == "review_required" and "market_query" not in result
+    else:
+        assert result["status"] == "complete"
+        assert result["market_query"]["rows"][0]["value"] == 100
+        assert trace["raw_sql"] == valid
+        assert trace["database_boundary"]["read_only"] == "on"
+    if failure == "database":
+        assert trace["repairs"][0]["feedback"]["sqlstate"] == "22012"
+    if failure == "cte_column":
+        assert "Unknown column: close" in trace["repairs"][0]["feedback"]["message"]
+        assert "Unknown column: close" in gateway.prompts[-1]
+
+
+async def test_result_limit_does_not_ask_model_to_silently_shrink_the_answer(database):
+    from app.contexts.market.application.data_catalog import build_data_catalog, resolve_market_scope
+    from app.contexts.market.infrastructure.sql_projections import build_market_projection_sql
+    from app.contexts.query.infrastructure.market_query_execution import MarketQueryResultLimit, execute_market_query
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import Session
+
+    engine, dsn, sid = database
+    with Session(engine) as db:
+        scope = resolve_market_scope(db, providers=["ssi-fcdata-v3"], as_of=datetime.now(UTC), snapshot_id=sid)
+        schema = db.scalar(text("SELECT current_schema()"))
+    async_engine = create_async_engine(dsn)
+
+    class RowsGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return json.dumps(dict(sql="SELECT ticker FROM instruments ORDER BY ticker",
+                interpretation="Tất cả mã", assumptions=[], columns=[
+                    dict(name="ticker", description="Mã", unit="", kind="text")]))
+
+    gateway = RowsGateway("")
+    trace = {}
+    try:
+        with pytest.raises(MarketQueryResultLimit):
+            await execute_market_query(question="Liệt kê đầy đủ các mã", engine=async_engine,
+                projections=build_market_projection_sql(scope, schema=schema), catalog=build_data_catalog(),
+                calendar_anchor=datetime.now(UTC), gateway=gateway, user_id="qa-owner", max_rows=1, trace=trace)
+    finally:
+        await async_engine.dispose()
+    assert len(gateway.prompts) == 2
+    assert trace["repairs"] == [] and trace["status"] == "FAILED"
+
+
+@pytest.mark.parametrize("revisioned", [False, True])
+async def test_question_led_lateral_join_reads_live_fundamental_and_keeps_missing_pe_null(database, revisioned):
+    from app.db.models import InstrumentRecord, MarketDataRevisionRecord
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    engine, dsn, _sid = database
+    now = datetime.now(UTC)
+    with Session(engine) as db:
+        identity = db.scalar(select(InstrumentRecord.id).where(InstrumentRecord.ticker == "AAA"))
+        revision_id = None
+        if revisioned:
+            revision_id = str(uuid4())
+            db.add(MarketDataRevisionRecord(id=revision_id, provider="ssi-fcdata-v3", channel="fundamental",
+                source_hash=uuid4().hex*2, content_hash=uuid4().hex*2, retrieved_at=now,
+                availability_policy="observed_at_retrieval", status="published"))
+            db.flush()
+        db.add(MarketFundamentalRecord(provider="ssi-fcdata-v3", instrument_id=identity,
+            as_of=now, available_at=now, revision_hash="z"*64, pe=12.5, revision_id=revision_id))
+        db.commit()
+
+    class JoinGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return json.dumps(dict(
+                sql="SELECT i.ticker AS ticker, p.close AS close, f.pe AS pe FROM instruments i JOIN price_bars p ON p.instrument_id=i.id LEFT JOIN LATERAL (SELECT mf.pe FROM market_fundamentals mf LEFT JOIN market_data_revisions r ON r.id=mf.revision_id WHERE mf.instrument_id=i.id AND (mf.revision_id IS NULL OR r.id IS NOT NULL) ORDER BY mf.as_of DESC LIMIT 1) f ON TRUE ORDER BY i.ticker",
+                interpretation="Giá và P/E", assumptions=[], columns=[
+                    dict(name="ticker", description="Mã", kind="text", unit=""),
+                    dict(name="close", description="Giá", kind="number", unit="VND"),
+                    dict(name="pe", description="P/E", kind="number", unit="lần")]))
+
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=JoinGateway(""), client_provider=None)
+    try:
+        result = await service.execute(QueryTask.model_validate(dict(task_id="join", service="market",
+            operation="query", interpreted_question="Giá và P/E từng mã, giữ mã chưa có P/E")), user_id="qa-owner")
+        replay = await service.execute(QueryTask.model_validate(dict(task_id="replay", service="market",
+            operation="query", interpreted_question="Giá và P/E từng mã trong snapshot đã chọn")),
+            user_id="qa-owner", snapshot_id=_sid)
+    finally:
+        await service.close()
+    assert result["status"] == "complete"
+    assert result["market_query"]["rows"] == [dict(ticker="AAA", close=100, pe=12.5),
+                                              dict(ticker="BBB", close=100, pe=None)]
+    assert replay["status"] == "complete"
+    assert all(row["pe"] is None for row in replay["market_query"]["rows"])
+    assert replay["market_query"]["source_context"]["observations_immutable"] is True
+
+
+@pytest.mark.parametrize("attack", [False, True])
+@pytest.mark.parametrize("phase", ["ready", "backfilling"])
+async def test_real_market_pipeline_uses_model_sql_and_keeps_private_data_out(database, attack, phase):
+    engine, dsn, sid = database
+    if phase == "backfilling":
+        store.runtime(engine, {"phase": phase, "snapshot_id": None})
+    sql = (
+        "SELECT i.ticker, p.ts::date AS date, p.close AS value "
+        "FROM price_bars p JOIN instruments i ON i.id=p.instrument_id "
+        "WHERE i.ticker='AAA'"
+    )
+    if attack:
+        sql = "SELECT secret FROM private_canary"
+    gateway = Gateway(sql)
+    service = MarketTaskService(
+        settings=Settings(
+            database_url=dsn.render_as_string(hide_password=False),
+            ssi_live_enabled=True,
+            ssi_fcdata_protocol="v3",
+            market_auto_enabled=True,
+        ),
+        sync_engine=engine,
+        gateway=gateway,
+        client_provider=None,
+    )
+    requested = QueryTask.model_validate(
+        dict(
+            task_id="price",
+            service="market",
+            operation="quote",
+            quote_kind="daily_close",
+            interpreted_question="Giá đóng cửa AAA gần nhất? PRIVATE_PORTFOLIO_SENTINEL",
+            entities=[dict(mention="AAA", ticker="AAA")],
+            metrics=["price_bars.close"],
+            time_scope=dict(kind="latest_available"),
+        )
+    )
+    try:
+        result = await service.execute(requested, user_id="PRIVATE_OWNER_SENTINEL")
+    finally:
+        await service.close()
+    assert len(gateway.prompts) == 1
+    assert "SENTINEL" not in gateway.prompts[0]
+    assert "private_canary" not in gateway.prompts[0]
+    assert result["sql_trace"]["raw_sql"] == sql
+    if attack:
+        assert result["status"] == "review_required"
+        assert "PRIVATE_DATABASE_SENTINEL" not in str(result)
+    else:
+        assert result["status"] == "complete"
+        assert result["dataset_snapshot_id"] == sid
+        assert result["market"]["entities"]["AAA"]["value"] == 100
+        assert result["sql_trace"]["database_boundary"]["read_only"] == "on"
+
+
+async def test_history_before_first_publication_does_not_use_future_snapshot(database):
+    engine, dsn, _sid = database
+    gateway = Gateway("SELECT secret FROM private_canary")
+    service = MarketTaskService(
+        settings=Settings(database_url=dsn.render_as_string(hide_password=False),
+                          ssi_live_enabled=True, ssi_fcdata_protocol="v3",
+                          market_auto_enabled=True),
+        sync_engine=engine, gateway=gateway, client_provider=None,
+    )
+    requested = QueryTask.model_validate(dict(
+        task_id="price", service="market", operation="quote", quote_kind="daily_close",
+        interpreted_question="Giá đóng cửa AAA", entities=[dict(mention="AAA", ticker="AAA")],
+        metrics=["price_bars.close"], time_scope=dict(kind="latest_available"),
+    ))
+    try:
+        result = await service.execute(requested, user_id="qa-owner",
+                                       as_of=datetime(2000, 1, 1, tzinfo=UTC))
+    finally:
+        await service.close()
+    assert result["status"] == "source_limited"
+    assert result["reason"] == "collector_snapshot_not_published"
+    assert gateway.prompts == []
+
+
+async def test_fundamental_rows_are_queried_as_observations_without_price_snapshot_copy(database):
+    from app.db.models import InstrumentRecord
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    engine, dsn, _sid = database
+    with Session(engine) as db:
+        identity = db.scalar(select(InstrumentRecord.id).where(InstrumentRecord.ticker == "AAA"))
+        db.add(
+            MarketFundamentalRecord(
+                provider="ssi-fcdata-v3",
+                instrument_id=identity,
+                as_of=datetime.now(UTC),
+                revision_hash="q" * 64,
+                pe=12.5,
+                available_at=datetime.now(UTC),
+            )
+        )
+        db.commit()
+    gateway = Gateway(
+        "SELECT i.ticker, p.as_of::date AS date, p.pe AS value "
+        "FROM market_fundamentals p JOIN instruments i ON i.id=p.instrument_id "
+        "WHERE i.ticker='AAA'"
+    )
+    service = MarketTaskService(
+        settings=Settings(
+            database_url=dsn.render_as_string(hide_password=False),
+            ssi_live_enabled=True,
+            ssi_fcdata_protocol="v3",
+            market_auto_enabled=True,
+        ),
+        sync_engine=engine,
+        gateway=gateway,
+        client_provider=None,
+    )
+    requested = QueryTask.model_validate(
+        dict(
+            task_id="pe",
+            service="market",
+            operation="fundamental",
+            interpreted_question="P/E AAA gần nhất?",
+            entities=[dict(mention="AAA", ticker="AAA")],
+            metrics=["market_fundamentals.pe"],
+            time_scope=dict(kind="latest_available"),
+        )
+    )
+    try:
+        result = await service.execute(requested, user_id="owner")
+    finally:
+        await service.close()
+    assert result["status"] == "complete"
+    assert result["dataset_snapshot_id"] == "ssi-live-observation"
+    assert result["market"]["entities"]["AAA"]["value"] == 12.5
+    assert len(gateway.prompts) == 1
+    assert "12.500000" not in gateway.prompts[0]

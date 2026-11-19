@@ -1,8 +1,8 @@
 """SSI FastConnect v3 market-data WebSocket transport.
 
 The transport deliberately accepts an access-token provider instead of SSI
-credentials. The application owns authentication (including OTP/refresh) and
-must provide the OTP-authorized market-stream token here. Tokens are kept out
+credentials. The application owns token renewal. DATA market subscriptions use
+an FCData token without the Trading OTP flow. Tokens are kept out
 of logs and out of event objects.
 """
 
@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import random
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -106,6 +107,8 @@ class SsiV3MarketStream:
         self._websocket_connect = websocket_connect or websockets.connect
         self._stop_event = asyncio.Event()
         self._connection: Any | None = None
+        self._on_state = None
+        self._active_heartbeat = True
 
     async def run(
         self,
@@ -113,7 +116,33 @@ class SsiV3MarketStream:
         on_event: MarketEventCallback,
     ) -> None:
         """Run the stream until stopped; reconnects and re-subscribes as needed."""
-        subscription = build_trade_subscription(symbols)
+        self._active_heartbeat = True
+        self._on_state = None
+        await self._run_subscription(build_trade_subscription(symbols), on_event)
+
+    async def run_topics(self, topics, on_event, *, on_state=None):
+        allowed = {
+            f"{kind}.{board}" for kind in ("trade", "market") for board in ("hose", "hnx", "upcom")
+        }
+        if (
+            not topics
+            or len(topics) > 250
+            or any(
+                topic not in allowed
+                and not re.fullmatch(
+                    r"(?:trade|market)\.[A-Z0-9]{1,16}(?:-[A-Z0-9]{1,16}){0,99}", topic
+                )
+                for topic in topics
+            )
+        ):
+            raise ValueError("Expected explicit market board or stock-symbol group topics")
+        self._active_heartbeat = False
+        self._on_state = on_state
+        await self._run_subscription(
+            {"method": "SUBSCRIBE", "channel": "DATA", "topics": list(topics)}, on_event
+        )
+
+    async def _run_subscription(self, subscription, on_event):
         self._stop_event.clear()
         reconnects = 0
 
@@ -165,7 +194,7 @@ class SsiV3MarketStream:
         token = await token_value if inspect.isawaitable(token_value) else token_value
         if not isinstance(token, str) or not token.strip():
             raise SsiV3StreamAuthenticationError(
-                "An OTP-authenticated SSI v3 access token is required for market streaming"
+                "An SSI FCData access token is required for market streaming"
             )
         return token.strip()
 
@@ -187,11 +216,12 @@ class SsiV3MarketStream:
                 await connection.send(json.dumps(subscription, separators=(",", ":")))
                 await self._receive(connection, on_event)
             finally:
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
+                if heartbeat_task is not None:
+                    heartbeat_task.cancel()
+                    try:
+                        await heartbeat_task
+                    except asyncio.CancelledError:
+                        pass
                 self._connection = None
 
     async def _send_heartbeats(self, connection: Any) -> None:
@@ -203,6 +233,10 @@ class SsiV3MarketStream:
             "channel": "HEARTBEAT",
             "topics": [],
         }
+        if not self._active_heartbeat:
+            # A documented read-only request verifies idle connection liveness
+            # without claiming a market event was received on a closed market.
+            message = {"method": "LIST_SUBSCRIPTION"}
         while not self._stop_event.is_set():
             await asyncio.sleep(_HEARTBEAT_SECONDS)
             if self._stop_event.is_set():
@@ -219,11 +253,15 @@ class SsiV3MarketStream:
             try:
                 raw = await asyncio.wait_for(
                     connection.recv(),
-                    timeout=self._ack_timeout if not subscribed else None,
+                    timeout=self._ack_timeout
+                    if not subscribed
+                    else (None if self._active_heartbeat else 90),
                 )
             except TimeoutError as exc:
                 raise SsiV3StreamSubscriptionError(
-                    "SSI did not acknowledge the market-data subscription"
+                    "SSI market stream became unresponsive"
+                    if subscribed
+                    else "SSI did not acknowledge the market-data subscription"
                 ) from exc
             if raw is None:
                 return
@@ -263,9 +301,7 @@ class SsiV3MarketStream:
                 # SSI's response can describe scope/auth failures. Keep it out
                 # of logs and exception text to avoid leaking server details.
                 if method == "SUBSCRIBE":
-                    raise SsiV3StreamSubscriptionError(
-                        "SSI rejected the market-data subscription"
-                    )
+                    raise SsiV3StreamSubscriptionError("SSI rejected the market-data subscription")
                 raise SsiV3StreamError("SSI rejected a market-stream request")
             if method == "SUBSCRIBE" and channel == "DATA":
                 if status != "ok":
@@ -273,6 +309,10 @@ class SsiV3MarketStream:
                         "SSI returned an unsuccessful market-data subscription acknowledgement"
                     )
                 subscribed = True
+                if self._on_state is not None:
+                    result = self._on_state("connected_idle")
+                    if inspect.isawaitable(result):
+                        await result
                 continue
             if channel != "DATA":
                 continue

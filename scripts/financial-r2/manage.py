@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from uuid import uuid4
 
-from bootstrap import config, stage
+from bootstrap import DEFAULTS, config, stage
 from releases import (
     ACTIVE, catalog_matches, default_release, document_pins, load_release, read_json, selected_releases,
     validate_release, write_json,
@@ -47,10 +47,10 @@ def owned(record: dict, repo: Path, runtime: Path) -> bool:
         return False
 
 
-def busy() -> bool:
+def busy(port: int) -> bool:
     with socket.socket() as connection:
         connection.settimeout(1)
-        return connection.connect_ex(("127.0.0.1", 8000)) == 0
+        return connection.connect_ex(("127.0.0.1", port)) == 0
 
 
 def live_group(pgid: int) -> dict[int, dict]:
@@ -152,8 +152,8 @@ def launch_command(cfg: dict, runtime: Path, repo: Path, mode: str, financial: b
     return result
 
 
-def http_catalog(release: dict, *, ready: bool = False) -> bool:
-    request = urllib.request.Request("http://127.0.0.1:8000/api/v1/financial-reports",
+def http_catalog(release: dict, *, ready: bool = False, port: int = DEFAULTS["backend_port"]) -> bool:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/financial-reports",
                                      headers={"X-Conversation-Key": uuid4().hex})
     with urllib.request.urlopen(request, timeout=4) as response:
         catalog = json.load(response)
@@ -166,10 +166,10 @@ def http_catalog(release: dict, *, ready: bool = False) -> bool:
     return catalog.get("worker_startup") == "ready"
 
 
-def wait_for_financial_worker(release: dict) -> None:
+def wait_for_financial_worker(release: dict, port: int) -> None:
     deadline = time.monotonic() + 210
     while time.monotonic() < deadline:
-        if http_catalog(release, ready=True):
+        if http_catalog(release, ready=True, port=port):
             return
         time.sleep(1)
     raise RuntimeError("The financial worker did not become ready for the selected catalog")
@@ -179,8 +179,9 @@ def start_backend(cfg: dict, repo: Path, runtime: Path, financial: bool,
                   descriptor: Path | None = None, release: dict | None = None) -> None:
     state = cfg["home"] / "state"
     record_path = state / "backend.json"
-    if busy():
-        raise RuntimeError("Port 8000 is in use; existing processes were left running")
+    port = cfg["backend_port"]
+    if busy(port):
+        raise RuntimeError(f"Port {port} is in use; existing processes were left running")
     with (state / "backend.log").open("ab") as log:
         process = subprocess.Popen(
             launch_command(cfg, runtime, repo, "serve", financial, descriptor),
@@ -188,20 +189,20 @@ def start_backend(cfg: dict, repo: Path, runtime: Path, financial: bool,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
     record = {"pid": process.pid, "start_ticks": start_ticks(process.pid),
-              "repo": str(repo), "financial": financial}
+              "repo": str(repo), "financial": financial, "backend_port": port}
     try:
         write_json(record_path, record)
         for _ in range(60):
             if process.poll() is not None:
                 raise RuntimeError("Main backend exited; inspect the private runtime backend.log")
             try:
-                with urllib.request.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=1) as response:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/health", timeout=1) as response:
                     if response.status == 200:
-                        if release is not None and not http_catalog(release):
+                        if release is not None and not http_catalog(release, port=port):
                             raise RuntimeError("Main API reported a different financial catalog")
                         if release is not None and release != default_release(cfg["home"]):
-                            wait_for_financial_worker(release)
-                        print("Main API ready at http://127.0.0.1:8000")
+                            wait_for_financial_worker(release, port)
+                        print(f"Main API ready at http://127.0.0.1:{port}")
                         return
             except OSError:
                 pass
@@ -236,7 +237,7 @@ def change_release(args, cfg: dict, repo: Path, runtime: Path, record: dict, run
     matches = False
     if running:
         try:
-            matches = http_catalog(desired, ready=desired != default_release(home))
+            matches = http_catalog(desired, ready=desired != default_release(home), port=cfg["backend_port"])
         except (OSError, RuntimeError):
             pass
     if matches:
@@ -276,11 +277,14 @@ def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
     record_path = cfg["home"] / "state/backend.json"
     record = read_json(record_path) if record_path.is_file() else {}
     running = owned(record, repo, runtime)
+    port = cfg["backend_port"]
+    recorded_port = record.get("backend_port", DEFAULTS["backend_port"])
     recorded_pid = record.get("pid")
     leftover_group = (not running and type(recorded_pid) is int and recorded_pid > 0
                       and bool(live_group(recorded_pid)))
     if args.mode == "status":
-        print(json.dumps({"owned_backend_running": running, "port_in_use": busy(),
+        print(json.dumps({"owned_backend_running": running, "port_in_use": busy(port),
+                          "backend_port": port, "owned_backend_port": recorded_port if running else None,
                           "unverified_recorded_group_remains": leftover_group,
                           "financial_reports_enabled": record.get("financial") if running else None,
                           "financial_releases": selected_releases(cfg["home"])}))
@@ -289,16 +293,18 @@ def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
         raise RuntimeError("Recorded backend leader is gone but a process group remains; inspect it before starting/stopping")
     if args.mode == "stop":
         if not running:
-            if busy():
-                raise RuntimeError("Port 8000 belongs to another process; it was left running")
+            if busy(port):
+                raise RuntimeError(f"Port {port} belongs to another process; it was left running")
             print("No managed main backend is running; database kept")
             return
         stop_owned(record, repo, runtime)
         record_path.unlink(missing_ok=True)
         print("Managed main backend and report worker stopped; database kept")
         return
-    if busy() and not running:
-        raise RuntimeError("Port 8000 is in use by another process; it was left running")
+    if running and recorded_port != port:
+        raise RuntimeError("Existing backend has a different port; stop it before changing ports")
+    if busy(port) and not running:
+        raise RuntimeError(f"Port {port} is in use by another process; it was left running")
     if args.mode in {"activate", "rollback"}:
         change_release(args, cfg, repo, runtime, record, running)
         return

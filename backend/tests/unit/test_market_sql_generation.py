@@ -108,7 +108,7 @@ async def test_absolute_subtraction_sql_receives_the_same_metric_and_two_ordered
 
 
 @pytest.mark.asyncio
-async def test_one_structured_call_reuses_injected_gateway_and_preserves_complete_task():
+async def test_one_structured_call_preserves_public_intent_without_repeating_free_prose():
     requested = task(time_scope={"kind": "date", "date": "2024-07-03"})
     before = requested.model_dump(mode="json")
     gateway = Gateway()
@@ -120,7 +120,11 @@ async def test_one_structured_call_reuses_injected_gateway_and_preserves_complet
         "response_schema": SQL_RESPONSE_SCHEMA,
         "max_output_tokens": SQL_OUTPUT_TOKENS,
     }
-    assert data(gateway)["task"] == before
+    assert data(gateway)["task"]["interpreted_question"].startswith(
+        "Validated public Market request:"
+    )
+    assert data(gateway)["task"]["time_scope"]["date"] == before["time_scope"]["date"]
+    assert "field_provenance" not in data(gateway)["task"]
     assert data(gateway)["output_contract"]["columns"] == ["ticker", "date", "value"]
     assert "owner-private" not in gateway.generate_calls[0][0]
     assert requested.model_dump(mode="json") == before
@@ -309,3 +313,43 @@ async def test_unresolved_or_unsupported_contract_does_not_spend_a_model_call(ch
         )
     assert gateway.allow_calls == []
     assert gateway.generate_calls == []
+
+
+async def test_sql_prompt_gets_all_public_market_schema_without_private_task_metadata():
+    from app.contexts.market.application.data_catalog import build_data_catalog
+
+    requested = task(constraints={"document_id": "PRIVATE_DOCUMENT_SENTINEL"},
+                     unverified_hints=["PRIVATE_HINT_SENTINEL"],
+                     field_provenance=[{"field": "metrics", "source": "explicit_user",
+                                        "evidence": "PRIVATE_EVIDENCE_SENTINEL"}])
+    gateway = Gateway()
+    await generate_market_sql(requested, build_data_catalog(), {"items": [{
+        "ticker": "AAA", "instrument_id": "INTERNAL_INSTRUMENT_SENTINEL",
+        "feature_build_id": "INTERNAL_BUILD_SENTINEL",
+    }]}, "owner", gateway)
+    payload = data(gateway)
+    assert set(payload["catalog"]["tables"]) == {
+        "instruments", "price_bars", "quote_events", "market_features", "market_fundamentals"
+    }
+    for table in payload["catalog"]["tables"].values():
+        assert set(table["grain"]) <= set(table["columns"])
+        assert all(set(key) <= set(table["columns"]) for key in table["unique_keys"])
+    assert "market_features.rsi14" in payload["catalog"]["metrics"]
+    assert "price_bars.volume" in payload["catalog"]["metrics"]
+    assert "SENTINEL" not in gateway.generate_calls[0][0]
+    assert payload["task"]["interpreted_question"].startswith("Validated public Market request:")
+
+
+async def test_free_text_from_the_user_or_prior_plan_is_not_forwarded_to_sql_model():
+    requested = task(
+        interpreted_question="Giá AAA; PRIVATE_USER_BALANCE_SENTINEL nằm trong lời kể cá nhân.",
+        time_scope={"kind": "latest_available", "expression": "PRIVATE_HISTORY_SENTINEL"},
+        constraints={"event": "PRIVATE_EVENT_SENTINEL"},
+    )
+    gateway = Gateway()
+    await generate_market_sql(requested, catalog(), {}, "owner", gateway)
+    payload = data(gateway)
+    assert "SENTINEL" not in gateway.generate_calls[0][0]
+    assert payload["task"]["entities"] == [{"ticker": "AAA"}]
+    assert payload["task"]["metrics"] == ["price_bars.close"]
+    assert payload["task"]["time_scope"]["kind"] == "latest_available"

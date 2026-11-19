@@ -13,13 +13,32 @@ class Settings(BaseSettings):
     app_env: str = "development"
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    admin_enabled: bool = False
+    admin_username: str = Field(default="operator", pattern=r"^[a-zA-Z0-9_.-]{3,64}$")
+    admin_password_hash: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    admin_cookie_secure: bool = True
+    admin_origins: str = "http://localhost:5174,http://127.0.0.1:5174"
+    admin_allowed_hosts: str = "localhost,127.0.0.1,testserver"
+    admin_session_minutes: int = Field(default=480, ge=15, le=720)
+    admin_idle_minutes: int = Field(default=30, ge=5, le=60)
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
     market_data_mode: str = "fixture"
+    market_auto_enabled: bool = True
+    market_history_days: int = Field(default=400, ge=20, le=1000)
+    market_request_rate: float = Field(default=3, ge=0.1, le=10)
+    market_concurrency: int = Field(default=4, ge=1, le=8)
+    market_overlap_days: int = Field(default=7, ge=1, le=30)
+    market_reconcile_days: int = Field(default=7, ge=1, le=30)
+    market_close_recheck_minutes: int = Field(default=60, ge=5, le=360)
+    market_close_grace_minutes: int = Field(default=240, ge=30, le=720)
+    market_discovery_seconds: int = Field(default=21600, ge=60)
+    market_retry_seconds: int = Field(default=60, ge=5)
+    market_quote_retention_days: int = Field(default=7, ge=1, le=90)
     query_trace_mode: str = "fixture"
     query_router_mode: Literal["legacy", "shadow", "ai"] = "legacy"
     market_query_engine: Literal["legacy", "text_to_sql"] = "legacy"
     query_mixed_financial_enabled: bool = False
-    query_synthesis_enabled: bool = False
+    query_synthesis_enabled: bool = True
     credential_storage_mode: str = "memory"
     account_auth_enabled: bool = False
     account_session_seconds: int = Field(default=43200, ge=300, le=604800)
@@ -79,7 +98,7 @@ class Settings(BaseSettings):
     gemini_pool_enabled: bool = False
     gemini_pool_state_path: Path = Path(".runtime/gemini-pool.sqlite3")
     gemini_pool_request_timeout_seconds: float = Field(default=24, ge=1, le=60)
-    gemini_pool_turn_timeout_seconds: float = Field(default=40, ge=1, le=120)
+    gemini_pool_turn_timeout_seconds: float = Field(default=90, ge=1, le=120)
     gemini_pool_requests_per_minute: int = Field(default=10, ge=1, le=10000)
     gemini_pool_requests_per_day: int = Field(default=250, ge=1, le=1000000)
     gemini_pool_input_tokens_per_minute: int = Field(default=180000, ge=1)

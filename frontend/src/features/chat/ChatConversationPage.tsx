@@ -73,7 +73,7 @@ const QUICK_PROMPTS = [
 ];
 
 const AGENT_LABELS: Record<string, string> = {
-  general: "Điều phối",
+  general: "Giải thích",
   market: "Thị trường",
   news: "Tin tức",
   financial: "Báo cáo tài chính",
@@ -83,7 +83,7 @@ const AGENT_LABELS: Record<string, string> = {
 type AgentRunStatus = "selected" | "running" | "completed" | "warning" | "stopped" | "interrupted" | "ended";
 
 const AGENT_STAGES: Record<string, readonly QueryProgressEvent["stage"][]> = {
-  general: ["routing"],
+  general: ["general"],
   market: ["market"],
   news: ["news_storage", "news_discovery", "news_verification"],
   financial: ["financial"],
@@ -99,14 +99,16 @@ export function deriveAgentStatuses(
     .filter((event) => event.stage === "routing" && event.state === "completed" && event.agents?.length)
     .reduce<QueryProgressEvent | undefined>((latest, event) =>
       !latest || event.sequence > latest.sequence ? event : latest, undefined);
-  const agents = routing?.agents ?? [...new Set(progress.flatMap((event) => event.agents ?? []))];
+  const agents = [...new Set([
+    ...(routing?.agents ?? progress.flatMap((event) => event.agents ?? [])),
+    ...progress.filter((event) => event.stage !== "routing").flatMap((event) => event.agents ?? []),
+  ])];
 
   return agents.map((agent) => {
     const stages = AGENT_STAGES[agent] ?? [];
     const latest = progress
       .filter((event) =>
-        (event.stage === "routing" && agent === "general")
-        || (event.stage !== "routing" && (event.agents?.includes(agent) || stages.includes(event.stage))),
+        event.stage !== "routing" && (event.agents?.includes(agent) || stages.includes(event.stage)),
       )
       .reduce<QueryProgressEvent | undefined>((current, event) =>
         !current || event.sequence > current.sequence ? event : current, undefined);
@@ -227,6 +229,18 @@ const incompleteStatuses: Record<string, string> = {
   clarify: "Cần làm rõ",
   review_required: "Cần rà soát nguồn",
 };
+
+function marketSqlCell(value: unknown, kind: string): string {
+  if (value == null) return "—";
+  const raw = String(value);
+  if (kind !== "number") return raw;
+  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(raw);
+  if (!match) return raw;
+  const [, sign = "", digits = "", decimals = ""] = match;
+  const fraction = decimals.replace(/0+$/, "");
+  const whole = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return sign + whole + (fraction ? "," + fraction.slice(0, 6) + (fraction.length > 6 ? "…" : "") : "");
+}
 
 function AssistantAnswer({ result, service, question }: { result: QueryResponse; service?: QuerySection["service"]; question?: string }) {
   const newsCounts = uniqueNewsCounts(result.claims);
@@ -356,7 +370,9 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
       )}
 
       <div className="chat-answer-actions">
-        <span className="muted">Bằng chứng giữ ngày công bố, đoạn trích và mức xác minh của từng nhận định.</span>
+        <span className="muted">{service === "market"
+          ? "Kết quả thị trường được đối chiếu với dữ liệu nguồn và ngày giao dịch."
+          : "Bằng chứng giữ ngày công bố, đoạn trích và mức xác minh của từng nhận định."}</span>
         {claims.length > 0 && (
           <button type="button" className="chat-evidence-button" onClick={() => openEvidence()}>
             <Layers size={15} /> Bằng chứng <span>{claims.length}</span>
@@ -365,7 +381,9 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
         )}
       </div>
 
-      {claims.length === 0 && <p className="muted chat-no-claims">Chưa có nhận định đủ điều kiện để hiển thị.</p>}
+      {claims.length === 0 && <p className="muted chat-no-claims">{service === "market"
+        ? "Chưa có kết quả thị trường đã xác minh."
+        : "Chưa có nhận định đủ điều kiện để hiển thị."}</p>}
 
       <details className="chat-trace-details">
         <summary><span><Layers size={15} /> Chi tiết truy vết</span><ChevronDown size={15} /></summary>
@@ -668,6 +686,52 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       const { sections, sources, documentId } = block;
       const section = sections[0];
       const warnings = sectionWarnings(section);
+      if (section.service === "market" && section.market_query) {
+        const query = section.market_query;
+        return <section key={section.task_id} className="chat-answer" aria-label="Kết quả SQL thị trường">
+          <h3 className="chat-answer-kicker">{hasSimulatedMarketClaims(section.claims) ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường"}</h3>
+          <p>{section.answer}</p>
+          {query.rows.length > 0 && <div style={{ overflowX: "auto" }} tabIndex={0} aria-label="Bảng kết quả truy vấn">
+            <table style={{ minWidth: "100%" }}><thead><tr>{query.columns.map(column => <th key={column.name}
+              style={{ minWidth: column.kind === "text" ? 90 : 160, maxWidth: 240, verticalAlign: "top" }}
+              title={column.description || column.name}>
+              <span style={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                {column.description || column.name}
+              </span>
+              {column.unit && column.unit !== "none" && <small>{column.unit}</small>}
+            </th>)}</tr></thead><tbody>{query.rows.map((row, index) => <tr key={index}>
+              {query.columns.map(column => <td key={column.name} title={String(row[column.name] ?? "")} style={{ whiteSpace: "nowrap" }}>{
+                marketSqlCell(row[column.name], column.kind)
+              }</td>)}
+            </tr>)}</tbody></table>
+          </div>}
+          <p className="muted">Kết quả từ SQL đã thực thi trên nguồn Market; ô trống biểu thị dữ liệu chưa có.</p>
+          <details className="chat-trace-details"><summary>Cách hiểu và nguồn dữ liệu</summary>
+            <p>{query.interpretation}</p>
+            {query.assumptions.length > 0 && <ul>{query.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+            {query.source_context && <p>Snapshot lịch sử: {query.source_context.history_snapshot_id ?? "không có"};
+              mốc lịch sử: {query.source_context.history_as_of}; mốc quan sát: {query.source_context.observation_as_of}.</p>}
+            <p>Mã truy vết: <code>{result.trace_id}</code></p>
+          </details>
+        </section>;
+      }
+      if (section.service === "general") {
+        const explanation = <>
+          <MarkdownAnswer text={section.answer ?? ""} />
+          {section.status === "complete" && <p className="muted">
+            Nội dung khái niệm, không phải số liệu thị trường đã truy vấn.
+          </p>}
+        </>;
+        return <section key={section.task_id} className="chat-answer" aria-label="Giải thích chung">
+          {synthesisAnswer && section.status === "complete" ? <details className="chat-trace-details">
+            <summary>Nội dung từ tác nhân giải thích</summary>
+            {explanation}
+          </details> : <>
+            <h3 className="chat-answer-kicker">Giải thích</h3>
+            {explanation}
+          </>}
+        </section>;
+      }
       if (section.service === "financial" && section.status === "unavailable" && !sources?.length && !section.claims?.length) {
         const outage = JSON.stringify([section.reason, section.answer, [...new Set(warnings)].sort()]);
         if (shownFinancialOutages.has(outage)) return null;

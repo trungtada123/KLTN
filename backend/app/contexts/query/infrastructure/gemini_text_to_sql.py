@@ -29,10 +29,15 @@ class GeminiRateLimitError(RuntimeError):
 
 
 class GeminiUnavailable(RuntimeError):
-    def __init__(self, message: str = "", *, reason: str = "", status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str = "", *, reason: str = "", status_code: int | None = None,
+        provider_status_codes: tuple[int, ...] = (), provider_transport_errors: tuple[str, ...] = (),
+    ) -> None:
         super().__init__(message)
         self.reason = reason
         self.status_code = status_code
+        self.provider_status_codes = provider_status_codes
+        self.provider_transport_errors = provider_transport_errors
 
 
 # Public chat may query shared market data. Private portfolio tables are
@@ -559,6 +564,8 @@ class GeminiTextToSql:
             except PoolProviderUnavailable as exc:
                 raise GeminiUnavailable(
                     "Gemini provider unavailable", reason=exc.reason, status_code=exc.status_code,
+                    provider_status_codes=exc.status_codes,
+                    provider_transport_errors=exc.transport_errors,
                 ) from None
             except (OSError, ValueError, sqlite3.Error):
                 raise GeminiUnavailable("Gemini provider unavailable") from None

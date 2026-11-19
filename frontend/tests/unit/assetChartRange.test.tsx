@@ -4,6 +4,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { AssetPage } from "../../src/features/asset/AssetPage";
+import { FullMarketAssetPage } from "../../src/features/asset/FullMarketAssetPage";
 import type { SsiAssetResponse } from "../../src/types/api";
 
 const latestData: SsiAssetResponse = {
@@ -49,5 +50,29 @@ describe("asset chart link range", () => {
     const html = renderPage(url);
     expect(html).toContain(`aria-pressed="true">${label}</button>`);
     expect(html).toContain(`SSI FCData · ${displayedSessions} phiên hiển thị`);
+  });
+
+  it("uses the Telegram range on the full market page with a pinned snapshot", () => {
+    const client = new QueryClient();
+    const bars = latestData.history.map((bar) => ({
+      ticker: bar.symbol, timestamp: bar.trading_date, available_at: bar.trading_date,
+      open: 81000, high: 83000, low: 80000, close: 82000, volume: 1234,
+    }));
+    client.setQueryData(["market-full-history", "FPT"], {
+      ticker: "FPT", company_name: "FPT", exchange: "HOSE", history_status: "ready", bars: bars.slice(-1), quote: {},
+    });
+    client.setQueryData(["snapshot-history", "market-check", "FPT"], {
+      dataset_snapshot_id: "market-check", snapshot: { content_hash: "fixed-hash" }, bars,
+    });
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/asset/FPT?range=3m&snapshot=market-check"]}>
+          <Routes><Route path="/asset/:ticker" element={<FullMarketAssetPage />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(html).toContain('aria-pressed="true">3M</button>');
+    expect(html).toContain("Phiên trên biểu đồ</dt><dd>3</dd>");
+    expect(html).toContain("fixed-hash");
   });
 });

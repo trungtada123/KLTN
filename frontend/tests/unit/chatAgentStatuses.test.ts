@@ -63,4 +63,25 @@ describe("chat agent statuses", () => {
       { agent: "market", state: "interrupted" },
     ]);
   });
+  it("does not report general work completed when only routing has finished", () => {
+    const selected = event(1, "routing", "completed", ["general"]);
+    expect(deriveAgentStatuses([selected], "processing", true)).toEqual([
+      { agent: "general", state: "selected" },
+    ]);
+    expect(deriveAgentStatuses([
+      selected, event(2, "general", "running", ["general"]),
+    ], "processing", true)).toEqual([{ agent: "general", state: "running" }]);
+  });
+
+  it("shows final synthesis when the server actually starts it after branch execution", () => {
+    expect(deriveAgentStatuses([
+      event(1, "routing", "completed", ["market"]),
+      event(2, "market", "completed"),
+      event(3, "synthesis", "running", ["synthesis"]),
+    ], "processing", true)).toEqual([
+      { agent: "market", state: "completed" },
+      { agent: "synthesis", state: "running" },
+    ]);
+  });
+
 });

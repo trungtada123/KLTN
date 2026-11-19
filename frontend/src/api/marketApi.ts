@@ -1,4 +1,5 @@
 import type { AssetDetail, BacktestResult, MarketBar, MarketQuotes, MarketUniverse, PortfolioOverview, SsiAccount, SsiIndexResponse, SsiSession, SsiSecuritiesResponse, SsiQuotesResponse, SsiAssetResponse } from "../types/api";
+import type { FullMarketHistory, FullMarketList, FullMarketStatus, MarketSnapshot } from "../types/api";
 
 import { apiBase } from "./apiBase";
 import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath } from "./privateSession";
@@ -45,6 +46,17 @@ async function withTradingRefresh<T>(sessionId: string, request: () => Promise<T
 }
 
 export const marketApi = {
+  fullStatus: () => get<FullMarketStatus>("/market/full/status"),
+  fullInstruments: (options: {search?:string;board?:string;offset?:number;limit?:number} = {}) => {
+    const params=new URLSearchParams();
+    if(options.search) params.set("search",options.search);
+    if(options.board) params.set("board",options.board);
+    params.set("offset",String(options.offset??0));params.set("limit",String(options.limit??50));
+    return get<FullMarketList>(`/market/full/instruments?${params}`);
+  },
+  fullHistory: (ticker:string) => get<FullMarketHistory>(`/market/full/history/${encodeURIComponent(ticker)}`),
+  snapshots: () => get<{mode: string; snapshots: MarketSnapshot[]}>("/market/snapshots"),
+  snapshotHistory: (snapshotId: string, ticker: string) => get<{dataset_snapshot_id: string; ticker: string; snapshot: MarketSnapshot; bars: MarketBar[]}>(`/market/snapshots/${encodeURIComponent(snapshotId)}/history/${encodeURIComponent(ticker)}`),
   startFcdataSession: () => startFcdataSession(),
   ssiSecurities,
   ssiQuotes,
@@ -83,7 +95,7 @@ export const marketApi = {
     ),
     signal,
   ),
-  backtest: (body: { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; initial_cash: number }) =>
+  backtest: (body: { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; initial_cash: number; dataset_snapshot_id?: string; tickers?: string[] }) =>
     post<BacktestResult>("/backtests", body),
 };
 

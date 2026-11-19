@@ -86,7 +86,62 @@ def _context(task):
     )
 
 
+def _market_query(section):
+    table = _dict(section.get("market_query"))
+    columns = [column for column in _items(table.get("columns"), 32) if isinstance(column, dict)]
+    lineage = _dict(_dict(section.get("sql_trace")).get("column_lineage"))
+    if lineage:
+        # Constant labels may help display a SQL table, but they are not source
+        # evidence and must not become observed dates or fabricated narratives.
+        columns = [column for column in columns if lineage.get(column.get("name"))]
+    ticker_column = next((name for name, sources in lineage.items()
+                          if sources == ["instruments.ticker"]), "ticker")
+    if table.get("rows") == []:
+        yield ("empty",), {"kind": "passage", "required": True,
+            "text": "Truy vấn SQL đã thực thi nhưng không tìm thấy dòng dữ liệu phù hợp với yêu cầu.",
+            "source": {"name": "SSI FCData · SQL"}}
+        return
+    for index, row in enumerate(_items(table.get("rows"), 501)):
+        if not isinstance(row, dict):
+            continue
+        context = "; ".join(
+            str(column.get("description") or column.get("name")) + ": " + str(row.get(column.get("name")))
+            for column in columns if column.get("kind") in {"text", "date", "boolean"}
+            and column.get("name") != ticker_column
+            and row.get(column.get("name")) is not None
+        )
+        missing = [str(column.get("description") or column.get("name")) for column in columns
+                   if row.get(column.get("name")) is None]
+        if missing:
+            yield (index, "missing"), {"kind": "passage", "required": True,
+                "text": "Dòng kết quả " + (str(row.get(ticker_column)) if row.get(ticker_column) else str(index+1))
+                        + ": các trường " + ", ".join(missing) + " trả về NULL, chưa có giá trị để kết luận.",
+                "source": {"name": "SSI FCData · SQL"}}
+        numeric = False
+        for column in columns:
+            name = column.get("name")
+            if column.get("kind") != "number" or (value := _number(row.get(name))) is None:
+                continue
+            numeric = True
+            yield (index, name), {
+                "kind": "number", "metric": _text(column.get("description") or name, 240),
+                "value": value, "unit": _text(column.get("unit"), 80) or "",
+                "ticker": _symbol(row.get(ticker_column)), "operation": "query",
+                "row_context": _text(context, 500),
+                "verification": table.get("verification"), "source": {"name": "SSI FCData · SQL"},
+            }
+        if not numeric:
+            text = "; ".join(str(column.get("description") or column.get("name")) + ": "
+                + (str(row.get(column.get("name"))) if row.get(column.get("name")) is not None else "chưa có dữ liệu")
+                for column in columns)
+            yield (index, "text"), {"kind": "passage", "text": _text(text, 1000),
+                                      "source": {"name": "SSI FCData · SQL"}}
+
+
 def _market(section, task):
+    if "market_query" in section:
+        yield from _market_query(section)
+        return
     for claim in _items(section.get("claims"), _MAX_PER_TASK):
         if not isinstance(claim, dict) or claim.get("claim_type") != "market_metric":
             continue
@@ -126,6 +181,8 @@ def _market(section, task):
         yield (ticker, metric, tuple(sessions), value), _present(
             kind="number", ticker=ticker, metric=metric, value=value, unit=unit,
             operation=operation, aggregation=aggregation,
+            indicator_period=_index(_dict(task.get("parameters")).get("period"), minimum=1)
+            if operation == "indicator" else None,
             quote_kind=_text(task.get("quote_kind"), 32),
             period_start=sessions[0] if len(sessions) > 1 else None,
             period_end=sessions[-1],
@@ -263,11 +320,19 @@ def _news(section, task):
             )
 
 
+def _general(section, task):
+    explanation = _dict(section.get("explanation"))
+    text = _text(explanation.get("text"), 1000)
+    if text and explanation.get("basis") == "general_knowledge":
+        yield ("conceptual", text), {"kind": "explanation", "text": text,
+                                     "basis": "general_knowledge"}
+
+
 def synthesis_evidence(sections) -> list[dict]:
     """Return local references to eligible facts without exposing source access tokens."""
     refs = []
     emitted = {}
-    projectors = {"market": _market, "news": _news, "financial": _financial}
+    projectors = {"market": _market, "news": _news, "financial": _financial, "general": _general}
     for section in _items(sections, 16):
         if not isinstance(section, dict) or section.get("status") not in _USABLE:
             continue
@@ -300,3 +365,21 @@ def synthesis_evidence(sections) -> list[dict]:
             if len(local_refs) >= _MAX_PER_TASK:
                 break
     return refs
+
+
+def summary_is_limited(sections, evidence):
+    """Report bounded summaries explicitly; detailed branch results remain available."""
+    for section in _items(sections, 16):
+        if not isinstance(section, dict) or section.get("status") not in _USABLE:
+            continue
+        claims = section.get("claims")
+        if isinstance(claims, list) and len(claims) > _MAX_PER_TASK:
+            return True
+        if section.get("service") == "market":
+            available = sum(row.get("task_id") == section.get("task_id") for row in evidence)
+            seen = set()
+            for key, _fields in _market(section, _dict(section.get("task"))):
+                seen.add(key)
+                if len(seen) > available:
+                    return True
+    return False

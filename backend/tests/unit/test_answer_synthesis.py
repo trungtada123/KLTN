@@ -94,3 +94,76 @@ async def test_synthesis_budget_and_cancellation_are_bounded(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert admitted == [("test", 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline,expected", [(190.0, 24.0), (105.0, 5.0)])
+async def test_synthesis_uses_request_budget_without_exceeding_turn(monkeypatch, deadline, expected):
+    from contextlib import asynccontextmanager
+
+    observed = []
+    monkeypatch.setattr(synthesis, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(synthesis, "synthesis_evidence", lambda _: [_number("E1")])
+
+    @asynccontextmanager
+    async def timeout(seconds):
+        observed.append(seconds)
+        raise TimeoutError
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(synthesis.asyncio, "timeout", timeout)
+    result = await synthesis.synthesize_answer(
+        "Câu hỏi", [], object(), user_id="test", deadline=deadline,
+        request_timeout_seconds=24.0,
+    )
+    assert observed == [expected]
+    assert result == (None, "query_synthesis_timeout")
+
+
+async def test_final_answer_discloses_when_long_history_was_summarized_from_a_subset():
+    sections = [{"service": "market", "task_id": "history", "status": "complete",
+                 "task": {"operation": "history"}, "claims": [{
+                     "claim_type": "market_metric", "support_status": "supported",
+                     "ticker": "HPG", "metric": "price_bars.close",
+                     "value": {"value": "0", "unit": "VND/cổ phiếu", "inputs": [
+                         {"date": f"2026-10-{day:02d}", "value": str(100+day)}
+                         for day in range(1, 21)
+                     ]},
+                 }]}]
+
+    class Gateway:
+        def _allow(self, *args, **kwargs):
+            pass
+
+        async def _generate(self, prompt, **kwargs):
+            payload = json.loads(prompt.rsplit("\n", 1)[1])
+            assert payload["coverage_limited"] is True
+            return _draft(*[{"kind": "number", "refs": [row["ref"]]}
+                            for row in payload["evidence"]])
+
+    result, warning = await synthesis.synthesize_answer(
+        "Lịch sử 20 phiên", sections, Gateway(), user_id="owner", deadline=monotonic()+2,
+    )
+    assert warning is None
+    assert "Phần tổng hợp chỉ trình bày một phần dữ kiện" in result["answer"]
+
+
+def test_indicator_summary_keeps_period_and_rounds_display_without_altering_evidence():
+    fact = _number("E1", metric="rsi", operation="indicator", aggregation="none",
+                   indicator_period=14, value="50.57471264367816091954022988505746", unit="điểm")
+    result = synthesis._render_draft(_draft({"kind": "number", "refs": ["E1"]}), [fact])
+    assert "RSI 14" in result["answer"]
+    assert "50,57 điểm" in result["answer"]
+    assert fact["value"] == "50.57471264367816091954022988505746"
+
+
+def test_final_answer_cannot_omit_a_missing_sql_measure():
+    notice = "P/E trả về NULL, chưa có giá trị để kết luận."
+    facts = [_number("E1", operation="query", metric="Giá đóng cửa", value="21000", unit="VND"),
+             {"ref": "E2", "task_id": "market", "service": "market", "kind": "passage",
+              "required": True, "text": notice, "source": {"name": "SSI FCData · SQL"}}]
+    with pytest.raises(ValueError, match="required data limitation"):
+        synthesis._render_draft(_draft({"kind": "number", "refs": ["E1"]}), facts)
+    result = synthesis._render_draft(_draft({"kind": "number", "refs": ["E1"]},
+        {"kind": "excerpt", "refs": ["E2"], "excerpt": notice}), facts)
+    assert "P/E trả về NULL" in result["answer"]

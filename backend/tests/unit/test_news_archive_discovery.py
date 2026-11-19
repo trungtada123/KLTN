@@ -69,7 +69,7 @@ async def test_recent_digest_uses_index_dates_to_shortlist_even_without_specific
     b"<urlset>",
     b"<sitemapindex/>",
     b"x" * (2 * 1024 * 1024 + 1),
-])
+], ids=["doctype", "truncated-xml", "empty-index", "oversized-index"])
 @pytest.mark.asyncio
 async def test_archive_rejects_unusable_or_oversized_indexes(payload):
     with pytest.raises(ValueError):

@@ -88,7 +88,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const ownerVersion = browserOwnerVersion;
   const headers = new Headers(init.headers);
   if (!browserOwner) headers.set("X-Conversation-Key", conversationKey());
-  const response = await fetch(`${apiBase}/conversations${path}`, { ...init, headers, credentials: "include" });
+  const timeout = AbortSignal.timeout(15000);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  const response = await fetch(`${apiBase}/conversations${path}`, { ...init, headers, signal, credentials: "include" }).catch((error: unknown) => {
+    if (timeout.aborted && signal.reason === timeout.reason) {
+      throw new Error("Máy chủ phản hồi quá chậm. Hãy kiểm tra kết nối rồi thử lại.");
+    }
+    throw error;
+  });
   if (ownerVersion !== browserOwnerVersion) throw new DOMException("Phiên đăng nhập đã thay đổi.", "AbortError");
   if (!response.ok) {
     const body = await response.text().catch(() => "");

@@ -119,6 +119,10 @@ TIME AND WINDOW CONTRACT:
   explicitly requested period. Insufficient rows remain insufficient.
 - return in observations mode returns close INPUT rows for the caller.
   An interval return needs its exact two endpoints, not all intervening rows.
+  comparison with two exact date intervals also needs precisely those two dates.
+  For calendar_period with baseline=interval_start, use the first actual source
+  session on or after start and the exact end date. Start is a calendar boundary,
+  not necessarily a trading day. Never shift the exact end to an older session.
   previous_trading_session needs the requested target date and the immediately
   preceding real session; never substitute two older sessions for a missing target.
 - calculate/subtract returns the requested physical metric for both exact dates
@@ -179,11 +183,14 @@ def _source_metric(task: QueryTask, catalog: Mapping) -> tuple[str, int | None]:
     return metric, required_bars
 
 
-def _public_catalog(catalog: Mapping, metric: str) -> dict:
+def _public_catalog(catalog: Mapping, metric: str | None = None, *, include_market_metadata: bool = False) -> dict:
     """Project schema metadata, never account tables or sample database rows."""
     tables = catalog.get("tables", {})
-    spec = catalog["metrics"][metric]
-    selected = {"instruments", spec["table"]}
+    spec = catalog["metrics"][metric] if metric is not None else None
+    allowed_tables = _PUBLIC_SOURCE_TABLES | ({"market_data_revisions"} if include_market_metadata else set())
+    selected = {"instruments"} | (allowed_tables & tables.keys())
+    if spec is not None:
+        selected.add(spec["table"])
     if not isinstance(tables, Mapping) or not selected <= tables.keys():
         raise MarketSqlGenerationError(
             "Catalog lacks the requested source table or instrument join"
@@ -196,7 +203,7 @@ def _public_catalog(catalog: Mapping, metric: str) -> dict:
         item = _pick(table, ("grain", "effective_grain", "meaning", "unique_keys"))
         item["columns"] = {}
         for column_name, column in table["columns"].items():
-            if column_name in {
+            if not include_market_metadata and column_name in {
                 "revision_id",
                 "available_at",
                 "feature_build_id",
@@ -207,40 +214,84 @@ def _public_catalog(catalog: Mapping, metric: str) -> dict:
             if not isinstance(column, Mapping):
                 continue
             metadata = _pick(column, ("nullable", "primary_key", "foreign_keys"))
+            if include_market_metadata:
+                metadata["foreign_keys"] = [key for key in metadata.get("foreign_keys", [])
+                                            if str(key).split(".")[0] in allowed_tables]
+                meanings = {
+                    "id": "Source row identity, not a ticker or a financial measure",
+                    "instrument_id": "Instrument identity; join instruments.id and retain exchange identity",
+                    "ticker": "Public security symbol; unique together with exchange, not alone",
+                    "exchange": "Exchange/venue identifier for the instrument",
+                    "company_name": "Stored company name; not a point-in-time corporate name history",
+                    "sector": "Stored sector classification; not historical sector membership",
+                    "currency": "Currency code used for the instrument's price/monetary measures",
+                    "active": "Stored instrument activity flag; not proof a trading session is open",
+                    "timeframe": "Bar/feature interval; canonical daily data uses the case-sensitive value 1D",
+                    "ts": "Bar/feature data timestamp; interpret trading dates in Asia/Ho_Chi_Minh, not receipt time",
+                    "timezone": "Stored timezone name for interpreting bar timestamps",
+                    "adjustment_type": "Price adjustment basis; do not mix unadjusted and adjusted observations",
+                    "event_id": "Provider event identity used for deduplication; not a trade quantity",
+                    "event_time": "Source event timestamp; distinct from ingestion/availability time",
+                    "as_of": "Provider fact's data timestamp, not necessarily a financial statement reporting period",
+                    "channel": "Source observation channel; trade events and daily summaries have different meanings",
+                    "retrieved_at": "Source revision retrieval time; not the trading/bar date",
+                    "source_hash": "Opaque public source fingerprint; not a financial measure",
+                    "content_hash": "Opaque public content fingerprint; not a financial measure",
+                    "availability_policy": "Name of the source availability-time policy; eligibility is server-managed",
+                    "status": "Source revision publication state; supplied projections enforce source eligibility",
+                    "available_at": "Time this market observation became available; not the trading/bar date",
+                    "provider": "Public market data provider identifier; not a credential",
+                    "revision_id": "Opaque market-source revision identifier; source eligibility is server-managed",
+                    "feature_build_id": "Opaque indicator build identifier; not an indicator value",
+                    "revision_hash": "Market observation revision fingerprint, not a financial measure",
+                }
+                if column_name in meanings:
+                    metadata["meaning"] = meanings[column_name]
+                else:
+                    metric_definition = next((value for value in catalog["metrics"].values()
+                        if isinstance(value, Mapping) and value.get("table") == name
+                        and value.get("column") == column_name), None)
+                    if metric_definition:
+                        metadata.update(_pick(metric_definition, ("meaning", "unit", "nullable_means")))
             if isinstance(column.get("type"), Mapping):
                 metadata["type"] = _pick(
                     column["type"], ("sql", "family", "precision", "scale", "length", "timezone")
                 )
             item["columns"][column_name] = metadata
+        visible = set(item["columns"])
+        item["grain"] = [
+            key for key in table.get("effective_grain", table.get("grain", [])) if key in visible
+        ]
+        item["unique_keys"] = [
+            keys for keys in table.get("unique_keys", []) if set(keys) <= visible
+        ]
+        if "effective_grain" in item:
+            item["effective_grain"] = [key for key in item["effective_grain"] if key in visible]
         projected[name] = item
-    if spec.get("column") not in projected[spec["table"]]["columns"]:
+    if spec is not None and spec.get("column") not in projected[spec["table"]]["columns"]:
         raise MarketSqlGenerationError("Metric column is absent from the public schema")
     return {
-        **_pick(catalog, ("version", "sha256", "canonical_timeframe")),
+        **_pick(catalog, ("version", "canonical_timeframe")),
         "dialect": "postgresql",
         "tables": projected,
         "metrics": {
-            metric: _pick(
-                spec,
-                (
-                    "table",
-                    "column",
-                    "aliases",
-                    "unit",
-                    "meaning",
-                    "aggregations",
-                    "parameters",
-                    "nullable_means",
-                ),
-            )
+            name: _pick(public_spec, (
+                "table", "column", "aliases", "unit", "meaning", "aggregations",
+                "parameters", "nullable_means",
+            ))
+            for name, public_spec in catalog["metrics"].items()
+            if isinstance(public_spec, Mapping)
+            and public_spec.get("table") in _PUBLIC_SOURCE_TABLES
+            and public_spec.get("table") in projected
+            and public_spec.get("column") in projected[public_spec["table"]]["columns"]
         },
     }
+
 
 
 _SCOPE_FIELDS = ("adjustment_type",)
 _WINDOW_FIELDS = (
     "ticker",
-    "instrument_id",
     "exchange",
     "currency",
     "timeframe",
@@ -256,7 +307,6 @@ _WINDOW_FIELDS = (
     "latest_quote_at",
     "latest_quote_channel",
     "fundamental_rows",
-    "feature_build_id",
     "latest_feature_at",
     "latest_feature_received_at",
     "feature_matches_latest_bar",
@@ -322,6 +372,27 @@ def _availability_metadata(availability: Mapping, tickers: set[str]) -> dict:
         if isinstance(availability.get(key), Mapping):
             result[key] = _window_metadata(availability[key])
     return result
+
+
+def _sql_task(task: QueryTask, spec: Mapping) -> dict:
+    """Normalize public intent; free prose can contain unrelated private user data."""
+    raw = task.model_dump(mode="json")
+    public = _pick(raw, ("service", "operation", "metrics", "aggregation", "quote_kind"))
+    public["entities"] = [{"ticker": entity.ticker} for entity in task.entities]
+    public["parameters"] = _pick(raw["parameters"], (
+        "period", "top_n", "formula", "adjustment", "comparison", "baseline",
+    ))
+    public["time_scope"] = _pick(raw["time_scope"], (
+        "kind", "date", "start", "end", "count", "unit", "clock_time",
+    ))
+    public["time_scope"]["intervals"] = [
+        _pick(interval, ("date", "start", "end")) for interval in raw["time_scope"]["intervals"]
+    ]
+    public["constraints"] = {"table": spec["table"], "column": spec["column"]}
+    public["interpreted_question"] = "Validated public Market request: " + json.dumps(
+        public, ensure_ascii=False, sort_keys=True,
+    )
+    return public
 
 
 async def generate_market_sql(
@@ -414,7 +485,7 @@ async def generate_market_sql(
         + "\nINPUT_DATA_JSON:\n"
         + json.dumps(
             {
-                "task": task.model_dump(mode="json"),
+                "task": _sql_task(task, spec),
                 "output_contract": contract,
                 "catalog": _public_catalog(catalog, metric),
                 "availability": _availability_metadata(
