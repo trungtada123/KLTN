@@ -1445,6 +1445,31 @@ async def test_calculation_reads_each_verified_source_cell(formula, values, expe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("baseline, expected_rate", [("1.000", "20.0"), ("0", None)])
+async def test_percentage_and_money_change_both_use_the_verified_period_values(baseline, expected_rate):
+    reports = pinned_report([cell(), cell("prior", day="2024-06-30", quote=baseline, col=4)])
+    question = "Mức thay đổi so với cùng kỳ bao nhiêu, tính cả số tiền lẫn tỷ lệ?"
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)
+    result = await run(task(
+        operation="calculate",
+        time_scope={"kind": "comparison", "intervals": [
+            {"start": "2025-01-01", "end": "2025-06-30"},
+            {"start": "2024-01-01", "end": "2024-06-30"},
+        ]},
+        parameters={"comparison": "difference", "formula": "percent_change",
+                    "operands": ["2025-06-30", "2024-06-30"]},
+        constraints={"document_id": reports.document["document_id"], "unit": "%"},
+    ), {})
+    assert result["status"] == "complete"
+    assert len(result["source_turns"]) == 2
+    if expected_rate is None:
+        assert "1.200 đồng" in result["answer"] and "tỷ lệ không xác định" in result["answer"]
+    else:
+        assert result["calculation"]["absolute_change"] == {"unit": "vnd", "value": "200"}
+        assert "Chênh lệch là 200 đồng" in result["answer"] and "20%" in result["answer"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("question", "factor", "expected"), [
     ("Lấy số gốc nhân với 10%.", "0.1", "120.0"),
     ("10% của số gốc là bao nhiêu?", "0.1", "120.0"),

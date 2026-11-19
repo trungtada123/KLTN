@@ -102,6 +102,28 @@ async def test_profit_attribution_summary_distinguishes_owner_share_from_standal
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rewrite, expected_mode",
+    [("Thu nhập {result1} so với cùng kỳ, chênh lệch là {amount1}.", "ai"),
+     ("Thu nhập {result1} so với cùng kỳ.", "fallback")],
+)
+async def test_growth_summary_preserves_the_reported_currency_change(rewrite, expected_mode):
+    section = _verified_section()
+    section["answer"] = "Chênh lệch là -910.529 triệu đồng, tỷ lệ thay đổi -6,78%."
+    section["calculation"]["absolute_change"] = {"value": "-910529", "unit": "million_vnd"}
+    gateway = SimpleNamespace(
+        _allow=Mock(), _generate=AsyncMock(return_value=json.dumps({"answer": rewrite})),
+    )
+    summary, _ = await compose_financial_calculations(
+        "Tính mức tăng giảm cả bằng tiền lẫn tỷ lệ.", [section], gateway,
+        user_id="guest", deadline=monotonic() + 10, settings=object(),
+    )
+    assert summary["mode"] == expected_mode
+    assert "-910.529 triệu đồng" in summary["answer"]
+    assert "6,78%" in summary["answer"]
+
+
+@pytest.mark.asyncio
 async def test_financial_composition_uses_certified_results_and_cites_only_existing_sources():
     section = _verified_section()
     gateway = SimpleNamespace(

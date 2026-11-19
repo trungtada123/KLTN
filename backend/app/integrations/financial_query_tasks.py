@@ -2468,12 +2468,34 @@ class FinancialTaskExecutor:
 
     def _calculation_result(self, task, inputs, proofs, order):
         formula = task.parameters.formula
+        question = self.original_question or task.interpreted_question
+        amount_change = None
+        if (
+            formula == "percent_change" and len(proofs) == 2
+            and re.search(
+                r"\b(?:so tien|bang tien|bao nhieu (?:tien|(?:trieu |ty )?dong)|tuyet doi)\b",
+                _fold(question),
+            )
+        ):
+            output_unit = task.constraints.unit if _unit(task.constraints.unit) in _UNIT_SCALE else None
+            subtraction = task.model_copy(update={
+                "parameters": task.parameters.model_copy(update={"formula": "subtract"}),
+                "constraints": task.constraints.model_copy(update={"unit": output_unit}),
+            })
+            amount_change = self._arithmetic(subtraction, proofs)
+            if amount_change is not None and amount_change[1] is None:
+                amount_change = None
         if formula in _RATE_FORMULAS and (
             proofs[1]["unit"] in _UNIT_SCALE and Decimal(proofs[1]["value"]) == 0
         ):
             sources = [item["financial"] for item in inputs]
+            answer = "Số gốc dùng làm mẫu số bằng 0, nên tỷ lệ không xác định."
+            if amount_change:
+                delta, currency = amount_change
+                shown = format(Decimal(delta), ",f").translate(_VI_NUMBER_SEPARATORS)
+                answer = f"Chênh lệch là {shown} {_UNIT_LABEL[currency]}. " + answer
             return _result(
-                task, "complete", "Số gốc dùng làm mẫu số bằng 0, nên tỷ lệ không xác định.",
+                task, "complete", answer,
                 financial=sources[0], source_turns=sources, verified_numerics=proofs,
             )
         if formula == "loss_margin" and (
@@ -2539,7 +2561,6 @@ class FinancialTaskExecutor:
             shown = format(rounded, ",f").translate(_VI_NUMBER_SEPARATORS)
             if "," in shown:
                 shown = shown.rstrip("0").rstrip(",")
-            question = self.original_question or task.interpreted_question
             if displayed > 0 and re.search(r"\bcó dấu\b", question, re.I):
                 shown = "+" + shown
             operation = {
@@ -2554,6 +2575,14 @@ class FinancialTaskExecutor:
                 label = {**_UNIT_LABEL, "percent": "%", "ratio": "lần"}[unit]
                 verb = "xấp xỉ" if rounded != displayed else "là"
                 answer = f"{operation} {verb} {shown} {label}."
+                if amount_change:
+                    delta, currency = amount_change
+                    calculation["absolute_change"] = {"value": delta, "unit": currency}
+                    shown_delta = format(Decimal(delta), ",f").translate(_VI_NUMBER_SEPARATORS)
+                    answer = (
+                        f"Chênh lệch là {shown_delta} {_UNIT_LABEL[currency]}, "
+                        f"tỷ lệ thay đổi {verb} {shown}%."
+                    )
                 if formula == "sum_minus":
                     with localcontext() as arithmetic:
                         arithmetic.prec = 100

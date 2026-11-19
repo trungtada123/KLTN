@@ -39,6 +39,7 @@ Nếu có {current1} và {prior1}, diễn đạt rõ số của kỳ đang xem v
 Nếu có {{parent}}, {{noncontrolling}} và {{standalone}}, phân biệt phần lợi nhuận được phân bổ
 trên báo cáo hợp nhất với lợi nhuận của pháp nhân công ty mẹ trên báo cáo riêng.
 Với relation, dùng trực tiếp làm mệnh đề, ví dụ {"answer":"{relation1}, chênh {result1}."}.
+Với amount, dùng một mệnh đề riêng để nêu chênh lệch theo số tiền có dấu.
 Nếu method_is_displayed là true, chỉ viết kết luận, phần cách tính đã hiển thị riêng.
 Tên chỗ giữ chỗ chỉ lấy từ slots. Không tạo chỗ giữ chỗ từ source_id hoặc từ tên đầu vào.
 """
@@ -164,7 +165,7 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
         if key in calculation:
             slot(name, _shown(calculation[key], "percent"))
     if change := calculation.get("absolute_change"):
-        slot("amount", _shown(Decimal(change["value"]).copy_abs(), change["unit"]))
+        slot("amount", _shown(change["value"], change["unit"], signed=True))
     if attribution := calculation.get("profit_attribution"):
         for field in ("parent", "noncontrolling", "standalone"):
             if attribution.get(field) is not None:
