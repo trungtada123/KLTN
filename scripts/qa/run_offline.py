@@ -64,7 +64,7 @@ def main() -> int:
         with (output / f"{name}.log").open("w", encoding="utf-8") as log:
             result = subprocess.run(
                 command,
-                cwd=repo,
+                cwd=repo / "backend" if name == "backend" else repo,
                 env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,
