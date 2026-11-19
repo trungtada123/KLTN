@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from datetime import UTC, date, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -497,8 +497,37 @@ def render_market_section(
 ) -> dict:
     if "market_query" in section:
         table = section["market_query"]
-        answer = ("Truy vấn SQL đã trả về " + str(table.get("row_count", 0)) + " dòng kết quả."
-                  if table.get("row_count") else "Truy vấn SQL không tìm thấy dòng dữ liệu phù hợp.")
+        rows = table.get("rows", [])
+        columns = table.get("columns", [])
+        answer = "Không tìm thấy dữ liệu thị trường phù hợp."
+        if rows:
+            answer = f"Tìm thấy {len(rows)} dòng dữ liệu thị trường."
+        # Secondary channels only receive the answer text. Keep a compact
+        # single-row result readable even if the final model editor fails.
+        if len(rows) == 1 and 0 < len(columns) <= 8:
+            lines = []
+            for column in columns:
+                value = rows[0].get(column["name"])
+                label = column.get("description") or column["name"]
+                unit = column.get("unit") or ""
+                if value is None:
+                    shown = "chưa có dữ liệu"
+                elif column.get("kind") == "number":
+                    try:
+                        number = Decimal(str(value))
+                    except InvalidOperation:
+                        number = None
+                    shown = "chưa có dữ liệu"
+                    if number is not None and number.is_finite():
+                        shown = _format_market_money(number)
+                        if unit and unit != "none":
+                            shown += unit if unit == "%" else f" {unit}"
+                else:
+                    shown = str(value)
+                    if len(shown) > 160:
+                        shown = shown[:159] + "…"
+                lines.append(f"{label.strip()}: {shown}")
+            answer = "\n".join(lines)
         update = section.get("source_update", {})
         if update.get("mode") == "refresh_failed":
             answer += " Lượt này chưa cập nhật được SSI. Kết quả dựa trên dữ liệu đã công bố."

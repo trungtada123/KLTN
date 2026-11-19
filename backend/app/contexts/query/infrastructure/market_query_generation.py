@@ -95,7 +95,9 @@ Cartesian product, such as combining two single-row aggregates, spell out
 CROSS JOIN. Do not use comma-separated relations or NATURAL JOIN.
 
 Use calendar_anchor rather than CURRENT_DATE/NOW. Preserve explicitly requested
-dates as filters. When returning a trading date, select it from the matched
+dates as filters. For a price on a specific session, return the observed date
+and price in the same result, even if the question already names the date.
+When returning a trading date, select it from the matched
 source row (for example, cast price_bars.ts to its local date). Do not select
 the requested date as a constant, since this would label a missing match as a
 trading session. An exact nontrading date has no price; do not silently

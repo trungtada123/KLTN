@@ -1263,6 +1263,22 @@ def test_market_timeout_keeps_public_sql_phase_in_owned_response(client, monkeyp
     assert section["sql_trace"]["status"] == "INTERRUPTED"
 
 
+def test_market_sql_single_row_has_a_data_answer_for_channels_without_a_table():
+    result = runtime.render_market_section(plan("Giá Alpha").tasks[0], {
+        "market_query": {
+            "row_count": 1,
+            "columns": [
+                {"name": "date", "description": "Phiên", "kind": "date", "unit": ""},
+                {"name": "close", "description": "Giá đóng cửa", "kind": "number", "unit": "đồng"},
+                {"name": "pe", "description": "P/E", "kind": "number", "unit": "lần"},
+            ],
+            "rows": [{"date": "2026-11-17", "close": "21000.000000", "pe": None}],
+        },
+    })
+    assert result["answer"] == "Phiên: 2026-11-17\nGiá đóng cửa: 21.000 đồng\nP/E: chưa có dữ liệu"
+    assert result["claims"] == []
+
+
 @pytest.mark.parametrize("client", [True], indirect=True)
 def test_mixed_news_editor_uses_the_domain_deadline_to_keep_sourced_answer(client, monkeypatch):
     from app.api.v1 import news_query
