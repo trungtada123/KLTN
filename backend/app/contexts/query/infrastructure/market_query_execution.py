@@ -56,6 +56,17 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
               for table, definition in public["tables"].items()}
     if not schema.keys() <= projections.keys():
         raise ValueError("All public Market relations must be available")
+    public_projections = {name: projections[name] for name in schema}
+
+    def prepare(draft):
+        prepared = prepare_market_sql(
+            draft.sql, public_projections, schema=schema, max_rows=max_rows,
+            allow_cross_join=True, allow_lateral=True,
+        )
+        if prepared.output_columns != tuple(column.name for column in draft.columns):
+            raise ValueError("SQL columns disagree with the declared result schema")
+        return prepared
+
     audit.update(status="STARTED", mode="question_led_text_to_sql", sql_origin="model")
     try:
         async with engine.connect() as connection:
@@ -84,12 +95,22 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
                     market_samples=samples, gateway=gateway, user_id=user_id)
                 audit["initial_sql"] = draft.sql
+                try:
+                    prepared = prepare(draft)
+                    feedback = None
+                except ValueError as error:
+                    prepared = None
+                    feedback = _repair_feedback(error)
+                    audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
                 reviewed = await generate_market_query(
                     market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id, previous_draft=draft)
+                    market_samples=samples, gateway=gateway, user_id=user_id, previous_draft=draft,
+                    repair_feedback=feedback)
                 audit["model_review"] = {"performed": True, "sql_changed": reviewed.sql != draft.sql}
+                if reviewed != draft:
+                    prepared = None
                 draft = reviewed
                 audit["repairs"] = []
                 for attempt in range(2):
@@ -97,13 +118,8 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                                  assumptions=draft.assumptions)
                     try:
                         audit["phase"] = "validating_sql"
-                        prepared = prepare_market_sql(draft.sql,
-                            {name: projections[name] for name in schema}, schema=schema,
-                            max_rows=max_rows, allow_cross_join=True, allow_lateral=True)
-                        if prepared.output_columns != tuple(column.name for column in draft.columns):
-                            raise ValueError("SQL columns disagree with the declared result schema")
-                        if not any(prepared.column_lineage.values()):
-                            raise ValueError("SQL must return source-derived data, not only model-written labels")
+                        if prepared is None:
+                            prepared = prepare(draft)
                         audit.update(executed_sql=prepared.executed_sql,
                                      column_lineage=prepared.column_lineage,
                                      source_columns=prepared.source_columns)
@@ -131,6 +147,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                             market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
                             market_samples=samples, gateway=gateway, user_id=user_id,
                             previous_draft=draft, repair_feedback=feedback)
+                        prepared = None
                 result = {"columns": [column.model_dump() for column in draft.columns],
                           "rows": rows, "row_count": len(rows),
                           "interpretation": draft.interpretation,

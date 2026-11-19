@@ -280,7 +280,7 @@ async def test_question_led_groups_dates_and_summarizes_public_identifiers(datab
     assert rows[0]["any_zero"] is False
 
 
-@pytest.mark.parametrize("failure", ["ast", "database", "permanent", "constant", "cte_column"])
+@pytest.mark.parametrize("failure", ["ast", "database", "permanent", "constant", "cte_column", "implicit_join"])
 async def test_question_led_repairs_model_sql_once_inside_same_read_only_snapshot(database, failure):
     engine, dsn, _sid = database
     valid = "SELECT AVG(close) AS value FROM price_bars"
@@ -290,11 +290,15 @@ async def test_question_led_repairs_model_sql_once_inside_same_read_only_snapsho
         invalid = "SELECT 'HPG có giá 999999' AS value FROM price_bars LIMIT 1"
     if failure == "cte_column":
         invalid = "WITH prices AS (SELECT volume FROM price_bars) SELECT AVG(close) AS value FROM prices"
+    if failure == "implicit_join":
+        invalid = "SELECT AVG(p.close) AS value FROM price_bars p, instruments i WHERE p.instrument_id = i.id"
+        valid = "SELECT AVG(p.close) AS value FROM price_bars p JOIN instruments i ON p.instrument_id = i.id"
 
     class RepairGateway(Gateway):
         async def _generate(self, prompt, **kwargs):
             self.prompts.append(prompt)
-            sql = valid if len(self.prompts) == 3 and failure != "permanent" else invalid
+            correct_at = 2 if failure == "implicit_join" else 3
+            sql = valid if len(self.prompts) == correct_at and failure != "permanent" else invalid
             return json.dumps(dict(sql=sql, interpretation="Giá đóng cửa bình quân", assumptions=[],
                 columns=[dict(name="value", description="Giá bình quân", unit="VND", kind="number")]))
 
@@ -307,6 +311,12 @@ async def test_question_led_repairs_model_sql_once_inside_same_read_only_snapsho
     finally:
         await service.close()
     trace = result["sql_trace"]
+    if failure == "implicit_join":
+        assert ["explicit join condition" in prompt for prompt in gateway.prompts] == [False, True]
+        assert trace["model_review"] == {"performed": True, "sql_changed": True}
+        assert trace["repairs"] == []
+        assert result["market_query"]["rows"] == [{"value": 100}]
+        return
     assert len(gateway.prompts) == 3 and len(trace["repairs"]) == 1
     assert "execution_feedback" in gateway.prompts[-1]
     assert "PRIVATE_OWNER_SENTINEL" not in gateway.prompts[-1]

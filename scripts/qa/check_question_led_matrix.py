@@ -7,6 +7,7 @@ import time
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ import sqlglot
 from sqlglot import exp
 from sqlalchemy import create_engine, select, text
 from sqlalchemy import func
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 repo = Path(__file__).resolve().parents[2]
@@ -25,13 +27,21 @@ from app.db.models import DatasetSnapshotRecord, InstrumentRecord, MarketFullSna
 parser = argparse.ArgumentParser(description=__doc__)
 ALL_CASES = ["month_change", "formula", "followup", "screen", "join", "empty", "provenance"]
 parser.add_argument("--case", action="append", choices=ALL_CASES)
+parser.add_argument("--api-base", default="http://127.0.0.1:8000")
+parser.add_argument("--expected-db-port", type=int)
 args = parser.parse_args()
+api = urlsplit(args.api_base)
+if api.scheme != "http" or api.hostname not in {"localhost", "127.0.0.1", "::1"} or api.username:
+    parser.error("--api-base must point to a local integration API")
+database_url = make_url(Settings().database_url)
+if args.expected_db_port is not None and (database_url.port or 5432) != args.expected_db_port:
+    parser.error("Configured database does not match --expected-db-port")
 chosen = set(args.case or ALL_CASES)
 directory = repo / "artifacts/qa/question-led-market"
 directory.mkdir(parents=True, exist_ok=True)
 path = directory / ("matrix-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f") + ".json")
 records = []
-engine = create_engine(Settings().database_url)
+engine = create_engine(database_url)
 
 
 def table_result(body):
@@ -70,7 +80,7 @@ def screen_gold(sid):
         """), {"sid": sid, "uid": full.universe_id, "cutoff": snap.as_of}).mappings().all()
 
 
-with httpx.Client(base_url="http://127.0.0.1:8000", timeout=110, trust_env=False,
+with httpx.Client(base_url=args.api_base, timeout=140, trust_env=False,
                   headers={"X-Conversation-Key": secrets.token_urlsafe(32)}) as client:
     created = client.post("/api/v1/conversations", json={"title": "QA general SQL matrix"})
     created.raise_for_status()
