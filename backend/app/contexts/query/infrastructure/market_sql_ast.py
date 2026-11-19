@@ -20,7 +20,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.lineage import lineage
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
-from sqlglot.optimizer.scope import build_scope
+from sqlglot.optimizer.scope import Scope, build_scope, find_all_in_scope
 
 MAX_SQL_BYTES = 32768
 MAX_AST_NODES = 2000
@@ -259,25 +259,97 @@ def _relations(query: exp.Expr, allowed: set[str]) -> set[str]:
     return referenced
 
 
+def _lateral_lineage_scope(query: exp.Expr) -> tuple[exp.Expr, Scope]:
+    """Give lineage the selected value of a LATERAL subquery, not its filters."""
+    query = query.copy()
+    for lateral in query.find_all(exp.Lateral):
+        subquery = lateral.this
+        if not isinstance(subquery, exp.Subquery) or not isinstance(subquery.this, exp.Query):
+            raise ValueError("Market SQL LATERAL requires a readable SELECT subquery")
+        alias = lateral.args.get("alias")
+        if alias is None or not alias.columns:
+            continue
+        selected = list(subquery.this.selects)
+        if len(alias.columns) > len(selected):
+            raise ValueError("Market SQL LATERAL aliases must match selected columns")
+        for item, name in zip(selected, alias.columns):
+            item.replace(exp.Alias(this=item.unalias().copy(), alias=name.copy()))
+        names = subquery.this.named_selects
+        if len(names) != len(set(names)):
+            raise ValueError("Market SQL LATERAL needs unique selected column names")
+
+    root = build_scope(query)
+    if root is None:
+        raise ValueError("Market SQL needs a readable query scope")
+    scopes = list(root.traverse())
+    lateral_inputs = {}
+    for scope in scopes:
+        if isinstance(scope.expression, exp.Lateral):
+            if len(scope.subquery_scopes) != 1:
+                raise ValueError("Market SQL could not trace its LATERAL subquery")
+            child = scope.subquery_scopes[0]
+            if child.expression is not scope.expression.this.this:
+                raise ValueError("Market SQL could not trace its LATERAL subquery")
+            lateral_inputs[scope] = child
+    # SQLGlot models LATERAL as a UDTF. Its wrapper has no SELECT project
+    # list, so tracing through it can substitute an outer join key for a value.
+    for scope in scopes:
+        for name, source in scope.sources.items():
+            if isinstance(source, Scope) and source in lateral_inputs:
+                scope.sources[name] = lateral_inputs[source]
+    for lateral, child in lateral_inputs.items():
+        for scope in child.traverse():
+            for table in {column.table for column in scope.external_columns if column.table}:
+                ancestor = scope.parent
+                while ancestor is not None and ancestor is not lateral:
+                    if table in ancestor.selected_sources:
+                        scope.sources[table] = ancestor.sources[table]
+                        break
+                    ancestor = ancestor.parent
+                else:
+                    # The wrapper sees only aliases preceding this lateral join.
+                    if table in lateral.sources:
+                        scope.sources[table] = lateral.sources[table]
+    return query, root
+
+
 def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[str]):
-    scope = build_scope(query)
     outputs = [selected.alias_or_name for selected in query.selects]
     if not outputs or any(not name for name in outputs) or len(outputs) != len(set(outputs)):
         raise ValueError("Market SQL needs unique named output columns")
+    has_lateral = query.find(exp.Lateral) is not None
+    query, scope = _lateral_lineage_scope(query) if has_lateral else (query, build_scope(query))
     graph = lineage(None, query, schema=dict(schema), dialect="postgres", scope=scope)
     columns: dict[str, tuple[str, ...]] = {}
     for output, root in graph.items():
         sources = set()
         row_count = False
         for node in root.walk():
+            if has_lateral and isinstance(node.expression, exp.Placeholder):
+                raise ValueError(f"Market SQL could not trace a source for output {output[:64]!r}")
             if isinstance(node.expression, exp.Table):
                 column = node.name.rsplit(".", 1)[-1].strip('"')
                 sources.add(f"{node.expression.name}.{column}")
-            row_count |= any(
+            counts = (
+                find_all_in_scope(node.expression, exp.Count)
+                if has_lateral else node.expression.find_all(exp.Count)
+            )
+            counts_rows = any(
                 isinstance(count.this, exp.Star)
                 or (isinstance(count.this, exp.Literal) and count.this.this == "1")
-                for count in node.expression.find_all(exp.Count)
+                for count in counts
             )
+            if counts_rows and has_lateral:
+                source = node.source
+                from_clause = source.args.get("from_") if isinstance(source, exp.Select) else None
+                relation = from_clause.this if from_clause is not None else None
+                if not isinstance(relation, exp.Table) or relation.name not in referenced or source.args.get("joins"):
+                    raise ValueError(
+                        f"Market SQL could not trace counted rows for output {output[:64]!r} with LATERAL. "
+                        "Use COUNT on a public source column."
+                    )
+                sources.add(f"{relation.name}.*")
+            row_count |= counts_rows
         if not sources and row_count:
             sources.update(f"{table}.*" for table in referenced)
         if not sources:

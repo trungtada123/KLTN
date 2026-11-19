@@ -123,6 +123,92 @@ def test_join_and_nested_subquery_keep_original_aliases_and_filters():
     assert result.column_lineage["close"] == ("price_bars.close",)
 
 
+def _prepare_lateral(sql, *, allow_lateral=True):
+    fundamentals = {"instrument_id": "TEXT", "as_of": "DATE", "pe": "DECIMAL", "pb": "DECIMAL"}
+    return prepare_market_sql(
+        sql, {**PROJECTIONS, "market_fundamentals": "SELECT * FROM raw_fundamentals"},
+        schema={**SCHEMA, "market_fundamentals": fundamentals}, allow_lateral=allow_lateral,
+    )
+
+
+def test_lateral_lineage_traces_each_selected_value_not_the_outer_join_key():
+    sql = """SELECT i.ticker, p.close, f.pe AS latest_pe, f.pb AS latest_pb
+        FROM instruments i
+        LEFT JOIN price_bars p ON p.instrument_id = i.id AND p.ts = (
+          SELECT MAX(p2.ts) FROM price_bars p2 WHERE p2.instrument_id = i.id
+        )
+        LEFT JOIN LATERAL (
+          SELECT mf.pe, mf.pb FROM market_fundamentals mf
+          WHERE mf.instrument_id = i.id ORDER BY mf.as_of DESC LIMIT 1
+        ) f ON TRUE
+        WHERE i.ticker = 'AAA'"""
+    result = _prepare_lateral(sql)
+    assert result.column_lineage == {
+        "ticker": ("instruments.ticker",), "close": ("price_bars.close",),
+        "latest_pe": ("market_fundamentals.pe",), "latest_pb": ("market_fundamentals.pb",),
+    }
+    assert "mf.instrument_id = i.id" in result.qualified_sql
+    assert "LEFT JOIN LATERAL" in result.executed_sql
+    with pytest.raises(ValueError, match="forbidden operation"):
+        _prepare_lateral(sql, allow_lateral=False)
+
+
+def test_lateral_lineage_retains_an_outer_column_used_in_an_aliased_formula():
+    result = _prepare_lateral("""WITH latest AS (
+        SELECT f.latest_pe FROM instruments i LEFT JOIN LATERAL (
+          SELECT mf.pe + LENGTH(i.ticker) FROM market_fundamentals mf
+          WHERE mf.instrument_id = i.id ORDER BY mf.as_of DESC LIMIT 1
+        ) f(latest_pe) ON TRUE
+    ) SELECT latest_pe FROM latest""")
+    assert result.column_lineage == {"latest_pe": ("instruments.ticker", "market_fundamentals.pe")}
+    assert "f(latest_pe)" in result.executed_sql
+
+
+def test_lateral_numeric_constant_cannot_inherit_the_outer_join_key_as_evidence():
+    sql = """SELECT i.ticker, f.pe FROM instruments i LEFT JOIN LATERAL (
+        SELECT 999 AS pe FROM market_fundamentals mf WHERE mf.instrument_id = i.id LIMIT 1
+    ) f ON TRUE"""
+    with pytest.raises(ValueError, match="Output 'pe' must derive"):
+        _prepare_lateral(sql)
+
+
+def test_chained_lateral_lineage_traces_the_previous_lateral_projection():
+    result = _prepare_lateral("""SELECT i.ticker, second.adjusted_pe FROM instruments i
+        LEFT JOIN LATERAL (
+            SELECT mf.pe FROM market_fundamentals mf WHERE mf.instrument_id = i.id
+            ORDER BY mf.as_of DESC LIMIT 1
+        ) first ON TRUE
+        LEFT JOIN LATERAL (SELECT first.pe + 1 AS adjusted_pe) second ON TRUE""")
+    assert result.column_lineage == {
+        "ticker": ("instruments.ticker",), "adjusted_pe": ("market_fundamentals.pe",),
+    }
+
+
+def test_lateral_row_count_only_traces_the_counted_relation():
+    result = _prepare_lateral("""SELECT i.ticker, f.observations FROM instruments i
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*) AS observations FROM market_fundamentals mf WHERE mf.instrument_id = i.id
+        ) f ON TRUE""")
+    assert result.column_lineage == {
+        "ticker": ("instruments.ticker",), "observations": ("market_fundamentals.*",),
+    }
+
+
+def test_lateral_row_count_rejects_opaque_counted_relations():
+    with pytest.raises(ValueError, match=r"could not trace counted rows.*LATERAL"):
+        _prepare_lateral("""SELECT COUNT(*) AS observations FROM instruments i
+            LEFT JOIN LATERAL (
+                SELECT mf.pe FROM market_fundamentals mf WHERE mf.instrument_id = i.id LIMIT 1
+            ) f ON TRUE""")
+
+
+def test_lateral_does_not_expand_the_model_source_allowlist():
+    with pytest.raises(ValueError, match="only supplied public Market projections"):
+        _prepare_lateral("""SELECT i.ticker, f.pe FROM instruments i LEFT JOIN LATERAL (
+            SELECT other.pe FROM relation_outside_public_catalog other WHERE other.instrument_id = i.id
+        ) f ON TRUE""")
+
+
 def test_trusted_physical_schema_is_injected_only_after_model_validation():
     result = prepare_market_sql(
         "SELECT close FROM price_bars",
