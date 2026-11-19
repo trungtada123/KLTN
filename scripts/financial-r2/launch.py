@@ -35,14 +35,20 @@ def configure(repo: Path, runtime: Path, financial: bool, descriptor: Path | Non
     os.chdir(backend)
     sys.path.insert(0, str(backend))
     os.environ["PYTHONPATH"] = str(backend)
-    from app.core.config import Settings
+    from app.core.config import Settings, split_csv
 
     base = Settings()
     cfg = config(runtime)
+    frontend_port = cfg["frontend_port"]
     os.environ.update(
         QUERY_ROUTER_MODE="ai",
         MARKET_QUERY_ENGINE="text_to_sql",
         API_PORT=str(cfg["backend_port"]),
+        CORS_ORIGINS=",".join(dict.fromkeys((
+            *split_csv(base.cors_origins),
+            f"http://127.0.0.1:{frontend_port}",
+            f"http://localhost:{frontend_port}",
+        ))),
         QUERY_SYNTHESIS_ENABLED="true",
         QUERY_MIXED_FINANCIAL_ENABLED=str(financial).lower(),
         TELEGRAM_ENABLED="false",
