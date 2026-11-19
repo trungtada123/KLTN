@@ -21,6 +21,24 @@ from app.contexts.query.application.query_plan import QueryPlan
 AS_OF = datetime(2026, 11, 30, 13, 0, tzinfo=UTC)
 
 
+def test_generic_query_operation_keeps_saved_dividend_history_on_the_news_path():
+    question = (
+        "Chỉ đọc kho tin đã lưu. Hồi Hòa Phát đổi cổ tức 2024, phương án lúc đầu, "
+        "phương án cuối và ngày giao dịch cổ phiếu là gì?"
+    )
+    literal = bounded_news_plan(question, {}, as_of=AS_OF, default_mode="live")
+    assert literal is not None
+    payload = literal.model_dump(mode="json")
+    payload["tasks"][0]["operation"] = "query"
+
+    grounded = ground_disclosure_plan(QueryPlan.model_validate(payload), literal)
+    request = news_request_from_task(grounded.tasks[0], as_of=AS_OF, literal_question=question)
+
+    assert request.mode == "snapshot"
+    assert request.tickers == ["HPG"]
+    assert request.window_start < datetime(2025, 4, 1, tzinfo=UTC)
+
+
 @pytest.mark.parametrize(("question", "ticker"), [
     (
         "Theo tin đã lưu, hồi công bố nhà máy AI với NVIDIA thì FPT dự kiến đầu tư bao nhiêu? "

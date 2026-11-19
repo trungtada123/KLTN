@@ -422,6 +422,10 @@ class QueryTask(PlanModel):
             aliases = {"fundamental": "lookup", "verify": "narrative"}
             data["operation"] = aliases.get(data.get("operation"), data.get("operation"))
         elif service == "news":
+            # `query` is the Market SQL operation. A generic news search
+            # still goes through news grounding and its explicit source scope.
+            if data.get("operation") == "query":
+                data["operation"] = "latest"
             # Topics in a news task are article-search requirements, not SQL
             # measures. Retain every label rather than dropping it for grading.
             if metrics:
