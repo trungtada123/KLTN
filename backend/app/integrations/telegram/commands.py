@@ -14,7 +14,6 @@ CommandKind = Literal[
     "saved_news",
     "status",
     "source",
-    "portfolio",
     "chart",
     "watch",
     "cancel",
@@ -23,10 +22,10 @@ CommandKind = Literal[
     "error",
 ]
 WatchAction = Literal["list", "add", "remove", "clear"]
-MenuSection = Literal["ask", "financial", "market", "news", "watch", "help", "more"]
+MenuSection = Literal["ask", "financial", "market", "news", "watch", "help", "more", "portfolio"]
 CallbackAction = Literal[
     "menu", "new_question", "ask", "financial", "market", "news", "watch", "help",
-    "price", "chart", "compare", "more", "news_saved", "news_live", "reports",
+    "price", "chart", "compare", "more", "news_saved", "news_live", "reports", "portfolio",
 ]
 
 _TICKER = re.compile(r"^[A-Za-z]{2,5}$")
@@ -49,6 +48,7 @@ _CALLBACKS: dict[str, CallbackAction] = {
     "astro:chart": "chart",
     "astro:compare": "compare",
     "astro:more": "more",
+    "astro:portfolio": "portfolio",
 }
 
 _GUIDED_PROMPTS = {
@@ -143,12 +143,7 @@ def parse_command(text: str) -> CommandResult:
     if command == "/portfolio":
         if argument:
             return _error(command, "Dùng /portfolio để mở danh mục trên web.")
-        return CommandResult(
-            kind="portfolio",
-            command=command,
-            route="/portfolio",
-            reply="Danh mục là dữ liệu riêng tư. Hãy đăng nhập trên Astro Fi để xem.",
-        )
+        return CommandResult(kind="menu", command=command, menu_section="portfolio")
     if command == "/cancel":
         if argument:
             return _error(command, "Dùng /cancel để dừng câu hỏi đang chạy.")

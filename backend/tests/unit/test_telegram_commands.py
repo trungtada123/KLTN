@@ -93,8 +93,8 @@ def test_cancel_new_reset_and_portfolio_do_not_become_query_text() -> None:
     assert new.kind == "new"
     assert reset.kind == "reset"
     assert parse_command("/new FPT").kind == "error"
-    assert portfolio.kind == "portfolio"
-    assert portfolio.route == "/portfolio"
+    assert portfolio.kind == "menu"
+    assert portfolio.menu_section == "portfolio"
 
 
 def test_unknown_commands_and_bad_arguments_return_clear_replies() -> None:

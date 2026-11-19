@@ -37,7 +37,6 @@ from app.integrations.telegram.financial_sources import (
     source_groups,
     upgrade_legacy_source,
 )
-from app.integrations.telegram.icons import icon_label
 from app.integrations.telegram.interaction import begin_guided, cancel_guided, resolve_interaction
 from app.integrations.telegram.menu import COMMANDS, menu_content
 from app.integrations.telegram.presentation import (
@@ -701,8 +700,11 @@ class TelegramBot:
             await self._send(
                 client,
                 chat_id,
-                "Bot không nhận khóa API hoặc OTP. Hãy cấu hình tại Connections hoặc .env "
-                "trên máy của bạn; nếu đã gửi khóa, hãy thu hồi khóa đó.",
+                "Hãy nhập khóa API và OTP tại trang Kết nối SSI. Nếu bạn vừa gửi khóa vào chat, "
+                "hãy thu hồi khóa ở nơi đã cấp.",
+                markup={"inline_keyboard": [[{
+                    "text": "Kết nối SSI", "url": self.web_url + "/connections",
+                }]]},
             )
             return
         command = parse_command(text)
@@ -802,20 +804,6 @@ class TelegramBot:
             await self._send(client, chat_id, status)
         elif command.kind == "error":
             await self._send(client, chat_id, command.reply or "Dùng /help để xem hướng dẫn.")
-        elif command.kind == "portfolio":
-            await self._send(
-                client,
-                chat_id,
-                command.reply or "Mở danh mục riêng tư trên web.",
-                markup={
-                    "inline_keyboard": [
-                        [{
-                            "text": icon_label("portfolio", "Mở danh mục ↗"),
-                            "url": self.web_url + "/portfolio",
-                        }]
-                    ]
-                },
-            )
         elif command.kind == "watch":
             key = str(chat_id)
             if command.watch_action == "clear":
@@ -839,12 +827,7 @@ class TelegramBot:
             )
         elif command.kind == "query" and command.query:
             if _private_question(command.query):
-                await self._send(
-                    client,
-                    chat_id,
-                    "Danh mục, số dư và phiên SSI cá nhân chỉ xem trên web. "
-                    "Bot hỗ trợ BCTC, tin tức và dữ liệu thị trường công khai.",
-                )
+                await self._menu(client, chat_id, "portfolio")
                 return
             if chat_id in self._busy:
                 await self._send(

@@ -297,6 +297,26 @@ async def test_private_balance_is_removed_before_intake_and_stays_on_web(bot, te
     assert not any(call[0].startswith("/api/") for call in channel.calls)
     buttons = channel.calls[-1][2]["reply_markup"]["inline_keyboard"]
     assert buttons[0][0]["url"].endswith("/portfolio")
+    assert buttons[1][0]["url"].endswith("/connections")
+
+
+@pytest.mark.asyncio
+async def test_portfolio_menu_and_command_open_the_same_private_web_routes(bot):
+    channel = Channel()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, callback("astro:more"))
+        more = channel.calls[-1][2]["reply_markup"]["inline_keyboard"]
+        assert any(row[0].get("callback_data") == "astro:portfolio" for row in more)
+        await bot.handle_update(client, callback("astro:portfolio"))
+        from_menu = channel.calls[-1][2]
+        await bot.handle_update(client, update("/portfolio"))
+        assert channel.calls[-1][2] == from_menu
+
+    rows = from_menu["reply_markup"]["inline_keyboard"]
+    assert [row[0]["url"] for row in rows[:2]] == [
+        bot.web_url + "/portfolio", bot.web_url + "/connections",
+    ]
+    assert not any(call[0].startswith("/api/") for call in channel.calls)
 
 
 @pytest.mark.parametrize(
@@ -320,6 +340,8 @@ async def test_private_or_secret_inputs_never_reach_query(bot, text):
         await bot.handle_update(client, update(text))
     assert not any(call[0].startswith("/api/") for call in channel.calls)
     assert all(text not in str(call[2]) for call in channel.calls)
+    rows = channel.calls[-1][2]["reply_markup"]["inline_keyboard"]
+    assert any(row[0].get("url") == bot.web_url + "/connections" for row in rows)
 
 
 @pytest.mark.asyncio

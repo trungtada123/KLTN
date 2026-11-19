@@ -1,5 +1,7 @@
 """Native Telegram navigation and the command picker."""
 
+from .icons import icon_label
+
 COMMANDS = (
     ("start", "Mở menu Astro Fi"),
     ("new", "Bắt đầu cuộc trò chuyện mới"),
@@ -38,10 +40,16 @@ SECTIONS = {
         "Lệnh nâng cao: /history FPT 1y, /compare FPT VCB, /technical FPT, "
         "/watch FPT và /news saved FPT. Danh mục SSI xem trên web.",
     ),
+    "portfolio": (
+        icon_label("portfolio", "Danh mục SSI"),
+        "Mở Danh mục trên Astro Fi và đăng nhập tài khoản của bạn. "
+        "Nếu chưa kết nối SSI, nhập API Key và API Secret tại trang Kết nối SSI. "
+        "Nhập OTP trên trang đó khi SSI yêu cầu.",
+    ),
     "price": ("Giá phiên gần nhất", "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT."),
     "chart": ("Biểu đồ", "Bạn muốn xem biểu đồ mã nào? Gửi FPT hoặc FPT 3m."),
     "compare": ("So sánh", "Bạn muốn so sánh những mã nào? Gửi hai mã, ví dụ FPT VCB."),
-    "more": ("Tính năng khác", "Theo dõi mã, so sánh hoặc xem hướng dẫn."),
+    "more": ("Tính năng khác", "Xem danh mục SSI, theo dõi mã, so sánh hoặc xem hướng dẫn."),
 }
 
 
@@ -56,11 +64,17 @@ def menu_content(web_url: str, section: str | None = None) -> tuple[str, dict]:
                 {"text": "Xem tin đã lưu", "callback_data": "astro:news_saved"},
                 {"text": "Tìm trên web", "callback_data": "astro:news_live"},
             ])
+        if section == "portfolio":
+            rows[:0] = [
+                [{"text": "Mở danh mục", "url": web_url + "/portfolio"}],
+                [{"text": "Kết nối SSI", "url": web_url + "/connections"}],
+            ]
         if section in {"market", "more"}:
             rows = [
                 [{"text": SECTIONS[key][0], "callback_data": "astro:" + key} for key in pair]
                 for pair in (("watch", "compare"), ("ask", "help"))
             ] + [
+                [{"text": SECTIONS["portfolio"][0], "callback_data": "astro:portfolio"}],
                 [{"text": "Cuộc trò chuyện mới", "callback_data": "astro:new_question"}],
                 [{"text": "Mở Astro Fi", "url": web_url + "/chat"}],
                 [{"text": "Quay lại menu", "callback_data": "astro:menu"}],
