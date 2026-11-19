@@ -283,7 +283,10 @@ def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[
         if not sources:
             expression = root.expression.unalias()
             if not isinstance(expression, exp.Literal) or not expression.is_string:
-                raise ValueError("Selected numeric outputs need source-column lineage")
+                raise ValueError(
+                    f"Output {output[:64]!r} must derive its value from a public source column. "
+                    "Use requested dates as filters and select the actual trading date from the matching row."
+                )
         columns[output] = tuple(sorted(sources))
     if not any(columns.values()):
         raise ValueError("Selected outputs need source-column lineage")

@@ -156,6 +156,24 @@ def test_literal_string_whitespace_and_comment_characters_are_data():
     assert execute(result.executed_sql)[0] == ("two  spaces -- literal", 10.0)
 
 
+def test_session_date_must_come_from_the_same_match_as_the_price():
+    with pytest.raises(ValueError, match="Output 'session_date' must derive"):
+        prepare("SELECT close, CAST('2025-01-02' AS DATE) AS session_date FROM price_bars")
+
+    result = prepare("""
+        WITH session AS (
+            SELECT close, CAST(ts AS DATE) AS trading_date FROM price_bars
+            WHERE CAST(ts AS DATE) = CAST('2025-01-02' AS DATE)
+        )
+        SELECT (SELECT close FROM session) AS price,
+               (SELECT trading_date FROM session) AS session_date
+    """)
+    assert result.column_lineage == {
+        "price": ("price_bars.close",),
+        "session_date": ("price_bars.ts",),
+    }
+
+
 def test_default_catalog_schema_validates_real_columns_without_database_access():
     result = prepare_market_sql(
         "SELECT close FROM price_bars", {"price_bars": "SELECT * FROM trusted_bars"}
