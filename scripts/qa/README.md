@@ -28,7 +28,7 @@ backend/.venv/Scripts/python.exe scripts/qa/check_live.py
 # Thêm 7 câu thực tế: dùng quota Gemini/SSI của cấu hình đang chạy
 backend/.venv/Scripts/python.exe scripts/qa/check_live.py --queries
 
-# Chrome headless: trang desktop/mobile, lọc mã, backtest, gửi chat và reload
+# Chrome headless: trang desktop/mobile, lọc mã, chuyển hướng URL cũ, chat và reload
 # Cài dependency test vào thư mục runtime riêng, không sửa package của ứng dụng
 npm.cmd install --prefix .runtime/qa-browser playwright --ignore-scripts --no-audit --no-fund
 node scripts/qa/check_browser.mjs
@@ -42,7 +42,7 @@ Exit code khác 0 nghĩa là có kiểm tra không đạt; **không đánh dấu
 `backend/tests/audit/test_financial_invariants.py` giữ regression về dữ liệu
 hữu hạn và lịch giao dịch; các lỗi này đã được sửa trong phần hoàn thiện ETL.
 
-Kiểm ETL/postgres và chart/backtest dùng cùng snapshot:
+Kiểm ETL/PostgreSQL và biểu đồ ghim snapshot:
 [hướng dẫn ETL](../../docs/runbooks/market-etl.md).
 
 Offline runner đặt mode fixture, tắt LLM/SSI/Telegram/financial và pool trong

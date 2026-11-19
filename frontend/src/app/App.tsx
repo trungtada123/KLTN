@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense } from "react";
-import { BrowserRouter, Link, Route, Routes } from "react-router";
+import { BrowserRouter, Link, Navigate, Route, Routes } from "react-router";
 
 import { AppShell } from "../components/AppShell";
 import { AccountPage, LoginPage, RegisterPage } from "../features/auth/AuthPages";
@@ -11,7 +11,6 @@ const FullMarketDashboard = lazy(() => import("../features/market/FullMarketDash
 const FullMarketAssetPage = lazy(() => import("../features/asset/FullMarketAssetPage").then((module) => ({ default: module.FullMarketAssetPage })));
 const PortfolioPage = lazy(() => import("../features/portfolio/PortfolioPage").then((module) => ({ default: module.PortfolioPage })));
 const ConnectionsPage = lazy(() => import("../features/connections/ConnectionsPage").then((module) => ({ default: module.ConnectionsPage })));
-const BacktestPage = lazy(() => import("../features/backtest/BacktestPage").then((module) => ({ default: module.BacktestPage })));
 const EvidencePage = lazy(() => import("../features/evidence/EvidencePage").then((module) => ({ default: module.EvidencePage })));
 const NewsLibraryPage = lazy(() => import("../features/news/NewsLibraryPage").then((module) => ({ default: module.NewsLibraryPage })));
 
@@ -28,7 +27,7 @@ function ApplicationRoutes() {
     <Route path="/asset/:ticker" element={<FullMarketAssetPage />} />
     <Route path="/portfolio" element={<RequireAccount><PortfolioPage /></RequireAccount>} />
     <Route path="/connections" element={<ConnectionsPage />} />
-    <Route path="/backtest" element={<BacktestPage />} />
+    <Route path="/backtest" element={<Navigate replace to="/market" />} />
     <Route path="/evidence/:traceId" element={<EvidencePage />} />
     <Route path="/login" element={<LoginPage />} />
     <Route path="/register" element={<RegisterPage />} />

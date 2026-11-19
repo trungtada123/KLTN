@@ -1,6 +1,6 @@
 const defaultNext = "/chat";
 const appOrigin = "https://astrofi.invalid";
-const allowedPaths = new Set(["/", "/chat", "/market", "/news", "/portfolio", "/connections", "/backtest", "/account"]);
+const allowedPaths = new Set(["/", "/chat", "/market", "/news", "/portfolio", "/connections", "/account"]);
 
 export function safeAuthNext(value: string | null): string {
   if (!value?.startsWith("/") || value.startsWith("//") || value.includes("\\")) return defaultNext;

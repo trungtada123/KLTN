@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const web = process.env.ASTROFI_WEB_URL ?? 'http://127.0.0.1:5173';
 const { chromium } = createRequire(path.join(repo, '.runtime/qa-browser/package.json'))('playwright');
 const output = path.join(repo, 'artifacts/qa/workspace-ui');
 await mkdir(output, { recursive: true });
@@ -16,8 +17,8 @@ try {
     await context.addInitScript(theme => localStorage.setItem('astrofi_theme', theme), theme);
     const page = await context.newPage();
     page.on('pageerror', error => report.errors.push(error.message));
-    for (const route of ['/market','/asset/FPT','/backtest','/chat','/portfolio','/news','/connections']) {
-      await page.goto(`http://127.0.0.1:5173${route}`, { waitUntil: 'domcontentloaded' });
+    for (const route of ['/market','/asset/FPT','/chat','/portfolio','/news','/connections']) {
+      await page.goto(`${web}${route}`, { waitUntil: 'domcontentloaded' });
       await page.locator('main h1').waitFor();
       await page.waitForTimeout(1300);
       const name = route.replaceAll('/','-').slice(1);

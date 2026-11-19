@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ArrowDownRight, ArrowUpRight, ArrowRight, Search, SlidersHorizontal, FlaskConical } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, Search, SlidersHorizontal } from "lucide-react";
 import { Link } from "react-router";
 import { marketApi } from "../../api/marketApi";
 
@@ -22,7 +22,6 @@ export function FullMarketDashboard(){
   return <main className="page-shell dashboard-page concept-page concept-market-page">
     <header className="concept-page-heading"><div><p className="concept-eyebrow">SSI · Toàn bộ cổ phiếu HOSE / HNX / UPCOM</p>
       <h1>Thị trường cổ phiếu</h1><p className="concept-page-subtitle">Theo dõi giá, tìm doanh nghiệp và nghiên cứu trên lịch sử đã kiểm chứng.</p></div>
-      <Link className="workspace-secondary-action" to="/backtest"><FlaskConical size={16}/> Kiểm thử chiến lược <ArrowRight size={16}/></Link>
     </header>
     <section className="market-overview" aria-label="Phạm vi dữ liệu thị trường">
       <div className="market-source-strip"><span className={`market-connection-dot${state?.stream_state==="streaming"?" receiving":""}`} aria-hidden="true"/><strong>{streams[state?.stream_state??""]??state?.stream_state??"Đang kiểm tra kết nối"}</strong><span>Giá mới nhất nhận: {marketTime(state?.last_trade_at)}</span><span>{marketNumber(state?.expected_count)} cổ phiếu · HOSE / HNX / UPCOM</span></div>

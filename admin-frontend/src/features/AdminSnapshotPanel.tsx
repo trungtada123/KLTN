@@ -27,8 +27,8 @@ export function AdminSnapshotPanel() {
   const history = useQuery({queryKey:["admin","snapshot-history",id,symbol],
     queryFn:()=>adminApi.snapshotHistory(id,symbol), enabled:Boolean(snapshot && symbol && snapshot.data_kind !== "fixture")});
   return <section className="panel" aria-label="Lịch sử từ snapshot ETL" style={{marginBottom:24,overflowWrap:"anywhere"}}>
-    <h2>Lịch sử đã kiểm tra · đầu vào backtest</h2>
-    <p>Chọn snapshot bất biến để biểu đồ và backtest dùng cùng dữ liệu. Bảng giá cập nhật riêng theo nguồn SSI.</p>
+    <h2>Lịch sử giá đã kiểm tra</h2>
+    <p>Chọn snapshot để đối chiếu dữ liệu biểu đồ. Bảng giá cập nhật riêng theo nguồn SSI.</p>
     {catalog.isError && <p role="alert">Không tải được snapshot. Hãy kiểm tra PostgreSQL và API.</p>}
     {!catalog.isLoading && !snapshot && <p>Chưa có snapshot lịch sử SSI đầy đủ. Cần chạy ETL trước khi nghiên cứu.</p>}
     <label>Snapshot lịch sử

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { MessageSquare, TrendingUp, PieChart, ShieldCheck, FlaskConical, Newspaper, Sun, Moon, PanelLeftClose, PanelLeftOpen, Search, MoreHorizontal, ArrowUpRight, Sparkles, LogIn, LogOut, UserRound } from "lucide-react";
+import { MessageSquare, TrendingUp, PieChart, ShieldCheck, Newspaper, Sun, Moon, PanelLeftClose, PanelLeftOpen, Search, MoreHorizontal, ArrowUpRight, Sparkles, LogIn, LogOut, UserRound } from "lucide-react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { AstroFiLogo } from "./AstroFiLogo";
 import { AccessibleDialog } from "./AccessibleDialog";
@@ -17,7 +17,6 @@ const researchLinks = [
 ];
 const toolLinks = [
   { to: "/connections", label: "Kết nối SSI", icon: ShieldCheck },
-  { to: "/backtest", label: "Kiểm thử chiến lược", icon: FlaskConical },
 ];
 function preference(key: string) { try { return localStorage.getItem(key); } catch { return null; } }
 function savePreference(key: string, value: string) { try { localStorage.setItem(key, value); } catch { /* Optional browser preference. */ } }

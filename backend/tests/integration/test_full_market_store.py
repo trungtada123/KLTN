@@ -424,14 +424,13 @@ async def test_collector_resumes_without_refetch_and_keeps_snapshot_on_failure(e
 
 
 @pytest.mark.parametrize("late_publication", [False, True])
-async def test_end_of_session_updates_history_and_keeps_chart_backtest_snapshot_consistent(
+async def test_end_of_session_updates_history_and_keeps_pinned_chart_consistent(
     engine, monkeypatch, late_publication
 ):
-    from app.api.v1 import backtest, market_snapshots
+    from app.api.v1 import market_snapshots
     from app.core.config import Settings
     from app.db.models import DatasetSnapshotRecord
     from app.workers import full_market as worker
-    from sqlalchemy.orm import sessionmaker
 
     class Clock(datetime):
         current = datetime(2026, 11, 13, 14, 59, tzinfo=worker.VN)
@@ -503,18 +502,13 @@ async def test_end_of_session_updates_history_and_keeps_chart_backtest_snapshot_
         await collector.cycle()
         assert collector.status["snapshot_id"] != new_id and len(source.calls) == 9
         new_id = collector.status["snapshot_id"]
-    monkeypatch.setattr(backtest, "_session_factory", lambda _: sessionmaker(engine))
-    monkeypatch.setattr(backtest, "get_settings", lambda: settings)
+    monkeypatch.setattr(market_snapshots, "get_settings", lambda: settings)
     with Session(engine) as db:
         for sid, count, last_day in ((old_id, 2, 12), (new_id, 3, 13)):
             chart = market_snapshots.snapshot_history(sid, "AAA", db)
-            replay = backtest.run_backtest(
-                backtest.BacktestRequest(dataset_snapshot_id=sid, tickers=["AAA", "BBB"])
-            )
+            assert chart["dataset_snapshot_id"] == sid
             assert len(chart["bars"]) == count
             assert chart["bars"][-1]["timestamp"].day == last_day
-            assert replay["dataset_snapshot"]["content_hash"] == chart["snapshot"]["content_hash"]
-            assert replay["calendar_alignment"]["common_sessions"] == count
             assert (
                 chart["snapshot"]["content_hash"] == db.get(DatasetSnapshotRecord, sid).content_hash
             )

@@ -1,3 +1,3 @@
 # Features
 
-One folder per user-facing workflow: `chat`, `asset`, `portfolio`, `backtest`, `evidence`, `evaluation` and `ops`. A feature may consume typed API clients and shared components, but must not import another feature's private state.
+One folder per user-facing workflow: `chat`, `asset`, `portfolio`, `evidence`, `evaluation` and `ops`. Use typed API clients and shared components at feature boundaries.

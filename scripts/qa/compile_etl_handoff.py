@@ -116,7 +116,7 @@ trong lượt thực hiện này; không suy diễn thành chạy dài ngày ho�
 
 | Mục | Bằng chứng hoàn thành trong phạm vi kiểm tra |
 |---|---|
-| 1. Lịch sử → DB → API → biểu đồ → backtest | Cold load từ 0 dòng; kiểm toàn tập mã/revision/hash; Chrome dùng cùng manifest cho chart và backtest; kiểm cả cutoff và coverage. |
+| 1. Lịch sử → DB → API → biểu đồ | Cold load từ 0 dòng, kiểm toàn tập mã, revision và hash. Đối chiếu manifest của chart, ngày chốt và phạm vi dữ liệu. |
 | 2. Thu thập tự động | Tự chạy khi API khởi động; discovery đủ mã Stock; rate limit/retry; thêm/bỏ mã; kill giữa lượt ETL rồi chỉ tải mã chưa commit; supervisor khôi phục tiến trình. |
 | 3. Realtime và cuối phiên | Socket thật với nguồn kiểm soát → DB → API; token/reconnect/resubscribe; replay không trùng; bỏ giá đến muộn/sai; drain khi dừng; trước/sau đóng cửa và nguồn công bố nến chậm. SSI thật đã ACK; chưa đo tick trong phiên. |
 | 4. Người mới nhận dự án | Bản nguồn không có .git, .env, machine.json, venv, node_modules hay DB cũ; Setup tạo mới môi trường/DB, Start migrate; thiếu khóa báo rõ; cả bộ Verify chạy bằng Python do Setup tạo. Dùng lại OS và cache tải gói. |

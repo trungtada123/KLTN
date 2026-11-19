@@ -405,6 +405,3 @@ export type SsiIndexResponse = {
   index?: string | null;
   data: unknown;
 };
-
-export type BacktestTrade = { timestamp: string; ticker: string; side: "buy" | "sell"; quantity: number; price: number; notional: number; fee: number; tax: number };
-export type BacktestResult = { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; config_hash: string; dataset_snapshot_id: string; dataset_snapshot?: MarketSnapshot; calendar_alignment?: {policy: string; input_sessions: Record<string,number>; common_sessions: number}; start_at: string; end_at: string; initial_cash: number; final_equity: number; total_return: number; max_drawdown: number; benchmark?: { strategy_id: "BKT-0"; total_return: number; final_equity: number; excess_return: number } | null; trades: BacktestTrade[]; equity_curve: Array<{ timestamp: string; cash: number; market_value: number; equity: number; return_since_start: number }> };

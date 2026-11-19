@@ -1,4 +1,4 @@
-import type { AssetDetail, BacktestResult, MarketBar, MarketQuotes, MarketUniverse, PortfolioOverview, SsiAccount, SsiIndexResponse, SsiSession, SsiSecuritiesResponse, SsiQuotesResponse, SsiAssetResponse } from "../types/api";
+import type { AssetDetail, MarketBar, MarketQuotes, MarketUniverse, PortfolioOverview, SsiAccount, SsiIndexResponse, SsiSession, SsiSecuritiesResponse, SsiQuotesResponse, SsiAssetResponse } from "../types/api";
 import type { FullMarketHistory, FullMarketList, FullMarketStatus, MarketSnapshot } from "../types/api";
 
 import { apiBase } from "./apiBase";
@@ -95,8 +95,6 @@ export const marketApi = {
     ),
     signal,
   ),
-  backtest: (body: { strategy_id: "BKT-0" | "BKT-1" | "BKT-2"; initial_cash: number; dataset_snapshot_id?: string; tickers?: string[] }) =>
-    post<BacktestResult>("/backtests", body),
 };
 
 function ssiSecurities(sessionId: string, board = "HOSE"): Promise<SsiSecuritiesResponse> {

@@ -1,7 +1,7 @@
 # Thu thập tự động toàn thị trường
 
 Luồng mặc định: danh mục SSI → checkpoint từng mã → OHLCV đã kiểm tra →
-PostgreSQL → chỉ báo → snapshot bất biến → API dùng chung → biểu đồ/backtest.
+PostgreSQL → chỉ báo → snapshot bất biến → API dùng chung → biểu đồ.
 Báo giá realtime cập nhật riêng; không dùng báo giá đó để giả lập nến daily đã đóng.
 
 ## Cài đặt và chạy
@@ -45,8 +45,8 @@ Hai khóa là cặp API Key / API Secret cấp cho Market DATA tại cổng SSI 
 không nhập OTP Trading để chạy collector. Sau khi sửa `.env`, dừng và chạy lại
 ứng dụng để cả API và collector cùng nhận cấu hình mới.
 
-Lần đầu, `backfilling` với số mã tăng dần là bình thường. Biểu đồ/backtest dùng
-snapshot chỉ khả dụng khi đã công bố được tập lịch sử; không tự dùng dữ liệu mẫu.
+Lần đầu, `backfilling` với số mã tăng dần là bình thường. Biểu đồ ghim snapshot
+chỉ mở được khi đã công bố tập lịch sử tương ứng.
 Thời gian phụ thuộc hạn mức và mạng. Phép đo database rỗng trên máy kiểm tra là
 khoảng 8 phút 27 giây cho 1.517 cổ phiếu; đây không phải cam kết thời gian cho máy khác.
 
@@ -54,9 +54,10 @@ Nếu dùng PostgreSQL tự quản, tự bật dịch vụ trước Start. Start
 PostgreSQL mà Setup đã đánh dấu quản lý. Có thể dùng database từ xa bằng
 `DATABASE_URL`; schema được nâng bằng Alembic, không reset dữ liệu.
 
-R2 tài chính cần gói tài sản và worker riêng theo hướng dẫn financial-r2.
-Chỉ thêm `-EnableFinancialReports` khi đã cấu hình chúng. News search/ingestion
-có quy trình riêng; xem runbook news. Chúng không phải điều kiện chạy market.
+`Start.ps1` mặc định bật BCTC. Chuẩn bị gói tài sản R2 và worker theo
+[hướng dẫn financial-r2](../../scripts/financial-r2/README.md). Dùng
+`-DisableFinancialReports` để chạy riêng Thị trường. News search/ingestion
+có quy trình riêng ở runbook news.
 
 ## Theo dõi và phục hồi
 
@@ -120,11 +121,9 @@ Sự kiện và bảng giá mới nhất commit cùng transaction. Mất điện
 vẫn có thể mất dữ liệu chưa ghi; reconnect không đồng nghĩa provider bù đủ mọi
 tick. Vì vậy đây là kho báo giá lấy mẫu, không phải nhật ký mọi giao dịch của sàn.
 
-Phiên daily chỉ đóng sau 15:15 giờ Việt Nam, bỏ cuối tuần. Ngày lễ/đình chỉ/mã
-mới phụ thuộc dữ liệu nguồn; không tự thêm phiên. Backtest bắt buộc chọn snapshot
-và tối đa 50 mã rõ ràng, từ chối loại tài sản chưa có mô hình giao dịch phù hợp.
-Đây là mô phỏng hồi cứu trên lịch sử đã quan sát, chưa chứng minh dữ liệu PIT
-đầy đủ về mọi lần nhà cung cấp sửa dữ liệu trong quá khứ.
+Phiên daily chỉ đóng sau 15:15 giờ Việt Nam, bỏ cuối tuần. Ngày lễ, đình chỉ và
+mã mới theo dữ liệu nguồn. Snapshot thể hiện lịch sử đã quan sát tại thời điểm
+thu thập. Dùng ngày giao dịch và thời điểm quan sát khi đối chiếu một bản giá.
 
 ## Kiểm tra lại
 

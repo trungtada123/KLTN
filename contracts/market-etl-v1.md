@@ -19,13 +19,6 @@ in one transaction.
 - `GET /api/v1/market/snapshots/{id}/history/{ticker}`: snapshot-pinned OHLCV,
   source, manifest hash, observation cutoff and `available_at` for each bar.
   Unknown snapshot/ticker: 404; no fallback to live or synthetic data.
-- `POST /api/v1/backtests`: `dataset_snapshot_id` selects the same immutable
-  history. Required outside fixture mode; a live/database deployment rejects
-  `fixture-core-v0`. Omitted tickers use actual snapshot coverage, not all
-  instruments in the security master. No common timestamp => 422, no relabeling.
-  Response adds source/data_kind/availability_policy and calendar alignment
-  diagnostics. Results explicitly disclose retrospective replay: observed SSI
-  history cannot establish the historical publication time of revisions.
 
 Failures are sanitized codes; never include provider payloads/credentials.
 Snapshot history is public market data. Run listings and operational diagnostics

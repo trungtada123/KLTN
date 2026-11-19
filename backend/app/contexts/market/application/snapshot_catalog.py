@@ -89,7 +89,7 @@ def describe_snapshot(db: Session, snapshot: DatasetSnapshotRecord) -> dict:
         "availability_policy": sorted({r.availability_policy for r in revisions}),
         "replay_policy": "retrospective_observed_history",
         "replay_notice": (
-            "Mô phỏng hồi cứu từ lịch sử đã thu thập; "
-            "không chứng minh thời điểm SSI công bố từng bản sửa giá trong quá khứ."
+            "Lịch sử giá theo dữ liệu quan sát lúc thu thập. "
+            "Ngày ghi nhận là mốc Astro Fi đọc được từng bản giá."
         ),
     }

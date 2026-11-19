@@ -38,8 +38,9 @@ are available in the [separate admin website](docs/runbooks/admin-console.md). A
 connection during a closed session is not evidence of receiving live trades.
 Read [the whole-market runbook](docs/runbooks/full-market.md) for operation and limits.
 
-Financial R2 assets are optional and separately provisioned. On a prepared R2
-machine use `.\Start.ps1 -EnableFinancialReports` to include the financial feature.
+On machines with the Financial R2 assets and worker configured, `.\Start.ps1`
+starts financial reports alongside the market application. Use
+`.\Start.ps1 -DisableFinancialReports` for a market-only machine.
 
 ## Main chat with financial report R2
 
@@ -54,7 +55,7 @@ News chat now distinguishes brief updates, source-linked event history and condi
 ## Repository map
 
 Daily SSI history now has durable ETL receipts and explicit snapshot selection
-for chart/backtest replay. See [the market ETL runbook](docs/runbooks/market-etl.md)
+for historical charts. See [the market ETL runbook](docs/runbooks/market-etl.md)
 for the five-symbol pilot, migration, one-shot collector and reproducibility checks.
 
 ```text
@@ -63,7 +64,7 @@ frontend/      React application organized by user-facing feature
 contracts/     API and JSON schemas shared by backend/frontend/tests
 data/          Small committed fixtures and immutable snapshot manifests
 experiments/   Evaluation datasets/configs; generated runs are ignored
-artifacts/     Exported backtest/evaluation/ingestion outputs; ignored by default
+artifacts/     Exported evaluation/ingestion outputs; ignored by default
 docs/          Architecture, ADRs, research notes, runbooks and plan
 infra/         Compose profiles, Dockerfiles, Prometheus and Grafana config
 scripts/       Cross-platform bootstrap and structure checks
@@ -106,7 +107,7 @@ GEMINI_API_KEY=<server-side-secret>
 
 The current main runtime supports persisted Market SQL in live/database mode
 with `MARKET_QUERY_ENGINE=text_to_sql`. Gemini credentials remain optional for
-the ETL, dashboard, charts and backtests; configure them only for AI chat features
+the ETL, dashboard and charts. Configure them only for AI chat features
 and never put them in a `VITE_*` variable. `Start.ps1` migrates the database and
 the collector fills it in the background; missing coverage is reported explicitly.
 

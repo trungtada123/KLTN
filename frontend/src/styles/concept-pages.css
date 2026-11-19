@@ -115,8 +115,7 @@
   color: var(--brand-primary);
 }
 
-.concept-secondary-action,
-.concept-backtest-submit {
+.concept-secondary-action {
   min-height: 42px;
   border: 1px solid var(--border-main);
   border-radius: 8px;
@@ -686,55 +685,17 @@
 .concept-run-identifiers code { color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .concept-evidence-warnings { margin-top: 16px; padding: 12px 14px; border-radius: 10px; font-size: 13px; }
 
-/* Backtest: configuration, assumptions and measured results have separate roles. */
-.concept-backtest-form { display: grid; grid-template-columns: minmax(260px, 1.5fr) minmax(230px, 1fr) auto; align-items: end; gap: 18px; padding: 22px; border-radius: 14px; box-shadow: var(--concept-elevation); }
-.concept-backtest-form > label { display: grid; align-content: start; gap: 8px; min-width: 0; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
-.concept-backtest-form select,
-.concept-backtest-form input { width: 100%; min-height: 43px; padding-inline: 11px; border: 1px solid var(--border-main); border-radius: 8px; background: var(--bg-surface); color: var(--text-main); font-size: 13px; }
-.concept-backtest-form select:focus,
-.concept-backtest-form input:focus { border-color: var(--brand-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-primary) 12%, transparent); outline: 0; }
-.concept-backtest-form .capital-presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
-.concept-backtest-form .preset-chip { min-height: 32px; padding-inline: 10px; border: 1px solid var(--border-main); border-radius: 999px; background: var(--bg-surface); color: var(--text-secondary); font-size: 12px; transition: color var(--concept-motion-fast) var(--concept-motion-ease), background-color var(--concept-motion-fast) var(--concept-motion-ease), border-color var(--concept-motion-fast) var(--concept-motion-ease); }
-.concept-backtest-form .preset-chip:hover { border-color: var(--brand-primary-border); color: var(--brand-primary); }
-.concept-backtest-form .preset-chip.active { border-color: var(--brand-primary-border); background: var(--brand-primary-light); color: var(--brand-primary); }
-.concept-backtest-submit { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 150px; min-height: 42px; padding: 0 14px; border-color: var(--brand-primary); background: var(--brand-primary); color: var(--action-primary-text); box-shadow: 0 5px 14px color-mix(in srgb, var(--brand-primary) 18%, transparent); }
-.concept-backtest-submit:hover:not(:disabled) { border-color: var(--brand-primary-hover); background: var(--brand-primary-hover); transform: translateY(-1px); }
-.concept-backtest-submit:disabled { cursor: wait; opacity: .72; }
-.concept-backtest-empty { display: flex; align-items: center; gap: 15px; margin-top: 18px; padding: 23px; border: 1px dashed var(--border-main); border-radius: 13px; background: color-mix(in srgb, var(--bg-surface) 72%, var(--bg-canvas)); }
-.concept-backtest-empty-mark { display: grid; width: 44px; height: 44px; flex: none; place-items: center; border: 1px solid var(--brand-primary-border); border-radius: 12px; background: var(--brand-primary-light); color: var(--brand-primary); }
-.concept-backtest-empty h2 { margin: 0 0 4px; font: 600 16px/1.4 "Be Vietnam Pro", Inter, system-ui, sans-serif; }
-.concept-backtest-empty p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
-.concept-backtest-summary { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 21px 0 17px; border: 0; background: transparent; }
-.concept-backtest-summary > div { min-width: 0; min-height: 78px; padding: 13px 12px; border: 1px solid var(--border-main); border-radius: 11px; background: var(--bg-surface); box-shadow: var(--concept-elevation); }
-.concept-backtest-summary dt { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
-.concept-backtest-summary dd { margin: 6px 0 0; color: var(--text-main); font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.concept-backtest-chart .panel-heading { flex-wrap: wrap; gap: 8px 16px; }
-.concept-backtest-chart .panel-heading h2,
-.concept-backtest-trades .panel-heading h2 { font-size: 17px; }
-.concept-backtest-chart { margin-bottom: 18px; border-radius: 14px; box-shadow: var(--concept-elevation); }
-.concept-backtest-trades { border-radius: 14px; box-shadow: var(--concept-elevation); }
-.concept-backtest-chart .panel-heading > .muted,
-.concept-backtest-trades .panel-heading > .muted { font-size: 12px !important; }
-.concept-backtest-trades { margin-top: 18px; }
-.concept-backtest-trades .table-wrap { overflow: auto; border: 1px solid var(--border-main); border-radius: 10px; }
-.concept-backtest-trades table { min-width: 680px; font-size: 12px; }
-.concept-backtest-trades th { background: var(--bg-subtle); color: var(--text-secondary); font-size: 12px; }
-.concept-backtest-trades td { font-size: 13px; }
-.concept-backtest-trades td:first-child { font-size: 12px; }
-.concept-backtest-trades .ticker-link { font-size: 13px; }
-.concept-backtest-trades .price-pill { font-size: 12px; }
-.concept-backtest-snapshot { margin-top: 16px; padding: 12px 14px; border-radius: 10px; font-size: 13px; }
+/* Mã cổ phiếu và chỉ báo. */
+.concept-asset-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 21px 0 17px; border: 0; background: transparent; }
+.concept-asset-metrics > div { min-width: 0; min-height: 78px; padding: 13px 12px; border: 1px solid var(--border-main); border-radius: 11px; background: var(--bg-surface); box-shadow: var(--concept-elevation); }
+.concept-asset-metrics dt { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
+.concept-asset-metrics dd { margin: 6px 0 0; color: var(--text-main); font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .concept-run-identifiers { margin-top: 10px; color: var(--text-muted); font-size: 12px; }
 .concept-run-identifiers > summary { min-height: 34px; cursor: pointer; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
 .concept-run-identifiers dl { display: grid; gap: 7px; margin: 11px 0 0; padding: 14px; border: 1px solid var(--border-main); border-radius: 10px; background: var(--bg-surface); box-shadow: var(--concept-elevation); }
 .concept-run-identifiers dl > div { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; }
 .concept-run-identifiers dt { color: var(--text-muted); }
 .concept-run-identifiers dd { min-width: 0; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
-
-@media (max-width: 1100px) {
-  .concept-backtest-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .concept-backtest-submit { grid-column: 1 / -1; justify-self: start; }
-}
 
 @media (max-width: 900px) {
   .concept-market-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -745,9 +706,9 @@
   .concept-portfolio-page .overview-card:nth-child(-n + 2) { border: 1px solid var(--border-main); }
   .concept-asset-coverage dl { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 0; }
   .concept-asset-coverage dl > div:nth-child(3) { border-right: 0; }
-  .concept-backtest-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .concept-backtest-summary > div:nth-child(3),
-  .concept-backtest-summary > div:nth-child(-n + 3) { border: 1px solid var(--border-main); }
+  .concept-asset-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .concept-asset-metrics > div:nth-child(3),
+  .concept-asset-metrics > div:nth-child(-n + 3) { border: 1px solid var(--border-main); }
 }
 
 @media (max-width: 640px) {
@@ -805,13 +766,9 @@
   .concept-evidence-claim + .concept-evidence-claim { padding-top: 12px; }
   .concept-evidence-page .panel-heading { align-items: flex-start; flex-direction: column; }
   .concept-evidence-technical dl > div { grid-template-columns: minmax(88px, .38fr) minmax(0, 1fr); gap: 6px; }
-  .concept-backtest-form { grid-template-columns: minmax(0, 1fr); gap: 15px; padding: 16px 13px; }
-  .concept-backtest-form .preset-chip { min-height: 44px; }
-  .concept-backtest-empty { align-items: flex-start; padding: 17px 14px; }
-  .concept-backtest-submit { width: 100%; min-height: 44px; }
-  .concept-backtest-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .concept-backtest-summary > div:nth-child(odd),
-  .concept-backtest-summary > div:nth-child(even) { min-height: 76px; padding: 11px 10px; border: 1px solid var(--border-main); }
+  .concept-asset-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .concept-asset-metrics > div:nth-child(odd),
+  .concept-asset-metrics > div:nth-child(even) { min-height: 76px; padding: 11px 10px; border: 1px solid var(--border-main); }
   .concept-run-identifiers dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
@@ -848,11 +805,10 @@
     animation: none !important;
   }
 
-  .concept-page :is(.concept-secondary-action, .concept-backtest-submit, .sector-tab-btn, .concept-market-detail, .news-library-item, .preset-chip, .concept-market-search) {
+  .concept-page :is(.concept-secondary-action, .sector-tab-btn, .concept-market-detail, .news-library-item, .concept-market-search) {
     transition: none !important;
   }
 
-  .concept-page .concept-backtest-submit:hover:not(:disabled) { transform: none; }
 }
 
 html[data-reduced-motion="true"] .concept-page .state-loading::after,
@@ -865,8 +821,6 @@ html[data-reduced-motion="true"] .concept-news-list .news-library-spinning {
   animation: none !important;
 }
 
-html[data-reduced-motion="true"] .concept-page :is(.concept-secondary-action, .concept-backtest-submit, .sector-tab-btn, .concept-market-detail, .news-library-item, .preset-chip, .concept-market-search) {
+html[data-reduced-motion="true"] .concept-page :is(.concept-secondary-action, .sector-tab-btn, .concept-market-detail, .news-library-item, .concept-market-search) {
   transition: none !important;
 }
-
-html[data-reduced-motion="true"] .concept-page .concept-backtest-submit:hover:not(:disabled) { transform: none; }

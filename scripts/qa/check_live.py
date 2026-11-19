@@ -64,7 +64,7 @@ def main() -> int:
         return result, cid, body
 
     try:
-        for route in ['/chat','/market','/news','/portfolio','/backtest']:
+        for route in ['/chat','/market','/news','/portfolio','/connections']:
             status, _, _ = request(route)
             check('route ' + route, status == 200, status)
         for route in ['health','ready']:

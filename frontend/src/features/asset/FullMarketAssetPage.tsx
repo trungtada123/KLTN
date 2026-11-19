@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { marketApi } from "../../api/marketApi";
 import { MarketChart } from "../../components/MarketChart";
 import { marketNumber, marketTime } from "../market/marketPresentation";
-import { MessageSquare, ArrowLeft, ArrowRight } from "lucide-react";
+import { MessageSquare, ArrowLeft } from "lucide-react";
 import { CHART_RANGES, rangeBars, selectedChartRange, type ChartRange } from "./chartRange";
 
 const technicalLabels: Record<string,string> = {sma20:"Trung bình 20 phiên",sma50:"Trung bình 50 phiên",sma200:"Trung bình 200 phiên",rsi14:"RSI · 14 phiên",macd:"MACD",signal:"Đường tín hiệu",return_1d:"Thay đổi 1 phiên (%)",volatility20:"Biến động 20 phiên"};
@@ -32,7 +32,7 @@ export function FullMarketAssetPage(){
     {data.isLoading&&<p>Đang đọc dữ liệu đã lưu…</p>}
     {data.isError&&<div className="notice error" role="alert"><p>Chưa đọc được mã từ kho thị trường. Hãy kiểm tra mã hoặc trạng thái thu thập.</p><button className="secondary-button" onClick={()=>void data.refetch()}>Thử lại</button></div>}
     {item&&<>
-      <dl className="concept-backtest-summary"><div><dt>Giá nguồn</dt><dd>{marketNumber(item.quote.price)}</dd></div>
+      <dl className="concept-asset-metrics"><div><dt>Giá nguồn</dt><dd>{marketNumber(item.quote.price)}</dd></div>
         <div><dt>Khối lượng</dt><dd>{marketNumber(item.quote.volume)}</dd></div><div><dt>Thay đổi %</dt><dd className={item.quote.change_pct!=null&&item.quote.change_pct>0?"asset-price-up":item.quote.change_pct!=null&&item.quote.change_pct<0?"asset-price-down":""}>{item.quote.change_pct!=null&&item.quote.change_pct>0?"+":""}{marketNumber(item.quote.change_pct)}</dd></div>
         <div><dt>Phiên trên biểu đồ</dt><dd>{bars.length}</dd></div></dl>
       <p className="asset-source-line">{item.quote.channel==="historical_close"?"Giá đóng cửa đã lưu":item.quote.channel==="ssi_v3_trade"?"Giao dịch realtime đã nhận":item.quote.channel??"Chưa có báo giá"} · Thời điểm nguồn: {marketTime(item.quote.event_time)}</p>
@@ -48,9 +48,9 @@ export function FullMarketAssetPage(){
           </div>
         </div>
         <MarketChart key={`${ticker}:${snapshotId}`} bars={bars}/>
-        <details><summary>Nguồn dữ liệu của biểu đồ</summary>{snapshotId?<><p>Snapshot: {pinned.data?.dataset_snapshot_id}</p><p>SHA-256: {pinned.data?.snapshot.content_hash}</p><p>{pinned.data?.snapshot.replay_notice}</p></>:<><p>Revision: {item.revision_id} · Thu thập: {marketTime(item.last_success_at)}</p><p>Nhận báo giá: {marketTime(item.quote.available_at)}</p></>}<Link to={snapshotId?`/backtest?snapshot=${encodeURIComponent(snapshotId)}&tickers=${encodeURIComponent(ticker)}`:"/backtest"}>Mở kiểm thử chiến lược <ArrowRight size={14}/></Link></details></section>:<section className="panel"><h2>{snapshotId?"Chưa đọc được snapshot đã chọn":"Chưa có phiên lịch sử hợp lệ"}</h2><p>{snapshotId?(pinned.isPending?"Đang tải đúng dữ liệu đã chọn…":"Không thể đọc mã trong snapshot này. Không thay bằng lịch sử hiện tại hoặc dữ liệu mẫu."):"Hệ thống sẽ tiếp tục nạp/thử lại. Không tạo giá hoặc số liệu thay thế."}</p>{snapshotId&&pinned.isError&&<button className="secondary-button" onClick={()=>void pinned.refetch()}>Thử đọc lại snapshot</button>}</section>}
+        <details><summary>Nguồn dữ liệu của biểu đồ</summary>{snapshotId?<><p>Snapshot: {pinned.data?.dataset_snapshot_id}</p><p>SHA-256: {pinned.data?.snapshot.content_hash}</p><p>{pinned.data?.snapshot.replay_notice}</p></>:<><p>Revision: {item.revision_id} · Thu thập: {marketTime(item.last_success_at)}</p><p>Nhận báo giá: {marketTime(item.quote.available_at)}</p></>}</details></section>:<section className="panel"><h2>{snapshotId?"Chưa đọc được snapshot đã chọn":"Chưa có phiên lịch sử hợp lệ"}</h2><p>{snapshotId?(pinned.isPending?"Đang tải đúng dữ liệu đã chọn…":"Không thể đọc mã trong snapshot này. Không thay bằng lịch sử hiện tại hoặc dữ liệu mẫu."):"Hệ thống sẽ tiếp tục nạp/thử lại. Không tạo giá hoặc số liệu thay thế."}</p>{snapshotId&&pinned.isError&&<button className="secondary-button" onClick={()=>void pinned.refetch()}>Thử đọc lại snapshot</button>}</section>}
       {!snapshotId&&item.technicals&&<section className="panel"><h2>Chỉ báo theo phiên đã đóng</h2><p>Phiên chỉ báo: {marketTime(item.technical_as_of)}.</p>
-        <dl className="concept-backtest-summary">{Object.entries(item.technicals).map(([key,value])=><div key={key}><dt title={key}>{technicalLabels[key]??key}</dt><dd>{marketNumber(value)}</dd></div>)}</dl></section>}
+        <dl className="concept-asset-metrics">{Object.entries(item.technicals).map(([key,value])=><div key={key}><dt title={key}>{technicalLabels[key]??key}</dt><dd>{marketNumber(value)}</dd></div>)}</dl></section>}
     </>}
   </main>;
 }

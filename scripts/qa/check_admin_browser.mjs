@@ -83,7 +83,7 @@ try{
   const publicPage=await context.newPage();
   await publicPage.goto(`${publicBase}/market`);
   await publicPage.getByRole('heading',{name:'Thị trường cổ phiếu'}).waitFor();
-  check('public market has no snapshot management',await publicPage.getByText('Lịch sử đã kiểm tra · đầu vào backtest',{exact:true}).count()===0);
+  check('public market has no snapshot management',await publicPage.getByRole('region',{name:'Lịch sử từ snapshot ETL'}).count()===0);
   check('public navigation has no admin entry',await publicPage.getByRole('link',{name:'Quản trị hệ thống',exact:true}).count()===0);
   check('public and admin browser storage are separate',await publicPage.evaluate(()=>localStorage.getItem('astrofi_admin_theme'))===null);
   check('old public admin URL is unavailable',(await publicPage.request.get(`${publicBase}/admin`)).status()===404);

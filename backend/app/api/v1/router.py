@@ -2,7 +2,6 @@ from fastapi import APIRouter
 
 from app.api.v1 import (
     auth,
-    backtest,
     conversations,
     credentials,
     financial_reports,
@@ -30,5 +29,4 @@ api_router.include_router(market_snapshots.router)
 api_router.include_router(market.router)
 api_router.include_router(portfolio.router)
 api_router.include_router(credentials.router)
-api_router.include_router(backtest.router)
 api_router.include_router(telegram.router)

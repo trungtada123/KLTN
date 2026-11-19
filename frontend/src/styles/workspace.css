@@ -80,18 +80,12 @@ body { font-size: 15px; }
 .market-operations[open] > summary::after { content: "−"; }
 .market-operations > summary > span { color: var(--text-muted); font-size: 12px; font-weight: 400; }
 .market-operations > div { padding: 0 0 14px; }
-.concept-backtest-page .concept-backtest-form { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 24px; }
-.concept-backtest-form label { gap: 9px; }
-.concept-backtest-page .concept-backtest-submit { grid-column: 1 / -1; justify-self: end; min-width: 200px; min-height: 46px; }
-.concept-backtest-form label > span { font-weight: 400; line-height: 1.6; }
-.concept-backtest-form select { text-overflow: ellipsis; }
-.concept-backtest-form label > a { font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
-.concept-backtest-summary dd { font-variant-numeric: tabular-nums; }
+.concept-asset-metrics dd { font-variant-numeric: tabular-nums; }
 .asset-back-link { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; margin-bottom: 12px; font-size: 13px; }
-.concept-asset-page .concept-backtest-summary { grid-template-columns: repeat(4,minmax(0,1fr)); }
-.concept-asset-page .concept-backtest-summary dd { font-size: 22px; }
-.concept-asset-page .concept-backtest-summary dd.asset-price-up { color: var(--price-up); }
-.concept-asset-page .concept-backtest-summary dd.asset-price-down { color: var(--price-down); }
+.concept-asset-page .concept-asset-metrics { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.concept-asset-page .concept-asset-metrics dd { font-size: 22px; }
+.concept-asset-page .concept-asset-metrics dd.asset-price-up { color: var(--price-up); }
+.concept-asset-page .concept-asset-metrics dd.asset-price-down { color: var(--price-down); }
 .concept-asset-page .concept-page-heading .primary-button { display: inline-flex; align-items: center; gap: 8px; }
 .concept-asset-page details { overflow-wrap: anywhere; }
 .asset-source-line { font-size: 13px; }
@@ -101,9 +95,7 @@ body { font-size: 15px; }
 .workspace-loading > span { width: 14px; height: 14px; border: 2px solid var(--border-main); border-top-color: var(--brand-primary); border-radius: 50%; }
 @media (max-width: 1100px) { .market-metrics > div { padding-inline: 16px; } .workspace-secondary-action { white-space: normal; } }
 @media (max-width: 700px) {
-  .concept-asset-page .concept-backtest-summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .concept-backtest-page .concept-backtest-form { grid-template-columns: minmax(0,1fr); gap: 20px; }
-  .concept-backtest-page .concept-backtest-submit { width: 100%; }
+  .concept-asset-page .concept-asset-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .concept-page { padding-top: 22px; padding-bottom: 100px; }
   .concept-page-heading { gap: 16px; }
   .concept-page-heading h1 { font-size: 27px; }

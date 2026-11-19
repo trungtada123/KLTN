@@ -1,4 +1,4 @@
-# ETL thị trường và backtest từ cùng snapshot
+# ETL Thị trường và biểu đồ theo snapshot
 
 Luồng hiện hành tự khám phá toàn bộ cổ phiếu SSI xác nhận Stock trên
 HOSE/HNX/UPCOM, tải lịch sử daily không điều chỉnh trong 400 ngày lịch, tiếp tục
@@ -17,10 +17,9 @@ lại giữ checkpoint. Không chạy thêm collector pilot để cập nhật t
 `scripts/market-etl/Run.ps1` là công cụ pilot 5 mã cũ cho thực nghiệm có giới hạn,
 không phải quy trình khởi động hệ thống hiện hành.
 
-Website người dùng: `/market` duyệt danh mục, `/asset/HPG?snapshot=<id>` xem
-lịch sử ghim snapshot, `/backtest` chọn cùng snapshot để chạy chiến lược.
-Backtest trả ID và content hash để đối chiếu biểu đồ. Snapshot cũ bất biến khi
-nguồn có bản sửa giá. Nhật ký ETL, lỗi và thao tác thử lại ở
+Mở `/market` để duyệt danh mục hoặc `/asset/HPG?snapshot=<id>` để xem lịch sử
+ghim theo snapshot. Biểu đồ hiển thị ID và mã băm dùng để đối chiếu với Admin.
+Snapshot cũ bất biến khi nguồn có bản sửa giá. Nhật ký ETL và thao tác thử lại ở
 [website admin độc lập](admin-console.md), không nằm trên website người dùng.
 
 ## Luồng và trạng thái
@@ -30,7 +29,7 @@ Khám phá danh mục Stock → checkpoint từng mã → tải và kiểm OHLCV
  → ghi revision + chỉ báo từ các prefix lịch sử
  → tất cả mã ready/no_data tại cutoff: xuất snapshot toàn danh mục
  → snapshot và biên bản kết thúc commit cùng transaction
- → API, biểu đồ và backtest đọc snapshot đã chọn
+ → API và biểu đồ đọc snapshot đã chọn
 ```
 
 Có công việc lịch sử mới thì tạo receipt running với phạm vi ngày, nguồn, số dòng
@@ -63,12 +62,10 @@ Báo giá realtime được lưu riêng, không dùng để giả làm nến l�
   Duplicate giống nhau được gộp và đếm riêng.
 - Lặp lại cùng dữ liệu dùng cùng revision/snapshot, không thêm bar/chỉ báo.
   Nếu dữ liệu nguồn thay đổi, tạo revision/snapshot mới; snapshot cũ không đổi.
-- Backtest dùng giao timestamp thật giữa các mã. Không có phiên chung thì 422;
-  không gán ngày mã này sang mã khác theo thứ tự. Thông báo số phiên giữ lại.
-- Trong live/database, thiếu snapshot hoặc chọn fixture đều bị 422; không tự
-  rơi về dữ liệu mẫu. Fixture chỉ dành cho môi trường fixture và có nhãn rõ.
-- API lịch sử/response backtest ghi timestamp theo múi giờ Việt Nam để không
-  lệch ngày phiên khi UTC nằm ở 17:00 ngày trước.
+- API biểu đồ trả 404 khi snapshot hoặc mã không có trong kho. Dữ liệu fixture
+  chỉ dành cho chế độ fixture và có nhãn rõ.
+- API lịch sử ghi timestamp theo múi giờ Việt Nam để giữ ngày phiên khi UTC
+  nằm ở 17:00 ngày trước.
 
 ## Thời điểm và giới hạn nghiên cứu
 
@@ -77,18 +74,11 @@ Với lịch sử SSI, `available_at` ghi thời điểm quan sát được tron
 không được suy ra rằng provider đã công bố bản sửa giá đó từ ngày giao dịch.
 Snapshot giữ cutoff quan sát; chỉ báo được tính từ các prefix lịch sử.
 
-Vì vậy backtest hiện là **mô phỏng hồi cứu trên snapshot đã chọn**. Không gọi
-đây là bằng chứng hoàn chỉnh về historical point-in-time của mọi bản sửa giá.
-Giao diện ghi rõ giới hạn này. Chiến lược vẫn không dùng các phiên sau để tạo
-tín hiệu; việc chứng minh hiệu quả định lượng và dữ liệu PIT bổ sung thuộc bước
-thực nghiệm tiếp theo.
-
 ## API và kiểm thử lại
 
 - Receipt ETL: website admin riêng tại `http://127.0.0.1:5174`; xem [hướng dẫn admin](admin-console.md). Endpoint `/api/v1/market/etl-runs` trên API người dùng đã được gỡ.
 - `GET /api/v1/market/snapshots`
 - `GET /api/v1/market/snapshots/{id}/history/{ticker}`
-- `POST /api/v1/backtests` với `dataset_snapshot_id` rõ ràng.
 
 Hợp đồng: [market-etl-v1](../../contracts/market-etl-v1.md).
 
@@ -97,9 +87,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\qa\Verify.ps1
 node scripts/qa/check_full_market_browser.mjs
 ```
 
-Browser test cần dependency Playwright theo `scripts/qa/README.md`, dùng Chrome
-headless/profile riêng. Nó kiểm chart và backtest dùng cùng hash/snapshot, ngày
-Việt Nam, 5 mã thật và từ chối fixture; không gọi Gemini.
+Browser test dùng Chrome headless với profile riêng theo `scripts/qa/README.md`.
+Nó kiểm biểu đồ ghim đúng ID và hash, ngày giao dịch ở Việt Nam và các cảnh báo
+chất lượng. Bài kiểm biểu đồ dùng dữ liệu đã lưu.
 
 Trong WSL, chạy với host Python trong machine.json:
 

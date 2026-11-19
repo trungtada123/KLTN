@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from app.api.v1 import backtest, market_snapshots
+from app.api.v1 import market_snapshots
 from app.contexts.market.infrastructure.sqlalchemy_provider import SqlAlchemyMarketDataProvider
 from app.core.config import Settings
 from app.db.models import (
@@ -206,41 +206,30 @@ async def test_provider_auth_failure_is_durable_and_does_not_leak_message(
 
 
 @pytest.mark.asyncio
-async def test_api_chart_and_backtest_share_frozen_snapshot_after_new_revision(engine, monkeypatch):
+async def test_api_chart_keeps_frozen_snapshot_after_new_revision(engine, monkeypatch):
     first = await sync(engine, Client())
     sid = first["dataset_snapshot_id"]
     factory = sessionmaker(engine)
     settings = Settings(_env_file=None, market_data_mode="live")
-    monkeypatch.setattr(backtest, "get_settings", lambda: settings)
     monkeypatch.setattr(market_snapshots, "get_settings", lambda: settings)
-    monkeypatch.setattr(backtest, "_session_factory", lambda _: factory)
     provider = SqlAlchemyMarketDataProvider(factory, snapshot_id=sid)
     assert {r.ticker for r in provider.list_instruments()} == set(TICKERS)
     with Session(engine) as db:
         chart = market_snapshots.snapshot_history(sid, "HPG", db)
         old_hash = chart["snapshot"]["content_hash"]
-    replay = backtest.run_backtest(backtest.BacktestRequest(dataset_snapshot_id=sid))
-    assert replay["dataset_snapshot_id"] == sid == chart["dataset_snapshot_id"]
-    assert replay["calendar_alignment"]["common_sessions"] == len(chart["bars"]) == 3
-    assert set(replay["calendar_alignment"]["input_sessions"]) == set(TICKERS)
-    assert replay["dataset_snapshot"]["replay_policy"] == "retrospective_observed_history"
+    assert chart["dataset_snapshot_id"] == sid
+    assert len(chart["bars"]) == 3
+    assert set(chart["snapshot"]["tickers"]) == set(TICKERS)
+    assert chart["snapshot"]["replay_policy"] == "retrospective_observed_history"
     newer = await sync(engine, Client(changed=True))
     assert newer["dataset_snapshot_id"] != sid
     with Session(engine) as db:
         frozen = market_snapshots.snapshot_history(sid, "HPG", db)
-        assert frozen["bars"] == chart["bars"]
+        assert frozen == chart
         assert frozen["snapshot"]["content_hash"] == old_hash
         assert db.scalar(select(func.count()).select_from(DatasetSnapshotRecord)) == 2
         with pytest.raises(HTTPException):
             market_snapshots.snapshot_history(sid, "VIC", db)
-    assert backtest.run_backtest(backtest.BacktestRequest(dataset_snapshot_id=sid)) == replay
-    for request in [
-        backtest.BacktestRequest(),
-        backtest.BacktestRequest(dataset_snapshot_id="fixture-core-v0"),
-    ]:
-        with pytest.raises(HTTPException) as error:
-            backtest.run_backtest(request)
-        assert error.value.status_code == 422
 
 
 @pytest.mark.asyncio

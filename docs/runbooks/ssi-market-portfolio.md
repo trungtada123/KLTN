@@ -12,9 +12,9 @@ API dùng fixture mặc định. Sau khi migration, seed và ingestion đã hoà
 
 Profile Compose `infra/compose/docker-compose.core.yml` chạy `market-init` một lần
 (`alembic upgrade head` rồi seed/ingest/publish snapshot) trước khi khởi động API.
-API database profile cố định `MARKET_DATA_SNAPSHOT_ID` để mọi market read và
-backtest dùng cùng manifest; `/api/v1/ready` chỉ trả 200 sau khi DB, universe và
-published snapshot đều tồn tại.
+Profile database dùng `MARKET_DATA_SNAPSHOT_ID` để các lượt đọc Thị trường dùng
+cùng manifest. `/api/v1/ready` trả 200 khi DB, universe và snapshot đã công bố
+đều sẵn sàng.
 
 `POST /api/v1/query` có rule-based Market Query ở LLM-off mode. Ví dụ
 `{"question":"RSI của FPT là bao nhiêu?"}` trả `claim` kèm ticker, metric,

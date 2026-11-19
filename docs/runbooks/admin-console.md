@@ -8,8 +8,7 @@ trên website người dùng trả 404. API admin không chứa API cá nhân ho
 Hai frontend chỉ chia sẻ một số primitive UI, logo và style; không dùng chung AppShell/router.
 
 Snapshot, nhật ký ETL và chẩn đoán thu thập được quản lý tại website admin.
-Người dùng vẫn xem nguồn biểu đồ và chọn snapshot backtest; đây là thông tin
-nghiên cứu công khai, không phải quyền vận hành.
+Nguồn biểu đồ và lịch sử ghim snapshot là thông tin nghiên cứu công khai.
 
 ## Thiết lập lần đầu trên máy hiện tại
 
