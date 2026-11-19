@@ -1177,7 +1177,7 @@ async def execute_owned_ai_query(
                     allow_model=not task.constraints.compare_previous and (
                         not recovered_news or bool(result.get("_news_answer_coverage"))
                     ),
-                    deadline=deadline,
+                    deadline=execution_deadline,
                     interpretation_context={
                         "news_mode": query.mode,
                         "resolved_news_window": result.get("_news_query_context"),

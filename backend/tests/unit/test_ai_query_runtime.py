@@ -1261,3 +1261,43 @@ def test_market_timeout_keeps_public_sql_phase_in_owned_response(client, monkeyp
     assert section["reason"] == "request_deadline"
     assert section["sql_trace"]["phase"] == "reviewing_sql"
     assert section["sql_trace"]["status"] == "INTERRUPTED"
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+def test_mixed_news_editor_uses_the_domain_deadline_to_keep_sourced_answer(client, monkeypatch):
+    from app.api.v1 import news_query
+
+    browser, market, _calls = client
+    market_execute = market.execute
+    deadlines = {}
+
+    async def interpret(question, context, user_id, gateway):
+        data = plan(question).model_dump()
+        data["tasks"].append(dict(task_id="event", service="news", operation="latest",
+                                  interpreted_question="Tin AAA", constraints={"source_mode": "saved"}))
+        return QueryPlan.model_validate(data)
+
+    async def execute_market(task, **kwargs):
+        deadlines["market"] = kwargs["deadline"]
+        return await market_execute(task, **kwargs)
+
+    async def answer_news(*args, **kwargs):
+        return {"status": "success", "answer": "Tin đã xác minh", "warnings": [], "claims": []}
+
+    async def edit_news(question, result, gateway, *, deadline, **kwargs):
+        deadlines["news_editor"] = deadline
+        return result
+
+    async def synthesize(question, sections, gateway, *, deadline, **kwargs):
+        deadlines["final"] = deadline
+        return None, None
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute_market)
+    monkeypatch.setattr(news_query, "answer_news_request", answer_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", edit_news)
+    monkeypatch.setattr(runtime, "synthesize_answer", synthesize)
+    response = ask(browser, new_conversation(browser), "Giá Alpha và tin của Alpha")
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+    assert deadlines["market"] == deadlines["news_editor"] < deadlines["final"]
