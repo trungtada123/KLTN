@@ -33,6 +33,14 @@ _LITERAL_TOPIC_ALIASES = {
     "hang muc": ("hạng mục", "category", "categories"),
 }
 
+# Bilingual search vocabulary for project types. Company and partner names
+# still come from the request, independently of these lexical alternatives.
+_PROJECT_ALIASES = (
+    ("nhà máy AI", "nhà máy trí tuệ nhân tạo", "AI Factory", "AI Factories"),
+    ("trung tâm dữ liệu", "data center", "data centre"),
+    ("nhà máy bán dẫn", "semiconductor plant", "semiconductor fab"),
+)
+
 
 def fold_text(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text.casefold().replace("đ", "d"))
@@ -43,6 +51,20 @@ def fold_text(text: str) -> str:
 def _contains(text: str, alias: str) -> bool:
     phrase = fold_text(alias)
     return bool(phrase and re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text))
+
+
+def project_aliases(project: str) -> tuple[str, ...]:
+    folded = fold_text(project)
+    return next((group for group in _PROJECT_ALIASES if any(
+        fold_text(alias) == folded for alias in group
+    )), (project,))
+
+
+def literal_project_types(question: str) -> tuple[str, ...]:
+    folded = fold_text(question)
+    return tuple(group[0] for group in _PROJECT_ALIASES if any(
+        _contains(folded, alias) for alias in group
+    ))
 
 
 # These are search alternatives for direction/event classes, not declarations
@@ -446,6 +468,11 @@ def _recent_topic_groups(phrase: str, original: str) -> tuple[tuple[str, ...], .
         return _PRIVATE_EQUITY_ALIASES, _PRIVATE_EQUITY_TERMS
     if re.fullmatch(_ROBOTICS_COMPETITION, phrase):
         return (_ROBOTICS_COMPETITION_TERMS,)
+    if re.fullmatch(r"hop tac (?:ve |trong )?(?:san xuat|phat trien) thep", phrase):
+        return (
+            (*_PARTNERSHIP_TERMS, "phối hợp"),
+            ("sản xuất thép", "loại thép", "dòng thép", "mác thép", "steel production"),
+        )
     if _TAX_DECLARATION_REQUEST.search(original) and _SANCTION_REQUEST.search(original):
         if _TAX_PENALTY_TOPIC.fullmatch(phrase):
             return _TAX_DECLARATION_TERMS, _SANCTION_TERMS

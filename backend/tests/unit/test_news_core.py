@@ -102,6 +102,61 @@ def test_cash_dividend_coverage_uses_payment_date_and_keeps_missing_items_partia
     assert [claim["statement"] for claim in complete["claims"] if claim["id"] in ids] == [payment]
 
 
+def test_live_single_issuer_digest_does_not_quote_other_companies_in_a_roundup():
+    own = "FPT đạt doanh thu 12.000 tỷ đồng và tăng trưởng tại Nhật Bản."
+    other = "Vietcombank ghi nhận lợi nhuận trước thuế 2.000 tỷ đồng."
+    article = synthetic_doc(
+        "roundup-current",
+        f"{own} {other} Thị trường có nhiều mã như FPT, Vietcombank...",
+        tickers=("FPT", "VCB"),
+        event_status="active",
+        event_status_quote=other,
+    ).model_copy(update={"title": "Tin doanh nghiệp FPT và Vietcombank"})
+    query = plan_news_query(
+        "FPT có tin gì trong 48 giờ qua? Tìm trên web.",
+        context_as_of=AS_OF, mode="live",
+    )
+
+    assert [span[2] for span in _select_quotes(article, query)] == [own]
+
+
+def test_live_digest_excludes_old_employer_in_another_issuers_appointment_headline():
+    appointment = synthetic_doc(
+        "appointment", "Vietcombank bổ nhiệm bà A. Bà từng làm việc tại BIDV.",
+        tickers=("VCB", "BID"),
+    ).model_copy(update={
+        "title": "Chân dung tân giám đốc Vietcombank: 10 năm gắn bó với BIDV",
+    })
+    joint_event = synthetic_doc(
+        "joint", "Vietcombank và BIDV cùng công bố cập nhật quy trình thanh toán liên ngân hàng.",
+        tickers=("VCB", "BID"),
+    ).model_copy(update={"title": "Vietcombank: Hợp tác công nghệ thanh toán cùng BIDV"})
+    query = plan_news_query(
+        "BID có tin gì trong 48 giờ qua?",
+        context_as_of=AS_OF, mode="live",
+    )
+    assert retrieve_news(query, [appointment, joint_event]).documents == [joint_event]
+
+    named = plan_news_query(
+        "BID có tin gì về tân giám đốc Vietcombank trong 48 giờ qua?",
+        context_as_of=AS_OF, mode="live",
+    )
+    assert retrieve_news(named, [appointment]).documents == [appointment]
+
+
+def test_live_digest_leads_with_figures_from_a_first_party_business_update():
+    figures = "Lũy kế 10 tháng, ABC ghi nhận doanh thu 44.000 tỷ đồng."
+    article = synthetic_doc(
+        "business-current", "ABC công bố kết quả mới với mức tăng trưởng hai chữ số. " + figures,
+        tickers=("ABC",),
+    ).model_copy(update={"source_type": "primary"})
+    query = plan_news_query(
+        "ABC có tin kinh doanh gì trong 48 giờ qua? Tìm trên web.",
+        context_as_of=AS_OF, context_ticker="ABC", mode="live",
+    )
+    assert _select_quotes(article, query)[0][2] == figures
+
+
 def test_explicit_latest_uses_publication_time_even_when_older_article_ranks_higher():
     query = plan_news_query("Tin mới nhất của FPT?", context_as_of=AS_OF, top_k=1)
     older = synthetic_doc(
@@ -736,6 +791,7 @@ def test_cancellation_link_suppresses_legacy_document_without_event_id():
 def test_company_aliases_do_not_confuse_fpt_retail_or_ho_chi_minh_city_with_tickers():
     assert resolve_tickers("FPT Retail") == ["FRT"]
     assert resolve_tickers("FPT and FPT Retail") == ["FPT", "FRT"]
+    assert resolve_tickers("Chuỗi nhà thuốc Long Châu và FPT Shop") == ["FRT"]
     assert resolve_tickers("TP HCM") == []
     assert resolve_tickers("HCM Securities") == ["HCM"]
 
@@ -748,6 +804,13 @@ def test_company_aliases_do_not_confuse_fpt_retail_or_ho_chi_minh_city_with_tick
     frt_query = plan_news_query("Tin tức FPT Retail", context_as_of=AS_OF)
     assert eligible_documents(fpt_query, [retail])[0] == []
     assert [doc.id for doc in eligible_documents(frt_query, [retail])[0]] == [retail.id]
+
+    comparison = synthetic_doc(
+        "retail-brands",
+        "Long Châu và FPT Shop mở thêm cửa hàng. FPT Retail công bố kế hoạch mới.",
+        tickers=("FPT",),
+    )
+    assert eligible_documents(fpt_query, [comparison])[0] == []
 
     city = synthetic_doc(
         "city-annotated-hcm",

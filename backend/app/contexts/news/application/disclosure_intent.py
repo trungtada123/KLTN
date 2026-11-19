@@ -2,6 +2,7 @@
 
 import re
 
+from app.contexts.news.application.evidence_coverage import disclosure_history_requested
 from app.contexts.news.application.search_focus import fold_text
 
 _DIVIDEND = re.compile(r"\b(?:co tuc|dividends?)\b")
@@ -59,6 +60,7 @@ def corporate_disclosure_requested(question: str) -> bool:
         or _EQUITY_TRANSACTION.search(words)
         or _LEADERSHIP.search(words)
         or _PLAN.search(words) and _BOARD_DECISION.search(words)
+        or disclosure_history_requested(question)
     )
 
 

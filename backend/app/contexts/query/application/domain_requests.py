@@ -12,7 +12,9 @@ from app.contexts.news.application.event_scope import (
     asks_dividend_revision,
     has_only_dividend_fiscal_year,
     named_news_scope,
+    saved_project_history,
 )
+from app.contexts.news.application.evidence_coverage import disclosure_history_requested
 from app.contexts.news.application.planner import (
     news_knowledge_boundary,
     news_knowledge_day,
@@ -35,14 +37,25 @@ from app.contexts.news.application.search_focus import (
     fold_text,
     is_private_equity_offering,
     literal_event_focus,
+    project_aliases,
 )
 from app.contexts.news.domain.models import NewsQuery, NewsQueryFocus
 from app.contexts.query.application.query_plan import QueryTask
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
 _NAMED_EVOLUTION_LOOKBACK = timedelta(days=3 * 366)
+_DISCLOSURE_LOOKBACK = timedelta(days=366)
 _NEWS_REQUEST_LABELS = frozenset({"tin tuc", "tin moi", "tin moi nhat", "news", "latest news"})
+_NEWS_BUSINESS_DIGEST_LABELS = frozenset({
+    "tin kinh doanh", "tin tuc kinh doanh", "tin doanh nghiep", "tin tuc doanh nghiep",
+    "business news", "company news", "corporate news",
+})
 _KNOWN_NEWS_PERSON_NAMES = ("Jensen Huang",)
+_BRAND_RANKING_TERMS = re.compile(r"\b(?:vinh danh|xep hang|duoc xep|top|rank(?:ing|ed)?)\b")
+_BRAND_RANKING_PROVIDERS = (
+    ("Forbes Việt Nam", "Forbes"),
+    ("Brand Finance",),
+)
 
 
 def news_request_from_task(
@@ -151,20 +164,34 @@ def news_request_from_task(
     elif window.kind not in {"unspecified", "latest_available", "since_previous_read"}:
         raise ValueError("Unresolved News time window")
     mode = "live" if task.constraints.source_mode == "live" and not knowledge_day else "snapshot"
+    if (
+        mode == "snapshot" and window.kind in {"unspecified", "latest_available"} and not explicit
+        and len(task.entities) == 1 and not task.unverified_hints
+        and disclosure_history_requested(request_text)
+    ):
+        start = as_of - _DISCLOSURE_LOOKBACK
     if snapshot_id and mode == "live":
         raise ValueError("A pinned snapshot cannot update current web sources")
     subjects = [entity.ticker or entity.mention for entity in task.entities]
     # Generic channel labels emitted by the planner are request framing, not
     # an extra subject that every article must mention.
+    request_labels = _NEWS_REQUEST_LABELS
+    if task.operation == "latest" and subjects:
+        request_labels = request_labels | _NEWS_BUSINESS_DIGEST_LABELS
+        if any(re.search(rf"\b{label}\b", fold_text(request_text)) for label in _NEWS_BUSINESS_DIGEST_LABELS):
+            request_labels = request_labels | {"kinh doanh", "doanh nghiep", "business", "company"}
     topics = [
-        topic for topic in task.constraints.topics if fold_text(topic) not in _NEWS_REQUEST_LABELS
+        topic for topic in task.constraints.topics if fold_text(topic) not in request_labels
     ]
+    event = task.constraints.event
+    if event and fold_text(event) in request_labels:
+        event = None
     keywords = list(
         dict.fromkeys(
             [
                 *subjects,
                 *topics,
-                *([task.constraints.event] if task.constraints.event else []),
+                *([event] if event else []),
                 *task.unverified_hints,
             ]
         )
@@ -181,6 +208,23 @@ def news_request_from_task(
             if len(resolved) == 1:
                 tickers = resolved
     focus = news_search_focus(search_text, tickers)
+    brand_ranking_groups = ()
+    if literal_question and mode == "snapshot" and len(tickers) >= 2 and not task.unverified_hints:
+        literal = fold_text(literal_question)
+        providers = tuple(
+            group for group in _BRAND_RANKING_PROVIDERS
+            if any(f" {fold_text(alias)} " in f" {literal} " for alias in group)
+        )
+        if len(providers) == 1 and "thuong hieu" in literal and _BRAND_RANKING_TERMS.search(literal):
+            brand_ranking_groups = (
+                ("thương hiệu", "brand"), ("vinh danh", "xếp hạng", "top", "ranked"),
+                *providers,
+            )
+    project = (
+        saved_project_history(literal_question)
+        if literal_question and mode == "snapshot" and task.operation == "evolution"
+        and len(tickers) == 1 and not task.unverified_hints else None
+    )
     if require_literal_event and task.constraints.event:
         event = task.constraints.event
         if (
@@ -189,6 +233,13 @@ def news_request_from_task(
         ):
             raise ValueError("Literal News recovery needs an explicit event phrase")
         focus = literal_event_focus(event, topics, focus.subject_groups)
+    elif project:
+        search_queries = tuple(
+            f'{tickers[0]} "{alias}" "{project.partner}"' for alias in project_aliases(project.project)
+        )
+        focus = replace(focus, event_anchors=(project.project, project.partner), search_queries=search_queries)
+    elif brand_ranking_groups:
+        focus = replace(focus, required_topic_groups=brand_ranking_groups, require_topic_passage=True)
     elif scope:
         focus = bind_scoped_event(
             focus, scope.label, project=scope.project, fiscal_year=scope.fiscal_year,
@@ -237,7 +288,7 @@ def news_request_from_task(
             if not entity.entity_id and not entity.ticker:
                 focus = bind_literal_subject(
                     focus, entity.mention, literal_question, _KNOWN_NEWS_PERSON_NAMES,
-                    topical=bool(topics or task.constraints.event),
+                    topical=bool(topics or event),
                 )
                 if focus.required_phrases:
                     keywords = list(focus.required_phrases)
@@ -249,7 +300,7 @@ def news_request_from_task(
             topics,
             literal_question,
             issuer_aliases,
-            event=task.constraints.event if not task.unverified_hints else None,
+            event=event if not task.unverified_hints else None,
         )
     if (
         not explicit and task.operation == "evolution" and not task.constraints.compare_previous

@@ -60,6 +60,8 @@ _COMPANY_ALIASES.update(
     {
         "fpt corp": "FPT",
         "fpt retail": "FRT",
+        "fpt shop": "FRT",
+        "nha thuoc long chau": "FRT",
         "hcm securities": "HCM",
         "vietcombank": "VCB",
         "ngoai thuong": "VCB",
@@ -85,6 +87,18 @@ _COMPANY_ALIASES.update(
         "tien phong securities": "ORS",
         "ssi securities": "SSI",
     }
+)
+_COMPANY_ALIAS_PATTERNS = tuple(
+    (
+        ticker,
+        re.compile(
+            r"(?<![a-z0-9])"
+            + r"[\s\-–]+".join(re.escape(word) for word in alias.split())
+            + r"(?![a-z0-9])"
+        ),
+    )
+    for alias, ticker in sorted(_COMPANY_ALIASES.items(), key=lambda item: -len(item[0]))
+    if alias and alias.upper() != ticker
 )
 
 _SECTOR_ALIASES = {
@@ -305,11 +319,12 @@ def _extract_entities(
     *,
     user_query: bool = False,
 ) -> tuple[list[str], list[str]]:
-    folded = _slug(news_research_search_text(question))
+    search_text = news_research_search_text(question)
+    folded = _slug(search_text)
     telecom_mention = re.search(r"\bfpt telecom\b", folded) is not None
-    retail_mention = re.search(r"\bfpt (?:digital )?retail\b", folded) is not None
+    retail_mention = re.search(r"\bfpt (?:(?:digital )?retail|shop)\b", folded) is not None
     explicit_parent = re.search(r"\bfpt (?:corporation|corp)\b", folded) is not None
-    standalone_parent = re.search(r"\bfpt\b(?!\s+(?:telecom|(?:digital )?retail))", folded)
+    standalone_parent = re.search(r"\bfpt\b(?!\s+(?:telecom|(?:digital )?retail|shop)\b)", folded)
     suppress_parent_fpt = (telecom_mention or retail_mention) and not (
         explicit_parent or standalone_parent
     )
@@ -385,19 +400,15 @@ def _extract_entities(
         if candidate:
             tickers.append(candidate)
 
-    for alias, ticker in sorted(
-        _COMPANY_ALIASES.items(), key=lambda pair: len(pair[0]), reverse=True
-    ):
-        # The universe includes ticker symbols as aliases. Symbol resolution
-        # above preserves offsets for currency disambiguation; do not add a
-        # plain symbol back through the broad company-name matcher.
-        if alias.upper() == ticker:
-            continue
+    # Keep clause punctuation when matching names. For instance, the words
+    # "nội địa hóa, phát triển" are not an issuer mention.
+    issuer_text = _fold(search_text)
+    for ticker, pattern in _COMPANY_ALIAS_PATTERNS:
         if ticker == "FPT" and suppress_parent_fpt:
             continue
         if ticker == "HCM" and suppress_hcm:
             continue
-        if alias and re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", folded):
+        if pattern.search(issuer_text):
             tickers.append(ticker)
 
     for match in re.finditer(r"(?<![A-Za-z0-9])vnd(?![A-Za-z0-9])", question, re.IGNORECASE):
@@ -983,7 +994,13 @@ def requires_news(question: str) -> bool:
 def requires_market(question: str) -> bool:
     """Return whether the question asks for a numerical market-data answer."""
     folded = _slug(question)
-    if _has_price_lookup(question):
+    if infer_news_mode(question, assume_news=True) == "snapshot":
+        folded = re.sub(
+            r"\b(?:dinh gia (?:gia tri )?thuong hieu|gia tri thuong hieu|"
+            r"thuong hieu (?:[a-z0-9]+ ){0,4}dinh gia)\b",
+            "thuong hieu", folded,
+        )
+    if _has_price_lookup(folded):
         return True
     explicit_news = any(
         phrase in folded

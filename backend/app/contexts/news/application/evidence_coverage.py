@@ -11,10 +11,66 @@ from app.contexts.news.application.event_scope import (
     dividend_fiscal_years,
     named_news_scope,
     normalize_dividend_question,
+    saved_project_history,
 )
-from app.contexts.news.application.search_focus import is_private_equity_offering
+from app.contexts.news.application.search_focus import is_private_equity_offering, project_aliases
 from app.contexts.news.domain.models import NewsDocument
 
+_FX_SWAP = re.compile(
+    r"\b(?:hoan doi (?:(?:giua )?ngoai te|giua cac dong tien|tien te)|"
+    r"(?:fx|foreign exchange|currency) swaps?)\b"
+)
+_SWAP_TENOR_ASK = re.compile(
+    r"\b(?:ky han (?:bao lau|bao nhieu|the nao|may)|"
+    r"(?:bao lau|bao nhieu|may) (?:ngay|tuan|thang|nam)|(?:what|how long) (?:is the )?(?:tenor|term))\b"
+)
+_SWAP_CURRENCY_ASK = re.compile(
+    r"\b(?:dong(?: tien)? nao|loai tien nao|which currency|what currency)\b"
+)
+_SWAP_TENOR = re.compile(
+    r"\b(?:ky han\s+(?:la\s+)?\d+\s+(?:ngay|tuan|thang|nam)"
+    r"|\d+[- ](?:day|week|month|year)s? (?:tenor|term|currency swap|fx swap))\b"
+)
+_SWAP_FUNDING_CURRENCY = re.compile(
+    r"\b(?:ho tro|cung cap|bo sung|suppl(?:y|ies)|provides?)\b[^.!?;]{0,40}"
+    r"\b(?:nguon von|thanh khoan|funding|liquidity)\s+(?:bang |in )?"
+    r"(?:vnd|usd|eur|jpy|cny|gbp|dong viet nam|do la my|usdollar|vietnamese dong)\b"
+)
+
+_PROJECT_INVESTMENT_SOURCE = re.compile(
+    r"\b(?:plans? to invest|intends? to invest|expected to invest|du kien (?:dau tu|rot von)|"
+    r"ke hoach (?:dau tu|rot von))\b[^.!?;]{0,85}"
+    r"(?:\b(?:usd|vnd)\s*\d|\d[\d.,]*\s*(?:million|billion|trieu|ty|usd|vnd))\b"
+)
+_PROJECT_SERVICE_SOURCE = re.compile(
+    r"\b(?:will be ready to provide services|(?:will|plans? to|expects? to) "
+    r"(?:provide|offer|launch) (?:its )?(?:commercial )?services|"
+    r"(?:du kien|se) (?:san sang )?(?:bat dau )?(?:cung cap|mo) dich vu)\b"
+    r"[^.!?;]{0,100}\b(?:thang\s+\d{1,2}|\d{1,2}/20\d{2}|january|february|march|april|may|june|"
+    r"july|august|september|october|november|december)\b"
+)
+_PROJECT_REVENUE_SOURCE = re.compile(
+    r"\b(?:generated|recorded|earned|ghi nhan|dat|thu ve)\b[^.!?;]{0,60}"
+    r"\b(?:revenue|doanh thu)\b[^.!?;]{0,55}(?:\d[\d.,]*\s*(?:million|billion|trieu|ty|usd|vnd))\b"
+)
+_LAND_LEASE = re.compile(r"\b(?:thue dat|cho thue|dien tich thue)\b")
+_LAND_CONVERSION = re.compile(r"\b(?:chuyen muc dich|chuyen doi dat)\b")
+_AREA_VALUE = re.compile(r"\b\d[\d.,]*\s*(?:m ?2|met vuong|ha|hecta)\b")
+_SHARE_PURCHASE = re.compile(r"\bmua (?:vao |thanh cong )?\d[\d.,]*(?:\s+(?:trieu|nghin))?\s+co phieu\b")
+_INSIDER_CONTEXT = re.compile(
+    r"\b(?:nguoi noi bo|nguoi lien quan|vo|chong|nguoi nha|lanh dao|giam doc|chu tich)\b"
+)
+_SHARE_TRADE_END = re.compile(
+    r"\b(?:giao dich|thuc hien|hoan tat)\b[^!?;]{0,90}\b(?:den ngay|ket thuc|hoan tat vao ngay)\b"
+)
+_SHARE_TRADE_OWNERSHIP = re.compile(r"\b(?:sau giao dich|sau khi mua)\b")
+_BRAND_VALUATION = re.compile(
+    r"\b(?:gia tri thuong hieu|thuong hieu[^.!?]{0,30}dinh gia)\b"
+)
+_BRAND_VALUE = re.compile(
+    r"\bgia tri thuong hieu\b[^!?;]{0,45}\b\d[\d.,]*\s+(?:ty|trieu)\s+(?:usd|dong|vnd)\b"
+)
+_PRIVATE_BANK_RANK = re.compile(r"\b(?:top|vi tri|thu hang)\s+\d+[^.!?]{0,40}\bngan hang tu nhan\b")
 _DIVIDEND = re.compile(r"\b(?:co tuc|dividends?)\b")
 _RIGHTS_OFFER = re.compile(
     r"\b(?:co dong hien huu|(?:phat hanh|chao ban)[^.!?;]{0,75} cho co dong|"
@@ -95,6 +151,8 @@ _DIVIDEND_TRADING_NOTICE = re.compile(
 _DIVIDEND_TRADING_QUESTION = re.compile(
     r"\b(?:giao dich|mua ban|trade)\b[^?;.]{0,45}"
     r"\b(?:khi nao|(?:hom|ngay) (?:nao|may)|when|what date)\b"
+    r"|\b(?:khi nao|(?:hom|ngay) (?:nao|may)|when|what date)\b[^?;.]{0,45}"
+    r"\b(?:co phieu|shares?)\b[^?;.]{0,25}\b(?:giao dich|mua ban|trade)\b"
     r"|\b(?:ngay giao dich|first trading date)\b"
 )
 _CASH_PER_SHARE_QUESTION = re.compile(
@@ -108,6 +166,18 @@ _CASH_PER_SHARE = re.compile(
     r"(?P<received>\d+(?:[.,]\s*\d+)*)\s*(?:dong|vnd|usd)\b"
 )
 _CASH_AMOUNT = re.compile(r"\b(\d+(?:[.,]\d+)*)\s*(?:dong|vnd|usd)\b")
+_DIVIDEND_PAYER_ASK = re.compile(
+    r"\b(?:hay (?:cong ty|ngan hang) (?:me|con)|(?:parent company|parent) or (?:its )?subsidiary)\b"
+)
+_DIVIDEND_PAYER = re.compile(
+    r"\b(?:ma(?: chung khoan)?|ticker)\s*(?::\s*|\s+)"
+    r"(?P<ticker>[a-z][a-z0-9]{1,5})\s*[)\]]?\s+"
+    r"(?:(?:vua|da|se)\s+)?(?:cong bo|thong bao|phe duyet|announced|approved)"
+    r"\b[^.!?;\n]{0,100}" + _DIVIDEND.pattern
+)
+_DIVIDEND_PAYER_RELATION = re.compile(
+    r"^(?P<ticker>[a-z][a-z0-9]{1,5})\s+(?:hien )?la\s+cong ty con cua\b"
+)
 _DIVIDEND_INSTALLMENT = re.compile(r"\b(?:dot|tam ung|interim|installment)\b")
 _DIVIDEND_COMPARISON_ASK = re.compile(
     r"\b(?:so (?:do|nay)|muc (?:do|nay))\b[^?;.]{0,50}"
@@ -124,13 +194,14 @@ _PAYMENT = re.compile(
     r"\b(?:thanh toan|chi tra|tra co tuc|tra vao|payment|payable|paid)\b"
 )
 _PAYMENT_DAY = re.compile(
-    r"\b(?:(?:ngay|lich) (?:du kien )?(?:thanh toan|chi tra)(?: co tuc)?"
+    r"\b(?:(?:ngay|lich|thoi gian) (?:du kien )?(?:thanh toan|chi tra)(?: co tuc)?"
     r"|(?:thanh toan|chi tra|tra) co tuc(?: (?:bang )?tien mat)?|tra"
     r"|(?:dot )?thanh toan"
     r"|payment (?:date|is)|payable|paid)"
     r"(?:\s+(?:\d+(?:[.,]\d+)?%\s+con lai|la|vao|trong|ngay|on|in|is|du kien)){0,4}\s*$"
 )
 _RECORD = re.compile(r"\b(?:chot quyen|dang ky cuoi cung|record date)\b")
+_RECORD_REQUEST = re.compile(rf"{_RECORD.pattern}|\bchot danh sach\b")
 _ASK_WHEN = re.compile(r"\b(?:khi nao|(?:ngay|luc|thoi diem) nao|ngay may|when|what date)\b")
 _ASK_DAY = re.compile(r"\b(?:ngay (?:nao|may)|what date|which date)\b")
 _WARRANT_BOND = re.compile(r"\b(?:trai phieu kem chung quyen|bonds with warrants)\b")
@@ -187,12 +258,25 @@ _PERCENT_VALUE = re.compile(r"\b\d+(?:[.,]\d+)?\s*%")
 _CONDITIONAL_OWNERSHIP_ASK = re.compile(
     r"\b(?:da dat|dat duoc|muc hon|neu|if|would reach|already reached)\b"
 )
+_OWNERSHIP_CONDITION_ASK = re.compile(
+    r"\b(?:dieu kien (?:gi|nao)|can (?:them |xay ra )?(?:chuyen )?gi|"
+    r"neu (?:co them|xay ra|hoan tat|thanh cong) [^?;.]{0,40}\b(?:gi|nao)|"
+    r"what (?:else |has to happen|conditions?))\b"
+)
 _CONDITIONAL_OWNERSHIP = re.compile(
     r"\b(?:neu (?:thanh cong|hoan tat|duoc chap thuan)|"
     r"(?:se|would) dat|du kien|if (?:successful|completed)|subject to)\b"
 )
+_OWNERSHIP_TRANSACTION = re.compile(
+    r"\b(?:chao mua(?: cong khai)?|mua (?:them |lai )?co phan|"
+    r"mua them|chuyen nhuong co phan|public tender offer|acquir(?:e|ing) an additional)\b"
+)
+_OWNERSHIP_PENDING_TRANSACTION = re.compile(
+    rf"\b(?:du kien|ke hoach|se|can|phai|plans? to|subject to|depending on)\b[^?;]{{0,65}}"
+    rf"{_OWNERSHIP_TRANSACTION.pattern}"
+)
 _DIVESTMENT = re.compile(
-    r"\b(?:thoai(?: toan bo)? von|ban (?:xong )?(?:phan von|co phan)|"
+    r"\b(?:thoai(?: toan bo)? von|ban (?:xong )?(?:(?:phan )?von|co phan)|"
     r"chuyen nhuong(?: toan bo)?(?: \d+(?:[.,]\d+)*(?: (?:trieu|ty|nghin))?)?"
     r" (?:co phan|von|co phieu)|divest(?:ment|iture)?)\b"
 )
@@ -211,10 +295,16 @@ _DIVESTMENT_PROPOSAL = re.compile(
 )
 _PLAN_CHANGE = re.compile(r"\b(?:dieu chinh|nang|giam|tang|revis(?:ed|ion))\b")
 _AFTER_TAX = re.compile(r"\b(?:loi nhuan sau thue|lai sau thue|lnst|after.tax profit)\b")
-_PLAN_VALUES = re.compile(r"\b\d+(?:[.,]\d+)*\s*(?:ty|trieu)\s*(?:dong|usd|vnd)\b")
-_PLAN_BASELINE = re.compile(
-    r"\b(?:ban dau|muc tieu (?:truoc do|cu)|"
-    r"so voi (?:muc tieu|ke hoach)|tu [^.;]{1,50} len|previous target)\b"
+_PLAN_NUMBER = r"\d+(?:[.,]\d+)*"
+_PLAN_UNIT = r"(?:ty|trieu)\s*(?:dong|usd|vnd)"
+_PLAN_TARGET_PAIR = re.compile(
+    rf"\btu\s+({_PLAN_NUMBER})(?:\s*{_PLAN_UNIT})?\s+(?:len|xuong|sang)\s+({_PLAN_NUMBER})\s*{_PLAN_UNIT}\b"
+    rf"|\b(?:du kien (?:dat|la)|len|xuong|sang)\s+({_PLAN_NUMBER})\s*{_PLAN_UNIT}\b[^!?;]{{0,125}}"
+    rf"\b(?:(?:muc tieu|ke hoach) (?:ban dau|cu|truoc do)|previous target)"
+    rf"\s*(?:la |o muc |of |: )?({_PLAN_NUMBER})\s*{_PLAN_UNIT}\b"
+    rf"|\b(?:muc tieu|ke hoach) (?:ban dau|cu|truoc do)"
+    rf"\s*(?:la |o muc |: )?({_PLAN_NUMBER})\s*{_PLAN_UNIT}\b[^!?;]{{0,85}}"
+    rf"\b(?:nang|giam|tang|dieu chinh)[^!?;]{{0,28}}\b(?:len|xuong|sang|con)\s+({_PLAN_NUMBER})\s*{_PLAN_UNIT}\b"
 )
 _RECORDED_RESULT = re.compile(
     r"\b(?:ghi nhan|thuc hien duoc|da dat|ket qua thuc te|actual result)\b"
@@ -260,6 +350,23 @@ _BOTH_STAGES = re.compile(
     r"(?:den|toi) (?:khi )?(?:hoan thanh|van hanh)|"
     r"two milestones|both stages|from planning)\b"
 )
+_EARLIER_STAGE_TIME = (
+    r"\b(?:luc (?:dau|do|ay|cong bo)|khi (?:do|ay|cong bo)|hoi (?:do|ay|thang \d{1,2})|"
+    r"ban dau|o thoi diem (?:do|ay)|at (?:the time|that point)|back then)\b"
+)
+_EARLIER_STAGE_STATUS = (
+    r"\b(?:"
+    r"(?:hoan thanh|hoan tat|xong|van hanh|hoat dong)[^?!.;]{0,30}\b(?:chua|hay moi)"
+    r"|chua (?:hoan thanh|hoan tat|xong|van hanh|hoat dong)[^?!.;]{0,26}\bdung khong"
+    r"|(?:thi cong|trien khai|lam|tien trien) den dau|moi (?:den|toi) dau"
+    r"|(?:buoc|giai doan|moc) nao"
+    r"|(?:finished|completed|operational) (?:yet|already)|what stage)\b"
+)
+_EARLIER_STAGE_QUESTION = re.compile(
+    rf"{_EARLIER_STAGE_TIME}[^?!.;]{{0,80}}{_EARLIER_STAGE_STATUS}"
+    rf"|{_EARLIER_STAGE_STATUS}[^?!.;]{{0,30}}{_EARLIER_STAGE_TIME}"
+)
+_LATER_STAGE = re.compile(r"\b(?:sau do|sau day|ve sau|cuoi cung|later(?: on)?|afterwards?|eventually)\b")
 _ASK_CONFIRMED_MILESTONE = re.compile(
     r"\b(?:sau do )?co (?:cong bo|thong bao|nguon|tin) (?:nao )?xac nhan "
     r"(?:da )?(?:hoan thanh|hoan tat|van hanh)[^?.;]{0,30}\b(?:chua|khong)\b"
@@ -335,17 +442,32 @@ _DETAIL_PATTERNS = tuple(
 )
 
 TARGET_LABELS = {
+    "land_leased_area": "diện tích thuê đất",
+    "land_converted_area": "diện tích đất chuyển mục đích",
+    "insider_share_quantity": "số cổ phiếu đã mua",
+    "insider_trade_end": "ngày kết thúc giao dịch",
+    "insider_trade_ownership": "tỷ lệ sở hữu sau giao dịch",
+    "brand_valuation": "giá trị thương hiệu theo bảng xếp hạng",
+    "brand_private_bank_rank": "vị trí trong nhóm ngân hàng tư nhân",
+    "swap_tenor": "kỳ hạn hoán đổi ngoại tệ",
+    "swap_funding_currency": "đồng tiền được hỗ trợ vốn",
+    "project_planned_investment": "mức đầu tư dự kiến của dự án",
+    "project_service_schedule": "mốc dự kiến cung cấp dịch vụ",
+    "project_actual_revenue": "doanh thu thực tế của dự án",
     "dividend_original_plan": "phương án cổ tức ban đầu",
     "dividend_revision": "kết quả xem xét lại phương án cổ tức",
     "dividend_implementation_notice": "thông báo triển khai cổ tức",
     "dividend_trading_date": "ngày giao dịch cổ phiếu trả cổ tức",
     "dividend_amount": "mức cổ tức",
+    "dividend_payer": "doanh nghiệp công bố chi trả",
+    "dividend_payer_relation": "doanh nghiệp chi trả và công ty mẹ",
     "dividend_quoted_amount": "mức cổ tức được nhắc tới",
     "payment_date": "lịch thanh toán cổ tức",
     "record_date": "ngày đăng ký cuối cùng",
     "actual_payment": "xác nhận cổ tức đã được thanh toán",
     "ownership_actual": "tỷ lệ sở hữu đã ghi nhận",
     "ownership_conditional": "tỷ lệ nếu giao dịch tiếp theo thành công",
+    "ownership_condition": "giao dịch cần hoàn tất để đạt tỷ lệ đó",
     "divestment_status": "tình trạng thoái vốn",
     "divestment_ratio": "tỷ lệ vốn dự kiến chuyển nhượng",
     "divestment_pending_approval": "bước phê duyệt phương án",
@@ -372,6 +494,17 @@ TARGET_LABELS = {
 def _fold(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text.casefold().replace("đ", "d"))
     return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
+def ownership_transaction_named(text: str) -> bool:
+    return bool(_OWNERSHIP_TRANSACTION.search(_fold(text)))
+
+
+def profit_target_values(text: str) -> tuple[str, ...]:
+    """Return source amounts with explicit old and new target wording."""
+    if pair := _PLAN_TARGET_PAIR.search(_fold(text)):
+        return tuple(value for value in pair.groups() if value)
+    return ()
 
 
 def asks_cash_per_share(question: str) -> bool:
@@ -424,10 +557,55 @@ _MERGER_REASON = re.compile(
 )
 
 
+def _asks_earlier_and_later_milestones(question: str, text: str) -> bool:
+    earlier = _EARLIER_STAGE_QUESTION.search(text)
+    if earlier is None:
+        return False
+    subsequent = text[earlier.end():earlier.end() + 180]
+    for clause in re.split(r"[?!.;]", subsequent):
+        if (
+            _LATER_STAGE.search(clause)
+            and _MILESTONE.search(clause)
+            and (_ASK_WHEN.search(clause) or _ASK_CONFIRMED_MILESTONE.search(clause)
+                 or re.search(r"\b(?:thang|hom) (?:nao|may)\b", clause))
+            and not re.search(r"\b(?:du an khac|cong trinh khac|another project)\b", clause)
+        ):
+            projects = {
+                scope.project for part in re.split(r"[?!.;]", question)
+                if (scope := named_news_scope(part)) and scope.project
+            }
+            return len(projects) <= 1
+    return False
+
+
 def coverage_requirements(question: str) -> tuple[str, ...]:
     """Return requirements only when the question makes these outputs explicit."""
+    if project := saved_project_history(question):
+        return project.targets
     question = normalize_dividend_question(question)
     text = _fold(question)
+    if _LAND_LEASE.search(text) and re.search(r"\b(?:met vuong|m2|dien tich|bao nhieu ha)\b", text):
+        return ("land_leased_area", "land_converted_area") if _LAND_CONVERSION.search(text) else (
+            "land_leased_area",
+        )
+    if _INSIDER_CONTEXT.search(text) and re.search(r"\bmua bao nhieu co phieu\b", text):
+        return (
+            "insider_share_quantity",
+            *(("insider_trade_end",) if re.search(r"\b(?:ket thuc|hoan tat) (?:ngay nao|khi nao)\b", text) else ()),
+            *(("insider_trade_ownership",) if _OWNERSHIP.search(text) else ()),
+        )
+    if _BRAND_VALUATION.search(text) and "bao nhieu" in text:
+        if "ngan hang tu nhan" in text:
+            return ("brand_valuation", "brand_private_bank_rank")
+        return ("brand_valuation",)
+    if _FX_SWAP.search(text):
+        requested_swap_details = tuple(
+            target for target, pattern in (
+                ("swap_tenor", _SWAP_TENOR_ASK), ("swap_funding_currency", _SWAP_CURRENCY_ASK),
+            ) if pattern.search(text)
+        )
+        if requested_swap_details:
+            return requested_swap_details
     if all(pattern.search(text) for pattern in (_WARRANT_BOND, _VOTE, _RIGHTS_RECORD, _ASK_DAY)):
         return ("bond_vote_record_date",)
     if is_private_equity_offering(question):
@@ -450,7 +628,13 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
                 ("offering_subscription", _RIGHTS_SUBSCRIBE),
             ) if broad or pattern.search(text)
         )
-    if _DIVIDEND.search(text):
+    payer_requested = bool(
+        _DIVIDEND_PAYER_ASK.search(text) and (
+            _DIVIDEND.search(text)
+            or _CASH_PER_SHARE.search(text) and re.search(r"\b(?:tam ung|chi tra|pay)\b", text)
+        )
+    )
+    if _DIVIDEND.search(text) or payer_requested:
         revision = asks_dividend_revision(question)
         trading_date = _DIVIDEND_TRADING_QUESTION.search(text)
         cash_per_share = asks_cash_per_share(question)
@@ -462,15 +646,17 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
             for clause in re.split(r"[?!;]", text)
         )
         payment_date = scheduled_payment or (
-            _ASK_WHEN.search(text) and not (trading_date or actual or _RECORD.search(text))
+            _ASK_WHEN.search(text) and not (trading_date or actual or _RECORD_REQUEST.search(text))
         )
         return tuple(
             key for key, found in (
                 ("dividend_original_plan", revision),
                 ("dividend_revision", revision),
                 ("dividend_amount", amount and not revision),
+                ("dividend_payer", payer_requested),
+                ("dividend_payer_relation", payer_requested),
                 ("dividend_quoted_amount", cash_per_share and _DIVIDEND_COMPARISON_ASK.search(text)),
-                ("record_date", _RECORD.search(text)),
+                ("record_date", _RECORD_REQUEST.search(text)),
                 ("payment_date", payment_date),
                 ("dividend_trading_date", trading_date),
                 ("actual_payment", actual),
@@ -479,9 +665,11 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
     if _OWNERSHIP.search(text) and (
         _PERCENT_VALUE.search(text) or re.search(r"\b(?:bao nhieu|may) phan tram\b", text)
     ):
-        return ("ownership_actual", "ownership_conditional") if (
-            _CONDITIONAL_OWNERSHIP_ASK.search(text)
-        ) else ("ownership_actual",)
+        if _OWNERSHIP_CONDITION_ASK.search(text):
+            return ("ownership_actual", "ownership_conditional", "ownership_condition")
+        if _CONDITIONAL_OWNERSHIP_ASK.search(text):
+            return ("ownership_actual", "ownership_conditional")
+        return ("ownership_actual",)
     if _DIVESTMENT.search(text) and (
         _DIVESTMENT_RATIO_ASK.search(text) or re.search(r"\b(?:chua|chu truong|xong)\b", text)
     ):
@@ -505,7 +693,7 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
     if _MILESTONE.search(text) and (
         _PROJECT.search(text) or (scope := named_news_scope(question)) and scope.project
     ):
-        both = bool(_BOTH_STAGES.search(text))
+        both = bool(_BOTH_STAGES.search(text)) or _asks_earlier_and_later_milestones(question, text)
         equipment = _WHICH_EQUIPMENT.search(text)
         planned = _PLAN.search(text)
         wants_actual = (
@@ -522,8 +710,34 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
     return ()
 
 
-def answer_target_context(document: NewsDocument, start: int, end: int) -> str:
+def disclosure_history_requested(question: str) -> bool:
+    """Identify a specific transaction or plan rather than a recent-news roundup."""
+    return bool(
+        {"divestment_status", "ownership_conditional", "profit_target_change"}
+        .intersection(coverage_requirements(question))
+    )
+
+
+def answer_target_context(
+    document: NewsDocument, start: int, end: int, *, question: str = "",
+) -> str:
     """Keep title context available for exact sentences that omit the topic."""
+    if _DIVIDEND_PAYER_ASK.search(_fold(question)):
+        # Attach the nearest declaration only to a schedule or an explicit same-ticker
+        # relationship in the same retained passage. A truncated gap is a hard boundary.
+        preceding = _fold(document.text[:start].rsplit("\n", 1)[-1])
+        exact = _fold(document.text[start:end])
+        boundaries = list(_DIVIDEND_PAYER.finditer(preceding))
+        if boundaries:
+            declaration = boundaries[-1]
+            if (
+                (relation := _DIVIDEND_PAYER_RELATION.match(exact))
+                and relation["ticker"] == declaration["ticker"]
+                or len(preceding) - declaration.end() <= 260
+                and not re.search(r"\b(?:dot khac|mot dot khac|cong ty khac)\b", preceding[declaration.end():])
+                and (_RECORD_REQUEST.search(exact) or _PAYMENT.search(exact))
+            ):
+                return f"{document.title}\n{declaration.group(0)}"
     return document.title
 
 
@@ -629,7 +843,7 @@ def _matching_placement_targets(text: str, title: str) -> set[str]:
 
 
 _CORPORATE_EVENT_TARGETS = frozenset({
-    "ownership_actual", "ownership_conditional", "divestment_status",
+    "ownership_actual", "ownership_conditional", "ownership_condition", "divestment_status",
     "divestment_ratio", "divestment_pending_approval", "profit_target_change",
     "appointment", "appointment_date", "merger_reason",
 })
@@ -642,6 +856,8 @@ def _matching_corporate_targets(text: str, title: str, requested: str) -> set[st
             matched.add("ownership_conditional")
         elif not _NOT_CONFIRMED.search(text):
             matched.add("ownership_actual")
+    if _OWNERSHIP_PENDING_TRANSACTION.search(text):
+        matched.add("ownership_condition")
     if _DIVESTMENT.search(text):
         if _DIVESTMENT_PROPOSAL.search(text) or (
             _DIVESTMENT_COMPLETE.search(text) and not _NOT_CONFIRMED.search(text)
@@ -654,10 +870,9 @@ def _matching_corporate_targets(text: str, title: str, requested: str) -> set[st
         ):
             matched.add("divestment_ratio")
     if (
-        _AFTER_TAX.search(text) and _PLAN_BASELINE.search(text)
+        _AFTER_TAX.search(text) and _PLAN_TARGET_PAIR.search(text)
         and (_PLAN.search(text) or _PLAN.search(title))
         and not _RECORDED_RESULT.search(text)
-        and len(_PLAN_VALUES.findall(text)) >= 2
         and not (re.search(r"\bcong ty me\b", text)
                  and not re.search(r"\bcong ty me\b", requested))
     ):
@@ -689,6 +904,53 @@ def matching_news_answer_targets(
     title = _fold(context)
     requested = _fold(question)
     matched: set[str] = set()
+    if "land_leased_area" in requirements and _AREA_VALUE.search(text):
+        if _LAND_LEASE.search(text):
+            matched.add("land_leased_area")
+        if "land_converted_area" in requirements and _LAND_CONVERSION.search(text):
+            matched.add("land_converted_area")
+        return frozenset(matched)
+    if "insider_share_quantity" in requirements:
+        if _SHARE_PURCHASE.search(text) and not _NOT_CONFIRMED.search(text):
+            matched.add("insider_share_quantity")
+        if "insider_trade_end" in requirements and _SHARE_TRADE_END.search(text) and _DAY.search(text):
+            matched.add("insider_trade_end")
+        if (
+            "insider_trade_ownership" in requirements and _SHARE_TRADE_OWNERSHIP.search(text)
+            and _OWNERSHIP.search(text) and _PERCENT_VALUE.search(text)
+        ):
+            matched.add("insider_trade_ownership")
+        return frozenset(matched)
+    if "brand_valuation" in requirements:
+        if _BRAND_VALUE.search(text):
+            matched.add("brand_valuation")
+        if "brand_private_bank_rank" in requirements and _PRIVATE_BANK_RANK.search(text):
+            matched.add("brand_private_bank_rank")
+        return frozenset(matched)
+    if {"swap_tenor", "swap_funding_currency"}.intersection(requirements):
+        if not _FX_SWAP.search(text):
+            return frozenset()
+        return frozenset(
+            target for target, pattern in (
+                ("swap_tenor", _SWAP_TENOR), ("swap_funding_currency", _SWAP_FUNDING_CURRENCY),
+            ) if target in requirements and pattern.search(text)
+        )
+    if any(target.startswith("project_") for target in requirements):
+        project = saved_project_history(question)
+        if not project:
+            return frozenset()
+        if "project_planned_investment" in requirements and _PROJECT_INVESTMENT_SOURCE.search(text):
+            matched.add("project_planned_investment")
+        if "project_service_schedule" in requirements and _PROJECT_SERVICE_SOURCE.search(text):
+            matched.add("project_service_schedule")
+        if "project_actual_revenue" in requirements and any(
+            _PROJECT_REVENUE_SOURCE.search(clause) and not _NOT_CONFIRMED.search(clause)
+            and any(re.search(r"(?<!\w)" + re.escape(_fold(alias)) + r"(?!\w)", clause)
+                    for alias in project_aliases(project.project))
+            for clause in re.split(r"(?<=[.!?;])\s+|\n+", text)
+        ):
+            matched.add("project_actual_revenue")
+        return frozenset(matched)
     if _CORPORATE_EVENT_TARGETS.intersection(requirements):
         return frozenset(_matching_corporate_targets(text, title, requested).intersection(requirements))
     if any(target.startswith("placement_") for target in requirements):
@@ -702,6 +964,16 @@ def matching_news_answer_targets(
             return frozenset({"bond_vote_record_date"})
         return frozenset()
     has_dividend = _DIVIDEND.search(text) or _DIVIDEND.search(title)
+    payer_requested = "dividend_payer" in requirements
+    payer_context = _DIVIDEND_PAYER.search(title) if payer_requested else None
+    named_payer = _DIVIDEND_PAYER.search(text) if payer_requested else None
+    if named_payer:
+        matched.add("dividend_payer")
+    if (
+        payer_context and (relation := _DIVIDEND_PAYER_RELATION.match(text))
+        and relation["ticker"] == payer_context["ticker"]
+    ):
+        matched.add("dividend_payer_relation")
     fiscal_years = dividend_fiscal_years(question)
     quoted_years = dividend_fiscal_years(quote) or dividend_fiscal_years(context)
     revision = any(target in requirements for target in (
@@ -726,7 +998,7 @@ def matching_news_answer_targets(
         )
         if comparison_supported and _DIVIDEND_FULL_YEAR_TOTAL.search(text):
             matched.add("dividend_quoted_amount")
-    if has_dividend and not has_wrong_form and (
+    if has_dividend and (not payer_requested or payer_context or named_payer) and not has_wrong_form and (
         not fiscal_years or not quoted_years or bool(fiscal_years & quoted_years)
     ):
         if revision:
@@ -754,7 +1026,9 @@ def matching_news_answer_targets(
         # A day must occur in the same clause as the corresponding shareholder action.
         for clause in re.split(r"(?<=[.!?;])\s+|\n+", text):
             day = _DAY.search(clause)
-            if "record_date" in requirements and day and _RECORD.search(clause):
+            if "record_date" in requirements and day and (
+                _RECORD.search(clause) or payer_context and _RECORD_REQUEST.search(clause)
+            ):
                 matched.add("record_date")
             payment_times = list(_DAY.finditer(clause))
             if not _ASK_DAY.search(requested):

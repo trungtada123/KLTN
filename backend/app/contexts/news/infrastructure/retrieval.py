@@ -66,6 +66,13 @@ _CORPORATE_HEADLINE = re.compile(
     r"earnings|revenue|profit|shareholders?|dividends?|invest(?:ment|s)|"
     r"contracts?|acquisitions?|mergers?)\b"
 )
+_APPOINTMENT_HEADLINE = re.compile(
+    r"\b(?:tan|moi duoc bo nhiem|bo nhiem|nham chuc|gia nhap|appoint(?:s|ed|ment)?|"
+    r"new (?:ceo|cfo|chairman))\b"
+)
+_PAST_AFFILIATION = re.compile(
+    r"\b(?:tung|truoc day|truoc do|cuu|\d+ nam gan bo|previously|formerly|former)\b"
+)
 _DIVIDEND_TOPIC = re.compile(r"\b(?:co tuc|dividends?)\b")
 _CASH_DIVIDEND = re.compile(
     r"\b(?:co tuc (?:tien mat|bang tien)|bang tien mat|cash dividends?)\b"
@@ -675,16 +682,16 @@ def requested_event_clause_matches(question: str, passage: str) -> bool | None:
     """Recognize an explicitly requested corporate event in one source clause."""
     rename_subject = _NAME_CHANGE_SUBJECT.search(question)
     literal = unicodedata.normalize("NFC", question.casefold())
+    # A plan in one subquestion and a reported metric in another are separate
+    # evidence requirements. Only infer a financial target from a single clause.
+    metric_queries = [fold_text(clause) for clause in re.split(r"[;?!\n]+|(?<=\.)\s+", question)]
+    metric_queries = [clause for clause in metric_queries if _PLAN_METRIC_CONTEXT.search(clause)]
     question = fold_text(question)
     sale = _STAKE_SALE_REQUEST.search(literal) and _EQUITY_SCOPE.search(question)
     disbursement = bool(_DISBURSEMENT_REQUEST.search(question))
     rename = bool(_NAME_CHANGE.search(question))
-    metrics = [pattern for pattern in _PLAN_METRICS if pattern.search(question)] if (
-        _PLAN_METRIC_CONTEXT.search(question)
-    ) else []
-    if not metrics and _PLAN_METRIC_CONTEXT.search(question) and re.search(
-        r"\b(?:loi nhuan|lai)\b", question,
-    ):
+    metrics = [pattern for pattern in _PLAN_METRICS if any(pattern.search(clause) for clause in metric_queries)]
+    if not metrics and any(re.search(r"\b(?:loi nhuan|lai)\b", clause) for clause in metric_queries):
         metrics = [re.compile(r"\b(?:loi nhuan|lai)\b")]
     if not sale and not metrics and not disbursement and not rename:
         return None
@@ -712,6 +719,18 @@ def _requested_event_kind_matches(document: NewsDocument, query: NewsQuery) -> b
     if any(matches):
         return True
     return False if False in matches else None
+
+
+def _mentions_past_employer_in_appointment_headline(title: str, ticker: str) -> bool:
+    """An appointment at another issuer is not news of a previous employer."""
+    role, subtitle = title.split(":", 1) if ":" in title else (title, "")
+    issuers = set(resolve_tickers(role))
+    return bool(
+        len(issuers) == 1 and ticker not in issuers
+        and _APPOINTMENT_HEADLINE.search(fold_text(role))
+        and _PAST_AFFILIATION.search(fold_text(subtitle))
+        and ticker in resolve_tickers(subtitle)
+    )
 
 
 def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
@@ -763,6 +782,13 @@ def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
         if not re.search(r"\bfpt\s+telecom\b", document_text):
             return False
     keyword_terms = _query_terms(query)
+    if (
+        query.mode == "live" and query.explicit_window and query.window_basis == "publication"
+        and query.request_operation in {None, "latest"} and document.source_type == "media"
+        and len(query.tickers) == 1 and not (keyword_terms or query.topics or focus.verification)
+        and _mentions_past_employer_in_appointment_headline(document.title, query.tickers[0])
+    ):
+        return False
     # A direct subject outside the domestic symbol/topic universe (e.g. a
     # named foreign company) is allowed to match its own retained evidence.
     # Broad date-only/macro requests and domestic issuer queries keep the

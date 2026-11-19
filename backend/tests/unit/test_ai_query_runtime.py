@@ -674,6 +674,11 @@ def test_mixed_question_timeout_does_not_guess_a_price_task(
             "VNM", "snapshot", None,
         ),
         ("Tìm trên web xem tin FPT trong 48 giờ qua", "FPT", "live", "hours"),
+        (
+            "FPT có tin kinh doanh gì đáng chú ý trong 48 giờ qua? Tìm thêm trên web, "
+            "ghi ngày đăng và dẫn link từng bài. Nếu không cập nhật được, nói rõ phần nào đã kiểm được.",
+            "FPT", "live", "hours",
+        ),
     ],
 )
 def test_planner_outage_dispatches_only_literal_news_scope(

@@ -33,6 +33,80 @@ def document(key, text, title="NVIDIA update"):
     )
 
 
+@pytest.mark.parametrize("label", ["tin kinh doanh", "kinh doanh", "tin doanh nghiệp"])
+def test_latest_issuer_business_news_does_not_require_a_category_phrase_in_the_source(label):
+    question = (
+        "FPT có tin kinh doanh gì đáng chú ý trong 48 giờ qua? Tìm thêm trên web, "
+        "ghi ngày đăng và dẫn link từng bài. Nếu không cập nhật được, nói rõ phần nào đã kiểm được."
+    )
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "FPT", "ticker": "FPT"}],
+        time_scope={"kind": "rolling", "count": 48, "unit": "hours"},
+        constraints={"source_mode": "live", "topics": [label], "event": label},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    official = document(
+        "fpt-results",
+        "Lũy kế 10 tháng, FPT ghi nhận doanh thu 44.959 tỷ đồng và lợi nhuận trước thuế 9.954 tỷ đồng.",
+        title="FPT công bố doanh thu và lợi nhuận 10 tháng",
+    ).model_copy(update={"country": "VN"})
+
+    assert query.window_end - query.window_start == timedelta(hours=48)
+    assert not query.topics and not query.search_focus.required_topic_groups
+    assert [source.id for source in retrieve_news(query, [official]).documents] == [official.id]
+
+
+def test_latest_issuer_preserves_user_requested_product_topic():
+    question = "FPT có tin kinh doanh về nhà máy AI trong 48 giờ qua không?"
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "FPT", "ticker": "FPT"}],
+        time_scope={"kind": "rolling", "count": 48, "unit": "hours"},
+        constraints={"source_mode": "live", "topics": ["tin kinh doanh", "nhà máy AI"]},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    assert query.topics == ["nhà máy ai"]
+    assert query.search_focus.required_topic_groups
+
+
+def test_live_steel_partnership_matches_equivalent_reporting_and_excludes_unrelated_topics():
+    question = "Tin gì mới về hợp tác sản xuất thép của Hòa Phát trong 48 giờ qua?"
+    topic = "hợp tác sản xuất thép"
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "Hòa Phát", "ticker": "HPG"}],
+        time_scope={"kind": "rolling", "count": 48, "unit": "hours"},
+        constraints={"source_mode": "live", "topics": [topic], "event": topic},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    articles = [
+        document("steel-partner", "Hòa Phát phối hợp với đối tác phát triển các mác thép mới."),
+        document("steel-sales", "Hòa Phát công bố sản lượng thép và dự báo nhu cầu."),
+        document("other-partnership", "Hòa Phát hợp tác đào tạo nhân sự ngành công nghệ."),
+    ]
+    articles = [row.model_copy(update={"country": "VN", "title": row.text}) for row in articles]
+    assert [row.id for row in retrieve_news(query, articles).documents] == ["steel-partner"]
+
+
+def test_archived_brand_ranking_matches_separate_issuer_articles_and_the_named_ranker():
+    question = "Trong kho tin, Forbes Việt Nam vinh danh thương hiệu ACB và SHB ở hạng nào?"
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": ticker, "ticker": ticker} for ticker in ("ACB", "SHB")],
+        constraints={"source_mode": "saved", "event": "Forbes Việt Nam vinh danh thương hiệu"},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    docs = [
+        document("acb-brand", "Forbes Việt Nam vinh danh ACB trong Top 3 thương hiệu ngân hàng."),
+        document("shb-brand", "SHB đứng thứ 10 trong bảng xếp hạng thương hiệu của Forbes Việt Nam."),
+        document("other-ranker", "Brand Finance xếp hạng SHB trong Top 10 thương hiệu."),
+        document("unrelated-rank", "Forbes Việt Nam xếp hạng ACB theo số lượng chi nhánh."),
+    ]
+    docs = [row.model_copy(update={"country": "VN", "title": row.text}) for row in docs]
+    assert {row.id for row in retrieve_news(query, docs).documents} == {"acb-brand", "shb-brand"}
+
+
 def test_verification_never_fills_topk_with_other_entities_or_other_nvidia_events():
     wanted = document("wealth", "NVIDIA CEO Jensen Huang lost 15.1 billion dollars in wealth.")
     wrong_entity = document("trial", "A businessman lost 15 billion dollars.", "Shark trial")

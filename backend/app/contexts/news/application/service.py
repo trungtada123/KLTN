@@ -35,6 +35,7 @@ from app.contexts.news.application.ports import NewsRanker
 from app.contexts.news.application.research_intent import query_news_intent
 from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidence, NewsQuery
 from app.contexts.news.infrastructure.retrieval import (
+    article_matches_ticker,
     document_matches_ticker,
     is_related_story_span,
     requested_event_clause_matches,
@@ -317,6 +318,11 @@ _DETAIL_CONTINUATION = re.compile(
     r"theo do|theo bao cao ket qua|cu the|ket qua|neu|de duoc|doi voi|"
     r"it|they|the company|specifically|in particular|if)\b"
 )
+_REPORTED_BUSINESS_AMOUNT = re.compile(
+    r"\b(?:ghi nhan|dat)\s+(?:muc\s+)?(?:doanh thu|loi nhuan)\b"
+    r"[^!?;]{0,55}\b\d[\d.,]*\s+(?:ty|trieu)\s+(?:dong|usd|vnd)\b"
+)
+_OMITTED_EXCERPT = re.compile(r"\n\[… Phần giữa bài đã được lược …\]\n")
 _DETAIL_QUERY_WORDS = frozenset(
     "tin tuc bao nhieu how much many the what which vao khi nao hom ngay "
     "thoi diem dieu kien moc cua roi sau do va co da thuc te ket qua "
@@ -387,6 +393,21 @@ def _select_quotes(
     focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
     requirements = _answer_evidence_targets(coverage_requirements(query.question))
     details = requested_excerpt_details(query.question) if not focused else ()
+    live_issuer_digest = (
+        len(query.tickers) == 1 and query.mode == "live" and query.explicit_window
+        and query.window_basis == "publication"
+        and query.request_operation in {None, "latest"}
+        and not (requirements or details or focused or focus.require_topic_passage or focus.event_anchors)
+    )
+    issuer_digest = live_issuer_digest and document.source_type == "media"
+    if issuer_digest:
+        # A market roundup can mention several issuers. Only use its sentences
+        # that identify the issuer requested in a current single-company digest.
+        spans = [
+            span for span in spans
+            if not span[2].rstrip().endswith(("...", "…"))
+            and article_matches_ticker("", span[2], query.tickers[0], query.question)
+        ]
     detail_matches = _excerpt_detail_matches(query, document, spans, details) if details else {}
     mentioned_amounts = (
         (*focus.amount_literals, *re.findall(
@@ -404,7 +425,8 @@ def _select_quotes(
     )
     target_matches = {
         span[0]: matching_news_answer_targets(
-            requirements, span[2], context=answer_target_context(document, *span[:2]),
+            requirements, span[2],
+            context=answer_target_context(document, *span[:2], question=query.question),
             question=query.question,
         )
         for span in spans
@@ -468,6 +490,7 @@ def _select_quotes(
             scoped_topic_passages(focus, document.title, [status_quote])
         ))
         and not is_related_story_span(status_quote)
+        and (not issuer_digest or article_matches_ticker("", status_quote, query.tickers[0], query.question))
     ):
         offset, status_end = status_span
         if not terms_only and not _contains_prompt_injection(status_quote):
@@ -485,6 +508,9 @@ def _select_quotes(
                 for group in focus.required_topic_groups
             ),
             focus_score(focus, span[2]),
+            bool(live_issuer_digest and document.source_type == "primary"
+                 and _REPORTED_BUSINESS_AMOUNT.search(_fold(span[2]).replace("đ", "d"))),
+            -span[0] if live_issuer_digest else 0,
             _quote_span_score(span, query, prioritize_content=bool(details)),
             -span[0],
         ),
@@ -1149,6 +1175,15 @@ def _build_answer(
     warnings: Sequence[str],
     event_scope: str | None = None,
 ) -> str:
+    cutoff_day = query.as_of.astimezone(VIETNAM_TZ).date()
+    if (
+        vietnamese and not has_news and query.mode in {"saved", "snapshot"}
+        and query.requested_day and query.requested_day <= cutoff_day
+    ):
+        return (
+            "Chưa tìm thấy bài phù hợp trong kho tin đã lưu có ngày đăng "
+            f"đúng {query.requested_day:%d/%m/%Y}."
+        )
     by_id = {document.id: document for document in documents}
     if vietnamese:
         lines = [
@@ -1174,7 +1209,6 @@ def _build_answer(
         else query.window_end
     )
     end_label = displayed_end.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
-    cutoff_day = query.as_of.astimezone(VIETNAM_TZ).date()
     requested_after_cutoff = bool(query.requested_day and query.requested_day > cutoff_day)
     if vietnamese:
         if requested_after_cutoff:
@@ -1342,12 +1376,26 @@ def _answer_coverage(
             document = documents[evidence.source_document_id]
             matched = matching_news_answer_targets(
                 targets, evidence.quote,
-                context=answer_target_context(document, evidence.char_start, evidence.char_end),
+                context=answer_target_context(
+                    document, evidence.char_start, evidence.char_end, question=query.question,
+                ),
                 question=query.question,
             )
             for target in matched:
                 support[target].append((claim.id, document.id))
 
+    if "dividend_payer" in requirements:
+        # In a parent-versus-subsidiary question, separate announcements cannot
+        # establish that the dates or relationship belong to the named payer.
+        candidates = (
+            {target: list(dict.fromkeys(claim for claim, doc in rows if doc == payer_document))
+             for target, rows in support.items()}
+            for payer_document in dict.fromkeys(doc for _, doc in support["dividend_payer"])
+        )
+        return max(
+            candidates, key=lambda candidate: sum(bool(candidate[target]) for target in requirements),
+            default={target: [] for target in requirements},
+        )
     if "dividend_revision" not in requirements:
         return {target: list(dict.fromkeys(claim for claim, _ in rows))
                 for target, rows in support.items() if rows or target in requirements}
@@ -1378,6 +1426,45 @@ def _answer_coverage(
         bool(candidate.get("dividend_trading_date") or candidate.get("dividend_implementation_notice")),
     ), default={target: [] for target in targets})
     return {target: ids for target, ids in coverage.items() if ids or target in requirements}
+
+
+def _saved_ownership_condition(
+    query: NewsQuery, selected: Sequence[NewsDocument], versions: Sequence[NewsDocument],
+) -> tuple[NewsDocument, tuple[int, int, str]] | None:
+    """Recover an archived tender condition from a gap bracketed by unchanged sentences."""
+    target = ("ownership_condition",)
+    for current in selected:
+        gap = _OMITTED_EXCERPT.search(current.text)
+        if not gap or current.event_status in {"retracted", "cancelled", "completed"}:
+            continue
+        before = _quote_spans(current.text[:gap.start()])
+        after = _quote_spans(current.text[gap.end():])
+        if not before or not after or not matching_news_answer_targets(
+            ("ownership_conditional",), after[0][2], question=query.question,
+        ):
+            continue
+        for earlier in versions:
+            if (
+                (earlier.source_id, earlier.canonical_url, earlier.published_at)
+                != (current.source_id, current.canonical_url, current.published_at)
+                or not earlier.available_at < current.available_at <= query.as_of
+                or earlier.ingested_at > query.as_of or earlier.first_seen_at > query.as_of
+                or (earlier.updated_at or earlier.published_at)
+                != (current.updated_at or current.published_at)
+                or earlier.event_status != current.event_status
+            ):
+                continue
+            left = earlier.text.find(before[-1][2])
+            if left < 0:
+                continue
+            start = left + len(before[-1][2])
+            end = earlier.text.find(after[0][2], start)
+            if not 0 < end - start <= 1000:
+                continue
+            for low, high, passage in _quote_spans(earlier.text[start:end]):
+                if matching_news_answer_targets(target, passage, question=query.question):
+                    return earlier, (start + low, start + high, passage)
+    return None
 
 
 class NewsService:
@@ -1474,6 +1561,26 @@ class NewsService:
             _answer_coverage(requirements, news_claims, source_map, query, research_context)
             if requirements else {}
         )
+        if (
+            query.mode in {"saved", "snapshot"} and len(query.tickers) == 1
+            and coverage.get("ownership_conditional") and coverage.get("ownership_condition") == []
+            and "event_cancellation_or_retraction_applied_as_of" not in all_warnings
+        ):
+            recovered = _saved_ownership_condition(query, retrieval.documents, documents)
+            if recovered:
+                document, selected = recovered
+                claim = _make_claim(
+                    trace_id=trace_id, ordinal=len(retrieval.documents) * quote_limit,
+                    document=document, query=query, ticker=query.tickers[0], selected=selected,
+                )
+                if claim is not None:
+                    source_map[document.id] = document
+                    valid, _ = validate_claim(claim, source_map, query.as_of, question=query)
+                    if valid:
+                        claims.append(claim)
+                        news_claims.append(claim)
+                        coverage["ownership_condition"] = [claim.id]
+                        all_warnings.append("news_archived_excerpt_gap_recovered")
         claims.extend(_impact_hypotheses(query, trace_id))
         if not news_claims:
             all_warnings.append("no_citable_news_evidence")
@@ -1488,7 +1595,7 @@ class NewsService:
         vietnamese = _is_vietnamese(query.question)
         answer = _build_answer(
             claims,
-            retrieval.documents,
+            list(source_map.values()),
             query,
             vietnamese,
             has_news=bool(news_claims),

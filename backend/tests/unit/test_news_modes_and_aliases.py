@@ -11,6 +11,7 @@ from app.contexts.news.application.planner import (
     plan_news_query,
     requires_news,
     resolve_news_mode,
+    resolve_tickers,
 )
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.domain.models import NewsDocument
@@ -38,7 +39,7 @@ def test_historical_midnight_never_displays_an_inverted_range(instant):
     )
     assert planned.window_start <= planned.window_end <= planned.as_of
     result = NewsService().answer(planned, [])
-    assert "01/01/1990–01/01/1990" in result["answer"]
+    assert "ngày đăng đúng 01/01/1990" in result["answer"]
     assert "31/12/1989" not in result["answer"]
 
 
@@ -123,6 +124,7 @@ def test_saved_framing_does_not_hide_a_relevant_article_or_remove_specific_topic
         ("Techcombank TCB", "Techcombank công bố kết quả kinh doanh", True),
         ("VCB", "Vietcombank công bố điều chỉnh vốn", True),
         ("HPG", "Hòa Phát thông báo cổ tức", True),
+        ("HPG", "Hãng xe Chery nâng tỷ lệ nội địa hóa, phát triển nhà cung ứng", False),
         ("TCB", "Vietcombank công bố kết quả kinh doanh", False),
         ("FPT", "FPT Telecom mở rộng mạng cáp quang", False),
         ("VND stock", "Tỷ giá USD/VND và dòng tiền 100 tỷ VND", False),
@@ -134,6 +136,13 @@ def test_discovery_uses_canonical_issuer_aliases_and_keeps_ambiguity_guards(
 ):
     result = DiscoveryResult(source_id="cafef", url="https://cafef.vn/test.chn", title=title)
     assert (_relevance(result, f"Tin tức {requested}") > 0) is matches
+
+
+def test_company_alias_respects_punctuation_between_clauses():
+    out_of_scope = "Chery xây dựng lộ trình nội địa hóa, phát triển mạng lưới nhà cung ứng."
+    assert "HPG" not in resolve_tickers(out_of_scope)
+    assert resolve_tickers("Thép Hòa Phát công bố kết quả kinh doanh.") == ["HPG"]
+    assert resolve_tickers("Thép Hoà-Phát công bố kết quả kinh doanh.") == ["HPG"]
 
 
 @pytest.mark.parametrize(

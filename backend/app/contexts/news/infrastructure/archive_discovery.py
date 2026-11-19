@@ -6,6 +6,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
+from datetime import date
 from urllib.parse import unquote, urlsplit
 
 from app.contexts.news.application.search_focus import fold_text
@@ -37,6 +38,7 @@ def _terms(text: str) -> set[str]:
 
 def _archive_candidates(
     body: bytes, source: NewsSource, question: str,
+    recent_days: tuple[date, date] | None = None,
 ) -> list[tuple[str, str]]:
     """Rank URL slugs only. The caller still has to read and verify each article."""
     if len(body) > _MAX_INDEX_BYTES:
@@ -52,15 +54,18 @@ def _archive_candidates(
     if root.tag.rsplit("}", 1)[-1] != "urlset":
         raise ValueError("Publisher sitemap is not a URL set")
 
-    query_terms = _terms(question)
-    if len(query_terms) < 2:
+    # For a live digest, instructions for URLs, date formatting, and outage
+    # notices often follow the main question and should not rank article slugs.
+    query_terms = _terms(question.split("?", 1)[0] if recent_days is not None else question)
+    if len(query_terms) < 2 and recent_days is None:
         return []
     matches = {}
+    recent = {}
     frequencies: Counter[str] = Counter()
-    for index, node in enumerate(root.findall("./{*}url/{*}loc")):
+    for index, entry in enumerate(root.findall("./{*}url")):
         if index >= _MAX_LOCATIONS:
             break
-        raw = (node.text or "").strip()
+        raw = (entry.findtext("./{*}loc") or "").strip()
         if not raw or len(raw) > 2048:
             continue
         try:
@@ -69,7 +74,7 @@ def _archive_candidates(
             continue
         parts = urlsplit(url)
         path = _FPT_ARTICLE.fullmatch(unquote(parts.path))
-        if path is None or parts.query or not is_article_url(url) or url in matches:
+        if path is None or parts.query or not is_article_url(url) or url in matches or url in recent:
             continue
         title = " ".join(re.split(r"[-_]+", path[1])).strip()
         terms = _terms(title)
@@ -78,6 +83,14 @@ def _archive_candidates(
         overlap.update(
             word[:-1] for word in terms if word.endswith("s") and word[:-1] in query_terms
         )
+        if recent_days is not None:
+            try:
+                modified = date.fromisoformat((entry.findtext("./{*}lastmod") or "")[:10])
+            except ValueError:
+                continue
+            if recent_days[0] <= modified <= recent_days[1]:
+                recent[url] = (title, len(overlap), modified)
+            continue
         frequencies.update(overlap)
         if len(overlap) >= 2:
             matches[url] = title, overlap, len(terms)
@@ -87,12 +100,23 @@ def _archive_candidates(
         score = sum(1 / math.log2(2 + frequencies[word]) for word in sorted(overlap))
         return -score, -len(overlap) / length, url
 
+    if recent_days is not None:
+        # lastmod only shortlists downloads. It is never used as a publication date.
+        return [(url, item[0]) for url, item in sorted(
+            recent.items(),
+            key=lambda pair: (
+                pair[1][1], pair[1][2], urlsplit(pair[0]).path.startswith("/vi/"),
+            ),
+            reverse=True,
+        )[:5]]
     return [(url, item[0]) for url, item in sorted(matches.items(), key=rank)[:5]]
 
 
-async def discover_archive(fetcher, source: NewsSource, question: str) -> list[tuple[str, str]]:
+async def discover_archive(
+    fetcher, source: NewsSource, question: str, *, recent_days: tuple[date, date] | None = None,
+) -> list[tuple[str, str]]:
     """Read the known FPT index through the standard source fetcher."""
-    if source.id != "fpt" or len(_terms(question)) < 2:
+    if source.id != "fpt" or (recent_days is None and len(_terms(question)) < 2):
         return []
     fetched = await fetcher.get(_FPT_INDEX, source, max_bytes=_MAX_INDEX_BYTES)
-    return _archive_candidates(fetched.body, source, question)
+    return _archive_candidates(fetched.body, source, question, recent_days)

@@ -15,7 +15,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
-from app.contexts.news.application.disclosure_intent import corporate_disclosure_requested
 from app.contexts.query.application.answer_synthesis import synthesize_answer
 from app.contexts.query.application.clarification_reply import pending_clarification
 from app.contexts.query.application.domain_requests import news_request_from_task
@@ -32,8 +31,17 @@ from app.contexts.query.application.market_sql_results import (
     is_opening_gap,
     value_of_market_inputs,
 )
-from app.contexts.query.application.news_continuation import news_topic, previous_read_plan
-from app.contexts.query.application.news_routing import bounded_news_plan, ground_disclosure_plan
+from app.contexts.query.application.news_continuation import (
+    dividend_followup_plan,
+    news_topic,
+    previous_read_plan,
+)
+from app.contexts.query.application.news_routing import (
+    bounded_news_plan,
+    explicit_archive_facts,
+    ground_disclosure_plan,
+    should_ground_news_request,
+)
 from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.application.plan_continuation import (
     InvalidPlanChoice,
@@ -791,6 +799,7 @@ async def execute_owned_ai_query(
         )
         interpreted_by_ai = False
         continued_news = False
+        bound_dividend = False
         recovered_news = False
         pending = pending_clarification(context) if plan is None else None
         if plan is None and reports is not None and reports.unified_chat_enabled:
@@ -811,6 +820,14 @@ async def execute_owned_ai_query(
             if continuation := previous_read_plan(request.question, context):
                 plan = continuation
                 continued_news = True
+            elif continuation := dividend_followup_plan(request.question, context):
+                plan = continuation
+                bound_dividend = True
+            elif explicit_archive_facts(request.question):
+                plan = bounded_news_plan(
+                    request.question, context, as_of=request.context.as_of or clock,
+                    default_mode=settings.news_mode, ticker=request.context.ticker,
+                )
         if plan is None:
             report_progress("routing", "running", "AI đang phân tích câu hỏi và chọn chức năng")
             try:
@@ -846,7 +863,7 @@ async def execute_owned_ai_query(
                     "Dùng chủ đề, mã và thời gian có thể xác định từ câu gốc để tìm tin.",
                 )
             if interpreted_by_ai and pending is None and settings.news_enabled and (
-                corporate_disclosure_requested(request.question)
+                should_ground_news_request(request.question)
             ):
                 literal = bounded_news_plan(
                     request.question, context, as_of=request.context.as_of or clock,
@@ -939,7 +956,7 @@ async def execute_owned_ai_query(
                     top_k=request.options.top_k,
                     literal_question=(
                         task.interpreted_question
-                        if continued_news or len(plan.tasks) != 1
+                        if continued_news or bound_dividend or len(plan.tasks) != 1
                         else plan.original_question
                     ),
                 )
@@ -1001,7 +1018,10 @@ async def execute_owned_ai_query(
                     gateway,
                     user_id=user_id,
                     cache_root=None,
-                    allow_model=not (task.constraints.compare_previous or recovered_news),
+                    allow_model=not task.constraints.compare_previous and (
+                        not recovered_news or bool(result.get("_news_answer_coverage"))
+                    ),
+                    deadline=deadline,
                     interpretation_context={
                         "news_mode": query.mode,
                         "resolved_news_window": result.get("_news_query_context"),

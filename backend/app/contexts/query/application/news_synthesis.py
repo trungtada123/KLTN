@@ -14,12 +14,15 @@ from collections import OrderedDict
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.news.application.evidence_coverage import (
     TARGET_LABELS,
     matches_dividend_fiscal_year,
+    ownership_transaction_named,
+    profit_target_values,
 )
 from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.application.service import (
@@ -40,7 +43,7 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
 )
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-PROMPT_VERSION = "news-final-v10-calendar-months"
+PROMPT_VERSION = "news-final-v11-requested-items"
 MAX_SYNTHESIS_FACTS = MAX_NEWS_SYNTHESIS_FACTS
 MAX_SYNTHESIS_INPUT_CHARS = MAX_NEWS_SYNTHESIS_INPUT_CHARS
 MAX_SYNTHESIS_PARAGRAPHS = 24
@@ -96,6 +99,8 @@ _QUERY_PERIOD = re.compile(
     r"days?|weeks?|months?|years?|sessions?)(?![a-z0-9])"
 )
 _ISO_DATE_NUMBER_SEQUENCE = re.compile(r"\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b")
+_FULL_DATE = re.compile(r"\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}/(?:19|20)\d{2}\b")
+_QUOTATION_REQUEST = re.compile(r"\b(?:trich nguyen van|nguyen van|quote verbatim|verbatim quote)\b")
 _MONTH_NAMES = {
     name: number for number, name in enumerate((
         "january", "february", "march", "april", "may", "june", "july", "august",
@@ -111,13 +116,23 @@ _MONTH_YEAR = re.compile(
     r"(?P<iso_year>(?:19|20)\d{2})-(?P<iso_month>0[1-9]|1[0-2])"
     r")(?![\w/-]|\.\d)"
 )
+_PUBLICATION_DATE_MENTION = re.compile(
+    r"\b(?:theo\s+)?(?:bai (?:dang|viet|bao|cong bo)|thong cao|ban tin)"
+    r"(?:\s+(?:duoc )?(?:dang|cong bo))?\s+(?:vao\s+)?"
+    r"(?P<date>(?:ngay\s+)?\d{1,2}/\d{1,2}/(?:19|20)\d{2}"
+    r"|thang\s+\d{1,2}(?:/|\s+(?:nam\s+)?)(?:19|20)\d{2})\b"
+)
+_MISSING_EVIDENCE_ASSERTION = re.compile(
+    r"\b(?:nguon|bai viet|bai bao|bao cao|tai lieu|trich doan|kho tin)\b[^.;?!]{0,55}"
+    r"\b(?:chua|khong)\s+(?:he\s+|co\s+)?(?:neu|de cap|cong bo|xac nhan|cho biet|ghi nhan)\b"
+)
 _BARE_YEAR_AS_MONTH = re.compile(
     r"\b(?:(?P<duration>\d+|mot|hai|ba|bon|nam|bay|tam|chin|muoi)[ \t]+)?"
     r"thang[ \t]+(?:19|20)\d{2}\b(?![-/])"
 )
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?;])[ \t]+|\n+")
 _PROJECTED_MILESTONE = re.compile(
-    r"\b(?:se|du kien|ke hoach|tien toi|muc tieu|phan dau|will|would|"
+    r"\b(?:se|du kien|du dinh|ke hoach|hen|tien toi|muc tieu|phan dau|will|would|"
     r"plans? to|is expected to|is scheduled to|aims? to)\b"
 )
 _CONDITIONAL_COMPLETION = re.compile(r"\bsau khi hoan thanh\b")
@@ -189,6 +204,27 @@ def _date(value: object) -> str:
         )
     except (ValueError, TypeError):
         return "chưa rõ ngày đăng"
+
+
+def _localized_publication_facts(facts: list[dict]) -> list[dict]:
+    """Use the same local calendar date in the model input and on source links."""
+    localized = []
+    for fact in facts:
+        evidence = []
+        for cited in fact.get("evidence", []):
+            item = dict(cited)
+            stamp = item.get("published_at")
+            if stamp:
+                try:
+                    local_time = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).astimezone(VN)
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    item["published_at"] = local_time.isoformat()
+                    item["publication_date"] = local_time.strftime("%d/%m/%Y")
+            evidence.append(item)
+        localized.append({**fact, "mandatory": True, "evidence": evidence})
+    return localized
 
 
 def _is_market_metric(claim: dict) -> bool:
@@ -733,7 +769,7 @@ def _fact_links(fact: dict, ordinals: dict[str, int]) -> str:
     ))
 
 
-def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> tuple[str, set[str]]:
+def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> tuple[str, set[str], list[str]]:
     """Give each requested item its own verified passage or explicit limitation."""
     ordinals = _source_ordinals(facts)
     missing = []
@@ -743,10 +779,10 @@ def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> 
         label = TARGET_LABELS[target]
         matching = [fact for fact in facts if fact.get("claim_id") in claim_ids]
         if not matching:
-            message = (
-                "Các nguồn đã kiểm chưa xác nhận cổ tức đã được thanh toán."
-                if target == "actual_payment" else "Chưa tìm được đoạn nguồn đủ căn cứ."
-            )
+            message = {
+                "actual_payment": "Các nguồn đã kiểm chưa xác nhận cổ tức đã được thanh toán.",
+                "project_actual_revenue": "Các đoạn đã đối chiếu chưa nêu doanh thu thực tế của dự án.",
+            }.get(target, "Chưa tìm được đoạn nguồn đủ căn cứ.")
             missing.append(f"- **{label.capitalize()}** — {message}")
             continue
         if target in {"dividend_original_plan", "dividend_revision"}:
@@ -783,7 +819,7 @@ def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> 
                 quote = _safe_markdown_text(fact["statement"])
                 lines.append(f"- “{quote}” {_fact_links(fact, ordinals)}")
                 cited_ids.add(fact["claim_id"])
-    return "\n".join([*lines, *missing]), cited_ids
+    return "\n".join([*lines, *missing]), cited_ids, missing
 
 
 def _fact_publication(fact: dict) -> str:
@@ -1081,6 +1117,7 @@ def _money_mention_parts(match: re.Match) -> tuple[tuple[str, str], str | None]:
     number = re.sub(r"[.,]+$", "", match.group("number"))
     sign = "-" if match.group("sign") in {"-", "−"} else ""
     scale = match.group("scale") or ""
+    scale = {"million": "trieu", "billion": "ty", "thousand": "nghin"}.get(scale, scale)
     currency = match.group("prefix") or match.group("suffix")
     denomination = next((
         name for name, pattern in _MONEY_CURRENCIES
@@ -1118,7 +1155,7 @@ def _synthesis_number_tokens(value: str) -> set[str]:
     """Preserve negative values while ignoring date dashes and trailing punctuation."""
     normalized: set[str] = set()
     folded = _fold(value).replace("đ", "d")
-    folded = _ISO_DATE_NUMBER_SEQUENCE.sub(" ", folded)
+    folded = _FULL_DATE.sub(" ", folded)
     # The calendar gate checks the month and year together. Compare equivalent spellings here.
     folded = _MONTH_YEAR.sub(lambda match: str(_month_year(match)[0]), folded)
     # Equivalent explicit currency names share the old number/sign/date gate.
@@ -1136,6 +1173,39 @@ def _synthesis_number_tokens(value: str) -> set[str]:
 def _fold_synthesis(value: str) -> str:
     # The shared folding helper removes accents but preserves Vietnamese đ.
     return _fold(value).replace("đ", "d")
+
+
+def _synthesis_date_tokens(value: str) -> set[str]:
+    """Recognize the same full publication or event day in common numeric formats."""
+    days = set()
+    for match in _FULL_DATE.finditer(value):
+        raw = match.group()
+        if "/" in raw:
+            day, month, year = map(int, raw.split("/"))
+        else:
+            year, month, day = map(int, raw.split("-"))
+        days.add(f"{year:04d}-{month:02d}-{day:02d}")
+    return days | _date_tokens(_FULL_DATE.sub(" ", value))
+
+
+def _remove_verified_publication_mentions(text: str, facts: list[dict]) -> str:
+    published = {
+        _date(item.get("published_at"))
+        for fact in facts for item in fact.get("evidence", [])
+    } - {""}
+
+    def replace(match: re.Match) -> str:
+        mention = match["date"]
+        if month := _MONTH_YEAR.search(mention):
+            year, month_number = _month_year(month)
+            supported = any(day.endswith(f"/{month_number:02d}/{year}") for day in published)
+        else:
+            supported = bool(_synthesis_date_tokens(mention) & _synthesis_date_tokens(" ".join(published)))
+        if not supported:
+            raise ValueError("invented time: publication date not in cited sources")
+        return " "
+
+    return _PUBLICATION_DATE_MENTION.sub(replace, text)
 
 
 def _month_year(match: re.Match[str]) -> tuple[int, int]:
@@ -1240,6 +1310,8 @@ def _validate_edit(
     *,
     question: str = "",
     market_answer: str | None = None,
+    required_answer_ids: frozenset[str] = frozenset(),
+    has_missing_items: bool = False,
 ) -> list[dict]:
     """Check the structured paraphrase before asking the Gateway for a semantic review.
 
@@ -1254,6 +1326,8 @@ def _validate_edit(
         raise ValueError("invalid synthesis length")
     by_id = {str(fact["id"]): fact for fact in facts}
     covered: set[str] = set()
+    answered: set[str] = set()
+    direct_text_by_id: dict[str, list[str]] = {}
     output_size = 0
     roles: set[str] = set()
     for paragraph in paragraphs:
@@ -1278,12 +1352,15 @@ def _validate_edit(
         source = "\n".join(_support_text(fact, market_answer) for fact in cited)
         folded_text = _fold_synthesis(text)
         folded_source = _fold_synthesis(source)
-        _check_month_years(folded_text, folded_source)
+        dated_text = _remove_verified_publication_mentions(folded_text, cited) if required_answer_ids else folded_text
+        _check_month_years(dated_text, folded_source)
+        if has_missing_items and _MISSING_EVIDENCE_ASSERTION.search(folded_text):
+            raise ValueError("unsupported evidence scope")
         if _BOARD_ROLE.search(folded_source) and _BOARD_RESIGNATION_FILED.search(folded_source):
             for stage in (_BOARD_RESIGNATION_COMPLETE, _BOARD_RESIGNATION_APPROVED):
                 if stage.search(folded_text) and not stage.search(folded_source):
                     raise ValueError("unsupported status: board resignation request")
-        number_check_text = folded_text
+        number_check_text = dated_text
         for query_period in _query_period_phrases(question):
             number_check_text = number_check_text.replace(query_period, " ")
         if _contains_prompt_injection(text) or re.search(r"https?://|\]\(|<[^>]+>", text):
@@ -1291,7 +1368,7 @@ def _validate_edit(
         _validate_money_units(text, source)
         if _synthesis_number_tokens(number_check_text) - _synthesis_number_tokens(source):
             raise ValueError("invented number")
-        if _date_tokens(text) - _date_tokens(source):
+        if _synthesis_date_tokens(dated_text) - _synthesis_date_tokens(source):
             raise ValueError("invented time")
         _validate_entities(text, source, cited)
         if any(term in folded_text and term not in folded_source for term in _TEMPORAL_LOOKAHEAD):
@@ -1322,6 +1399,17 @@ def _validate_edit(
                 for phrase in ("gia se tang", "gia se giam", "se tang gia", "se giam gia")
             ):
                 raise ValueError("unsupported directional price prediction")
+        else:
+            if required_answer_ids.intersection(ids):
+                body = dated_text.strip(" .?!,:")
+                if len(body.split()) >= 10 and any(
+                    body in _fold_synthesis(str(fact["statement"])).strip(" .?!")
+                    for fact in cited
+                ):
+                    raise ValueError("repeated source excerpt")
+            answered.update(ids)
+            for key in ids:
+                direct_text_by_id.setdefault(key, []).append(folded_text)
         covered.update(ids)
     if output_size > MAX_SYNTHESIS_OUTPUT_CHARS or "answer" not in roles:
         raise ValueError("missing direct answer or synthesis exceeds output budget")
@@ -1338,6 +1426,17 @@ def _validate_edit(
         raise ValueError("dropped source coverage")
     if not mandatory.issubset(covered):
         raise ValueError("dropped mandatory evidence")
+    if not required_answer_ids.issubset(answered):
+        raise ValueError("dropped requested evidence from direct answer")
+    for key in required_answer_ids:
+        fact = by_id[key]
+        direct = "\n".join(direct_text_by_id[key])
+        if fact.get("requires_ownership_transaction") and not ownership_transaction_named(direct):
+            raise ValueError("dropped transaction detail from requested evidence")
+        if expected := fact.get("required_target_values"):
+            numbers = {match["number"].rstrip(".,") for match in _SIGNED_NUMBER_TOKEN.finditer(direct)}
+            if not set(expected).issubset(numbers):
+                raise ValueError("dropped number from requested target comparison")
     if not required_market.issubset(covered):
         raise ValueError("dropped market evidence")
     return paragraphs
@@ -1380,6 +1479,7 @@ def _render_edit(
     *,
     question: str = "",
     research_context: dict | None = None,
+    focused: bool = False,
 ) -> str:
     by_id = {str(fact["id"]): fact for fact in facts}
     source_ordinals: dict[str, int] = {}
@@ -1391,6 +1491,13 @@ def _render_edit(
     has_conditional_paragraph = any(
         paragraph["role"] == "conditional_analysis" for paragraph in paragraphs
     )
+    if focused:
+        return "\n\n".join(
+            _safe_markdown_text(paragraph["text"].strip()) + " " + " ".join(dict.fromkeys(
+                link for key in paragraph["fact_ids"] for link in _fact_citations(by_id[key], source_ordinals)
+            ))
+            for paragraph in paragraphs
+        )
     if question and has_news:
         return _render_research_edit(
             paragraphs, facts, question, research_context, source_ordinals,
@@ -1554,6 +1661,7 @@ async def synthesize_news_result(
     market_answer: str | None = None,
     interpretation_context: dict | None = None,
     allow_model: bool = True,
+    deadline: float | None = None,
 ) -> dict:
     report_progress(
         "synthesis",
@@ -1567,6 +1675,8 @@ async def synthesize_news_result(
     coverage = result.get("_news_answer_coverage")
     facts = evidence_facts(result, market_answer)
     baseline = compose_rules(result, facts, market_answer, question)
+    required_answer_ids: frozenset[str] = frozenset()
+    missing_items: list[str] = []
     if coverage and market_answer is None:
         # Canonical claim IDs belong to this result; don't put them in the
         # reusable synthesis input or its cross-turn cache key.
@@ -1579,7 +1689,7 @@ async def synthesize_news_result(
                 (fact for fact in facts if fact.get("evidence")), cited_claims, strict=True,
             )
         ]
-        focused_answer, cited_ids = _requested_news_answer(coverage, focused_facts, question)
+        focused_answer, cited_ids, missing_items = _requested_news_answer(coverage, focused_facts, question)
         if cited_ids:
             # The user and the channel renderers should see the same evidence
             # used in the focused answer. Other validated excerpts remain part
@@ -1596,9 +1706,31 @@ async def synthesize_news_result(
         if not any(coverage.values()) and not facts:
             focused_answer = f"{focused_answer}\n\n{baseline}"
         baseline = focused_answer
-        # This rendering keeps each supported requested item visible, including
-        # when other requested items could not be confirmed.
-        allow_model = False
+        resolved = result["_news_answer_coverage"]
+        supported_items = sum(bool(ids) for ids in resolved.values())
+        status = result.get("status")
+        can_edit = (status == "success" and supported_items == len(resolved)) or (
+            status == "partial" and supported_items >= 2
+        )
+        wants_exact_quote = _QUOTATION_REQUEST.search(_fold_synthesis(question)) or (
+            result.get("_news_requested_detail_claim_ids")
+            and not any(key.startswith("project_") for key in resolved)
+        )
+        if cited_ids and can_edit and not wants_exact_quote:
+            facts = _localized_publication_facts(evidence_facts(result))
+            required_answer_ids = frozenset(fact["id"] for fact in facts)
+            ids_by_claim = {claim["id"]: fact["id"] for claim, fact in zip(result["claims"], facts, strict=True)}
+            for claim, fact in zip(result["claims"], facts, strict=True):
+                if claim["id"] in resolved.get("ownership_condition", ()):
+                    fact["requires_ownership_transaction"] = True
+                if claim["id"] in resolved.get("profit_target_change", ()):
+                    fact["required_target_values"] = profit_target_values(fact["statement"])
+            interpretation_context["requested_answer_items"] = [
+                {"item": TARGET_LABELS[target], "fact_ids": [ids_by_claim[key] for key in claim_ids]}
+                for target, claim_ids in resolved.items() if claim_ids
+            ]
+        else:
+            allow_model = False
     result["answer"] = baseline
     warnings = [str(item) for item in result.get("warnings", []) if item not in _STAGES]
     if not facts:
@@ -1610,7 +1742,7 @@ async def synthesize_news_result(
             "Giữ nguyên câu trả lời hiện có vì không có claim tin tức hoặc SSI.",
         )
         return _final_source_status(result, question=question)
-    if not allow_model or not gateway.enabled():
+    if not allow_model or gateway is None or not gateway.enabled():
         result["warnings"] = [*warnings, "news_final_synthesis_rules"]
         report_progress(
             "synthesis",
@@ -1652,13 +1784,20 @@ async def synthesize_news_result(
     try:
         cached = json.loads(path.read_text(encoding="utf-8")) if path and path.is_file() else None
         paragraphs = (
-            _validate_edit(cached, facts, question=question, market_answer=market_answer)
+            _validate_edit(cached, facts, question=question, market_answer=market_answer,
+                           required_answer_ids=required_answer_ids, has_missing_items=bool(missing_items))
             if cached
             else None
         )
     except (OSError, ValueError, TypeError):
         paragraphs = None
     cache_hit = paragraphs is not None
+
+    def model_timeout() -> float:
+        if deadline is None:
+            return SYNTHESIS_CALL_TIMEOUT_SECONDS
+        return min(SYNTHESIS_CALL_TIMEOUT_SECONDS, max(0, deadline - monotonic() - 0.25))
+
     try:
         if paragraphs is None:
             edited = await asyncio.wait_for(
@@ -1669,10 +1808,11 @@ async def synthesize_news_result(
                     market_answer=market_answer,
                     interpretation_context=interpretation_context,
                 ),
-                timeout=SYNTHESIS_CALL_TIMEOUT_SECONDS,
+                timeout=model_timeout(),
             )
             paragraphs = _validate_edit(
-                edited, facts, question=question, market_answer=market_answer
+                edited, facts, question=question, market_answer=market_answer,
+                required_answer_ids=required_answer_ids, has_missing_items=bool(missing_items),
             )
             reviewer = getattr(gateway, "verify_news_synthesis", None)
             if not callable(reviewer):
@@ -1686,7 +1826,7 @@ async def synthesize_news_result(
                     market_answer=market_answer,
                     interpretation_context=interpretation_context,
                 ),
-                timeout=SYNTHESIS_CALL_TIMEOUT_SECONDS,
+                timeout=model_timeout(),
             )
             _validate_semantic_review(review, len(paragraphs))
             if path:
@@ -1699,7 +1839,10 @@ async def synthesize_news_result(
                     warnings.append("news_synthesis_cache_unavailable")
         result["answer"] = _render_edit(
             paragraphs, facts, baseline, question=question, research_context=research_context,
+            focused=bool(required_answer_ids),
         )
+        if missing_items:
+            result["answer"] += "\n\n" + "\n".join(missing_items)
         warnings.append("news_final_synthesis_llm")
         if cache_hit:
             warnings.append("news_synthesis_cache_hit")
