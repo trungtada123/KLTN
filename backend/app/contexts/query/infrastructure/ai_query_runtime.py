@@ -1509,7 +1509,9 @@ async def execute_owned_ai_query(
                     base["synthesis"] = synthesis
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
-                if synthesis is None:
+                # Independent, explicit close/news sections already answer the
+                # complete question once both domain results are verified.
+                if synthesis is None and close_fallback is None:
                     base["status"] = "partial"
         return json_values(base)
     except HTTPException:

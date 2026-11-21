@@ -1,6 +1,7 @@
 """Actual HTTP/SQLite state and ACL tests; planner/Market are simulated here."""
 
 import json
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -764,10 +765,16 @@ def test_planner_outage_dispatches_only_literal_news_scope(
 @pytest.mark.parametrize(
     "scenario", ["normal", "planner_503", "planner_503_complex", "sql_503", "no_session"],
 )
+@pytest.mark.parametrize("client", [True], indirect=True)
 def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_outage(
     client, monkeypatch, scenario,
 ):
     browser, market, _ = client
+    with closing(browser.app.dependency_overrides[get_db]()) as sessions:
+        db = next(sessions)
+        db.add(InstrumentRecord(id="instrument-tin", ticker="TIN", exchange="UPCOM",
+                                company_name="VietCredit", currency="VND", sector="Finance"))
+        db.commit()
     market_execute = market.execute
     question = (
         "Giá đóng cửa AAA ngày 06/11/2026 là bao nhiêu? Và chỉ xem kho tin đã lưu, "
@@ -816,10 +823,14 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
     async def keep_news(question, result, *args, **kwargs):
         return result
 
+    async def unavailable_editor(*args, **kwargs):
+        return None, "query_synthesis_unavailable"
+
     monkeypatch.setattr(runtime, "interpret_question", interpret)
     monkeypatch.setattr(market, "execute", execute_market)
     monkeypatch.setattr(news_query, "answer_news_request", answer_news)
     monkeypatch.setattr(runtime, "synthesize_news_result", keep_news)
+    monkeypatch.setattr(runtime, "synthesize_answer", unavailable_editor)
     response = ask(browser, new_conversation(browser), question, options={"news_mode": "live"})
     assert response.status_code == 200, response.text
     result = response.json()
@@ -835,6 +846,8 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
     assert result["status"] == ("partial" if partial else "success")
     recovered = "market_news_planner_fallback" in result["warnings"]
     assert recovered == scenario.startswith("planner_503")
+    if not recovered:
+        assert "query_synthesis_unavailable" in result["warnings"]
     if scenario == "planner_503_complex":
         assert "Phần Thị trường chưa được truy vấn" in result["answer"]
 

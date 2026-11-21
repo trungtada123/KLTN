@@ -140,12 +140,13 @@ def bounded_news_plan(
     if intent.compare_previous or intent.include_impact:
         return None
     symbols = set(resolve_tickers(question, user_query=True))
+    literal_symbols = set(re.findall(r"(?<!\w)[A-Z][A-Z0-9&]{1,7}(?!\w)", question))
     for item in context.get("entities", ()):
         symbol = item.get("ticker")
-        if symbol and any(
-            phrase and f" {phrase} " in f" {folded} "
+        if symbol and (symbol in literal_symbols or any(
+            phrase and phrase != fold_text(symbol) and f" {phrase} " in f" {folded} "
             for name in item.get("aliases", ()) if (phrase := fold_text(name))
-        ):
+        )):
             symbols.add(symbol)
     declared = set(_EXPLICIT_NEWS_SYMBOL.findall(question)) if (
         saved_only_news_requested(question) or infer_news_mode(question) == "snapshot"
