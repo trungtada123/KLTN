@@ -147,6 +147,53 @@ class FullMarketClient:
     async def securities_by_board(self, board):
         return await self._get(self.endpoints.securities_by_board_path, params={"board": board})
 
+    async def daily_master(self, day):
+        """Return complete same-session (board, symbol) pairs, without inferring asset type."""
+        wire_day = day.strftime("%Y/%m/%d")
+        page_size, max_pages = 1000, 20
+        pairs = set()
+        pagination = None
+        for index in range(1, max_pages + 1):
+            payload = await self._get(
+                self.endpoints.master_data_path,
+                params={
+                    "from": wire_day, "to": wire_day, "pageIndex": index, "pageSize": page_size
+                },
+            )
+            if not isinstance(payload, dict):
+                raise FullMarketSourceError("invalid_daily_master")
+            if str(payload.get("code")) == "204":
+                raise FullMarketSourceError("daily_master_unavailable")
+            current = (payload.get("pagesCount"), payload.get("itemsCount"))
+            pages, items = current
+            rows = payload.get("data")
+            if (
+                type(pages) is not int or type(items) is not int
+                or not 1 <= pages <= max_pages or index > pages
+                or not 1 <= items <= pages * page_size
+                or (pagination is not None and current != pagination)
+                or payload.get("pageIndex") != index
+                or not isinstance(rows, list) or not 1 <= len(rows) <= page_size
+            ):
+                raise FullMarketSourceError("incomplete_daily_master")
+            pagination = current
+            for row in rows:
+                if not isinstance(row, dict) or row.get("tradingDate") != wire_day:
+                    raise FullMarketSourceError("invalid_daily_master_row")
+                board = row.get("board")
+                ticker = row.get("symbol")
+                if not isinstance(board, str) or not isinstance(ticker, str):
+                    raise FullMarketSourceError("invalid_daily_master_row")
+                pair = (board.strip().upper(), ticker.strip().upper())
+                if not all(pair) or pair in pairs:
+                    raise FullMarketSourceError("invalid_daily_master_row")
+                pairs.add(pair)
+            if index == pages:
+                if len(pairs) != items:
+                    raise FullMarketSourceError("incomplete_daily_master")
+                return pairs
+        raise FullMarketSourceError("incomplete_daily_master")
+
     async def index_list(self):
         return await self._get(self.endpoints.index_list_path, params={})
 

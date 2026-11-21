@@ -51,8 +51,9 @@ def closed_cutoff(now):
     return datetime.combine(day, time(23, 59, 59), VN)
 
 
-async def discover(client):
+async def discover(client, *, previous_stocks=None, closed_day=None):
     master = {}
+    non_stocks = set()
     for board in BOARDS:
         payload = await client.securities_by_board(board)
         rows = payload.get("data") if isinstance(payload, dict) else payload
@@ -62,9 +63,11 @@ async def discover(client):
         for raw in rows:
             if not isinstance(raw, dict):
                 raise FullMarketSourceError("invalid_master_row")
-            if raw.get("stockType") != "Stock":
-                continue
             ticker = str(raw.get("symbol") or raw.get("Symbol") or "").strip().upper()
+            if raw.get("stockType") != "Stock":
+                if raw.get("stockType"):
+                    non_stocks.add(ticker)
+                continue
             actual = str(raw.get("board") or raw.get("exchange") or board).strip().upper()
             if not re.fullmatch(r"[A-Z0-9]{1,16}", ticker) or actual != board:
                 raise FullMarketSourceError("invalid_master_symbol")
@@ -86,6 +89,16 @@ async def discover(client):
             accepted_on_board += 1
         if not accepted_on_board:
             raise FullMarketSourceError("incomplete_stock_master_" + board)
+    omitted = (previous_stocks or {}).keys() - master.keys() - non_stocks
+    if omitted:
+        daily = await client.daily_master(closed_day)
+        if not set(BOARDS).issubset(board for board, _ in daily):
+            raise FullMarketSourceError("incomplete_daily_master_boards")
+        reason = "Prior SSI Stock classification checked against SSI masterdata"
+        for ticker in omitted:
+            meta = previous_stocks[ticker]
+            if (meta["exchange"], ticker) in daily:
+                master[ticker] = {**meta, "inclusion_reason": reason}
     return master
 
 
@@ -280,9 +293,14 @@ class FullMarketCollector:
             await asyncio.sleep(2)
 
     async def discovery(self):
-        master = await discover(self.client)
-        uid, mapping = await durable_write(
-            store.save_discovery, self.engine, master, datetime.now(UTC)
+        now = datetime.now(UTC)
+        day = closed_cutoff(now).date()
+        previous_stocks = await asyncio.to_thread(store.known_stocks, self.engine, day)
+        master = await discover(self.client, previous_stocks=previous_stocks, closed_day=day)
+        uid, mapping = await durable_write(store.save_discovery, self.engine, master, now)
+        self.status.pop("discovery_error", None)
+        self.status["discovery_reconciled_count"] = sum(
+            "inclusion_reason" in meta for meta in master.values()
         )
         changed = set(master) != set(self.master)
         self.master, self.mapping, self.universe_id = master, mapping, uid
@@ -690,7 +708,7 @@ class FullMarketCollector:
                             tasks.extend(stream_tasks)
                         last_discovery = datetime.now(UTC)
                     except Exception as exc:
-                        self.status["discovery_error"] = type(exc).__name__
+                        self.status["discovery_error"] = getattr(exc, "code", type(exc).__name__)
                 if (datetime.now(UTC) - last_prune).total_seconds() >= 60:
                     await durable_write(
                         store.prune_quotes, self.engine, self.settings.market_quote_retention_days

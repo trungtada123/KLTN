@@ -38,6 +38,41 @@ def fingerprint(value):
     ).hexdigest()
 
 
+def known_stocks(engine, closed_day):
+    """Use verified Stock metadata for active or recently synced instruments."""
+    recent_start = (closed_day - timedelta(days=7)).isoformat()
+    with Session(engine) as db:
+        rows = db.execute(
+            select(InstrumentRecord, MarketSymbolSyncRecord)
+            .join(MarketSymbolSyncRecord)
+            .where(
+                InstrumentRecord.exchange.in_(("HOSE", "HNX", "UPCOM")),
+                or_(
+                    InstrumentRecord.active.is_(True),
+                    MarketSymbolSyncRecord.last_history_end.between(
+                        recent_start, closed_day.isoformat()
+                    ),
+                ),
+            )
+        ).all()
+    stocks = {}
+    ambiguous = set()
+    for instrument, checkpoint in rows:
+        if checkpoint.quality.get("asset_type") != "Stock":
+            continue
+        ticker = instrument.ticker
+        if ticker in stocks:
+            ambiguous.add(ticker)
+        stocks[ticker] = {
+            "exchange": instrument.exchange,
+            "source_board": instrument.exchange,
+            "name": instrument.company_name,
+            "sector": instrument.sector,
+            "asset_type": "Stock",
+        }
+    return {ticker: meta for ticker, meta in stocks.items() if ticker not in ambiguous}
+
+
 def save_discovery(engine, master, now):
     if not master:
         raise ValueError("empty_master")
@@ -67,7 +102,7 @@ def save_discovery(engine, master, now):
                 row.company_name = meta["name"]
                 row.sector = meta.get("sector") or "Unclassified"
                 row.active = True
-        # A complete discovery is required by the caller before deactivation.
+        # The caller reconciles known-stock omissions before deactivation.
         for ticker, row in records.items():
             if row.exchange in {"HOSE", "HNX", "UPCOM", "DERIVATIVES"} and ticker not in master:
                 row.active = False
@@ -110,7 +145,9 @@ def save_discovery(engine, master, now):
                         universe_version_id=universe.id,
                         instrument_id=records[ticker].id,
                         rank=rank,
-                        inclusion_reason="SSI full board discovery",
+                        inclusion_reason=(
+                            master[ticker].get("inclusion_reason") or "SSI full board discovery"
+                        ),
                     )
                 )
         for ticker in master:

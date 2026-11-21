@@ -536,6 +536,14 @@ async def test_listing_changes_are_automatic_and_partial_discovery_cannot_remove
                 symbols = [t for t in symbols if t != "AAA"]
             return {"data": [{"symbol": t, "board": board, "stockType": "Stock"} for t in symbols]}
 
+        async def daily_master(self, day):
+            pairs = {("HNX", "BBB"), ("UPCOM", "CCC")}
+            if not self.removed:
+                pairs.add(("HOSE", "AAA"))
+            if self.listed:
+                pairs.add(("HOSE", "DDD"))
+            return pairs
+
         async def ohlc(self, ticker, start, end, timeframe):
             self.calls.append(ticker)
             return {
@@ -584,6 +592,163 @@ async def test_listing_changes_are_automatic_and_partial_discovery_cannot_remove
             "BBB",
             "CCC",
         }
+
+
+@pytest.mark.parametrize(
+    "active,history_age,matching_board,listed_type,prior_type,recovered",
+    [
+        (False, 0, "HOSE", None, "Stock", True),
+        (False, 7, "HOSE", None, "Stock", True),
+        (True, 30, "HOSE", None, "Stock", True),
+        (False, 8, "HOSE", None, "Stock", False),
+        (False, 0, "HNX", None, "Stock", False),
+        (False, 0, "HOSE", "ETF", "Stock", False),
+        (False, 0, "HOSE", None, "UNKNOWN", False),
+    ],
+)
+async def test_daily_master_recovers_only_recent_known_stocks_without_changing_old_snapshots(
+    engine, active, history_age, matching_board, listed_type, prior_type, recovered,
+):
+    from copy import deepcopy
+    from decimal import Decimal
+
+    from app.contexts.market.domain.models import PriceBar
+    from app.core.config import Settings
+    from app.db.models import MarketSymbolSyncRecord
+    from app.workers.full_market import FullMarketCollector
+
+    now = datetime.now(UTC)
+    cutoff = closed_cutoff(now)
+    baseline = master("AAA", "BBB", "CCC")
+    baseline["BBB"].update(exchange="HNX", source_board="HNX")
+    baseline["CCC"].update(exchange="UPCOM", source_board="UPCOM")
+    prior_master = {**baseline, **master("HPG")}
+    universe, prior_mapping = store.save_discovery(engine, prior_master, now)
+    observed = now - timedelta(hours=1)
+    for ticker, instrument_id in prior_mapping.items():
+        bars = [PriceBar(
+            ticker, cutoff - timedelta(days=1),
+            Decimal(100), Decimal(101), Decimal(99), Decimal(100), 1000, observed,
+        )] if ticker == "HPG" else []
+        store.store_symbol(
+            engine, ticker, instrument_id, bars, cutoff, observed,
+            full=True, quality={"asset_type": "Stock"}, history_days=400,
+        )
+    old_snapshot = store.publish_full(engine, universe, prior_mapping, cutoff)
+    assert old_snapshot
+    with Session(engine) as db:
+        old_manifest = deepcopy(db.get(MarketFullSnapshotRecord, old_snapshot).manifest)
+        state = db.get(MarketSymbolSyncRecord, prior_mapping["HPG"])
+        revision = state.revision_id
+        assert revision and state.rows > 0
+
+    # Reproduce an earlier nonempty but incomplete discovery deactivating HPG.
+    bad_universe, bad_mapping = store.save_discovery(engine, baseline, now + timedelta(seconds=1))
+    bad_snapshot = store.publish_full(engine, bad_universe, bad_mapping, cutoff)
+    with Session(engine) as db:
+        db.get(InstrumentRecord, prior_mapping["HPG"]).active = active
+        state = db.get(MarketSymbolSyncRecord, prior_mapping["HPG"])
+        state.last_history_end = (cutoff.date() - timedelta(days=history_age)).isoformat()
+        state.quality = {**state.quality, "asset_type": prior_type}
+        db.commit()
+        bad_manifest = deepcopy(db.get(MarketFullSnapshotRecord, bad_snapshot).manifest)
+
+    class Source:
+        def __init__(self):
+            self.master_days = []
+
+        async def securities_by_board(self, board):
+            ticker = {"HOSE": "AAA", "HNX": "BBB", "UPCOM": "CCC"}[board]
+            rows = [{"symbol": ticker, "board": board, "stockType": "Stock"}]
+            if board == "HOSE" and listed_type:
+                rows.append({"symbol": "HPG", "board": board, "stockType": listed_type})
+            return {"data": rows}
+
+        async def daily_master(self, day):
+            self.master_days.append(day)
+            return {
+                ("HOSE", "AAA"), ("HNX", "BBB"), ("UPCOM", "CCC"),
+                (matching_board, "HPG"), ("HOSE", "DAILYONLY"), ("HOSE", "UNKNOWNTYPE"),
+            }
+
+        async def ohlc(self, ticker, start, end, timeframe):
+            return {"data": [{
+                "symbol": ticker, "timestamp": (end - timedelta(days=1)).isoformat(),
+                "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1000,
+            }]}
+
+    source = Source()
+    collector = FullMarketCollector(engine, Settings(), client=source)
+    await collector.discovery()
+
+    assert set(collector.mapping) == set(baseline) | ({"HPG"} if recovered else set())
+    assert all(day == cutoff.date() for day in source.master_days)
+    with Session(engine) as db:
+        instrument = db.get(InstrumentRecord, prior_mapping["HPG"])
+        assert instrument.active is recovered
+        state = db.get(MarketSymbolSyncRecord, prior_mapping["HPG"])
+        assert state.revision_id == revision and state.rows > 0
+        assert db.get(MarketFullSnapshotRecord, old_snapshot).manifest == old_manifest
+        assert db.get(MarketFullSnapshotRecord, bad_snapshot).manifest == bad_manifest
+        assert len(db.scalars(select(InstrumentRecord).where(
+            InstrumentRecord.ticker == "HPG",
+        )).all()) == 1
+        assert not db.scalars(select(InstrumentRecord).where(
+            InstrumentRecord.ticker.in_(("DAILYONLY", "UNKNOWNTYPE")),
+        )).all()
+    if recovered:
+        assert collector.mapping["HPG"] == prior_mapping["HPG"]
+        await collector.cycle()
+        recovered_snapshot = collector.status["snapshot_id"]
+        assert recovered_snapshot
+        with Session(engine) as db:
+            assert "HPG" in db.get(MarketFullSnapshotRecord, recovered_snapshot).manifest["symbols"]
+
+
+async def test_daily_master_failure_keeps_the_existing_mapping_and_published_universe(engine):
+    from copy import deepcopy
+
+    from app.contexts.market.infrastructure.full_market_client import FullMarketSourceError
+    from app.core.config import Settings
+    from app.workers.full_market import FullMarketCollector
+
+    class Source:
+        omit = False
+
+        async def securities_by_board(self, board):
+            symbols = {"HOSE": ["AAA", "HPG"], "HNX": ["BBB"], "UPCOM": ["CCC"]}[board]
+            if self.omit:
+                symbols = [ticker for ticker in symbols if ticker != "HPG"]
+            return {"data": [
+                {"symbol": ticker, "board": board, "stockType": "Stock"} for ticker in symbols
+            ]}
+
+        async def daily_master(self, day):
+            raise FullMarketSourceError("daily_master_incomplete")
+
+    source = Source()
+    collector = FullMarketCollector(engine, Settings(), client=source)
+    await collector.discovery()
+    now = datetime.now(UTC)
+    cutoff = closed_cutoff(now)
+    for ticker, instrument_id in collector.mapping.items():
+        store.store_symbol(
+            engine, ticker, instrument_id, [], cutoff, now,
+            full=True, quality={"asset_type": "Stock"}, history_days=400,
+        )
+    snapshot = store.publish_full(engine, collector.universe_id, collector.mapping, cutoff)
+    old_mapping, old_universe = dict(collector.mapping), collector.universe_id
+    with Session(engine) as db:
+        old_manifest = deepcopy(db.get(MarketFullSnapshotRecord, snapshot).manifest)
+    source.omit = True
+
+    with pytest.raises(FullMarketSourceError, match="daily_master_incomplete"):
+        await collector.discovery()
+
+    assert collector.mapping == old_mapping and collector.universe_id == old_universe
+    with Session(engine) as db:
+        assert db.get(InstrumentRecord, old_mapping["HPG"]).active is True
+        assert db.get(MarketFullSnapshotRecord, snapshot).manifest == old_manifest
 
 
 async def test_empty_full_recheck_cannot_erase_recent_previously_verified_history(engine):
