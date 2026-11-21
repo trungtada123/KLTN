@@ -29,6 +29,8 @@ def api(monkeypatch, tmp_path):
     settings = Settings(
         _env_file=None,
         app_env="test",
+        account_auth_enabled=False,
+        portfolio_private_auth_enabled=True,
         identity_session_store=tmp_path / "identity.sqlite3",
         identity_session_secret="portfolio-api-test-signing-key-at-least-32-characters",
     )
