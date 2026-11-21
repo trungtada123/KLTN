@@ -298,6 +298,108 @@ async def test_explicit_dated_close_falls_back_to_read_only_pinned_history(datab
     assert len(gateway.prompts) == 1
 
 
+@pytest.mark.parametrize("missing_endpoint", [None, "baseline", "target"])
+async def test_exact_close_comparison_recovery_keeps_both_pinned_prices(database, missing_endpoint):
+    from datetime import time
+    from decimal import Decimal
+    from zoneinfo import ZoneInfo
+
+    from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+    from app.db.models import InstrumentRecord, UniverseVersionRecord
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    engine, dsn, _initial_snapshot = database
+    with Session(engine) as db:
+        instruments = db.scalars(select(InstrumentRecord)).all()
+        mapping = {row.ticker: row.id for row in instruments}
+        universe = db.scalar(select(UniverseVersionRecord.id))
+        target = db.scalar(text("SELECT MIN(ts)::timestamptz FROM price_bars"))
+    target_day = target.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+    baseline_day = target_day - timedelta(days=3)
+    now = datetime.now(UTC)
+    cutoff = closed_cutoff(now)
+    source = [
+        {"symbol": "AAA", "timestamp": datetime.combine(
+            day, time.min, ZoneInfo("Asia/Ho_Chi_Minh"),
+        ).isoformat(),
+         "open": close, "high": close + 1, "low": close - 1,
+         "close": close, "volume": 12345}
+        for endpoint, day, close in (("baseline", baseline_day, 80), ("target", target_day, 100))
+        if endpoint != missing_endpoint
+    ]
+    bars = normalize_ohlc({"data": source}, ticker="AAA", available_at=now)
+    store.store_symbol(engine, "AAA", mapping["AAA"], bars, cutoff, now,
+                       full=True, quality={"asset_type": "Stock"}, history_days=400)
+    snapshot_id = store.publish_full(engine, universe, mapping, cutoff)
+    assert snapshot_id
+    with engine.connect() as db:
+        snapshot_revisions = set(db.scalars(text(
+            "SELECT revision_id FROM snapshot_market_revisions WHERE snapshot_id=:snapshot"
+        ), {"snapshot": snapshot_id}))
+
+    # A subsequently published history uses different prices. Recovery must keep
+    # the caller's prior snapshot and must not resolve the latest revision again.
+    later = datetime.now(UTC)
+    later_source = [{**row, "open": 500, "high": 501, "low": 499, "close": 500}
+                    for row in source]
+    later_bars = normalize_ohlc({"data": later_source}, ticker="AAA", available_at=later)
+    store.store_symbol(engine, "AAA", mapping["AAA"], later_bars, cutoff, later,
+                       full=True, quality={"asset_type": "Stock"}, history_days=400)
+    latest_snapshot = store.publish_full(engine, universe, mapping, cutoff)
+    assert latest_snapshot and latest_snapshot != snapshot_id
+
+    class UnavailableGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            raise GeminiUnavailable("Gemini provider unavailable", provider_status_codes=(503,))
+
+    question = (f"Giá đóng cửa AAA từ {baseline_day:%d/%m/%Y} sang {target_day:%d/%m/%Y} "
+                "chênh bao nhiêu đồng và phần trăm?")
+    request = QueryTask(task_id="comparison", service="market", operation="query",
+                        interpreted_question=question)
+    exact = QueryTask(task_id="comparison", service="market", operation="return",
+                      interpreted_question=question,
+                      entities=[{"mention": "AAA", "ticker": "AAA"}],
+                      metrics=["price_bars.close"], quote_kind="daily_close",
+                      time_scope={"kind": "comparison", "intervals": [
+                          {"date": baseline_day}, {"date": target_day},
+                      ]})
+    gateway = UnavailableGateway("")
+    service = MarketTaskService(
+        settings=Settings(_env_file=None, database_url=dsn.render_as_string(hide_password=False)),
+        sync_engine=engine, gateway=gateway, client_provider=None,
+    )
+    try:
+        result = await service.execute(request, user_id="qa-owner", snapshot_id=snapshot_id,
+                                       fallback_close=exact)
+    finally:
+        await service.close()
+
+    assert result["dataset_snapshot_id"] == snapshot_id
+    assert result["source_update"] == {"mode": "fixed_source_replay", "attempted": False}
+    trace = result["sql_trace"]
+    assert trace["scope"]["snapshot_id"] == snapshot_id
+    assert set(trace["scope"]["revision_ids"]) == snapshot_revisions
+    assert trace["sql_origin"] == "scoped"
+    assert trace["sql_generation"] == "NOT_REQUIRED_TYPED_CLOSE_COMPARISON"
+    assert trace["database_boundary"]["read_only"] == "on"
+    assert trace["model_attempt"]["provider_status_codes"] == [503]
+    assert len(gateway.prompts) == 1
+    output = result["market"]["entities"]["AAA"]
+    if missing_endpoint is None:
+        assert result["status"] == "complete"
+        assert output["status"] == "ANSWERABLE" and output["value"] == Decimal("25")
+        assert [(row["date"], row["value"]) for row in output["inputs"]] == [
+            (baseline_day, Decimal("80")), (target_day, Decimal("100")),
+        ]
+        assert output["sample_count"] == 2
+        assert output["inputs"][1]["value"] - output["inputs"][0]["value"] == Decimal("20")
+    else:
+        assert result["status"] == "source_limited"
+        assert output["status"] != "ANSWERABLE" and output["value"] is None
+
+
 async def test_question_led_supports_statistical_sql_and_keeps_undefined_values_null(database):
     engine, dsn, _sid = database
 

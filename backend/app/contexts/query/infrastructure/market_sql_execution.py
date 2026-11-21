@@ -15,6 +15,7 @@ from app.contexts.market.infrastructure.sql_projections import build_market_proj
 from app.contexts.query.application.market_sql_results import (
     VN,
     MarketSqlResultError,
+    is_exact_close_comparison,
     is_opening_gap,
     market_subtraction_dates,
     opening_gap_results,
@@ -163,6 +164,7 @@ async def execute_market_sql_task(
     table, metric = requested_metric(task)
     opening_gap = is_opening_gap(task)
     subtraction_days = market_subtraction_dates(task)
+    close_comparison = is_exact_close_comparison(task)
     matched_trade = task.quote_kind == "matched_trade"
     daily_close = (
         task.operation == "quote" and task.quote_kind == "daily_close"
@@ -214,8 +216,12 @@ async def execute_market_sql_task(
                     scope, schema=schema, tickers=tickers, start=lower, end=upper,
                     matched_trades_only=matched_trade,
                 )
-                if subtraction_days:
-                    dates_sql = ", ".join(f"DATE '{day.isoformat()}'" for day in subtraction_days)
+                exact_days = subtraction_days or (
+                    tuple(interval.date for interval in task.time_scope.intervals)
+                    if close_comparison else ()
+                )
+                if exact_days:
+                    dates_sql = ", ".join(f"DATE '{day.isoformat()}'" for day in exact_days)
                     projections[table] = (
                         f"SELECT p.* FROM ({projections[table]}) AS p "
                         f"WHERE p.ts::date IN ({dates_sql})"
@@ -317,6 +323,11 @@ async def execute_market_sql_task(
                             task, source, source_sql, references, audit,
                             "NOT_REQUIRED_TYPED_DAILY_CLOSE",
                         )
+                if close_comparison and prefer_scoped_sql:
+                    return _scoped_market_result(
+                        task, source, source_sql, references, audit,
+                        "NOT_REQUIRED_TYPED_CLOSE_COMPARISON",
+                    )
                 audit["input_rows"] = references
                 if all(reference["status"] != "ANSWERABLE" for reference in references.values()):
                     # Source capability is checked by real scoped DB reads,

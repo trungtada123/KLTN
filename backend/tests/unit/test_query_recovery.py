@@ -9,6 +9,7 @@ from app.contexts.query.application.query_recovery import (
     recover_financial_equality,
     recover_literal_financial_plan,
     recover_literal_market_quote,
+    recover_market_close_comparison,
     recover_market_news_close,
     recover_named_news_plan,
     recover_revenue_choice,
@@ -32,6 +33,93 @@ CONTEXT = {
         )
     ],
 }
+
+
+@pytest.mark.parametrize(
+    "question,ticker,earlier,later",
+    [
+        (
+            "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026, "
+            "chênh bao nhiêu đồng và bao nhiêu phần trăm?",
+            "FPT", date(2026, 11, 13), date(2026, 11, 16),
+        ),
+        (
+            "So sánh giá đóng cửa FPT ngày 16/11/2026 và 13/11/2026?",
+            "FPT", date(2026, 11, 13), date(2026, 11, 16),
+        ),
+        (
+            "Hãy so sánh giá đóng cửa của Hòa Phát trong hai phiên "
+            "2026-11-10 và 2026-11-13, chênh lệch bao nhiêu đồng/cổ phiếu và phần trăm?",
+            "HPG", date(2026, 11, 10), date(2026, 11, 13),
+        ),
+        (
+            "Giúp tui so sánh giá đóng cửa mã FPT 2 phiên 13/11/2026 và ngày 16/11/2026 nha",
+            "FPT", date(2026, 11, 13), date(2026, 11, 16),
+        ),
+        (
+            "So sánh giá đóng cửa Techcombank (TCB) phiên 2026-11-13 và phiên 2026-11-16",
+            "TCB", date(2026, 11, 13), date(2026, 11, 16),
+        ),
+    ],
+)
+def test_literal_close_comparison_binds_two_exact_sessions_in_chronological_order(
+    question, ticker, earlier, later,
+):
+    plan = recover_market_close_comparison(question, CONTEXT)
+
+    assert plan is not None and plan.action == "execute"
+    assert plan.original_question == question
+    [task] = plan.tasks
+    assert task.service == "market" and task.operation == "return"
+    assert task.interpreted_question == question
+    assert task.metrics == ["price_bars.close"] and task.quote_kind == "daily_close"
+    assert len(task.entities) == 1 and task.entities[0].ticker == ticker
+    assert task.time_scope.kind == "comparison"
+    assert [interval.date for interval in task.time_scope.intervals] == [earlier, later]
+    assert not task.depends_on and not task.missing_fields
+    assert not task.constraints.refresh
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 13/11/2026?",
+        "So sánh giá đóng cửa FPT ngày 2026-11-13 và 13/11/2026?",
+        "So sánh giá đóng cửa FPT ngày 31/02/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 2026-13-16?",
+        "So sánh giá đóng cửa FPT ngày 13/11 và 16/11/2026?",
+        "So sánh giá đóng cửa FPT từ 13/11/2026 đến 16/11/2026?",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026 và 17/11/2026?",
+        "So sánh giá FPT ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá mở cửa FPT ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá khớp FPT ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa và mở cửa FPT ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa FPT điều chỉnh ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa FPT và HPG ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa FPT Retail (FPT) ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa gas ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa XYZ ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa ngày 13/11/2026 và 16/11/2026?",
+        "So sánh giá đóng cửa FPT hôm qua và hôm nay?",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026, vì sao giá giảm?",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026. Dự đoán giá tuần tới.",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026. "
+        "Cho biết tổng tài sản HPG tại 30/06/2025.",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026. "
+        "Trình bày riêng và cho biết tổng tài sản HPG.",
+        "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026. "
+        "Dẫn nguồn và xem tài khoản của tôi còn bao nhiêu tiền.",
+    ],
+)
+def test_literal_close_comparison_declines_invalid_dates_or_changed_and_extra_requests(question):
+    assert recover_market_close_comparison(question, CONTEXT) is None
+
+
+def test_literal_close_comparison_does_not_override_selected_report_context():
+    question = "So sánh giá đóng cửa FPT ngày 13/11/2026 và 16/11/2026?"
+    context = {**CONTEXT, "selected_report": {"document_id": "hpg-report", "ticker": "HPG"}}
+
+    assert recover_market_close_comparison(question, context) is None
 
 
 @pytest.mark.parametrize(

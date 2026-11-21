@@ -65,6 +65,15 @@ _DATED_CLOSE = re.compile(
     r"(?:cua )?" + _PRICE_SUBJECT + r" (?:vao )?(?:ngay |phien )?"
     + _DATE.pattern + r"(?: (?:la )?bao nhieu(?: dong| vnd)?)?" + _PRICE_POLITENESS
 )
+_CLOSE_COMPARISON = re.compile(
+    r"(?:hay |giup (?:minh|toi|tui) )?so sanh gia dong cua (?:cua )?"
+    + _PRICE_SUBJECT + r" (?:trong )?(?:hai phien |2 phien )?(?:ngay |phien )?"
+    + _DATE.pattern + r" va (?:ngay |phien )?" + _DATE.pattern
+    + r"(?:[?,.;]? (?:chenh(?: lech| nhau)?|tang hay giam|thay doi)"
+      r" bao nhieu(?: dong(?:/co phieu| moi co phieu)?| phan tram| ?%)?"
+      r"(?: va (?:bao nhieu )?(?:phan tram|%))?)?"
+    + _PRICE_POLITENESS
+)
 _PUBLISHED_ON = re.compile(r"\b(?:dang|xuat ban) (?:dung |vao )?ngay " + _DATE.pattern)
 _ADDITIONAL_REQUEST = re.compile(
     r"\b(?:va|dong thoi|kem theo) (?:cho biet|cho (?:minh|toi|tui) (?:xem|biet)|"
@@ -472,6 +481,27 @@ def recover_market_news_close(
 
 def _dates(text: str) -> list:
     return [parse_price_request(item).requested_date for item in _DATE.findall(text)]
+
+
+def recover_market_close_comparison(question: str, context: dict) -> QueryPlan | None:
+    """Bind one issuer, two exact historical sessions and a chronological close comparison."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    match = _CLOSE_COMPARISON.fullmatch(text)
+    if not match or not (entity := _literal_price_entity(match, question, context)):
+        return None
+    days = _dates(text)
+    if len(days) != 2 or None in days or days[0] == days[1]:
+        return None
+    task = QueryTask(
+        task_id="literal_close_comparison", service="market", operation="return",
+        interpreted_question=question, entities=[entity], metrics=["price_bars.close"],
+        quote_kind="daily_close", time_scope={
+            "kind": "comparison", "intervals": [{"date": day} for day in sorted(days)],
+        },
+    )
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 
 def _literal_row_periods(text: str) -> tuple[list[dict], str]:

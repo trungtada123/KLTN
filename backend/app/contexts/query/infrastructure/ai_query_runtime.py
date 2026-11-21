@@ -28,6 +28,7 @@ from app.contexts.query.application.financial_scope import (
     unproven_financial_component_scope,
 )
 from app.contexts.query.application.market_sql_results import (
+    is_exact_close_comparison,
     is_opening_gap,
     value_of_market_inputs,
 )
@@ -55,6 +56,7 @@ from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
     recover_financial_equality,
     recover_literal_market_quote,
+    recover_market_close_comparison,
     recover_market_news_close,
     recover_revenue_choice,
 )
@@ -466,7 +468,7 @@ def _opening_gap_summary(task, entities):
 
 
 def question_led_market_plan(plan: QueryPlan, *, scoped_close: bool = False) -> QueryPlan:
-    """Dispatch Market to model SQL unless a known exact close is recovering from planning."""
+    """Dispatch Market to model SQL unless a known price request is recovering from planning."""
     if plan.action != "execute":
         return plan
     markets = [task for task in plan.tasks if task.service == "market"]
@@ -602,6 +604,9 @@ def render_market_section(
                 requested = f" tại ngày {scope.date.isoformat()}"
             elif scope.start and scope.end:
                 requested = f" từ {scope.start.isoformat()} đến {scope.end.isoformat()}"
+            elif is_exact_close_comparison(task):
+                earlier, later = (item.date for item in scope.intervals)
+                requested = f" cho hai phiên {_session_label(earlier)} và {_session_label(later)}"
             elif scope.count:
                 span = "phiên" if scope.unit == "trading_sessions" else "ngày"
                 requested = f" trong {scope.count} {span} được yêu cầu"
@@ -670,8 +675,23 @@ def render_market_section(
             lines.append(f"Từ phiên trước đến phiên sau, {measure} {direction}.")
         elif task.operation == "return" and len(inputs) == 2:
             first, last = inputs
+            change = ""
+            if is_exact_close_comparison(task):
+                delta = Decimal(last["value"]) - Decimal(first["value"])
+                if delta:
+                    movement = "tăng" if delta > 0 else "giảm"
+                    percent = abs(Decimal(output["value"]))
+                    percent_text = f"{percent:.2f}%".replace(".", ",")
+                    if percent < Decimal("0.005"):
+                        percent_text = "dưới 0,01%"
+                    change = (
+                        f"{movement} {_format_market_money(abs(delta))} {price_unit} "
+                        f"({percent_text})"
+                    )
+                else:
+                    change = "không đổi (0,00%)"
             lines.append(
-                f"**{ticker} — {label}: {format_value(output['value'])}**. "
+                f"**{ticker} — {label}: {change or format_value(output['value'])}**. "
                 f"Giá đóng cửa phiên {_session_label(first['date'])}: "
                 f"{_format_market_money(first['value'])} {price_unit}; "
                 f"phiên {_session_label(last['date'])}: "
@@ -947,6 +967,10 @@ async def execute_owned_ai_query(
         bound_dividend = False
         recovered_news = False
         pending = pending_clarification(context) if plan is None else None
+        comparison_recovery_plan = (
+            recover_market_close_comparison(request.question, context)
+            if plan is None and pending is None and not request.options.force_refresh else None
+        )
         mixed_recovery_plan = (
             recover_market_news_close(
                 request.question, context, as_of=request.context.as_of or clock,
@@ -956,6 +980,7 @@ async def execute_owned_ai_query(
             and not request.options.force_refresh else None
         )
         recovered_mixed = False
+        recovered_comparison = False
         if plan is None and reports is not None and reports.unified_chat_enabled:
             if pending:
                 plan = recover_revenue_choice(request.question, pending, context)
@@ -1003,7 +1028,11 @@ async def execute_owned_ai_query(
                     getattr(exc, "provider_status_codes", ()),
                     getattr(exc, "provider_transport_errors", ()),
                 )
-                if mixed_recovery_plan:
+                if comparison_recovery_plan:
+                    plan = comparison_recovery_plan
+                    recovered_comparison = True
+                    base["warnings"].append("market_close_comparison_planner_fallback")
+                elif mixed_recovery_plan:
                     plan = mixed_recovery_plan
                     recovered_mixed = True
                 elif pending is None and settings.news_enabled:
@@ -1011,7 +1040,7 @@ async def execute_owned_ai_query(
                         request.question, context, as_of=request.context.as_of or clock,
                         default_mode=settings.news_mode, ticker=request.context.ticker,
                     )
-                if plan is not None:
+                if plan is not None and not recovered_comparison:
                     recovered_news = True
                     base["warnings"].append(
                         "market_news_planner_fallback" if recovered_mixed else "news_planner_fallback"
@@ -1065,13 +1094,20 @@ async def execute_owned_ai_query(
                     task = task.model_copy(update=updates)
                 tasks.append(task)
             plan = plan.model_copy(update={"tasks": tasks})
-        plan = question_led_market_plan(plan, scoped_close=recovered_mixed)
+        scoped_recovery = recovered_mixed or recovered_comparison
+        plan = question_led_market_plan(plan, scoped_close=scoped_recovery)
         close_fallback = None
         if (mixed_recovery_plan and not recovered_mixed and len(plan.tasks) == 2
                 and set(plan.services) == {"market", "news"}
                 and not any(task.depends_on or task.missing_fields for task in plan.tasks)):
             close_fallback = next((task for task in mixed_recovery_plan.tasks
                                    if task.service == "market" and task.operation == "quote"), None)
+        elif (
+            comparison_recovery_plan and not recovered_comparison and plan.action == "execute"
+            and plan.services == ["market"] and len(plan.tasks) == 1
+            and not (plan.tasks[0].depends_on or plan.tasks[0].missing_fields)
+        ):
+            close_fallback = comparison_recovery_plan.tasks[0]
         base["query_plan"] = plan.model_dump(mode="json")
         compose_scalar = financial_ai and any(
             task.service == "financial" and task.operation == "lookup" for task in plan.tasks
@@ -1108,7 +1144,7 @@ async def execute_owned_ai_query(
             audit = {}
             market_traces[task.task_id] = audit
             recovery = {}
-            if recovered_mixed:
+            if scoped_recovery:
                 recovery["prefer_scoped_sql"] = True
             elif close_fallback:
                 recovery["fallback_close"] = close_fallback.model_copy(update={"task_id": task.task_id})
@@ -1469,7 +1505,13 @@ async def execute_owned_ai_query(
                     and (section.get("verified_numeric") or {}).get("source_id") not in calculation_sources
                 ]
                 base["answer"] = "\n\n".join([financial_summary["answer"], *filter(None, other_answers)])
+        verified_close_comparison = recovered_comparison or any(
+            (section.get("sql_trace") or {}).get("sql_generation")
+            == "NOT_REQUIRED_TYPED_CLOSE_COMPARISON"
+            for section in sections if section["service"] == "market"
+        )
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
+                and not verified_close_comparison
                 and not clarification and not financial_summary
                 and not (handled_disclosure and plan.services == ["financial"])
                 and not (composed_financial and len(sections) == 1)):

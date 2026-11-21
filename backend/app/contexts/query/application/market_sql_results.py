@@ -86,6 +86,14 @@ def is_opening_gap(task: QueryTask) -> bool:
     )
 
 
+def is_exact_close_comparison(task: QueryTask) -> bool:
+    return (
+        task.service == "market" and task.operation == "return"
+        and task.metrics == ["price_bars.close"] and task.quote_kind == "daily_close"
+        and task.time_scope.kind == "comparison" and task.parameters.baseline == "unspecified"
+    )
+
+
 def market_subtraction_dates(task: QueryTask) -> tuple[date, date] | None:
     """Return exact minuend/subtrahend days for supported Market calculations."""
     if task.operation != "calculate":
@@ -367,10 +375,13 @@ def reference_inputs(
                 for row in grouped[ticker]
             ):
                 selected, status = [], "AMBIGUOUS_TRADE_TIME"
-        if task.operation == "calculate" and len({row["date"] for row in selected}) < len(selected):
+        if ((task.operation == "calculate" or is_exact_close_comparison(task))
+                and len({row["date"] for row in selected}) < len(selected)):
             selected, status = [], "AMBIGUOUS_SESSION"
         elif any(row["value"] is None for row in selected):
             status = "MISSING_METRIC"
+        elif is_exact_close_comparison(task) and any(row["value"] <= 0 for row in selected):
+            status = "INVALID_PRICE"
         if required and len(selected) < required and status != "AMBIGUOUS_SESSION":
             status = "INSUFFICIENT_COVERAGE"
         result[ticker] = {"status": status, "inputs": selected, "required_rows": required}

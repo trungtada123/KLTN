@@ -852,6 +852,59 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
         assert "Phần Thị trường chưa được truy vấn" in result["answer"]
 
 
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
+def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):
+    browser, market, _ = client
+    question = (
+        "So sánh giá đóng cửa AAA ngày 05/11/2026 và 06/11/2026, "
+        "chênh bao nhiêu đồng và bao nhiêu phần trăm?"
+    )
+
+    async def interpret(question, context, user_id, gateway):
+        if failure == "planner":
+            raise runtime.GeminiUnavailable("Gemini provider unavailable", status_code=503)
+        return plan(question)
+
+    async def close_comparison(task, **kwargs):
+        if failure == "planner":
+            assert task.operation == "return" and kwargs["prefer_scoped_sql"]
+        else:
+            assert task.operation == "query"
+            task = kwargs["fallback_close"]
+        dates = [item.date for item in task.time_scope.intervals]
+        assert dates == [date(2026, 11, 5), date(2026, 11, 6)]
+        kwargs["audit_sink"].update(sql_generation="NOT_REQUIRED_TYPED_CLOSE_COMPARISON",
+                                    fallback_reason="model_close_unavailable", sql_origin="scoped")
+        if failure == "missing_session":
+            output = dict(status="NO_DATA", inputs=[], value=None)
+        else:
+            output = dict(status="ANSWERABLE", sample_count=2, value=Decimal("-1.5317"), inputs=[
+                {"date": "2026-11-05", "value": Decimal(45700)},
+                {"date": "2026-11-06", "value": Decimal(45000)},
+            ])
+        return {"status": "source_limited" if failure == "missing_session" else "complete",
+                "market": {"entities": {"AAA": output}}, "sql_trace": kwargs["audit_sink"]}
+
+    async def unused_synthesis(*args, **kwargs):
+        raise AssertionError("The verified comparison is already complete")
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", close_comparison)
+    monkeypatch.setattr(runtime, "synthesize_answer", unused_synthesis)
+    response = ask(browser, new_conversation(browser), question)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["sections"]) == 1, body
+    if failure == "missing_session":
+        assert body["status"] == "partial"
+        assert "Chưa có đủ dữ liệu" in body["answer"] and "1,53%" not in body["answer"]
+    else:
+        assert body["status"] == "success", body
+        assert all(value in body["answer"] for value in ("giảm 700", "1,53%", "45.700", "45.000"))
+    assert "05/11/2026" in body["answer"] and "06/11/2026" in body["answer"]
+
+
 def test_disclosure_misroute_does_not_execute_market(client, monkeypatch):
     browser, market, _ = client
     seen = []

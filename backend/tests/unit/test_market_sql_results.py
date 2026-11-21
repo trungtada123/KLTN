@@ -280,6 +280,23 @@ def test_market_absolute_delta_does_not_substitute_missing_or_duplicate_dates(so
     assert output["entities"]["AAA"]["value"] is None
 
 
+@pytest.mark.parametrize(("source", "status"), [
+    (rows()[1:], "NO_DATA"),
+    (rows()[:-1], "NO_DATA"),
+    (rows(values=(10, 12, None)), "MISSING_METRIC"),
+    (rows(values=(0, 12, 8)), "INVALID_PRICE"),
+    ([*rows(), {**rows()[0], "id": "duplicate"}], "AMBIGUOUS_SESSION"),
+])
+def test_exact_close_comparison_keeps_invalid_or_missing_sessions_unavailable(source, status):
+    task = make_task(operation="return", quote_kind="daily_close", time_scope={
+        "kind": "comparison", "intervals": [{"date": "2024-02-07"}, {"date": "2024-02-09"}],
+    })
+    results = validate_market_rows(task, [], reference_inputs(task, source, ASOF), aggregate=False)
+    assert results["status"] == "SOURCE_LIMITED"
+    assert results["entities"]["AAA"]["status"] == status
+    assert results["entities"]["AAA"]["value"] is None
+
+
 @pytest.mark.parametrize(("formula", "metric", "scope"), [
     ("ratio", "price_bars.close",
      {"kind": "date_range", "start": "2024-02-07", "end": "2024-02-09"}),
