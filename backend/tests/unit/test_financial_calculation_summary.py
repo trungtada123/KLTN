@@ -124,6 +124,29 @@ async def test_growth_summary_preserves_the_reported_currency_change(rewrite, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("omit_inputs", [False, True])
+async def test_growth_summary_includes_both_source_values_when_requested(omit_inputs):
+    section = _verified_section()
+    section["answer"] = "Chênh lệch là -910.529 triệu đồng, tỷ lệ thay đổi -6,78%."
+    section["calculation"]["absolute_change"] = {"value": "-910529", "unit": "million_vnd"}
+    rewrite = "Thu nhập {result1}, chênh lệch {amount1}."
+    if not omit_inputs:
+        rewrite += " Kỳ này là {current1}, kỳ trước là {prior1}."
+    gateway = SimpleNamespace(
+        _allow=Mock(), _generate=AsyncMock(return_value=json.dumps({"answer": rewrite})),
+    )
+
+    summary, _ = await compose_financial_calculations(
+        "Tính chênh lệch tiền và tỷ lệ, nêu hai số gốc.", [section], gateway,
+        user_id="guest", deadline=monotonic() + 10, settings=None,
+    )
+
+    assert summary["mode"] == ("fallback" if omit_inputs else "ai")
+    for amount in ("12.511.958", "13.422.487", "-910.529", "6,78%"):
+        assert amount in summary["answer"]
+
+
+@pytest.mark.asyncio
 async def test_financial_composition_uses_certified_results_and_cites_only_existing_sources():
     section = _verified_section()
     gateway = SimpleNamespace(

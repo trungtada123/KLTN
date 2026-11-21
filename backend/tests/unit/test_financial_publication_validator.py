@@ -5,7 +5,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from app.integrations import financial_query_tasks
+from app.integrations import financial_publication_validator, financial_query_tasks
 from app.integrations.financial_publication_validator import (
     _column_duration_period,
     _merged_cell_lines,
@@ -23,6 +23,29 @@ from app.integrations.financial_publication_validator import (
     table_matches,
 )
 from test_financial_query_tasks import Reports, cell, executor, task
+
+
+def test_registered_source_snapshot_transports_vietnamese_as_utf8(tmp_path, monkeypatch):
+    runner = financial_publication_validator.subprocess.run
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+
+    def source_reader(command, **kwargs):
+        assert kwargs["encoding"] == "utf-8"
+        options = command[1:command.index("-m")]
+        program = (
+            "import json, sys; assert sys.flags.utf8_mode; "
+            "print(json.dumps({'manifest_hash': 'manifest', "
+            "'label': 'K\\u1ef3 tr\\u01b0\\u1edbc'}, ensure_ascii=False))"
+        )
+        return runner([command[0], *options, "-c", program], **kwargs)
+
+    monkeypatch.setattr(financial_publication_validator.subprocess, "run", source_reader)
+    monkeypatch.setattr(financial_publication_validator, "_pins_valid", lambda _: True)
+
+    result = financial_publication_validator._snapshot(str(tmp_path), "manifest", "test-report")
+
+    assert result["label"] == "Kỳ trước"
 
 
 def test_six_month_column_headers_prove_exact_comparative_period():

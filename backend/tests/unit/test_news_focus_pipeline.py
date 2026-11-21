@@ -70,6 +70,78 @@ def test_latest_issuer_preserves_user_requested_product_topic():
     assert query.search_focus.required_topic_groups
 
 
+@pytest.mark.parametrize("topic", ["phương án cổ tức", "phương án trả cổ tức", "kế hoạch cổ tức"])
+@pytest.mark.parametrize("planned_topics", [[], ["cổ tức"]])
+def test_archived_dividend_plan_matches_reporting_variants_on_the_exact_publication_day(
+    topic, planned_topics,
+):
+    question = (
+        f"Chỉ xem kho tin đã lưu. Tìm tin về {topic} của HPG đăng đúng ngày "
+        "08/04/2025, cho mình link bài gốc."
+    )
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "HPG", "ticker": "HPG"}],
+        time_scope={"kind": "date", "date": "2025-04-08"},
+        constraints={"source_mode": "saved", "event": topic, "topics": planned_topics},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    published = datetime(2025, 4, 8, 13, 30, 5, tzinfo=UTC)
+    wanted = document(
+        "dividend-plan", "Hòa Phát điều chỉnh phương án trả cổ tức bằng cổ phiếu với tỷ lệ 20%.",
+        title="HPG thông qua phương án chi trả cổ tức",
+    ).model_copy(update={"published_at": published, "country": "VN", "tickers": ["HPG"]})
+    rejected = [
+        document(
+            "next-day", "Hòa Phát công bố kế hoạch trả cổ tức khác cho cổ đông.",
+            title="HPG công bố kế hoạch cổ tức mới",
+        ).model_copy(update={
+            "published_at": published + timedelta(days=1), "country": "VN", "tickers": ["HPG"],
+        }),
+        document(
+            "different-issuer", "Techcombank điều chỉnh phương án trả cổ tức bằng cổ phiếu với tỷ lệ 20%.",
+            title="TCB thông qua phương án cổ tức",
+        ).model_copy(update={"published_at": published, "country": "VN", "tickers": ["TCB"]}),
+        document(
+            "different-event", "Hòa Phát thông qua phương án phát hành cổ phiếu riêng lẻ cho nhà đầu tư.",
+            title="HPG huy động vốn",
+        ).model_copy(update={"published_at": published, "country": "VN", "tickers": ["HPG"]}),
+    ]
+
+    assert query.window_basis == "publication" and query.explicit_window
+    assert query.window_start == datetime(2025, 4, 7, 17, tzinfo=UTC)
+    assert query.window_end == datetime(2025, 4, 8, 17, tzinfo=UTC)
+    assert [row.id for row in retrieve_news(query, [*rejected, wanted]).documents] == [wanted.id]
+    result = NewsService().answer(query, [*rejected, wanted])
+    assert result["status"] == "success"
+    assert result["claims"]
+    assert {
+        evidence["source_document_id"]
+        for claim in result["claims"] for evidence in claim["evidence"]
+    } == {wanted.id}
+
+
+@pytest.mark.parametrize("qualifier", ["tiền mặt", "bằng cổ phiếu"])
+def test_dividend_plan_aliases_keep_explicit_payment_qualifiers(qualifier):
+    topic = f"phương án cổ tức {qualifier}"
+    question = f"Chỉ xem kho tin đã lưu. Tìm tin {topic} của HPG đăng đúng ngày 08/04/2025."
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "HPG", "ticker": "HPG"}],
+        time_scope={"kind": "date", "date": "2025-04-08"},
+        constraints={"source_mode": "saved", "event": topic},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    unrelated = document(
+        "unqualified-dividend", "Hòa Phát điều chỉnh phương án trả cổ tức cho cổ đông.",
+        title="HPG điều chỉnh cổ tức",
+    ).model_copy(update={
+        "published_at": datetime(2025, 4, 8, 13, 30, tzinfo=UTC),
+        "country": "VN", "tickers": ["HPG"],
+    })
+    assert not retrieve_news(query, [unrelated]).documents
+
+
 def test_live_steel_partnership_matches_equivalent_reporting_and_excludes_unrelated_topics():
     question = "Tin gì mới về hợp tác sản xuất thép của Hòa Phát trong 48 giờ qua?"
     topic = "hợp tác sản xuất thép"

@@ -598,8 +598,8 @@ def _snapshot(bundle: str, manifest_hash: str, document_id: str) -> dict:
     if timeout <= 0 or waiting and waiting[1].is_set():
         raise ValueError("Financial source proof deadline exhausted")
     completed = subprocess.run(
-        [sys.executable, "-B", "-m", __name__, bundle, document_id],
-        capture_output=True, text=True, check=True, timeout=timeout,
+        [sys.executable, "-X", "utf8", "-B", "-m", __name__, bundle, document_id],
+        capture_output=True, text=True, encoding="utf-8", check=True, timeout=timeout,
     )
     value = json.loads(completed.stdout)
     if value.get("manifest_hash") != manifest_hash or not _pins_valid(value):

@@ -426,6 +426,10 @@ _RECENT_TOPIC_ALIASES = (
         ("Basel", "BCBS", "Basel Committee on Banking Supervision"),
     ),
 )
+_DIVIDEND_PLAN_ALIASES = (
+    "phương án cổ tức", "phương án trả cổ tức", "phương án chi trả cổ tức",
+    "kế hoạch cổ tức", "kế hoạch trả cổ tức", "kế hoạch chi trả cổ tức",
+)
 
 _BRAND_RANKING = re.compile(
     r"\b(?:bang xep hang|xep hang|top) (?:[0-9]+ )?(?:cac )?thuong hieu "
@@ -464,6 +468,10 @@ def _recent_topic_group(phrase: str, original: str) -> tuple[str, ...]:
 
 
 def _recent_topic_groups(phrase: str, original: str) -> tuple[tuple[str, ...], ...]:
+    # These reporting phrases name the same dividend plan. Match the complete
+    # topic so cash/share qualifiers keep their more specific source contract.
+    if phrase in {fold_text(alias) for alias in _DIVIDEND_PLAN_ALIASES}:
+        return (_DIVIDEND_PLAN_ALIASES,)
     if _PRIVATE_EQUITY_OFFERING.fullmatch(phrase):
         return _PRIVATE_EQUITY_ALIASES, _PRIVATE_EQUITY_TERMS
     if re.fullmatch(_ROBOTICS_COMPETITION, phrase):

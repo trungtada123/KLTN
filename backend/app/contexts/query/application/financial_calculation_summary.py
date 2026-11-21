@@ -31,7 +31,8 @@ QUAN TRỌNG: trường answer không được có bất kỳ chữ số nào ng
 Viết nguyên chỗ giữ chỗ, ví dụ {result1}, tuyệt đối không chép giá trị mà chỗ đó đại diện.
 Dùng đúng một lần từng chỗ giữ chỗ bắt buộc trong required. Dùng ô tùy chọn cho kỳ nếu cần.
 Kết quả đã có đơn vị và có thể có hướng tăng/giảm. Đừng thêm đơn vị hoặc đảo hướng.
-Chỉ viết kết luận và ý nghĩa, không lặp danh sách số gốc, không chép ngày từ câu hỏi,
+Chỉ viết kết luận và ý nghĩa. Nêu số gốc khi required có các ô cho hai kỳ.
+Không chép ngày từ câu hỏi,
 không thêm nguyên nhân, dự đoán, lời khuyên, số liệu khác, URL, Markdown hay tiêu đề.
 Ví dụ đúng: {"answer":"Trong kỳ này, khoản cần tìm của công ty là {result1}."}
 Ví dụ đúng: {"answer":"Biên lãi gộp đi từ {prior1} lên {current1}, tức {result1}."}
@@ -188,6 +189,19 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
             slot("base", "100 đồng")
         fallback = f"Kỳ đang xét là {displays[0]}, kỳ so sánh là {displays[1]}."
         fallback += f" Chênh lệch là {result}." if signed else f" So với kỳ trước, kết quả {result}."
+    if operation == "percent_change" and len(proofs) == 2 and re.search(
+        r"\b(?:số (?:liệu )?gốc|giá trị (?:của )?từng kỳ)\b", question, re.IGNORECASE,
+    ):
+        current, prior = proofs
+        if (current.get("day") and prior.get("day") and current["day"] > prior["day"]
+                and all(proof.get("unit") in _DISPLAY_UNITS for proof in proofs)):
+            for name, proof in zip(("current", "prior"), proofs, strict=True):
+                slot(name, _shown(proof["value"], proof["unit"]))
+            sources = " ".join(
+                f"Kỳ kết thúc ngày {_period_text(proof['day'])} là {slots[f'{name}{index}']}."
+                for name, proof in zip(("current", "prior"), proofs, strict=True)
+            )
+            fallback = f"{section['answer']}\n\n{sources}"
     comparison = calculation.get("comparison") or {}
     if comparison.get("kind") == "equals":
         relation = "bằng" if comparison["matches"] else "khác"
