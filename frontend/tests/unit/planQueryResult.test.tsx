@@ -33,6 +33,29 @@ function renderResult(result: QueryResponse, current = true, retry = false) {
     onFinancialAlternative={() => undefined} /></MemoryRouter>);
 }
 
+const priceComparison: QuerySection = {
+  task_id: "market-compare", service: "market", status: "complete", answer: "Tìm thấy 2 dòng dữ liệu thị trường.",
+  claims: [], warnings: [], market_query: {
+    columns: [
+      { name: "ticker", description: "Mã chứng khoán của cổ phiếu", kind: "text", unit: "văn bản" },
+      { name: "start_date", description: "Ngày giao dịch đầu kỳ khoảng một tháng trước", kind: "date", unit: "ngày" },
+      { name: "close_start", description: "Giá đóng cửa tại phiên giao dịch đầu kỳ", kind: "number", unit: "đồng mỗi cổ phiếu" },
+      { name: "end_date", description: "Ngày giao dịch gần nhất cuối kỳ", kind: "date", unit: "ngày" },
+      { name: "close_end", description: "Giá đóng cửa tại phiên giao dịch gần nhất", kind: "number", unit: "đồng mỗi cổ phiếu" },
+      { name: "percent_return", description: "Tỷ suất sinh lợi trong khoảng một tháng", kind: "number", unit: "phần trăm" },
+    ],
+    rows: [
+      { ticker: "FPT", start_date: "2026-10-20T00:00:00+07:00", close_start: "57400.000000",
+        end_date: "2026-11-20T00:00:00+07:00", close_end: "45000.000000", percent_return: "-21.60278745644599303100" },
+      { ticker: "VCB", start_date: "2026-10-20T00:00:00+07:00", close_start: "55800.000000",
+        end_date: "2026-11-20T00:00:00+07:00", close_end: "50200.000000", percent_return: "-10.03584229390681003600" },
+    ],
+    row_count: 2, interpretation: "Hai mốc đóng cửa", assumptions: ["Giá chưa điều chỉnh"],
+    verification: "read_only_sql_execution", source_context: { history_snapshot_id: "snapshot-prices",
+      history_as_of: "2026-11-21T13:49:54+00:00", observation_as_of: "2026-11-21T15:23:20+00:00", observations_immutable: false },
+  },
+};
+
 describe("plan results", () => {
   it("labels simulated market data without marking cached SSI as simulated", () => {
     const market: QuerySection = {
@@ -64,6 +87,74 @@ describe("plan results", () => {
     expect(html).toContain(">—</td>");
     expect(html).toContain("Giá chưa điều chỉnh");
     expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+  });
+
+  it.each([true, false])("renders one compact comparison for current and saved turns (%s current)", (current) => {
+    const html = renderResult({ ...base, status: "success", sections: [priceComparison],
+      synthesis: { answer: "Tổng hợp lặp lại từng số và ngày", source_refs: ["E1"] } }, current);
+    expect(html).toContain("FPT giảm mạnh hơn VCB");
+    expect(html.match(/20\/10\/2026/g)).toHaveLength(1);
+    expect(html.match(/20\/11\/2026/g)).toHaveLength(1);
+    expect(html).toContain("57.400");
+    expect(html).toContain("-21,60%");
+    expect(html).toContain("-10,04%");
+    expect(html).toContain('title="-21.60278745644599303100"');
+    expect(html).not.toContain("Tổng hợp lặp lại từng số và ngày");
+    expect(html).not.toContain("Tìm thấy 2 dòng dữ liệu thị trường");
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
+    expect(html).toContain("snapshot-prices");
+    expect(html).toContain("trace-a");
+  });
+
+  it("keeps unequal or missing trading periods visible without a comparison headline", () => {
+    const original = priceComparison.market_query!;
+    const rows = original.rows.map((row, index) => index === 1
+      ? { ...row, start_date: "2026-10-21", percent_return: null } : row);
+    const section = { ...priceComparison, market_query: { ...original, rows } };
+    const html = renderResult({ ...base, sections: [section], synthesis: {
+      answer: "Phần dữ liệu còn thiếu", source_refs: ["E1"],
+    } });
+    expect(html).not.toContain("giảm mạnh hơn");
+    expect(html).toContain("Phần dữ liệu còn thiếu");
+    expect(html).toContain("21/10/2026");
+    expect(html).toContain("Dấu — cho biết cột chưa có dữ liệu.");
+  });
+
+  it("compacts Vietnamese column aliases and a shared currency in saved SQL results", () => {
+    const original = priceComparison.market_query!;
+    const aliases: Record<string, string> = {
+      ticker: "ma_chung_khoan", start_date: "ngay_bat_dau", end_date: "ngay_ket_thuc",
+      close_start: "gia_dau_ky", close_end: "gia_cuoi_ky", percent_return: "ty_suat_sinh_loi",
+    };
+    const columns = original.columns.map(column => ({ ...column,
+      name: aliases[column.name] ?? column.name,
+      unit: column.unit === "đồng mỗi cổ phiếu" ? "đồng trên một cổ phiếu" : column.unit,
+    }));
+    const rows = original.rows.map(row => ({ ...Object.fromEntries(Object.entries(row).map(
+      ([key, value]) => [aliases[key] ?? key, value])), dong_tien: "VND" }));
+    const section: QuerySection = { ...priceComparison, market_query: { ...original, rows, columns: [
+      ...columns, { name: "dong_tien", description: "Đơn vị tiền tệ", kind: "text", unit: "không có" },
+    ] } };
+    const result = { ...base, sections: [section], synthesis: { answer: "Dữ liệu tổng hợp lặp", source_refs: [] } };
+    const html = renderResult(result);
+    expect(html).toContain("FPT giảm mạnh hơn VCB");
+    expect(html).toContain("đồng/cổ phiếu");
+    expect(html).not.toContain("Dữ liệu tổng hợp lặp");
+    const differentCurrencies = rows.map((row, index) => index ? { ...row, dong_tien: "USD" } : row);
+    const mixed = { ...section, market_query: { ...section.market_query!, rows: differentCurrencies } };
+    expect(renderResult({ ...result, sections: [mixed] })).toContain("Dữ liệu tổng hợp lặp");
+  });
+
+  it("keeps the concise comparison when SQL supplies prices and returns without exact dates", () => {
+    const query = priceComparison.market_query!;
+    const columns = query.columns.filter(column => column.kind !== "date");
+    const rows = query.rows.map(row => Object.fromEntries(columns.map(column => [column.name, row[column.name]])));
+    const section = { ...priceComparison, market_query: { ...query, columns, rows } };
+    const html = renderResult({ ...base, sections: [section] });
+    expect(html).toContain("So sánh giá đóng cửa");
+    expect(html).toContain("-21,60%");
+    expect(html).not.toContain("20/10/2026");
+    expect(html).not.toContain("20/11/2026");
   });
 
   it("keeps market, news and original PDF sources visible in one answer", () => {

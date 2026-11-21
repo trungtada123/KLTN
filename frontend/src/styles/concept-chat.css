@@ -474,6 +474,55 @@
 
 .chat-answer-heading > div { gap: 6px 9px; }
 .chat-answer-kicker { color: var(--text-main); font: 600 14px/1.4 var(--chat-ui); }
+.market-sql-answer { min-width: 0; }
+.market-answer-heading h3 {
+  margin: 0;
+  color: var(--text-main);
+  font: 600 19px/1.35 var(--chat-ui);
+}
+.market-answer-heading p, .market-answer-note {
+  margin: 5px 0 0;
+  color: var(--text-secondary);
+  font: 400 13px/1.55 var(--chat-ui);
+}
+.market-answer-table {
+  max-width: 100%;
+  margin: 14px 0 0;
+  overflow-x: auto;
+  border: 1px solid var(--border-main);
+  border-radius: 10px;
+}
+.market-answer-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 500 13px/1.5 var(--chat-ui);
+  font-variant-numeric: tabular-nums;
+}
+.market-answer-table th, .market-answer-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: middle;
+}
+.market-answer-table thead th { color: var(--text-secondary); background: var(--bg-canvas); font-weight: 600; }
+.market-answer-table thead small { display: block; color: var(--text-muted); font-weight: 400; }
+.market-answer-table tbody th { font-weight: 650; }
+.market-answer-table tbody td { white-space: nowrap; }
+.market-answer-table tbody tr:last-child > * { border-bottom: 0; }
+.market-answer-table .market-answer-number,
+.market-answer-comparison tr > :not(:first-child) { text-align: right; }
+.market-answer-comparison thead th { white-space: nowrap; }
+.market-answer-comparison tbody td:last-child { font-weight: 650; }
+.market-answer-up { color: var(--price-up); }
+.market-answer-down { color: var(--price-down); }
+.market-answer-sources > p, .market-answer-sources > ul { font: 400 13px/1.55 var(--chat-ui); }
+.market-answer-sources > ul { padding-left: 20px; }
+
+@media (max-width: 560px) {
+  .market-sql-answer { padding: 16px; }
+  .market-answer-table th, .market-answer-table td { padding-inline: 8px; }
+}
+
 .chat-result-pill { gap: 5px; padding: 4px 8px; border: 1px solid var(--border-main); background: var(--bg-surface); color: var(--text-muted); font: 500 12px/1.35 var(--chat-ui); }
 .chat-result-pill.is-success { border-color: color-mix(in srgb, var(--state-success, var(--price-up)) 28%, var(--border-main)); background: color-mix(in srgb, var(--state-success, var(--price-up)) 9%, var(--bg-surface)); color: var(--state-success, var(--price-up)); }
 
@@ -805,6 +854,10 @@
 
 @media (max-width: 840px) {
   .chat-thread-anchor { scroll-margin-bottom: 230px; }
+}
+
+@media (max-width: 767px) {
+  .chat-thread:has(.market-sql-answer) .chat-thread-anchor { scroll-margin-bottom: 262px; }
 }
 
 @media (min-width: 768px) and (max-width: 840px) {

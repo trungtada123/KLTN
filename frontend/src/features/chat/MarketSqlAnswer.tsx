@@ -1,0 +1,200 @@
+import { ChevronDown } from "lucide-react";
+
+import type { QuerySection } from "../../types/api";
+import { hasSimulatedMarketClaims } from "../news/newsPresentation";
+
+type MarketQuery = NonNullable<QuerySection["market_query"]>;
+type Column = MarketQuery["columns"][number];
+type ComparisonRow = { ticker: string; start: unknown; end: unknown; change: number; rawChange: unknown };
+type Comparison = { period: string | null; rows: ComparisonRow[]; unit: string; prices: [Column, Column] };
+
+const PERCENT = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const MARKET_DATE = new Intl.DateTimeFormat("vi-VN", {
+  day: "2-digit", month: "2-digit", year: "numeric", timeZone: "Asia/Ho_Chi_Minh",
+});
+const MARKET_TIME = new Intl.DateTimeFormat("vi-VN", {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone: "Asia/Ho_Chi_Minh",
+});
+const DECIMAL = /^(-?)(\d+)(?:\.(\d+))?$/;
+const TICKER_NAMES = ["ticker", "symbol", "ma_chung_khoan", "ma_co_phieu"];
+const CURRENCY_NAMES = ["currency", "dong_tien", "tien_te"];
+
+function marketUnit(column: Column): string {
+  const unit = column.unit.trim();
+  if (column.kind !== "number" || /^(?:none|không đơn vị)$/i.test(unit)) return "";
+  if (/^(?:%|percent|phần trăm)$/i.test(unit)) return "%";
+  if (/^(?:vnd|vnđ|đồng)(?:\s*(?:\/|mỗi|trên)\s*(?:một\s+)?cổ phiếu)$/i.test(unit)) return "đồng/cổ phiếu";
+  return unit;
+}
+
+function finiteNumber(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || !DECIMAL.test(value))) return null;
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : null;
+}
+
+function formatPercent(amount: number): string {
+  if (amount !== 0 && Math.abs(amount) < 0.005) return `${amount < 0 ? "Giảm" : "Tăng"} <0,01%`;
+  return `${amount > 0 ? "+" : ""}${PERCENT.format(amount === 0 ? 0 : amount)}%`;
+}
+
+function marketDate(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (dateOnly) return `${dateOnly[3]}/${dateOnly[2]}/${dateOnly[1]}`;
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(value)) return null;
+  const iso = value.replace(" ", "T");
+  const hasOffset = /(?:Z|[+-]\d{2}:\d{2})$/.test(iso);
+  const stamp = new Date(hasOffset ? iso : `${iso}+07:00`);
+  if (Number.isNaN(stamp.getTime())) return null;
+  const day = MARKET_DATE.format(stamp);
+  const time = MARKET_TIME.format(stamp);
+  return time === "00:00:00" && stamp.getUTCMilliseconds() === 0 ? day : `${day} ${time}`;
+}
+
+function displayCell(value: unknown, column: Column): string {
+  if (value == null) return "—";
+  const raw = String(value);
+  if (column.kind === "date") return marketDate(value) ?? raw;
+  if (column.kind === "boolean" && typeof value === "boolean") return value ? "Có" : "Không";
+  if (column.kind !== "number") return raw;
+  const amount = finiteNumber(value);
+  if (marketUnit(column) === "%" && amount !== null) return formatPercent(amount);
+  const match = DECIMAL.exec(raw);
+  if (!match) return raw;
+  const [, sign = "", digits = "", decimals = ""] = match;
+  const fraction = decimals.replace(/0+$/, "");
+  const whole = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return sign + whole + (fraction ? "," + fraction.slice(0, 6) + (fraction.length > 6 ? "…" : "") : "");
+}
+
+function displayLabel(column: Column): string {
+  const labels: Record<string, string> = {
+    ticker: "Mã", symbol: "Mã", ma_chung_khoan: "Mã", ma_co_phieu: "Mã", dong_tien: "Tiền tệ",
+    start_date: "Ngày đầu kỳ", end_date: "Ngày cuối kỳ",
+    ngay_bat_dau: "Ngày đầu kỳ", ngay_ket_thuc: "Ngày cuối kỳ", gia_dau_ky: "Giá đầu kỳ",
+    gia_cuoi_ky: "Giá cuối kỳ", ty_suat_sinh_loi: "Thay đổi", ty_le_thay_doi: "Thay đổi",
+    close_start: "Giá đầu kỳ", close_end: "Giá cuối kỳ", percent_return: "Thay đổi",
+  };
+  return labels[column.name] ?? (column.description || column.name);
+}
+
+export function marketCloseComparison(section?: QuerySection): Comparison | null {
+  const query = section?.market_query;
+  if (section?.service !== "market" || section.status !== "complete" || !query ||
+      query.rows.length < 2) return null;
+  const lineage = section.sql_trace?.column_lineage as Record<string, string[] | undefined> | undefined;
+  const ticker = query.columns.find(column => column.kind === "text" && (
+    TICKER_NAMES.includes(column.name) || lineage?.[column.name]?.includes("instruments.ticker")
+  ));
+  const currency = query.columns.find(column => column.kind === "text" && (
+    CURRENCY_NAMES.includes(column.name) || lineage?.[column.name]?.includes("instruments.currency")
+  ));
+  const dates = query.columns.filter(column => column.kind === "date");
+  const prices = query.columns.filter(column => column.kind === "number" && marketUnit(column) !== "%" && (
+    lineage?.[column.name]?.includes("price_bars.close") || /\bclose\b/i.test(column.name.replaceAll("_", " "))
+    || /(?:^|\s)giá đóng cửa(?=\s|$)/i.test(column.description)
+  ));
+  const changes = query.columns.filter(column => column.kind === "number" && marketUnit(column) === "%");
+  if (!ticker || (dates.length !== 0 && dates.length !== 2) || prices.length !== 2 ||
+      changes.length !== 1 || query.columns.length !== 4 + dates.length + Number(Boolean(currency))) return null;
+  const [from, to] = dates;
+  const [start, end] = prices;
+  const [change] = changes;
+  const first = query.rows[0];
+  if (!start || !end || !change || !first) return null;
+  const unit = marketUnit(start);
+  if (!unit || unit !== marketUnit(end)) return null;
+  const currencyCode = currency ? first[currency.name] : null;
+  if (currency && (typeof currencyCode !== "string" || !/^[A-Z]{3}$/.test(currencyCode))) return null;
+  const firstDay = from ? marketDate(first[from.name]) : null;
+  const lastDay = to ? marketDate(first[to.name]) : null;
+  if (from && to && (!firstDay || !lastDay || firstDay.includes(" ") || lastDay.includes(" ") ||
+      firstDay.split("/").reverse().join("-") >= lastDay.split("/").reverse().join("-"))) return null;
+  const rows: ComparisonRow[] = [];
+  const symbols = new Set<string>();
+  for (const row of query.rows) {
+    const symbol = row[ticker.name];
+    const opening = finiteNumber(row[start.name]);
+    const closing = finiteNumber(row[end.name]);
+    const pct = finiteNumber(row[change.name]);
+    if (typeof symbol !== "string" || !/^[A-Z][A-Z\d&]{1,15}$/.test(symbol) || symbols.has(symbol) ||
+        (currency && row[currency.name] !== currencyCode) ||
+        (from && marketDate(row[from.name]) !== firstDay) || (to && marketDate(row[to.name]) !== lastDay) ||
+        opening === null || closing === null || pct === null || opening <= 0 || closing <= 0 ||
+        Math.abs((closing / opening - 1) * 100 - pct) > 0.005) return null;
+    symbols.add(symbol);
+    rows.push({ ticker: symbol, start: row[start.name], end: row[end.name], change: pct, rawChange: row[change.name] });
+  }
+  const shownUnit = currencyCode && currencyCode !== "VND" && !unit.includes(String(currencyCode))
+    ? `${unit} · ${String(currencyCode)}` : unit;
+  const period = firstDay && lastDay ? `${firstDay} – ${lastDay}` : null;
+  return { period, rows, unit: shownUnit, prices: [start, end] };
+}
+
+function comparisonHeadline(rows: ComparisonRow[]): string {
+  const [low, high] = [...rows].sort((a, b) => a.change - b.change);
+  if (rows.length !== 2 || !low || !high) return "So sánh giá đóng cửa";
+  if (Math.abs(low.change - high.change) < 0.005) return `${low.ticker} và ${high.ticker} biến động tương đương`;
+  if (low.change < 0 && high.change < 0) return `${low.ticker} giảm mạnh hơn ${high.ticker}`;
+  if (low.change > 0) return `${high.ticker} tăng mạnh hơn ${low.ticker}`;
+  if (low.change < 0 && high.change > 0) return `${low.ticker} giảm, ${high.ticker} tăng`;
+  return low.change < 0 ? `${low.ticker} giảm, ${high.ticker} đi ngang` : `${high.ticker} tăng, ${low.ticker} đi ngang`;
+}
+
+function priceTone(amount: number | null): string | undefined {
+  return amount ? amount > 0 ? "market-answer-up" : "market-answer-down" : undefined;
+}
+
+export function MarketSqlAnswer({ section, traceId, comparison }: {
+  section: QuerySection; traceId: string; comparison: Comparison | null;
+}) {
+  const query = section.market_query;
+  if (!query) return null;
+  const simulated = hasSimulatedMarketClaims(section.claims);
+  const hasMissingData = query.rows.some(row => query.columns.some(column => row[column.name] == null));
+  const source = query.source_context;
+  return <section className="chat-answer market-sql-answer" aria-label="Kết quả SQL thị trường">
+    {comparison ? <header className="market-answer-heading">
+      <h3>{comparison.period ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa"}</h3>
+      <p>{comparison.period && `${comparison.period} · `}Giá đóng cửa, {comparison.unit}</p>
+    </header> : <h3 className="chat-answer-kicker">{simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường"}</h3>}
+    {comparison && simulated && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
+    {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
+    {query.rows.length > 0 && <div className="market-answer-table" tabIndex={0} aria-label="Bảng kết quả truy vấn">
+      {comparison ? <table className="market-answer-comparison">
+        <thead><tr><th scope="col">Mã</th><th scope="col">Đầu kỳ</th><th scope="col">Cuối kỳ</th><th scope="col">Thay đổi</th></tr></thead>
+        <tbody>{comparison.rows.map(row => <tr key={row.ticker}>
+          <th scope="row">{row.ticker}</th>
+          <td title={String(row.start)}>{displayCell(row.start, comparison.prices[0])}</td>
+          <td title={String(row.end)}>{displayCell(row.end, comparison.prices[1])}</td>
+          <td className={priceTone(row.change)} title={String(row.rawChange)}>{formatPercent(row.change)}</td>
+        </tr>)}</tbody>
+      </table> : <table>
+        <thead><tr>{query.columns.map(column => {
+          const unit = marketUnit(column);
+          return <th scope="col" key={column.name} title={column.description || column.name}
+            className={column.kind === "number" ? "market-answer-number" : undefined}>
+            {displayLabel(column)}{unit && unit !== "%" && <small>{unit}</small>}
+          </th>;
+        })}</tr></thead>
+        <tbody>{query.rows.map((row, index) => <tr key={index}>{query.columns.map(column => <td
+          key={column.name} title={row[column.name] == null ? undefined : String(row[column.name])}
+          className={column.kind === "number" ? "market-answer-number" : undefined}>{displayCell(row[column.name], column)}</td>)}</tr>)}</tbody>
+      </table>}
+    </div>}
+    {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
+    <details className="chat-trace-details market-answer-sources">
+      <summary><span>Cách tính và nguồn dữ liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
+      {query.interpretation && <p>{query.interpretation}</p>}
+      {query.assumptions.length > 0 && <ul>{query.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+      <dl>
+        <div><dt>Nguồn</dt><dd>{simulated ? "Dữ liệu mô phỏng" : "SSI FCData"}</dd></div>
+        {source?.history_snapshot_id && <div><dt>Snapshot lịch sử</dt><dd><code>{source.history_snapshot_id}</code></dd></div>}
+        {source?.history_as_of && <div><dt>Mốc lịch sử</dt><dd title={source.history_as_of}>{marketDate(source.history_as_of) ?? source.history_as_of}</dd></div>}
+        {source?.observation_as_of && <div><dt>Mốc quan sát</dt><dd title={source.observation_as_of}>{marketDate(source.observation_as_of) ?? source.observation_as_of}</dd></div>}
+        <div><dt>Mã truy vết</dt><dd><code>{traceId}</code></dd></div>
+      </dl>
+    </details>
+  </section>;
+}

@@ -43,6 +43,7 @@ import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
 import { chatWarnings, finalSynthesisMode, hasSimulatedMarketClaims, newsAnswerText, newsAnswerWarnings, newsProcessingWarnings, processingWarnings, uniqueNewsCounts } from "../news/newsPresentation";
 import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
+import { MarketSqlAnswer, marketCloseComparison } from "./MarketSqlAnswer";
 import { useAuth } from "../auth/AuthSession";
 
 export { MarkdownAnswer } from "./AnswerMarkdown";
@@ -229,18 +230,6 @@ const incompleteStatuses: Record<string, string> = {
   clarify: "Cần làm rõ",
   review_required: "Cần rà soát nguồn",
 };
-
-function marketSqlCell(value: unknown, kind: string): string {
-  if (value == null) return "—";
-  const raw = String(value);
-  if (kind !== "number") return raw;
-  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(raw);
-  if (!match) return raw;
-  const [, sign = "", digits = "", decimals = ""] = match;
-  const fraction = decimals.replace(/0+$/, "");
-  const whole = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
-  return sign + whole + (fraction ? "," + fraction.slice(0, 6) + (fraction.length > 6 ? "…" : "") : "");
-}
 
 function AssistantAnswer({ result, service, question }: { result: QueryResponse; service?: QuerySection["service"]; question?: string }) {
   const newsCounts = uniqueNewsCounts(result.claims);
@@ -653,7 +642,8 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
   onFinancialAlternative?: (question: string) => void;
   financialRetry?: (source: FinancialReportTurn) => FinancialRetry | undefined;
 }) {
-  const synthesisAnswer = result.synthesis?.answer.trim();
+  const comparison = result.sections?.length === 1 ? marketCloseComparison(result.sections[0]) : null;
+  const synthesisAnswer = comparison ? undefined : result.synthesis?.answer.trim();
   const summarizedTasks = result.financial_summary?.task_ids;
   const isSummarizedCalculation = (section: QuerySection) =>
     (summarizedTasks === undefined || summarizedTasks.includes(section.task_id)) && hasVerifiedFinancialCalculation(section);
@@ -687,33 +677,7 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       const section = sections[0];
       const warnings = sectionWarnings(section);
       if (section.service === "market" && section.market_query) {
-        const query = section.market_query;
-        return <section key={section.task_id} className="chat-answer" aria-label="Kết quả SQL thị trường">
-          <h3 className="chat-answer-kicker">{hasSimulatedMarketClaims(section.claims) ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường"}</h3>
-          <p>{section.answer}</p>
-          {query.rows.length > 0 && <div style={{ overflowX: "auto" }} tabIndex={0} aria-label="Bảng kết quả truy vấn">
-            <table style={{ minWidth: "100%" }}><thead><tr>{query.columns.map(column => <th key={column.name}
-              style={{ minWidth: column.kind === "text" ? 90 : 160, maxWidth: 240, verticalAlign: "top" }}
-              title={column.description || column.name}>
-              <span style={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                {column.description || column.name}
-              </span>
-              {column.unit && column.unit !== "none" && <small>{column.unit}</small>}
-            </th>)}</tr></thead><tbody>{query.rows.map((row, index) => <tr key={index}>
-              {query.columns.map(column => <td key={column.name} title={String(row[column.name] ?? "")} style={{ whiteSpace: "nowrap" }}>{
-                marketSqlCell(row[column.name], column.kind)
-              }</td>)}
-            </tr>)}</tbody></table>
-          </div>}
-          <p className="muted">Kết quả từ SQL đã thực thi trên nguồn Market; ô trống biểu thị dữ liệu chưa có.</p>
-          <details className="chat-trace-details"><summary>Cách hiểu và nguồn dữ liệu</summary>
-            <p>{query.interpretation}</p>
-            {query.assumptions.length > 0 && <ul>{query.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul>}
-            {query.source_context && <p>Snapshot lịch sử: {query.source_context.history_snapshot_id ?? "không có"};
-              mốc lịch sử: {query.source_context.history_as_of}; mốc quan sát: {query.source_context.observation_as_of}.</p>}
-            <p>Mã truy vết: <code>{result.trace_id}</code></p>
-          </details>
-        </section>;
+        return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison} />;
       }
       if (section.service === "general") {
         const explanation = <>
@@ -854,6 +818,22 @@ function ProgressPanel({ turn, now, active, onCancel }: {
   }, [active, turn.progress.length]);
   const agents = deriveAgentStatuses(turn.progress, turn.status, active);
   const duration = elapsedLabel(turn.startedAt, turn.finishedAt, now);
+  const sections = turn.response?.sections;
+  const singleResult = sections?.length === 1 ? sections[0] : undefined;
+  const compactMarket = !active && turn.progressAvailable && singleResult?.service === "market" &&
+    Boolean(singleResult.market_query);
+  const agentRow = agents.length > 0 && (
+    <div className="chat-agent-row" aria-label="Trạng thái tác nhân được máy chủ chọn">
+      <span>Tác nhân</span>
+      <div>{agents.map(({ agent, state }) => (
+        <span className={`chat-agent-chip status-${state}`} key={agent} aria-label={`${AGENT_LABELS[agent] ?? agent}: ${agentStatusLabel(state)}`}>
+          <span aria-hidden="true" />
+          <span className="chat-agent-name">{AGENT_LABELS[agent] ?? agent}</span>
+          <span className="chat-agent-state">{agentStatusLabel(state)}</span>
+        </span>
+      ))}</div>
+    </div>
+  );
 
   return (
     <section className={`chat-progress-card ${active ? "is-active" : "is-finished"} status-${turn.status}`} aria-label="Tiến trình xử lý">
@@ -873,13 +853,13 @@ function ProgressPanel({ turn, now, active, onCancel }: {
         )}
       </div>
 
-      {turn.response ? (
+      {turn.response ? (!compactMarket && (
         <div className="chat-progress-summary" aria-label="Tóm tắt tiến trình">
           {turn.progressAvailable ? (
             <><span>{turn.progress.length} mốc xử lý</span><span aria-hidden="true" className="chat-summary-divider" /><span>{agents.length} tác nhân</span></>
           ) : <span>Đã lưu câu trả lời · chi tiết tiến trình chưa được lưu</span>}
         </div>
-      ) : (
+      )) : (
         <div className="chat-active-step" role={active ? "status" : undefined} aria-live={active ? "polite" : undefined}>
           <span className={`chat-step-orb ${active ? "is-pulsing" : ""}`} aria-hidden="true"><span /></span>
           <div>
@@ -919,21 +899,11 @@ function ProgressPanel({ turn, now, active, onCancel }: {
         </div>
       )}
 
-      {agents.length > 0 && (
-        <div className="chat-agent-row" aria-label="Trạng thái tác nhân được máy chủ chọn">
-          <span>Tác nhân</span>
-          <div>{agents.map(({ agent, state }) => (
-            <span className={`chat-agent-chip status-${state}`} key={agent} aria-label={`${AGENT_LABELS[agent] ?? agent}: ${agentStatusLabel(state)}`}>
-              <span aria-hidden="true" />
-              <span className="chat-agent-name">{AGENT_LABELS[agent] ?? agent}</span>
-              <span className="chat-agent-state">{agentStatusLabel(state)}</span>
-            </span>
-          ))}</div>
-        </div>
-      )}
+      {!compactMarket && agentRow}
 
       {turn.progressAvailable ? <details className="chat-execution-log">
         <summary><span>Nhật ký xử lý</span><span>{turn.progress.length} mốc <ChevronDown size={14} /></span></summary>
+        {compactMarket && agentRow}
         <ol ref={logRef}>
           {turn.progress.map((event) => {
             const pending = event.state === "running" && stages.get(event.stage)?.sequence === event.sequence;
