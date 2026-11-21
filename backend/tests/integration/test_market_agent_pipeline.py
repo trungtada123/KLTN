@@ -93,6 +93,46 @@ class Gateway:
         return json.dumps({"sql": self.sql})
 
 
+def test_live_auto_readiness_checks_published_history_without_trade_events(database, monkeypatch):
+    from app.api.v1 import credentials, health
+    from app.main import app
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+
+    engine, _, snapshot_id = database
+    monkeypatch.setenv("MARKET_DATA_MODE", "live")
+    monkeypatch.setattr(
+        health,
+        "get_settings",
+        lambda: Settings(_env_file=None, ssi_live_enabled=True, market_auto_enabled=True),
+    )
+    monkeypatch.setattr(health, "_session_factory", lambda _: sessionmaker(bind=engine))
+    monkeypatch.setattr(credentials, "_global_fcdata_credentials", object)
+    store.runtime(engine, {"phase": "backfilling", "snapshot_id": None})
+    with engine.connect() as db:
+        assert db.scalar(text("SELECT count(*) FROM quote_events")) == 0
+
+    client = TestClient(app)
+    result = client.get("/api/v1/ready")
+    assert result.status_code == 200
+    assert result.json() == {
+        "status": "ready",
+        "mode": "live",
+        "provider": "ssi-fcdata",
+        "dataset_snapshot_id": snapshot_id,
+        "market_data": "published_history",
+    }
+
+    with engine.begin() as db:
+        db.execute(
+            text("DELETE FROM snapshot_market_revisions WHERE snapshot_id = :sid"),
+            {"sid": snapshot_id},
+        )
+    result = client.get("/api/v1/ready")
+    assert result.status_code == 503
+    assert "no queryable SSI history" in result.json()["detail"]
+
+
 @pytest.mark.parametrize("attack", [False, True])
 @pytest.mark.parametrize("scalar_cross", [False, True])
 async def test_question_led_sql_computes_multiple_columns_without_typed_operands(database, attack, scalar_cross):
