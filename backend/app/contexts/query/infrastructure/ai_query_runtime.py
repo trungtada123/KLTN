@@ -55,6 +55,7 @@ from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
     recover_financial_equality,
     recover_literal_market_quote,
+    recover_market_news_close,
     recover_revenue_choice,
 )
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
@@ -464,8 +465,8 @@ def _opening_gap_summary(task, entities):
     return conclusion, True
 
 
-def question_led_market_plan(plan: QueryPlan) -> QueryPlan:
-    """Dispatch every executable Market task to model SQL, including recovery plans."""
+def question_led_market_plan(plan: QueryPlan, *, scoped_close: bool = False) -> QueryPlan:
+    """Dispatch Market to model SQL unless a known exact close is recovering from planning."""
     if plan.action != "execute":
         return plan
     markets = [task for task in plan.tasks if task.service == "market"]
@@ -476,7 +477,7 @@ def question_led_market_plan(plan: QueryPlan) -> QueryPlan:
     selected = markets[:1] if coalesce else plan.tasks
     tasks = []
     for task in selected:
-        if task.service != "market" or task.missing_fields:
+        if task.service != "market" or task.missing_fields or scoped_close:
             tasks.append(task)
             continue
         assigned = (
@@ -946,6 +947,15 @@ async def execute_owned_ai_query(
         bound_dividend = False
         recovered_news = False
         pending = pending_clarification(context) if plan is None else None
+        mixed_recovery_plan = (
+            recover_market_news_close(
+                request.question, context, as_of=request.context.as_of or clock,
+                default_news_mode=settings.news_mode, allow_partial=True,
+            )
+            if plan is None and pending is None and settings.news_enabled
+            and not request.options.force_refresh else None
+        )
+        recovered_mixed = False
         if plan is None and reports is not None and reports.unified_chat_enabled:
             if pending:
                 plan = recover_revenue_choice(request.question, pending, context)
@@ -993,14 +1003,19 @@ async def execute_owned_ai_query(
                     getattr(exc, "provider_status_codes", ()),
                     getattr(exc, "provider_transport_errors", ()),
                 )
-                if pending is None and settings.news_enabled:
+                if mixed_recovery_plan:
+                    plan = mixed_recovery_plan
+                    recovered_mixed = True
+                elif pending is None and settings.news_enabled:
                     plan = bounded_news_plan(
                         request.question, context, as_of=request.context.as_of or clock,
                         default_mode=settings.news_mode, ticker=request.context.ticker,
                     )
                 if plan is not None:
                     recovered_news = True
-                    base["warnings"].append("news_planner_fallback")
+                    base["warnings"].append(
+                        "market_news_planner_fallback" if recovered_mixed else "news_planner_fallback"
+                    )
                 if plan is None:
                     report_progress("routing", "warning", message)
                     return {
@@ -1050,7 +1065,13 @@ async def execute_owned_ai_query(
                     task = task.model_copy(update=updates)
                 tasks.append(task)
             plan = plan.model_copy(update={"tasks": tasks})
-        plan = question_led_market_plan(plan)
+        plan = question_led_market_plan(plan, scoped_close=recovered_mixed)
+        close_fallback = None
+        if (mixed_recovery_plan and not recovered_mixed and len(plan.tasks) == 2
+                and set(plan.services) == {"market", "news"}
+                and not any(task.depends_on or task.missing_fields for task in plan.tasks)):
+            close_fallback = next((task for task in mixed_recovery_plan.tasks
+                                   if task.service == "market" and task.operation == "quote"), None)
         base["query_plan"] = plan.model_dump(mode="json")
         compose_scalar = financial_ai and any(
             task.service == "financial" and task.operation == "lookup" for task in plan.tasks
@@ -1078,9 +1099,19 @@ async def execute_owned_ai_query(
         market_traces = {}
 
         async def market(task, dependencies):
+            if recovered_mixed and task.operation == "query":
+                return {
+                    "status": "unavailable", "reason": "market_ai_unavailable",
+                    "answer": "Dịch vụ phân tích đang gián đoạn. Phần Thị trường chưa được truy vấn.",
+                }
             report_progress("market", "running", "Đang cập nhật nguồn và truy vấn SQL")
             audit = {}
             market_traces[task.task_id] = audit
+            recovery = {}
+            if recovered_mixed:
+                recovery["prefer_scoped_sql"] = True
+            elif close_fallback:
+                recovery["fallback_close"] = close_fallback.model_copy(update={"task_id": task.task_id})
             response = await market_service.execute(
                 task,
                 user_id=user_id,
@@ -1088,7 +1119,10 @@ async def execute_owned_ai_query(
                 as_of=request.context.as_of,
                 snapshot_id=request.dataset_snapshot_id,
                 audit_sink=audit,
+                **recovery,
             )
+            if close_fallback and audit.get("fallback_reason") == "model_close_unavailable":
+                task = recovery["fallback_close"]
             response = render_market_section(
                 task,
                 response,

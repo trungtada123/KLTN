@@ -127,7 +127,7 @@ def _scoped_market_result(task, source, source_sql, references, audit, reason):
     audit.update(
         source_sql=source_sql, executed_sql=source_sql, sql_sha256=_hash(source_sql),
         sql_generation=reason, input_rows=references, rows=source, rows_sha256=_hash(source),
-        status="COMPLETED", result=result,
+        status="COMPLETED", sql_origin="scoped", result=result,
     )
     return result
 

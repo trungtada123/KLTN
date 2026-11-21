@@ -1,7 +1,7 @@
 """Actual HTTP/SQLite state and ACL tests; planner/Market are simulated here."""
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -759,6 +759,84 @@ def test_planner_outage_dispatches_only_literal_news_scope(
     if unit == "hours":
         assert seen[0].window_end - seen[0].window_start == timedelta(hours=48)
     assert not market.calls
+
+
+@pytest.mark.parametrize(
+    "scenario", ["normal", "planner_503", "planner_503_complex", "sql_503", "no_session"],
+)
+def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_outage(
+    client, monkeypatch, scenario,
+):
+    browser, market, _ = client
+    market_execute = market.execute
+    question = (
+        "Giá đóng cửa AAA ngày 06/11/2026 là bao nhiêu? Và chỉ xem kho tin đã lưu, "
+        "tìm bài về phương án cổ tức của AAA đăng đúng ngày 08/04/2025, kèm link bài gốc."
+    )
+    if scenario == "planner_503_complex":
+        question = question.replace(
+            "Giá đóng cửa AAA ngày 06/11/2026 là bao nhiêu",
+            "So sánh giá đóng cửa AAA ngày 05/11/2026 và 06/11/2026",
+        )
+    news_lookups, market_lookups = [], []
+
+    async def interpret(question, context, user_id, gateway):
+        if scenario.startswith("planner_503"):
+            raise runtime.GeminiUnavailable("Gemini provider unavailable", status_code=503)
+        [price, news] = question.split("? ")
+        return QueryPlan(original_question=question, action="execute", tasks=[
+            {**market_task(), "interpreted_question": price},
+            {"task_id": "event", "service": "news", "operation": "latest",
+             "interpreted_question": news, "entities": [{"mention": "AAA", "ticker": "AAA"}],
+             "time_scope": {"kind": "date", "date": "2025-04-08"}},
+        ])
+
+    async def execute_market(task, **kwargs):
+        market_lookups.append((task, kwargs.copy()))
+        if scenario == "planner_503":
+            assert task.operation == "quote" and kwargs["prefer_scoped_sql"] is True
+            assert task.time_scope.date == date(2026, 11, 6)
+        else:
+            assert task.operation == "query"
+            typed = kwargs["fallback_close"]
+            assert typed.time_scope.date == date(2026, 11, 6)
+            if scenario in {"sql_503", "no_session"}:
+                kwargs["audit_sink"]["fallback_reason"] = "model_close_unavailable"
+                task = typed
+        if scenario == "no_session":
+            return {"status": "source_limited", "market": {"entities": {
+                "AAA": {"status": "NO_SESSION", "value": None, "inputs": []},
+            }}}
+        return await market_execute(task, **kwargs)
+
+    async def answer_news(request, db, user_id, *, planned_query):
+        news_lookups.append(planned_query)
+        return {"status": "success", "answer": "Tin cổ tức có nguồn.", "warnings": [], "claims": []}
+
+    async def keep_news(question, result, *args, **kwargs):
+        return result
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute_market)
+    monkeypatch.setattr(news_query, "answer_news_request", answer_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", keep_news)
+    response = ask(browser, new_conversation(browser), question, options={"news_mode": "live"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+
+    assert len(news_lookups) == 1, result
+    assert len(market_lookups) == (0 if scenario == "planner_503_complex" else 1), result
+    assert news_lookups[0].mode == "snapshot"
+    assert news_lookups[0].requested_day == date(2025, 4, 8)
+    assert {part["service"] for part in result["sections"]} == {"market", "news"}
+    assert "Tin cổ tức có nguồn." in result["answer"]
+    partial = scenario in {"no_session", "planner_503_complex"}
+    assert ("12.345,67" in result["answer"]) == (not partial)
+    assert result["status"] == ("partial" if partial else "success")
+    recovered = "market_news_planner_fallback" in result["warnings"]
+    assert recovered == scenario.startswith("planner_503")
+    if scenario == "planner_503_complex":
+        assert "Phần Thị trường chưa được truy vấn" in result["answer"]
 
 
 def test_disclosure_misroute_does_not_execute_market(client, monkeypatch):

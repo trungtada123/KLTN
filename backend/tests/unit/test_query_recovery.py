@@ -1,3 +1,5 @@
+from datetime import UTC, date, datetime
+
 import pytest
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
@@ -7,6 +9,7 @@ from app.contexts.query.application.query_recovery import (
     recover_financial_equality,
     recover_literal_financial_plan,
     recover_literal_market_quote,
+    recover_market_news_close,
     recover_named_news_plan,
     recover_revenue_choice,
     recover_saved_award_plan,
@@ -29,6 +32,167 @@ CONTEXT = {
         )
     ],
 }
+
+
+@pytest.mark.parametrize(
+    "price,news,price_ticker,news_ticker,price_day,news_day,reverse",
+    [
+        (
+            "Giá đóng cửa FPT ngày 17/11/2026 là bao nhiêu?",
+            "Chỉ đọc kho tin đã lưu của HPG đăng đúng ngày 08/04/2025 về phương án cổ tức.",
+            "FPT", "HPG", date(2026, 11, 17), date(2025, 4, 8), False,
+        ),
+        (
+            "Cho mình giá đóng cửa Hòa Phát vào ngày 2026-11-17 bao nhiêu đồng?",
+            "Chỉ dùng kho tin FPT xuất bản vào ngày 2025-04-08 về AI Factory.",
+            "HPG", "FPT", date(2026, 11, 17), date(2025, 4, 8), True,
+        ),
+        (
+            "Giá đóng cửa HPG phiên 13/11/2026?",
+            "Chỉ xem kho tin HPG đăng ngày 09/04/2025 về cổ tức.",
+            "HPG", "HPG", date(2026, 11, 13), date(2025, 4, 9), False,
+        ),
+    ],
+)
+def test_dated_close_and_archived_news_keep_independent_issuers_and_publication_dates(
+    price, news, price_ticker, news_ticker, price_day, news_day, reverse,
+):
+    question = f"{news} {price}" if reverse else f"{price} {news}"
+
+    plan = recover_market_news_close(
+        question, CONTEXT, as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    )
+
+    assert plan is not None and plan.action == "execute"
+    assert plan.original_question == question
+    expected_services = ["news", "market"] if reverse else ["market", "news"]
+    assert [task.service for task in plan.tasks] == expected_services
+    assert len({task.task_id for task in plan.tasks}) == 2
+    assert all(not task.depends_on and not task.missing_fields for task in plan.tasks)
+    tasks = {task.service: task for task in plan.tasks}
+    market, archived = tasks["market"], tasks["news"]
+    assert market.interpreted_question == price
+    assert market.entities[0].ticker == price_ticker
+    assert market.metrics == ["price_bars.close"]
+    assert market.operation == "quote" and market.quote_kind == "daily_close"
+    assert market.time_scope.kind == "date" and market.time_scope.date == price_day
+    assert not market.time_scope.intervals and not market.constraints.refresh
+    assert archived.interpreted_question == news
+    assert archived.entities[0].ticker == news_ticker
+    assert archived.constraints.source_mode == "snapshot"
+    assert archived.time_scope.kind == "date" and archived.time_scope.date == news_day
+
+
+@pytest.mark.parametrize("separator", [" và ", ", "])
+def test_market_news_recovery_splits_independent_domains_inside_one_sentence(separator):
+    price = "Giá đóng cửa FPT ngày 17/11/2026 là bao nhiêu"
+    news = "chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025 về phương án cổ tức"
+
+    plan = recover_market_news_close(
+        price + separator + news, CONTEXT,
+        as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    )
+
+    assert plan is not None and plan.services == ["market", "news"]
+    assert [task.interpreted_question for task in plan.tasks] == [price, news]
+    assert [task.time_scope.date for task in plan.tasks] == [date(2026, 11, 17), date(2025, 4, 8)]
+
+
+def test_market_news_recovery_accepts_a_standalone_citation_instruction():
+    question = (
+        "Giá đóng cửa FPT ngày 17/11/2026 là bao nhiêu? "
+        "Chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025 về phương án cổ tức. Dẫn nguồn."
+    )
+
+    plan = recover_market_news_close(
+        question, CONTEXT, as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    )
+
+    assert plan is not None and plan.services == ["market", "news"]
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        "Giá FPT ngày 17/11/2026 là bao nhiêu?",
+        "Giá mở cửa FPT ngày 17/11/2026 là bao nhiêu?",
+        "Giá khớp gần nhất FPT ngày 17/11/2026 là bao nhiêu?",
+        "Giá đóng cửa FPT hôm nay là bao nhiêu?",
+        "Giá đóng cửa FPT ngày 31/02/2026 là bao nhiêu?",
+        "Giá đóng cửa FPT từ 16/11/2026 đến 17/11/2026 là bao nhiêu?",
+        "Giá đóng cửa FPT ngày 16/11/2026 và 17/11/2026 là bao nhiêu?",
+        "So sánh giá đóng cửa FPT ngày 16/11/2026 với 17/11/2026.",
+        "Giá đóng cửa FPT và HPG ngày 17/11/2026 là bao nhiêu?",
+        "Giá đóng cửa FPT Retail (FPT) ngày 17/11/2026 là bao nhiêu?",
+        "Giá đóng cửa XYZ ngày 17/11/2026 là bao nhiêu?",
+        "Giá đóng cửa gas ngày 17/11/2026 là bao nhiêu?",
+    ],
+)
+def test_market_news_recovery_declines_ambiguous_or_non_scalar_closing_requests(price):
+    question = (
+        price + " Chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025 về phương án cổ tức."
+    )
+
+    assert recover_market_news_close(
+        question, CONTEXT, as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "news",
+    [
+        "Tìm trên web tin HPG đăng đúng ngày 08/04/2025 về phương án cổ tức.",
+        "Tin tức HPG đăng đúng ngày 08/04/2025 về phương án cổ tức.",
+        "Chỉ đọc kho tin HPG mới nhất về phương án cổ tức.",
+        "Chỉ đọc kho tin HPG trả cổ tức ngày 08/04/2025.",
+        "Chỉ đọc kho tin HPG đăng đúng ngày 31/02/2025 về phương án cổ tức.",
+        "Chỉ đọc kho tin HPG đăng từ ngày 08/04/2025 đến 09/04/2025 về phương án cổ tức.",
+        "Chỉ đọc kho tin HPG đăng ngày 08/04/2025 và 09/04/2025 về phương án cổ tức.",
+        "Chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025, giải thích tác động đến giá FPT.",
+        "Chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025 và tài khoản của tôi nhận bao nhiêu cổ tức?",
+    ],
+)
+def test_market_news_recovery_requires_an_independent_exact_archived_publication_day(news):
+    question = "Giá đóng cửa FPT ngày 17/11/2026 là bao nhiêu? " + news
+
+    assert recover_market_news_close(
+        question, CONTEXT, as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        " Tổng tài sản HPG tại 30/06/2025 là bao nhiêu?",
+        " Lấy thêm giá đóng cửa SHS ngày 17/11/2026.",
+        " Đánh giá xem có nên mua không?",
+        " Trình bày riêng và cho biết tổng tài sản HPG tại 30/06/2025.",
+        " Trình bày ngắn gọn và dự đoán giá FPT tuần tới.",
+        " Dẫn nguồn và kiểm tra tài khoản của tôi nhận được bao nhiêu cổ tức.",
+        " Ghi ngày phiên và giải thích vì sao giá cổ phiếu giảm.",
+    ],
+)
+def test_market_news_recovery_does_not_drop_a_third_user_requirement(extra):
+    question = (
+        "Giá đóng cửa FPT ngày 17/11/2026 là bao nhiêu? "
+        "Chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025 về phương án cổ tức." + extra
+    )
+
+    assert recover_market_news_close(
+        question, CONTEXT, as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    ) is None
+
+
+def test_market_news_recovery_does_not_override_a_selected_financial_report():
+    question = (
+        "Giá đóng cửa FPT ngày 17/11/2026 là bao nhiêu? "
+        "Chỉ đọc kho tin HPG đăng đúng ngày 08/04/2025 về phương án cổ tức."
+    )
+    context = {**CONTEXT, "selected_report": {"document_id": "report", "ticker": "HPG"}}
+
+    assert recover_market_news_close(
+        question, context, as_of=datetime(2026, 11, 21, tzinfo=UTC), default_news_mode="live",
+    ) is None
 
 PINNED_REPORT = {
     **CONTEXT,
@@ -76,7 +240,9 @@ def test_selected_report_comparison_keeps_metric_table_and_periods(question, met
     assert task.constraints.document_id == "report"
     assert str(task.time_scope.intervals[0].start) == start
     assert str(task.time_scope.intervals[1].start) == "2024" + start[4:]
-    assert [str(interval.end) for interval in task.time_scope.intervals] == ["2025-06-30", "2024-06-30"]
+    assert [str(interval.end) for interval in task.time_scope.intervals] == [
+        "2025-06-30", "2024-06-30",
+    ]
 
 
 def test_selected_report_metric_reply_preserves_both_periods_and_comparison():
@@ -117,7 +283,9 @@ def test_automatic_comparison_reads_the_latest_matching_half_year_for_a_named_co
     task, = bind_catalog_period_comparison(question, context).tasks
     assert task.constraints.document_id == "bank-h1"
     assert task.metrics == ["Thu nhập lãi thuần"]
-    assert [item.end.isoformat() for item in task.time_scope.intervals] == ["2025-06-30", "2024-06-30"]
+    assert [item.end.isoformat() for item in task.time_scope.intervals] == [
+        "2025-06-30", "2024-06-30",
+    ]
     assert task.field_provenance[0].source == "verified_catalog"
     assert bind_catalog_period_comparison(
         "Tiền lãi thuần của ACB nửa đầu 2026 giảm hay tăng so với cùng kỳ?", context,

@@ -8,8 +8,13 @@ from zoneinfo import ZoneInfo
 from app.contexts.market.application.price_request import fold_price_text, parse_price_request
 from app.contexts.news.application.event_scope import named_news_month_range, named_news_scope
 from app.contexts.news.application.evidence_coverage import coverage_requirements
-from app.contexts.news.application.planner import AMBIGUOUS_TICKER_WORDS, infer_news_mode
+from app.contexts.news.application.planner import (
+    AMBIGUOUS_TICKER_WORDS,
+    infer_news_mode,
+    saved_only_news_requested,
+)
 from app.contexts.news.application.search_focus import SearchFocus, bind_named_event
+from app.contexts.query.application.news_routing import bounded_news_plan
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.integrations.financial_explicit_intent import disclosure_subjects, report_calendar_matches
@@ -55,6 +60,16 @@ _REPORT = (
       r"|bang rui ro tien te|bao cao (?:rieng|hop nhat)|bao cao luu chuyen tien te)\b"
 )
 _DATE = re.compile(r"(?<!\d)(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?!\d)")
+_DATED_CLOSE = re.compile(
+    r"(?:(?:cho (?:minh|toi|tui)(?: xem| biet)?|xem|tra) )?gia dong cua "
+    r"(?:cua )?" + _PRICE_SUBJECT + r" (?:vao )?(?:ngay |phien )?"
+    + _DATE.pattern + r"(?: (?:la )?bao nhieu(?: dong| vnd)?)?" + _PRICE_POLITENESS
+)
+_PUBLISHED_ON = re.compile(r"\b(?:dang|xuat ban) (?:dung |vao )?ngay " + _DATE.pattern)
+_ADDITIONAL_REQUEST = re.compile(
+    r"\b(?:va|dong thoi|kem theo) (?:cho biet|cho (?:minh|toi|tui) (?:xem|biet)|"
+    r"tinh|kiem tra|giai thich|tra cuu|du doan|cho xem)\b"
+)
 _COMPLEX_PRICE = re.compile(
     r"\b(?:so sanh|chenh lech|thay doi|trung binh|cao nhat|thap nhat|dinh gia|"
     r"mo cua|khoi luong|rsi|sma|toi thieu|it nhat|phan tram|lam tron)\b|%"
@@ -312,14 +327,16 @@ def _kind(text: str) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
-def _parts(question: str) -> list[str]:
+def _parts(question: str, *, strict_guidance: bool = False) -> list[str]:
     # Commas and conjunctions split only across independently named domains.
     # Keep arithmetic, amount punctuation, company groups and report constraints together.
     parts = []
     question = re.sub(r"(?m)^\s*\d{1,3}[.)]\s+", "", question.strip())
     for sentence in re.split(r"[;\n]+|(?<=[.?!])\s+", question):
         folded = fold_price_text(sentence)
-        if not sentence.strip() or _GUIDANCE.match(folded):
+        guidance = (_GUIDANCE.fullmatch(folded.rstrip(" .?!")) if strict_guidance
+                    else _GUIDANCE.match(folded))
+        if not sentence.strip() or guidance:
             continue
         if parts and re.fullmatch(
             r"(?:gia tang hay giam|chenh (?:nhau )?bao nhieu"
@@ -367,14 +384,7 @@ def _entity(text: str, context: dict, service: str, *, multiple=False) -> list[d
     return list(matches.values()) if len(matches) <= (4 if multiple else 1) else None
 
 
-def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | None:
-    """Use the latest daily close for an unqualified quote of one registered issuer."""
-    if context.get("selected_report") or len(question) > 400:
-        return None
-    text = fold_price_text(question).strip(" .?!")
-    match = next((match for pattern in _PLAIN_PRICE if (match := pattern.fullmatch(text))), None)
-    if match is None:
-        return None
+def _literal_price_entity(match: re.Match, question: str, context: dict) -> dict | None:
     name = match["name"]
     # Match the full subject so a parent ticker cannot capture a different company.
     entities = {
@@ -393,14 +403,71 @@ def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | No
             and not re.search(rf"\b{re.escape(ticker)}\b", question)
         ):
             return None
+    return {"mention": name, "ticker": ticker, "entity_id": row["id"]}
+
+
+def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | None:
+    """Use the latest daily close for an unqualified quote of one registered issuer."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    match = next((match for pattern in _PLAIN_PRICE if (match := pattern.fullmatch(text))), None)
+    if not match or not (entity := _literal_price_entity(match, question, context)):
+        return None
     task = QueryTask(
         task_id="literal_market_quote", service="market", operation="quote",
         interpreted_question=question,
-        entities=[{"mention": name, "ticker": ticker, "entity_id": row["id"]}],
+        entities=[entity],
         metrics=["price_bars.close"], quote_kind="daily_close",
         time_scope={"kind": "latest_available"},
     )
     return QueryPlan(original_question=question, action="execute", tasks=[task])
+
+
+def recover_market_news_close(
+    question: str, context: dict, *, as_of: datetime, default_news_mode: str,
+    allow_partial: bool = False,
+) -> QueryPlan | None:
+    """Recover independent saved news and a dated close when explicitly identified."""
+    parts = _parts(question, strict_guidance=True)
+    if context.get("selected_report") or len(parts) != 2:
+        return None
+    by_service = {_kind(fold_price_text(part)): part for part in parts}
+    if set(by_service) != {"market", "news"}:
+        return None
+    price, news = by_service["market"], by_service["news"]
+    price_text = fold_price_text(price).strip(" .?!")
+    news_text = fold_price_text(news)
+    news_dates = _dates(news_text)
+    match = _DATED_CLOSE.fullmatch(price_text)
+    cue = parse_price_request(price)
+    if (
+        not saved_only_news_requested(news) or not _PUBLISHED_ON.search(news_text)
+        or _RELATION.search(price_text)
+        or _RELATION.search(news_text) or _ADDITIONAL_REQUEST.search(news_text)
+        or len(news_dates) != 1 or news_dates[0] is None
+    ):
+        return None
+    entity = (
+        _literal_price_entity(match, price, context)
+        if match and cue.requested_date and not (cue.wants_intraday or cue.force_refresh) else None
+    )
+    if entity is None and not allow_partial:
+        return None
+    archived = bounded_news_plan(news, context, as_of=as_of, default_mode=default_news_mode)
+    if not archived or archived.tasks[0].time_scope.date != news_dates[0]:
+        return None
+    fields = {"operation": "query"}
+    if entity:
+        fields = {
+            "operation": "quote", "entities": [entity], "metrics": ["price_bars.close"],
+            "quote_kind": "daily_close", "time_scope": {"kind": "date", "date": cue.requested_date},
+        }
+    market = QueryTask(task_id="literal_market_close", service="market",
+                       interpreted_question=price, **fields)
+    tasks = {"market": market, "news": archived.tasks[0]}
+    return QueryPlan(original_question=question, action="execute",
+                     tasks=[tasks[key] for key in by_service])
 
 
 def _dates(text: str) -> list:

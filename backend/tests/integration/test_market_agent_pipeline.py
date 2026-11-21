@@ -256,6 +256,48 @@ async def test_question_led_provider_failure_never_returns_typed_sql_fallback(da
     assert "raw_sql" not in result["sql_trace"]
 
 
+@pytest.mark.parametrize("has_session", [True, False])
+async def test_explicit_dated_close_falls_back_to_read_only_pinned_history(database, has_session):
+    from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+
+    engine, dsn, snapshot_id = database
+    with engine.connect() as db:
+        session = db.scalar(text("SELECT CAST(MIN(ts) AS date) FROM price_bars"))
+    day = session if has_session else session - timedelta(days=1)
+
+    class UnavailableGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            raise GeminiUnavailable("Gemini provider unavailable", provider_status_codes=(503, 503))
+
+    ask = QueryTask(task_id="close", service="market", operation="query",
+                    interpreted_question=f"Giá đóng cửa AAA ngày {day:%d/%m/%Y}")
+    exact = QueryTask(task_id="close", service="market", operation="quote",
+                      interpreted_question=ask.interpreted_question,
+                      entities=[{"mention": "AAA", "ticker": "AAA"}], metrics=["price_bars.close"],
+                      quote_kind="daily_close", time_scope={"kind": "date", "date": day})
+    gateway = UnavailableGateway("")
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=gateway, client_provider=None)
+    try:
+        result = await service.execute(ask, user_id="qa-owner", snapshot_id=snapshot_id,
+                                       fallback_close=exact)
+    finally:
+        await service.close()
+
+    assert result["status"] == ("complete" if has_session else "source_limited")
+    assert result["dataset_snapshot_id"] == snapshot_id
+    output = result["market"]["entities"]["AAA"]
+    assert output["value"] == (100 if has_session else None)
+    if has_session:
+        assert output["inputs"][0]["date"] == day
+    trace = result["sql_trace"]
+    assert trace["sql_origin"] == "scoped"
+    assert trace["database_boundary"]["read_only"] == "on"
+    assert trace["model_attempt"]["provider_status_codes"] == [503, 503]
+    assert len(gateway.prompts) == 1
+
+
 async def test_question_led_supports_statistical_sql_and_keeps_undefined_values_null(database):
     engine, dsn, _sid = database
 

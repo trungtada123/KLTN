@@ -177,6 +177,115 @@ async def test_question_led_dispatch_replays_existing_durable_market_scope(harne
     assert not harness.fetches
 
 
+@pytest.mark.parametrize("phase", ["generating_sql", "reviewing_sql"])
+@pytest.mark.parametrize("has_data", [True, False])
+async def test_explicit_close_provider_recovery_keeps_pinned_scope_and_model_audit(
+    harness, monkeypatch, phase, has_data
+):
+    boundary = NOW - timedelta(days=30)
+    scope = SimpleNamespace(snapshot_id="market-full-v3-pinned", as_of=boundary)
+    requested = task(
+        operation="query", quote_kind="daily_close",
+        time_scope={"kind": "date", "date": "2026-06-02"},
+    )
+    confirmed = requested.model_copy(update={"operation": "quote"})
+    calls = []
+
+    def projections(source, *, schema):
+        assert source is scope and schema == "public"
+        return {"price_bars": "PINNED_HISTORY_PROJECTION"}
+
+    async def unavailable(**kwargs):
+        assert kwargs["calendar_anchor"] == boundary
+        assert kwargs["projections"]["price_bars"] == "PINNED_HISTORY_PROJECTION"
+        kwargs["trace"].update(
+            status="FAILED", phase=phase, provider_reason="provider_unavailable",
+            provider_status_codes=[503], error_type="GeminiUnavailable",
+            raw_sql="UNACCEPTED_MODEL_SQL", sql_origin="model",
+        )
+        raise module.GeminiUnavailable(
+            "PRIVATE_PROVIDER_BODY_SENTINEL", provider_status_codes=(503,),
+        )
+
+    async def scoped_close(selected, **kwargs):
+        calls.append((selected, kwargs))
+        assert selected is confirmed
+        assert kwargs["scope"] is scope
+        assert kwargs["calendar_anchor"] == boundary
+        assert kwargs["prefer_scoped_sql"] is True
+        assert kwargs["user_id"] == "owner"
+        kwargs["trace"].update(
+            status="COMPLETED" if has_data else "COMPLETED_COVERAGE_ONLY",
+            sql_generation=("NOT_REQUIRED_TYPED_DAILY_CLOSE" if has_data
+                            else "NOT_REQUIRED_VERIFIED_SOURCE_LIMIT"),
+            source_sql="SCOPED_CLOSE_SELECT",
+        )
+        return {
+            "status": "COMPLETE" if has_data else "SOURCE_LIMITED",
+            "entities": {"AAA": {
+                "status": "ANSWERABLE" if has_data else "NO_DATA",
+                "value": "100" if has_data else None,
+                "inputs": [{"date": "2026-06-02", "value": "100"}] if has_data else [],
+            }},
+        }
+
+    monkeypatch.setattr(module, "build_market_projection_sql", projections)
+    monkeypatch.setattr(module, "execute_market_query", unavailable)
+    monkeypatch.setattr(module, "execute_market_sql_task", scoped_close)
+    service = harness.build(pinned_scope=scope)
+    try:
+        result = await service.execute(
+            requested, user_id="owner", snapshot_id=scope.snapshot_id,
+            fallback_close=confirmed,
+        )
+    finally:
+        await service.close()
+
+    assert len(calls) == 1
+    assert result["status"] == ("complete" if has_data else "source_limited")
+    assert result["dataset_snapshot_id"] == scope.snapshot_id
+    assert result["source_update"] == {"mode": "fixed_source_replay", "attempted": False}
+    assert result["claims"] == [] and "market_query" not in result
+    assert result["market"]["entities"]["AAA"]["value"] == ("100" if has_data else None)
+    assert result["sql_trace"]["model_attempt"] == {
+        "phase": phase, "provider_reason": "provider_unavailable",
+        "provider_status_codes": [503], "error_type": "GeminiUnavailable",
+    }
+    assert result["sql_trace"]["fallback_reason"] == "model_close_unavailable"
+    assert "raw_sql" not in result["sql_trace"] and "sql_origin" not in result["sql_trace"]
+    assert "PRIVATE_PROVIDER_BODY_SENTINEL" not in str(result)
+    assert not harness.fetches and not harness.writes and harness.clients == 0
+
+
+async def test_question_led_provider_failure_without_explicit_close_has_no_scoped_recovery(
+    harness, monkeypatch
+):
+    scope = SimpleNamespace(snapshot_id="market-full-v3-pinned", as_of=NOW)
+
+    async def unavailable(**kwargs):
+        kwargs["trace"].update(phase="generating_sql", provider_status_codes=[503])
+        raise module.GeminiUnavailable("PRIVATE_PROVIDER_BODY_SENTINEL")
+
+    async def forbidden_recovery(*args, **kwargs):
+        raise AssertionError("An unconfirmed query cannot recover as a daily closing price")
+
+    monkeypatch.setattr(module, "build_market_projection_sql", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(module, "execute_market_query", unavailable)
+    monkeypatch.setattr(module, "execute_market_sql_task", forbidden_recovery)
+    service = harness.build(pinned_scope=scope)
+    try:
+        result = await service.execute(task(operation="query"), user_id="owner")
+    finally:
+        await service.close()
+
+    assert result["status"] == "unavailable" and result["reason"] == "market_ai_unavailable"
+    assert result["sql_trace"]["provider_status_codes"] == [503]
+    assert "fallback_reason" not in result["sql_trace"]
+    assert "market" not in result and "market_query" not in result
+    assert "PRIVATE_PROVIDER_BODY_SENTINEL" not in str(result)
+    assert not harness.fetches and not harness.writes and harness.clients == 0
+
+
 @pytest.mark.asyncio
 async def test_completed_refresh_reuse_keeps_actual_receipt_and_force_refresh_bypasses(harness):
     service = harness.build()

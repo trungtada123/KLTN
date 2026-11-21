@@ -357,6 +357,7 @@ class MarketTaskService:
         snapshot_id=None,
         deadline=None,
         prefer_scoped_sql: bool = False,
+        fallback_close: QueryTask | None = None,
         audit_sink: dict | None = None,
     ) -> dict:
         if as_of is not None and as_of.tzinfo is None:
@@ -377,6 +378,7 @@ class MarketTaskService:
                     refresh,
                     trace,
                     prefer_scoped_sql,
+                    fallback_close,
                 )
         except TimeoutError:
             if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
@@ -431,9 +433,12 @@ class MarketTaskService:
         refresh,
         trace,
         prefer_scoped_sql=False,
+        fallback_close=None,
     ):
         if task.operation == "query":
-            return await self._execute_question(task, user_id, as_of, snapshot_id, refresh, trace)
+            return await self._execute_question(
+                task, user_id, as_of, snapshot_id, refresh, trace, fallback_close,
+            )
         if self.pinned_scope is not None:
             pin = self.pinned_scope
             if (
@@ -556,7 +561,7 @@ class MarketTaskService:
             "dataset_snapshot_id": dataset_id or scope.snapshot_id or "ssi-live-observation",
         }
 
-    async def _execute_question(self, task, user_id, as_of, snapshot_id, refresh, trace):
+    async def _execute_question(self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close):
         """Resolve public datasets, leaving ticker/date/measure choice to model SQL."""
         explicit_snapshot = snapshot_id is not None or self.pinned_scope is not None
         if (
@@ -608,10 +613,28 @@ class MarketTaskService:
                 projections[name] = observations[name]
         if refresh["mode"] == "not_started":
             refresh.update(mode="fixed_source_replay" if explicit_snapshot else "collector_cache", attempted=False)
-        result = await execute_market_query(question=task.interpreted_question,
-            engine=self.async_engine, projections=projections, catalog=build_data_catalog(),
-            calendar_anchor=scope.as_of if explicit_snapshot else boundary,
-            gateway=self.gateway, user_id=user_id, trace=trace)
+        calendar_anchor = scope.as_of if explicit_snapshot else boundary
+        try:
+            result = await execute_market_query(question=task.interpreted_question,
+                engine=self.async_engine, projections=projections, catalog=build_data_catalog(),
+                calendar_anchor=calendar_anchor, gateway=self.gateway, user_id=user_id, trace=trace)
+        except (GeminiUnavailable, GeminiRateLimitError):
+            if fallback_close is None:
+                raise
+            model_attempt = {field: trace[field] for field in (
+                "phase", "provider_reason", "provider_status_codes", "error_type",
+            ) if field in trace}
+            trace.clear()
+            trace.update(fallback_reason="model_close_unavailable", model_attempt=model_attempt)
+            result = await execute_market_sql_task(
+                fallback_close, engine=self.async_engine, scope=scope, gateway=self.gateway,
+                user_id=user_id, calendar_anchor=calendar_anchor, prefer_scoped_sql=True, trace=trace,
+            )
+            return {
+                "status": "complete" if result["status"] == "COMPLETE" else "source_limited",
+                "market": result, "claims": [], "sql_trace": trace, "source_update": refresh,
+                "dataset_snapshot_id": scope.snapshot_id or "ssi-market-observation",
+            }
         result["source_context"] = {"history_snapshot_id": scope.snapshot_id,
             "history_as_of": scope.as_of.isoformat(), "observation_as_of":
                 (scope.as_of if explicit_snapshot else boundary).isoformat(),
