@@ -227,14 +227,27 @@ async def test_bctc_catalog_lists_registered_editions_and_waits_for_a_question(b
     assert queries[2]["conversation_id"] == queries[1]["conversation_id"]
 
 
+@pytest.mark.parametrize(("message", "ticker"), [
+    ("/quote F P T", "FPT"), ("fpt", "FPT"), ("HPG", "HPG"), ("  vCb  ", "VCB"),
+])
 @pytest.mark.asyncio
-async def test_quote_is_cache_only_not_a_costly_query(bot):
+async def test_quote_is_cache_only_not_a_costly_query(bot, message, ticker):
     channel = Channel()
     async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
-        await bot.handle_update(client, update("/quote F P T"))
+        await bot.handle_update(client, update(message))
     backend = [call for call in channel.calls if call[0].startswith("/api/")]
-    assert [call[0] for call in backend] == ["/api/v1/integrations/telegram/price/FPT"]
+    assert [call[0] for call in backend] == [f"/api/v1/integrations/telegram/price/{ticker}"]
     assert backend[0][1] == "GET"
+
+
+@pytest.mark.parametrize("message", ["hello", "Còn FPT?", "So sánh FPT và VCB"])
+@pytest.mark.asyncio
+async def test_stock_shorthand_keeps_greetings_and_questions_in_chat(bot, message):
+    channel = Channel()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        await bot.handle_update(client, update(message))
+    assert channel.questions == [message]
+    assert not any("/integrations/telegram/price/" in call[0] for call in channel.calls)
 
 
 @pytest.mark.parametrize("command", ["/price FPT", "/refresh FPT"])
@@ -245,6 +258,31 @@ async def test_refresh_is_explicit_and_uses_normal_shared_query(bot, command):
         await bot.handle_update(client, update(command))
     query = next(call for call in channel.calls if call[0] == "/api/v1/query/stream")
     assert query[2]["options"]["force_refresh"] is True
+
+
+@pytest.mark.asyncio
+async def test_guided_price_shows_saved_close_when_the_refresh_returns_no_price(bot):
+    channel = Channel()
+    channel.result.update(status="partial", claims=[], answer="AI chưa hoàn tất tạo hoặc kiểm tra SQL.")
+
+    def handle(request):
+        if request.url.path == "/api/v1/integrations/telegram/price/FPT":
+            return httpx.Response(200, json={
+                **channel.result,
+                "status": "success",
+                "answer": "FPT đóng cửa phiên 20/11/2026 ở 45.000 đồng/cổ phiếu.",
+                "claims": [{"ticker": "FPT", "metric": "close", "value": 45000, "source": "ssi-fcdata"}],
+            })
+        return channel.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        await bot.handle_update(client, callback("astro:price"))
+        await bot.handle_update(client, update("fpt", update_id=501))
+    assert channel.questions == ["Cập nhật giá đóng cửa phiên gần nhất của FPT"]
+    text = channel.calls[-1][2]["text"]
+    assert "Chưa cập nhật được giá." in text
+    assert "45.000 đồng/cổ phiếu" in text
+    assert "SQL" not in text
 
 
 @pytest.mark.parametrize(

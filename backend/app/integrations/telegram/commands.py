@@ -95,6 +95,14 @@ def _ticker(argument: str) -> str | None:
     return compact.upper() if _TICKER.fullmatch(compact) else None
 
 
+def standalone_quote(text: str) -> CommandResult | None:
+    """Treat a single stock code outside a guided interaction as a saved-price request."""
+    code = text.strip()
+    if _TICKER.fullmatch(code) and code.casefold() not in {"hi", "hello", "hey", "alo", "ok"}:
+        return parse_command(f"/quote {code}")
+    return None
+
+
 def _query(command: str, text: str, *, force_refresh: bool = False) -> CommandResult:
     normalized = text.strip()
     if not normalized:
@@ -187,12 +195,13 @@ def parse_command(text: str) -> CommandResult:
             }[command]
             return _error(command, usage)
         if command == "/technical":
-            prompt = f"Phân tích kỹ thuật của {symbol}"
-        elif command == "/quote":
-            prompt = f"Giá gần nhất của {symbol}"
-        else:
-            prompt = f"Cập nhật giá đóng cửa phiên gần nhất của {symbol}"
-        return _query(command, prompt, force_refresh=command in {"/price", "/refresh"})
+            return _query(command, f"Phân tích kỹ thuật của {symbol}")
+        refresh = command != "/quote"
+        prompt = (
+            f"Cập nhật giá đóng cửa phiên gần nhất của {symbol}" if refresh
+            else f"Giá gần nhất của {symbol}"
+        )
+        return CommandResult(kind="query", command=command, query=prompt, ticker=symbol, force_refresh=refresh)
 
     if command == "/history":
         tokens = argument.split()

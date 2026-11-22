@@ -32,7 +32,7 @@ from app.integrations.telegram.backend_client import (
     query_backend,
     saved_news_backend,
 )
-from app.integrations.telegram.commands import parse_callback_data, parse_command
+from app.integrations.telegram.commands import parse_callback_data, parse_command, standalone_quote
 from app.integrations.telegram.financial_sources import (
     fetch_pdf,
     fetch_preview,
@@ -229,16 +229,6 @@ class TelegramBot:
                 context_ttl_seconds=self.settings.telegram_context_ttl_seconds,
             )
         return self._state
-
-    @staticmethod
-    def _explicit_ticker(text: str) -> str | None:
-        spaced = re.search(r"(?<![A-Za-z])([A-Z])\s+([A-Z])\s+([A-Z]{1,3})(?![A-Za-z])", text)
-        if spaced:
-            return "".join(spaced.groups())
-        for candidate in re.findall(r"(?<![A-Za-z])([A-Z]{2,5})(?![A-Za-z])", text):
-            if candidate not in {"API", "RSI", "MACD", "SMA", "EPS", "ROE", "NEWS"}:
-                return candidate
-        return None
 
     def _identity(self, update: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
         callback = update.get("callback_query")
@@ -778,6 +768,8 @@ class TelegramBot:
             expanded, document_id = resolve_interaction(self.state, chat_id, text)
             if expanded:
                 command = parse_command(expanded)
+            elif document_id is None and command.command == "message":
+                command = standalone_quote(text) or command
         if command.kind == "cancel":
             await self._cancel(client, chat_id, before_update_id=update.get("update_id"))
             return
@@ -919,7 +911,7 @@ class TelegramBot:
                         command.force_refresh,
                         nonce,
                         update_id=update_id,
-                        cached_price=command.command == "/quote",
+                        price_ticker=command.ticker if command.command in {"/quote", "/price", "/refresh"} else None,
                         news_mode=command.news_mode,
                         document_id=document_id,
                     )
@@ -952,7 +944,7 @@ class TelegramBot:
         nonce: str,
         *,
         update_id: int,
-        cached_price: bool,
+        price_ticker: str | None,
         news_mode: Literal["live"] | None = None,
         document_id: str | None = None,
     ) -> None:
@@ -968,7 +960,7 @@ class TelegramBot:
                 force_refresh,
                 nonce,
                 update_id=update_id,
-                cached_price=cached_price,
+                price_ticker=price_ticker,
                 news_mode=news_mode,
                 document_id=document_id,
             )
@@ -982,10 +974,11 @@ class TelegramBot:
         nonce: str,
         *,
         update_id: int,
-        cached_price: bool = False,
+        price_ticker: str | None = None,
         news_mode: Literal["live"] | None = None,
         document_id: str | None = None,
     ) -> None:
+        cached_only = bool(price_ticker and not force_refresh)
         result_message = await self._telegram_call(
             client,
             "sendMessage",
@@ -993,7 +986,7 @@ class TelegramBot:
                 "chat_id": chat_id,
                 "text": (
                     "✦ Đang đọc báo giá SSI đã lưu…"
-                    if cached_price
+                    if cached_only
                     else "✦ Đã nhận câu hỏi · Đang chuyển tới bộ phân tích…"
                 ),
                 "reply_markup": {
@@ -1049,12 +1042,9 @@ class TelegramBot:
             last_progress = time.monotonic()
 
         try:
-            if cached_price:
-                ticker = self._explicit_ticker(question)
-                if not ticker:
-                    raise BackendQueryError("ticker_required")
+            if price_ticker and cached_only:
                 result = await cached_price_backend(
-                    client, self._api_root, ticker=ticker, user_id=f"telegram:{chat_id}"
+                    client, self._api_root, ticker=price_ticker, user_id=f"telegram:{chat_id}"
                 )
             else:
                 conversation_id, conversation_capability = await self._conversation_for_chat(
@@ -1082,8 +1072,17 @@ class TelegramBot:
                     timeout=self.settings.telegram_query_timeout_seconds,
                 )
                 result["conversation_id"] = conversation_id
+                if (price_ticker and result["status"] in {"partial", "insufficient_evidence"}
+                        and not result.get("claims") and not result.get("clarification")):
+                    with contextlib.suppress(httpx.HTTPError, BackendQueryError):
+                        saved = await cached_price_backend(
+                            client, self._api_root, ticker=price_ticker, user_id=f"telegram:{chat_id}"
+                        )
+                        if saved["status"] == "success" and saved.get("claims"):
+                            result = {**saved, "status": "partial",
+                                      "answer": "Chưa cập nhật được giá. " + saved["answer"]}
             rendered = render_answer(result, web_base_url=self.web_url, max_messages=4)
-            if not cached_price:
+            if not cached_only:
                 source_buttons = self._source_buttons(chat_id, result, conversation_capability)
                 if source_buttons:
                     markup = rendered.reply_markup or {"inline_keyboard": []}
