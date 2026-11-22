@@ -80,9 +80,10 @@ describe("financial report chat", () => {
     expect(history).not.toContain("Gửi làm rõ");
   });
 
-  it("distinguishes a draft for human review and renders the answer as text", () => {
+  it("labels an answer awaiting review and renders its content as text", () => {
     const html = renderToStaticMarkup(<FinancialReportAnswer result={TURN} />);
-    expect(html).toContain("Bản nháp · Cần người kiểm tra");
+    expect(html).toContain("Cần kiểm tra lại");
+    expect(html).not.toContain("Bản nháp");
     expect(html).toContain("210.890.145.821 VND");
     expect(html).toContain("&lt;img");
     expect(html).not.toContain("<img");
@@ -94,7 +95,7 @@ describe("financial report chat", () => {
       coverage: { verified_parts: 1, unverified_requested_parts: ["Số nhân viên"] },
       citations: [{ source_id: "cell", quote: "17.333", page: 9 }],
     }} conversationId="conversation-1" onReply={() => undefined} />);
-    expect(html).toContain("Trả lời được một phần");
+    expect(html).toContain("Cần kiểm tra lại");
     expect(html).toContain("Mở nguồn PDF");
     expect(html).not.toContain("Chưa đủ bằng chứng");
     expect(html).not.toContain("Tạm thời chưa xử lý được");

@@ -166,7 +166,8 @@ def unit_name(value: object) -> str | None:
 def metric_names(value: object) -> set[str]:
     label = re.sub(r"\s*\([^)]*=.*\)$", "", str(value))
     # Printed section ordinals are presentation, never a smaller row concept.
-    label = re.sub(r"^\s*(?:[IVXLCDM]+|[A-Z]|\d+)\s*\.\s*", "", label)
+    label = re.sub(r"^\s*(?:(?:[IVXLCDM]+|[A-Z]|\d+)\s*\.|[A-Z]\s*-)\s*", "", label)
+    label = re.sub(r"\s*\(\*{1,3}\)\s*$", "", label)
     name = fold(label)
     # Normalize equivalent wording while preserving all account qualifiers.
     name = re.sub(r"^khoan (?=lo\b)", "", name)
@@ -183,12 +184,19 @@ def metric_names(value: object) -> set[str]:
         name = "vay ngan han"
     name = re.sub(r"^(?:gia tri )?(?:hao mon|khau hao) luy ke\b", "hao mon luy ke", name)
     name = re.sub(r"^ln sau thue\b", "loi nhuan sau thue", name)
+    name = re.sub(r"^dt thuan (?=(?:ve |tu )?ban hang va cung cap dich vu$)", "doanh thu thuan ", name)
+    name = re.sub(r"^ln gop (?=ve ban hang va cung cap dich vu$)", "loi nhuan gop ", name)
+    printed_name = name
     name = re.sub(
-        r"^doanh thu thuan (?:ve|tu) ban hang va cung cap dich vu$",
-        "doanh thu thuan ban hang va cung cap dich vu",
+        r"^doanh thu thuan (?:ve|tu) ((?:ban hang va )?cung cap dich vu)$",
+        r"doanh thu thuan \1",
         name,
     )
-    names = {name} - {""}
+    if name == "doanh thu thuan dich vu":
+        name = "doanh thu thuan cung cap dich vu"
+    if name in {"gia von cung cap dich vu", "gia von dich vu cung cap"}:
+        name = "gia von dich vu cung cap"
+    names = {name, printed_name} - {""}
     if "_" in name:
         names.add(" ".join(name.split("_")))
     if names & {"tong tai san", "tong cong tai san", "total_assets"}:
@@ -204,6 +212,8 @@ def table_matches(requested: str | None, row: Mapping) -> bool:
     if not requested:
         return True
     wanted, statement = fold(requested), fold(row.get("statement", ""))
+    if wanted in {"cdkt", "bcdkt"}:
+        wanted = fold("statement_of_financial_position")
     if statement == "income":
         statement = fold("income_statement")
     if statement and wanted == statement:
@@ -473,6 +483,11 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
                 label for label in printed_metric_names(row.get("label", ""))
                 if re.fullmatch(r"loi nhuan gop ve (?:ban hang va )?cung cap dich vu", label)
             }
+        if (
+            "cost_of_goods_sold" in names and str(row.get("code")) == "11"
+            and table_matches("income_statement", row) and "gia von dich vu cung cap" in labels
+        ):
+            names.add("gia von dich vu cung cap")
         if constraints.row_code and (
             constraints.table or row.get("source_kind") == "registered_split_cell"
         ):

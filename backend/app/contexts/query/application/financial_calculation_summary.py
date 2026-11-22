@@ -10,6 +10,8 @@ from decimal import Decimal, localcontext
 from time import monotonic
 
 from app.contexts.query.application.progress import report_progress
+from app.contexts.query.application.query_plan import FINANCIAL_MULTI_POINT_FORMULAS
+from app.integrations.financial_publication_validator import metric_names
 
 logger = logging.getLogger(__name__)
 _DISPLAY_UNITS = {
@@ -75,10 +77,10 @@ def _period_text(value: str) -> str:
 
 
 def _period_result_pair(final_step: dict, steps: list[dict]) -> tuple[dict, dict] | None:
-    operation = final_step.get("op")
-    expected = {"subtract": "subtract", "percentage_point_difference": "percent_of_total"}.get(
-        operation,
-    )
+    expected = {
+        "subtract": "subtract", "percent_change": "add",
+        "percentage_point_difference": "percent_of_total",
+    }.get(final_step.get("op"))
     if expected is None:
         return None
     by_id = {step["id"]: step for step in steps}
@@ -114,11 +116,16 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
             required.append(key)
 
     formula = calculation.get("formula")
+    if formula in FINANCIAL_MULTI_POINT_FORMULAS:
+        # These results already include every requested derived value. The
+        # single-result editor would discard the remaining ratios or components.
+        return None
     steps = calculation.get("steps") or []
     final_step = next((step for step in steps if step["id"] == calculation.get("result")), {})
     operation = final_step.get("op") or formula
     pair = _period_result_pair(final_step, steps)
     value = calculation.get("value")
+    fallback = None
     per_hundred = bool(re.search(r"\b(?:100|một trăm)\s+đồng\b", question, re.IGNORECASE))
     if value is not None:
         signed = bool(re.search(r"\bcó dấu\b", question, re.IGNORECASE))
@@ -129,11 +136,12 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
             result = _movement(value, unit)
         if (
             not signed and operation == "subtract" and len(proofs) == 2
-            and proofs[0].get("label") == proofs[1].get("label")
+            and metric_names(proofs[0].get("label", "")) & metric_names(proofs[1].get("label", ""))
             and (proofs[0].get("day") or "") > (proofs[1].get("day") or "")
             and re.search(r"\b(?:tăng|giảm|thay đổi|biến động)\b", question, re.I)
         ):
             result = _movement(value, unit)
+            fallback = f"So với kỳ trước, chỉ tiêu này {result}."
         if unit == "percent" and per_hundred:
             result = f"{_shown(value, unit).removesuffix('%')} đồng"
             slot("base", "100 đồng")
@@ -171,11 +179,16 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
         for field in ("parent", "noncontrolling", "standalone"):
             if attribution.get(field) is not None:
                 slot(field, _shown(attribution[field], unit))
-    fallback = None
     if pair and value is not None:
         displays = []
+        show_millions = operation == "percent_change" and all(
+            proof.get("unit") == "million_vnd" for proof in proofs
+        )
         for name, step in zip(("current", "prior"), pair, strict=True):
-            display = _shown(step["value"], step["unit"])
+            amount, step_unit = step["value"], step["unit"]
+            if show_millions and step_unit == "vnd":
+                amount, step_unit = Decimal(amount).scaleb(-6), "million_vnd"
+            display = _shown(amount, step_unit)
             displays.append(display)
             rendered = (
                 f"{display.removesuffix('%')} đồng"
@@ -223,7 +236,11 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
         slot("period", period, needed=False)
         if notice:
             notice = f"{notice.rstrip('.')} ({period})."
-    method = None
+    method = calculation.get("verified_explanation")
+    if calculation.get("comparison_basis") == "interest_cash_outflow_magnitude":
+        direction = {"higher": "cao hơn", "lower": "thấp hơn", "equal": "bằng"}[calculation["interest_cost_direction"]]
+        slot("relation", f"Chi phí lãi vay {direction} số tiền lãi thực trả")
+        fallback = section["answer"].removesuffix(f" {method}") if method else section["answer"]
     if operation == "period_difference":
         by_ref = {proof.get("input_id"): proof for proof in proofs}
         whole, tail = (by_ref[identifier] for identifier in final_step["args"])
@@ -246,6 +263,18 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
             profit = by_ref[numerator]["label"].lower()
             balance = by_ref[averaged[0]]["label"].lower()
             method = f"Lấy {profit} trong kỳ chia cho {balance} bình quân đầu và cuối kỳ."
+        gross = next((step for step in steps if step["id"] == numerator), {})
+        if (
+            gross.get("op") == "subtract" and gross["args"][0] == denominator
+            and all(ref in by_ref and by_ref[ref].get("unit") in _DISPLAY_UNITS for ref in gross["args"])
+            and re.search(r"\bbiên (?:lợi nhuận|lãi) gộp\b", question, re.IGNORECASE)
+            and re.search(r"(?:lần lượt bao nhiêu|(?:hai|cả hai) số gốc)", question, re.IGNORECASE)
+        ):
+            sales, cost = (by_ref[ref] for ref in gross["args"])
+            sales_value = _shown(sales["value"], sales["unit"])
+            cost_value = _shown(cost["value"], cost["unit"])
+            method = f"Doanh thu thuần {sales_value}, giá vốn {cost_value}."
+            fallback = f"Biên lợi nhuận gộp là {result}."
     fields = ("source_id", "document_id", "ticker", "scope", "label", "unit")
     return {
         "operation": operation,

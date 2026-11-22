@@ -715,6 +715,7 @@ _SAVED_NEWS_ONLY = re.compile(
     r"|(?:khong(?: can)?|dung) (?:tim(?: kiem)?|tra(?: cuu)?|doc|dung|cap nhat|len)"
     r" (?:(?:them|tin(?: tuc)?(?: moi(?: nhat)?)?) )*(?:tren |tu )?(?:web|internet|online)"
     r"|(?:no|without) (?:a )?(?:web (?:search|lookup)|browsing))\b"
+    r"|(?:^|\| )(?:(?:tach rieng) )?chi trong kho tin(?: da luu)?\b"
 )
 _EXPLICIT_WEB_NEWS = re.compile(
     r"\b(?:(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: them)?(?: (?:tin(?: tuc)?|bai bao))?"

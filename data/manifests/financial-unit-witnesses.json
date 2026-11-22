@@ -8,5 +8,16 @@
       "quote": "Đơn vị tính: VNĐ",
       "box": {"xmin": 0.758, "ymin": 0.173, "xmax": 0.902, "ymax": 0.195}
     }
+  ],
+  "f24fa8b4764156805dd0e98d917932651bf29c0eea9bb040235f2edc94878271": [
+    {
+      "source_id": "reviewed-unit-opening-c5",
+      "table_id": "table-1",
+      "title_source_id": "text-31",
+      "column_source_id": "table_cell-21",
+      "page": 6,
+      "quote": "VND",
+      "box": {"xmin": 0.883, "ymin": 0.168, "xmax": 0.934, "ymax": 0.1835}
+    }
   ]
 }

@@ -15,9 +15,10 @@ from app.api.v1.query import (
     _guard_worker_clarification,
     _resume_verified_financial_comparison,
 )
+from app.contexts.query.application.financial_accounting_intent import bind_explicit_accounting_question
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
-from app.integrations.financial_query_tasks import FinancialTaskExecutor, _bind_document
+from app.integrations.financial_query_tasks import FinancialTaskExecutor, _bind_document, _calculation_targets
 from app.integrations.financial_reports import ReportError, report_wait
 
 
@@ -39,6 +40,17 @@ def cell(source="cell-a", day="2025-06-30", **changes):
         "col": 3,
         **changes,
     }
+
+
+def test_ordered_operands_accept_unique_aliases_and_reject_different_metrics():
+    ratio = QueryTask(
+        task_id="ratio", service="financial", operation="calculate", interpreted_question="Tính tỷ trọng",
+        metrics=["Tổng nợ phải trả", "Nợ ngắn hạn"], time_scope={"kind": "date", "date": "2025-06-30"},
+        parameters={"formula": "percent_of_total", "operands": ["I. Nợ ngắn hạn", "A. Nợ phải trả"]},
+    )
+    assert [target.metrics[0] for target in _calculation_targets(ratio)] == ["Nợ ngắn hạn", "Tổng nợ phải trả"]
+    ratio.parameters.operands[1] = "Nợ dài hạn"
+    assert _calculation_targets(ratio) == []
 
 
 class Exact:
@@ -164,6 +176,54 @@ def executor(reports, seconds=3):
     return FinancialTaskExecutor(
         reports, "conversation:owned:hashed-capability", monotonic() + seconds
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("have_previous_report", [True, False])
+async def test_explicit_balance_comparison_uses_each_report_edition(have_previous_report):
+    reports = Reports()
+    name = "Tiền và các khoản tương đương tiền"
+    latest, previous = "2025-09-30", "2025-06-30"
+    scopes = {"scope": "consolidated", "statement": "statement_of_financial_position",
+              "heading": "Báo cáo tình hình tài chính hợp nhất", "duration_months": None,
+              "code": "110", "label": name}
+    current_doc = {**reports.document, "period": "Báo cáo hợp nhất quý III 2025", "period_end": latest}
+    older_doc = {**current_doc, "document_id": "earlier-edition", "sha256": "b" * 64,
+                 "period": "Báo cáo hợp nhất 6 tháng 2025", "period_end": previous}
+    records = {
+        current_doc["document_id"]: [cell("latest", latest, quote="300", **scopes),
+                                     cell("wrong-edition", previous, quote="990", **scopes)],
+        older_doc["document_id"]: [cell("earlier", previous, quote="340", **scopes)],
+    }
+    reports.documents = [current_doc, older_doc] if have_previous_report else [current_doc]
+    reports._exact.documents = {
+        doc["document_id"]: {"sha256": doc["sha256"], "rows": records[doc["document_id"]],
+                             "report_period": {"value": {"end": doc["period_end"]}}}
+        for doc in reports.documents
+    }
+    visited = []
+
+    def publish(_owner, document_id, source_id, **_options):
+        visited.append(source_id)
+        row = next(row for row in records[document_id] if row["source_id"] == source_id)
+        return reports.public(source_id, row["quote"], document_id=document_id)
+
+    reports.answer_registered_cell = publish
+    question = f"{name} của AAA cuối tháng 6 đến cuối tháng 9 thay đổi bao nhiêu? Đối chiếu hai báo cáo."
+    service = FinancialTaskExecutor(reports, "owned", monotonic() + 3, original_question=question)
+    request = task(operation="calculate", metrics=[name], interpreted_question=question,
+                   constraints={"scope": "consolidated"},
+                   parameters={"formula": "subtract", "comparison": "difference", "operands": [latest, previous]},
+                   time_scope={"kind": "comparison", "intervals": [{"date": latest}, {"date": previous}]})
+
+    result = await service(request, {})
+
+    if have_previous_report:
+        assert visited == ["latest", "earlier"]
+        assert result["status"] == "complete" and result["calculation"]["value"] == "-40"
+    else:
+        assert visited == ["latest"]
+        assert result["status"] == "partial" and "calculation" not in result
 
 
 def test_current_cafef_revision_binds_by_default_and_old_id_remains_addressable():
@@ -948,6 +1008,35 @@ def pinned_report(rows):
 
     reports.answer_registered_cell = publish
     return reports
+
+
+@pytest.mark.asyncio
+async def test_cash_flow_interest_gap_compares_payment_magnitude_but_preserves_printed_sign():
+    cost, paid = "Chi phí lãi vay", "Tiền lãi vay đã trả"
+    question = (
+        "Trong báo cáo lưu chuyển tiền tệ riêng của AAA nửa đầu 2025, chi phí lãi vay ở phần "
+        "điều chỉnh và tiền lãi vay đã trả chênh nhau bao nhiêu? Vì sao hai dòng này có thể khác nhau?"
+    )
+    reports = pinned_report([
+        cell("expense", label=cost, code="06", quote="62.018.158.906"),
+        cell("payment", label=paid, code="14", row=10, quote="(44.072.180.824)"),
+    ])
+    reports.document.update(period="Báo cáo công ty mẹ 6 tháng 2025", period_end="2025-06-30")
+    plan = bind_explicit_accounting_question(question, {"documents": [{
+        "id": reports.document["document_id"], "ticker": "AAA", "scope": "separate",
+        "title": "AAA · Báo cáo công ty mẹ 6 tháng 2025", "edition_end": "2025-06-30",
+        "report_period": {"start": "2025-01-01", "end": "2025-06-30"},
+    }]})
+    [planned] = plan.tasks
+    result = await FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)(planned, {})
+    assert result["status"] == "complete"
+    assert result["calculation"]["value"] == "17945978082"
+    assert result["calculation"]["operand_proofs"][1]["value"] == "-44072180824"
+    assert "thời điểm ghi nhận chi phí và thời điểm thanh toán" in result["answer"]
+    signed = question.replace("chênh nhau bao nhiêu", "trừ số in có dấu thì bằng bao nhiêu")
+    signed_result = await FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=signed)(planned, {})
+    assert signed_result["calculation"]["value"] == "106090339730"
+    assert "comparison_basis" not in signed_result["calculation"]
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ class _Value:
     measure: tuple
     provenance: frozenset[str]
     period_average: bool = False
+    trailing_inputs: frozenset[str] = frozenset()
 
 
 def _value(proof: Mapping) -> _Value:
@@ -91,7 +92,10 @@ def _calculate(op: str, values: list[_Value]) -> _Value:
     origins = frozenset().union(*(value.provenance for value in values))
     if any(value.unit != first.unit for value in values):
         raise FinancialExpressionError("incompatible_input_units")
-    basis = replace(first, measure=(op, *(value.measure for value in values)), provenance=origins)
+    basis = replace(
+        first, measure=(op, *(value.measure for value in values)), provenance=origins,
+        trailing_inputs=frozenset().union(*(value.trailing_inputs for value in values)),
+    )
     if op == "period_difference":
         if not (
             first.unit == "vnd" and first.start is not None and second.start is not None
@@ -102,6 +106,7 @@ def _calculate(op: str, values: list[_Value]) -> _Value:
         return replace(
             basis, number=first.number - second.number,
             end=date.fromordinal(second.start.toordinal() - 1), measure=first.measure,
+            trailing_inputs=second.provenance,
         )
     if op == "mean" and all(value.start is None for value in values) and all(
         _same_measure(first.measure, value.measure) for value in values[1:]
@@ -121,8 +126,13 @@ def _calculate(op: str, values: list[_Value]) -> _Value:
             raise FinancialExpressionError("incompatible_subtrahend")
         return replace(basis, number=first.number - second.number)
     if op == "percentage_point_difference":
+        derived_opening_period = (
+            first.start and second.start and (first.start - second.end).days == 1
+            and first.provenance == second.trailing_inputs
+            and _same_measure(first.measure, second.measure)
+        )
         if first.unit != "percent" or not (
-            _same_period(first, second) or _comparable(first, second)
+            _same_period(first, second) or _comparable(first, second) or derived_opening_period
         ):
             raise FinancialExpressionError("incompatible_percentages")
         return replace(basis, number=first.number - second.number, unit="percentage_point")

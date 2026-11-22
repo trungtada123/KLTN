@@ -18,12 +18,19 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from app.contexts.query.application.domain_requests import financial_question_from_task
+from app.contexts.query.application.financial_accounting_intent import (
+    INTEREST_COST,
+    INTEREST_PAID,
+    interest_cost_gap_requested,
+)
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
+from app.contexts.query.application.financial_multi_point import breakdown_constraint, evaluate_multi_point
 from app.contexts.query.application.inventory_collateral_intent import (
     inventory_collateral_intent,
     inventory_operand_kind,
 )
 from app.contexts.query.application.query_plan import (
+    FINANCIAL_MULTI_POINT_FORMULAS,
     FINANCIAL_TWO_PERIOD_FORMULAS,
     QueryTask,
     TaskParameters,
@@ -69,6 +76,7 @@ from app.integrations.financial_publication_validator import (
 )
 from app.integrations.financial_report_selection import (
     EDITION_NOT_AVAILABLE,
+    catalog_report_scope,
     current_report_documents,
     describe_requested_report_edition,
     filter_requested_report_editions,
@@ -114,6 +122,31 @@ _STATEMENT_HEADING = re.compile(
     r"\bBáo cáo (?:kết quả hoạt động(?: kinh doanh)?|lưu chuyển tiền tệ|"
     r"tình hình tài chính)(?: riêng| hợp nhất)?(?: giữa niên độ)?", re.IGNORECASE,
 )
+
+
+def _interest_outflow_difference(task, proofs, question, unit):
+    """Compare interest expense with magnitude of the same-period payment."""
+    if (
+        task.parameters.formula != "subtract" or task.parameters.comparison == "equals"
+        or len(proofs) != 2 or unit not in _UNIT_SCALE or not interest_cost_gap_requested(question)
+        or not all(table_matches("cash_flow", proof) and proof.get("period_start") for proof in proofs)
+        or any(proofs[0].get(key) != proofs[1].get(key) for key in (
+            "document_id", "document_sha256", "scope", "period_start", "day",
+        ))
+    ):
+        return None
+    amounts = {label: next((proof for proof in proofs if metric_names(label) & metric_names(proof["label"])), None)
+               for label in (INTEREST_COST, INTEREST_PAID)}
+    expense, payment = amounts.values()
+    if expense is None or payment is None or expense["source_id"] == payment["source_id"]:
+        return None
+    with localcontext() as arithmetic:
+        arithmetic.prec = 100
+        cost = Decimal(expense["value"]) * _UNIT_SCALE[expense["unit"]]
+        paid = abs(Decimal(payment["value"])) * _UNIT_SCALE[payment["unit"]]
+        if cost < 0:
+            return None
+        return (cost - paid) / _UNIT_SCALE[unit]
 
 
 def _day(value: object) -> date | None:
@@ -893,9 +926,18 @@ def _calculation_targets(task: QueryTask) -> list[QueryTask]:
     if scope.kind in {"date", "date_range"} and not scope.intervals:
         by_label = {_fold(metric): metric for metric in metrics}
         labels = [_fold(item) for item in order]
-        if len(metrics) != expected or len(set(labels)) != expected or set(labels) != set(by_label):
+        if len(metrics) != expected or len(set(labels)) != expected or len(by_label) != expected:
             return []
-        requested = [(by_label[label], scope) for label in labels]
+        matched_metrics = []
+        for operand, label in zip(order, labels, strict=True):
+            exact = by_label.get(label)
+            matches = [exact] if exact else [metric for metric in metrics if metric_names(operand) & metric_names(metric)]
+            if len(matches) != 1:
+                return []
+            matched_metrics.append(matches[0])
+        if len(set(matched_metrics)) != expected:
+            return []
+        requested = [(metric, scope) for metric in matched_metrics]
     elif not equals and scope.kind == "comparison" and len(scope.intervals) == expected:
         if len(metrics) != 1 or scope.date or scope.start or scope.end:
             return []
@@ -1259,6 +1301,8 @@ class FinancialTaskExecutor:
             if task.operation == "calculate" and task.depends_on:
                 return self._calculate(task, dependencies)
             if task.operation == "calculate":
+                if task.parameters.formula in FINANCIAL_MULTI_POINT_FORMULAS:
+                    return self._calculate_multi_point(task, limit, stopped, inputs)
                 if task.parameters.formula in FINANCIAL_TWO_PERIOD_FORMULAS | {"compare_growth_windows"}:
                     return self._calculate_grouped(task, limit, stopped, inputs)
                 return self._calculate_bound(task, limit, stopped, inputs)
@@ -2087,6 +2131,65 @@ class FinancialTaskExecutor:
             "financial_grouped_operands_incompatible",
         )
 
+    def _calculate_multi_point(self, task, limit, stopped, inputs):
+        formula = task.parameters.formula
+        [entity] = task.entities
+        documents = _issuer_documents(self.reports, entity.ticker, pinned_id=task.constraints.document_id)
+        periods = task.time_scope.intervals
+        current = periods[0].date or periods[0].end
+        sources_by_period = {}
+        for period in periods:
+            end = period.date or period.end
+            edition = end if formula == "combined_asset_share" else current
+            matches = [doc for doc in documents if _edition_end(self.reports, doc) == edition
+                       and (task.constraints.document_id is None or doc["document_id"] == task.constraints.document_id)
+                       and (task.constraints.scope == "unspecified" or task.constraints.scope == (
+                           doc.get("catalog_scope") or doc.get("report_scope")
+                           or catalog_report_scope(doc.get("title") or doc.get("period") or "")
+                       ))]
+            if len(matches) != 1:
+                return self._binding_failure(task, "financial_report_edition_unavailable" if not matches
+                                             else "financial_report_ambiguous")
+            sources_by_period[end] = matches[0]
+        missing = []
+        proofs = []
+        for metric in task.metrics:
+            table, row_code = breakdown_constraint(formula, metric)
+            for period in periods:
+                end = period.date or period.end
+                document = sources_by_period[end]
+                constraints = task.constraints.model_copy(update={
+                    "document_id": document["document_id"], "table": table, "row_code": row_code, "unit": None,
+                })
+                scope = (TimeScope(kind="date", date=end) if period.date else
+                         TimeScope(kind="date_range", start=period.start, end=end))
+                target = task.model_copy(update={
+                    "operation": "lookup", "metrics": [metric], "time_scope": scope, "constraints": constraints,
+                    "parameters": TaskParameters(), "interpreted_question": f"{metric} tại kỳ kết thúc {end:%d/%m/%Y}",
+                })
+                previous_count = len(inputs)
+                self._lookup_operands([target], document, limit, stopped, inputs)
+                if len(inputs) == previous_count:
+                    return _partial_numeric(task, inputs, "Chưa xác minh được đủ các ô nguồn cho phép tính.",
+                                            "financial_breakdown_inputs_unverified")
+                if proof := inputs[-1].get("verified_numeric"):
+                    proofs.append(proof)
+                else:
+                    missing.append(f"{metric} ({end:%d/%m/%Y})")
+        calculation = evaluate_multi_point(formula, proofs) if not missing else None
+        if not calculation:
+            message = ("Chưa xác minh được ô nguồn cho " + "; ".join(missing) + "." if missing else
+                       "Các ô đã đọc chưa đủ điều kiện để tính các chỉ tiêu này.")
+            return _partial_numeric(task, inputs, message, "financial_breakdown_inputs_unverified")
+        lines, payload = calculation
+        sources = [item["financial"] for item in inputs]
+        return _result(
+            task, "complete", "\n\n".join(lines), financial=sources[0], source_turns=sources,
+            verified_numerics=proofs, calculation={**payload, "operand_proofs": proofs},
+            publication_validation={"valid": True, "source_ids": [proof["source_id"] for proof in proofs]},
+            dataset_snapshot_id="financial_report",
+        )
+
     def _calculate_expression(self, task, limit, stopped, inputs):
         expression = task.expression
         targets = []
@@ -2217,12 +2320,31 @@ class FinancialTaskExecutor:
                 "Lượt này chưa tìm trong báo cáo.",
                 warnings=["financial_calculation_plan_incomplete"],
             )
-        document, reason = _bind_document(self.reports, task, self.original_question)
-        if document is None:
-            return self._binding_failure(task, reason)
-        if task.parameters.comparison == "equals":
-            self._bind_balance_equity(targets, document)
-        self._lookup_operands(targets, document, limit, stopped, inputs)
+        question = self.original_question or task.interpreted_question
+        separate_editions = (
+            len(targets) == 2 and len(task.metrics) == 1 and task.constraints.document_id is None
+            and task.constraints.scope != "unspecified"
+            and task.parameters.formula in {"subtract", "percent_change"}
+            and all(target.time_scope.kind == "date" for target in targets)
+            and re.search(r"\b(?:doi chieu|dung|tu) (?:ca )?(?:hai|2) (?:bctc|bao cao)\b", _fold(question))
+        )
+        if separate_editions:
+            for target in targets:
+                document, reason = _bind_document(self.reports, target, question)
+                if document is None or _edition_end(self.reports, document) != target.time_scope.date:
+                    reason = reason or "financial_report_edition_unavailable"
+                    inputs.append(self._binding_failure(target, reason))
+                    continue
+                self._lookup_operands([target], document, limit, stopped, inputs)
+                if stopped.is_set() or monotonic() >= limit:
+                    break
+        else:
+            document, reason = _bind_document(self.reports, task, self.original_question)
+            if document is None:
+                return self._binding_failure(task, reason)
+            if task.parameters.comparison == "equals":
+                self._bind_balance_equity(targets, document)
+            self._lookup_operands(targets, document, limit, stopped, inputs)
         proofs = [item.get("verified_numeric") for item in inputs]
         if len(proofs) == len(targets) and all(proofs):
             if result := self._calculation_result(task, inputs, proofs, task.parameters.operands):
@@ -2514,6 +2636,17 @@ class FinancialTaskExecutor:
             "value": number, "unit": unit, "formula": task.parameters.formula,
             "operand_proofs": proofs, "operand_order": order,
         }
+        interest_gap = _interest_outflow_difference(task, proofs, question, unit)
+        if interest_gap is not None:
+            calculation["value"] = format(abs(interest_gap), "f")
+            calculation["comparison_basis"] = "interest_cash_outflow_magnitude"
+            calculation["interest_cost_direction"] = "higher" if interest_gap > 0 else "lower" if interest_gap < 0 else "equal"
+            if re.search(r"\b(?:vi sao|tai sao|ly do)\b", _fold(question)):
+                calculation["verified_explanation"] = (
+                    "Chi phí lãi vay ở phần điều chỉnh là chi phí ghi nhận trong kỳ. "
+                    "Tiền lãi vay đã trả là dòng tiền thực chi. "
+                    "Hai số có thể khác nhau vì thời điểm ghi nhận chi phí và thời điểm thanh toán khác nhau."
+                )
         if formula == "multiply":
             calculation["factor"] = task.parameters.factor
         if task.parameters.comparison == "equals":
@@ -2548,6 +2681,15 @@ class FinancialTaskExecutor:
                 f"Kết quả phép trừ là {shown} {_UNIT_LABEL[unit]}, {relation} với "
                 f"{reference['label']} ({shown_reference} {_UNIT_LABEL[unit]})."
             )
+        elif interest_gap is not None:
+            displayed_gap = format(abs(interest_gap), ",f").translate(_VI_NUMBER_SEPARATORS)
+            if interest_gap:
+                direction = "cao hơn" if interest_gap > 0 else "thấp hơn"
+                answer = f"Chi phí lãi vay {direction} số tiền lãi thực trả {displayed_gap} {_UNIT_LABEL[unit]}."
+            else:
+                answer = "Chi phí lãi vay bằng số tiền lãi thực trả."
+            if explanation := calculation.get("verified_explanation"):
+                answer += f" {explanation}"
         else:
             displayed = Decimal(number)
             rounded = displayed
@@ -2635,7 +2777,7 @@ class FinancialTaskExecutor:
                         movement = f"{direction} {magnitude} {label}" if displayed else "giữ nguyên"
                         answer = f"{subject} {movement} so với mốc đối chiếu. {answer}"
         sources = [dict(item["financial"]) for item in inputs]
-        if not task.depends_on or task.parameters.comparison == "equals":
+        if interest_gap is None and (not task.depends_on or task.parameters.comparison == "equals"):
             answer = "\n\n".join([*(item["answer"] for item in inputs), answer])
         return _result(
             task, "complete", answer, financial=sources[0], source_turns=sources,

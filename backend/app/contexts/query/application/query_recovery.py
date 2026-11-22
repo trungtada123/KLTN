@@ -18,6 +18,7 @@ from app.contexts.query.application.news_routing import bounded_news_plan
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.integrations.financial_explicit_intent import disclosure_subjects, report_calendar_matches
+from app.integrations.financial_report_selection import has_requested_scope
 
 _PRICE = (
     r"\b(?:gia\s+(?:dong\s+cua|mo\s+cua|cao\s+nhat|thap\s+nhat|khop(?:\s+lenh)?)|"
@@ -107,6 +108,15 @@ _RELATION = re.compile(
     r"\b(?:vi sao|tai sao|tac dong|anh huong|dan den|tu do|lien he|du doan|"
     r"co nen mua|co nen ban|khuyen nghi|khong lay|khong dung)\b"
 )
+_INDEPENDENT_NEWS_START = re.compile(
+    r"^(?:tach rieng\s*:\s*)?chi (?:trong|xem|doc|tra|dung|tim trong) kho tin\b"
+)
+_LINKED_FINANCIAL_NEWS = re.compile(
+    r"\b(?:ket hop|dua vao bai|bai (?:do|nay)|ket qua (?:tren|nay)|so lieu (?:tren|nay)|"
+    r"doi chieu (?:hai|2) nguon|giai thich bien|lien quan gi den|tu hai thong tin|vua tinh)\b"
+)
+_ARCHIVE_CITATION_GUIDANCE = re.compile(r"(?:vui long )?(?:dan|kem|cho) (?:link|duong dan|nguon)(?: bai)? goc[.!]?")
+_FINANCIAL_OPERAND_GUIDANCE = re.compile(r"(?:neu|ghi|cho biet) (?:ca )?(?:hai|cac) so goc")
 _CUMULATIVE = re.compile(r"\bluy ke (\d{1,2}) thang (?:nam )?(20\d{2})\b")
 _EXPLICIT_ROW_METRICS = (
     ("chung khoan dau tu giu den (?:ngay )?dao han",
@@ -488,6 +498,51 @@ def recover_market_news_close(
     tasks = {"market": market, "news": archived.tasks[0]}
     return QueryPlan(original_question=question, action="execute",
                      tasks=[tasks[key] for key in by_service])
+
+
+def independent_financial_news(
+    question: str, context: dict, *, as_of: datetime, ticker: str | None,
+) -> tuple[str, QueryTask] | None:
+    """Keep a separately stated archive search apart from the full financial clause."""
+    if context.get("selected_report") or len(question) > 2000:
+        return None
+    matches = []
+    for boundary in re.finditer(r"[.!?;\n]\s+|\n+", question):
+        tail = question[boundary.end():].strip()
+        if _INDEPENDENT_NEWS_START.match(fold_price_text(tail)):
+            matches.append((question[:boundary.start() + 1].strip(), tail))
+    if len(matches) != 1:
+        return None
+    financial, news = matches[0]
+    finance_text = fold_price_text(financial)
+    if (
+        _kind(finance_text) != "financial" or not has_requested_scope(financial)
+        or _kind(fold_price_text(news)) != "news"
+    ):
+        return None
+    tail_financial = re.split(r"[;!?\n]+|\.(?:\s+|$)", finance_text)[1:]
+    if _ADDITIONAL_REQUEST.search(finance_text) or any(part.strip() and not (
+        _FINANCIAL_OPERAND_GUIDANCE.fullmatch(part.strip())
+        or re.match(r"^tinh\s", part.strip())
+    ) for part in tail_financial):
+        return None
+    if any(pattern.search(fold_price_text(part)) for part in (financial, news)
+           for pattern in (_RELATION, _LINKED_FINANCIAL_NEWS)):
+        return None
+    if fold_price_text(news).startswith("tach rieng"):
+        news = news.split(":", 1)[1].strip()
+    text = fold_price_text(news)
+    trailing = re.split(r"[;!?\n]+|\.(?:\s+|$)", text)[1:]
+    if (
+        len(_dates(text)) != 1 or _ADDITIONAL_REQUEST.search(text)
+        or re.search(r"\b(?:tren web|internet|online)\b", text)
+        or any(part.strip() and not _ARCHIVE_CITATION_GUIDANCE.fullmatch(part.strip()) for part in trailing)
+    ):
+        return None
+    archived = bounded_news_plan(news, context, as_of=as_of, default_mode="snapshot", ticker=ticker)
+    if not archived or archived.tasks[0].time_scope.kind != "date":
+        return None
+    return financial, archived.tasks[0]
 
 
 def _dates(text: str) -> list:

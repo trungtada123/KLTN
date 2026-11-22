@@ -18,10 +18,10 @@ import { queryProgressLabel } from "./queryProgress";
 
 const STATUS_LABELS: Record<FinancialReportTurn["status"], string> = {
   clarify: "Cần làm rõ",
-  draft: "Bản nháp · Cần người kiểm tra",
-  partial: "Trả lời được một phần · Cần đối chiếu nguồn",
+  draft: "Cần kiểm tra lại",
+  partial: "Cần kiểm tra lại",
   insufficient_evidence: "Chưa đủ bằng chứng",
-  review_required: "Cần người kiểm tra nguồn",
+  review_required: "Cần kiểm tra lại",
   temporarily_unavailable: "Tạm thời chưa xử lý được",
 };
 
@@ -346,7 +346,7 @@ export function FinancialReportResult({
 
 export function FinancialReportGroup({
   results, conversationId, reportTitle, reportTitleFor, reportPeriodFor, status,
-  statusTitle, pending = false, disabled = false, onReply, retryFor, notices, conclusion, relatedSources,
+  statusTitle, pending = false, disabled = false, onReply, retryFor, notices, conclusion, summarizedOperands, relatedSources,
 }: {
   results: FinancialReportTurn[];
   conversationId: string;
@@ -361,6 +361,7 @@ export function FinancialReportGroup({
   retryFor?: (result: FinancialReportTurn) => FinancialRetry | undefined;
   notices?: ReactNode;
   conclusion?: ReactNode;
+  summarizedOperands?: ReadonlyMap<FinancialReportTurn, string>;
   relatedSources?: FinancialSourceSelection[];
 }) {
   const [selection, setSelection] = useState<FinancialSourceSelection | null>(null);
@@ -439,7 +440,7 @@ export function FinancialReportGroup({
       {results.map((result) => {
         const answer = result.answer.trim();
         const answerKey = JSON.stringify([result.document_id ?? result.turn_id, answer]);
-        const showAnswer = answer && !shownAnswers.has(answerKey);
+        const showAnswer = answer && !summarizedOperands?.has(result) && !shownAnswers.has(answerKey);
         if (showAnswer) shownAnswers.add(answerKey);
         const clarify = pending && result.status === "clarify";
         const verifiedFact = verifiedFactWithSource(result);
@@ -448,7 +449,7 @@ export function FinancialReportGroup({
         const sourceTitle = !reportTitle && documentId && !shownReports.has(documentId)
           ? result.report_title || reportTitleFor?.(result) : undefined;
         if (sourceTitle && documentId) shownReports.add(documentId);
-        if (!showAnswer && !clarify && !retry && !result.citations.length && !sourceTitle) return null;
+        if (!showAnswer && !clarify && !retry && !verifiedFact && !sourceTitle) return null;
         return <div className="financial-report-item" key={`${result.turn_id}:${result.revision}`}>
           {sourceTitle && <p className="muted"><strong>Báo cáo đã chọn:</strong> {sourceTitle}</p>}
           {showAnswer && <div className="financial-report-answer" aria-live={clarify || result.status === "temporarily_unavailable" ? "polite" : undefined}>{answerParagraphs(result)}</div>}
@@ -464,7 +465,7 @@ export function FinancialReportGroup({
             const [entry] = group;
             const { result, citation } = entry;
             const fact = verifiedFactWithSource(result);
-            const metric = fact?.source_id === citation.source_id ? fact.metric : citation.metric;
+            const metric = fact?.source_id === citation.source_id ? fact.metric : citation.metric ?? summarizedOperands?.get(result);
             const title = multipleReports ? result.report_title || reportTitleFor?.(result) : undefined;
             const reportSuffix = title ? ` · ${title}` : "";
             return <li key={entry.number}>{group.length === 1

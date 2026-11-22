@@ -49,10 +49,10 @@ from app.integrations.financial_explicit_intent import (
     disclosure_subjects,
     reported_face_value_subject,
 )
-from app.integrations.financial_publication_validator import metric_names, qualified_asset_metric
+from app.integrations.financial_publication_validator import metric_names, qualified_asset_metric, table_matches
 from app.integrations.financial_publication_validator import unit_name as financial_unit_name
 from app.integrations.financial_report_selection import fold as _fold_source_text
-from app.integrations.financial_report_selection import requested_edition_dates
+from app.integrations.financial_report_selection import has_requested_scope, requested_edition_dates
 from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -485,6 +485,8 @@ Với phép tính lồng nhau hoặc CAGR dựa vào một báo cáo, dùng đú
 financial/calculate với trường expression. Không dùng cùng parameters.formula,
 parameters.operands, parameters.factor, so sánh cũ hay depends_on. time_scope
 của task là khoảng chứa báo cáo cần đọc; kỳ của từng ô nằm riêng trong inputs.
+Nếu người dùng còn hỏi một ý độc lập về Tin tức hoặc Thị trường, giữ ý đó
+thành task riêng với ngày và chế độ nguồn của chính nó.
 Giữ công ty, phạm vi, phiên bản và mọi ràng buộc nguồn đã yêu cầu. Nếu cần
 hai BCTC độc lập do người dùng chỉ rõ, giữ hai task tra nguồn riêng trong luồng
 cũ; không đổi phiên bản của báo cáo để có đủ số.
@@ -495,6 +497,7 @@ cho số phát sinh, tách riêng quý và lũy kế. Dùng ngày đầu kỳ đ
 ngày kết thúc kỳ liền trước làm mốc đầu cho số dư bình quân. Chỉ chọn những chỉ
 tiêu báo cáo có thể in và backend có thể kiểm. Không điền giá trị, hệ số do AI
 suy đoán, chuỗi công thức hay mã. Không dùng tên kết quả cần suy ra làm địa chỉ ô.
+Giữ đúng phạm vi chỉ tiêu, ví dụ “cung cấp dịch vụ” không tự thêm “bán hàng”.
 expression.steps gồm 1–8 bước có id khác mọi input và args là ID ô hoặc bước đã
 khai báo. add/mean có 2–4 toán hạng; các phép khác có đúng hai. Chọn result là
 ID bước thực sự trả lời câu hỏi; mọi đầu vào và bước đều dẫn tới đó. Các kết
@@ -504,6 +507,7 @@ percent, ratio hoặc percentage_point. Không trình bày xong bằng một s�
   lại trước ngày bắt đầu phần cuối, cùng chỉ tiêu và chung ngày kết thúc.
   Tra hai ô nguồn đó; không thêm ô lũy kế ngắn hơn mà người dùng đang cần suy ra.
 - subtract([doanh thu thuần, giá vốn]) tính lãi gộp khi yêu cầu dùng hai số đó.
+  Biên lãi gộp một kỳ là percent_of_total([lãi gộp, doanh thu thuần cùng kỳ]).
   Để so biên lãi gộp, dùng percent_of_total([lãi gộp từng kỳ, doanh thu thuần
   từng kỳ]) rồi percentage_point_difference([biên kỳ mới, biên kỳ gốc]).
   Để so mức tăng lãi gộp dùng percent_change([lãi gộp kỳ mới, lãi gộp kỳ gốc]).
@@ -543,6 +547,10 @@ kho. interpreted_question giữ đầy đủ từng ý, thứ tự, yêu cầu t
 trích dẫn. Giữ riêng tác vụ nếu khác chủ đề, báo cáo, kỳ hoặc có phép tính
 riêng. Yêu cầu nêu tên báo cáo, mã dòng, cột hoặc đơn vị để đối chiếu là chi
 tiết của cùng câu tra số. Giữ các chi tiết được yêu cầu trong interpreted_question.
+Đọc đến cuối câu để lập danh sách kết quả người dùng cần. Sau “thêm nữa”,
+“ngoài ra” hoặc một câu hỏi tiếp theo, giữ cả kết quả mới và các kết quả trước.
+Một yêu cầu tính tỷ lệ hay mức chênh lệch cần có phép tính trả ra đại lượng đó,
+không dừng ở tra các số gốc. Kỳ được hỏi của số liệu có thể khác kỳ của bản PDF.
 Những tên chỉ tiêu ghép có trong báo cáo là MỘT chỉ tiêu; không tách các phần
 trong tên dòng thành nhiều task, trừ khi người dùng yêu cầu rõ từng thành phần.
 Ví dụ một dòng gồm nhiều loại tài sản vẫn phải giữ nguyên nhãn dòng đó;
@@ -1914,7 +1922,7 @@ _REPORT_CONTENT_REQUEST = re.compile(
     r".{0,120}\b(?:trong|theo)\s+(?:bao cao|bctc|thuyet minh)\b"
 )
 _NEWS_CONTENT_REQUEST = re.compile(
-    r"\b(?:bai bao|bao chi|tin tuc|tin moi|tim tin|doc tin|theo tin|tren web|"
+    r"\b(?:bai bao|bao chi|tin tuc|tin moi|tim tin|doc tin|theo tin|kho tin|tren web|"
     r"ngoai (?:bao cao|bctc|thuyet minh)|tim thong bao)\b"
 )
 _REPORT_EDITION_DIRECTIVE = re.compile(
@@ -2785,6 +2793,10 @@ def _preserve_financial_calculation_terms(plan: QueryPlan) -> QueryPlan:
     words = _fold(plan.original_question)
     fvtpl = re.search(r"\btai san(?: tai chinh)? fvtpl\b", words)
     net_inventory = re.search(r"\bhang ton kho sau (?:khi tru )?du phong\b", words)
+    inventory_total = re.search(
+        r"\bhang ton kho (?:tren|theo|trong) (?:bang can doi(?: ke toan)?|bao cao tinh hinh tai chinh)\b",
+        words,
+    )
     assets_base = re.search(r"\bcu 100 (?:dong )?tai san (?:thi|co)\b", words)
     result = []
     for task in plan.tasks:
@@ -2792,11 +2804,14 @@ def _preserve_financial_calculation_terms(plan: QueryPlan) -> QueryPlan:
             result.append(task)
             continue
         replacements = {}
+        only_balance_total = inventory_total and task.operation == "lookup" and not (
+            task.constraints.row_code or task.constraints.section_ref
+        )
         for metric in task.metrics:
             name = _fold(metric)
             if fvtpl and re.fullmatch(r"(?:financial metric for )?fvtpl(?: financial assets)?", name):
                 replacements[metric] = "fvtpl_financial_assets"
-            if net_inventory and name in {"inventories", "inventories_net", "inventory",
+            if (net_inventory or only_balance_total) and name in {"inventories", "inventories_net", "inventory",
                                           "hang ton kho", "tong hang ton kho"}:
                 replacements[metric] = "inventory_net"
             if assets_base and task.operation == "calculate" and name in {"tai san", "assets"}:
@@ -3784,6 +3799,100 @@ def _is_financial_spread_change(words: str) -> bool:
     )
 
 
+_SUM_OF_REPORTED_LINES = re.compile(
+    r"\b(?:cong|gop) ((?:lai|loi nhuan|chi phi|doanh thu|dong tien|luu chuyen tien) "
+    r".{1,95}?) (?:va|voi|cong) ((?:lai|loi nhuan|chi phi|doanh thu|dong tien|"
+    r"luu chuyen tien) .{1,95}?)(?= (?:thi|duoc bao nhieu|la bao nhieu|"
+    r"cua (?:rieng|ca nhom|cong ty me)|roi tinh|tong nay|so voi|tang|giam)\b|$)"
+)
+_COMBINED_EXPENSES = re.compile(
+    r"\b(?:tong (?:cua )?|cong |gop )(?:chi phi ban hang (?:va|voi|cong) "
+    r"chi phi quan ly doanh nghiep|chi phi quan ly doanh nghiep (?:va|voi|cong) "
+    r"chi phi ban hang)\b"
+)
+_HALF_YEAR = re.compile(r"\b(?:nua dau|sau thang dau|6 thang dau) (?:nam )?(20\d{2})\b")
+_QUARTER_YEAR = re.compile(r"\bquy (iv|iii|ii|i|[1-4]) (?:nam )?(20\d{2})\b")
+_COMBINED_PRIOR_YEAR = re.compile(
+    r"\b(?:cung (?:quy|ky)|(?:so voi|doi chieu) nam) (?:nam )?(20\d{2})\b"
+)
+
+
+def _combined_comparison_periods(words: str) -> tuple[tuple[date, date], ...]:
+    if "luy ke" in words:
+        return ()
+    quarter = {"i": 1, "ii": 2, "iii": 3, "iv": 4}
+    ranges = [
+        (int(year), (quarter.get(ordinal) or int(ordinal)) * 3, 3)
+        for ordinal, year in _QUARTER_YEAR.findall(words)
+    ] or [(int(year), 6, 6) for year in _HALF_YEAR.findall(words)]
+    ranges = list(dict.fromkeys(ranges))
+    if len(ranges) == 1:
+        year, month, count = ranges[0]
+        if prior := _COMBINED_PRIOR_YEAR.search(words):
+            ranges.append((int(prior[1]), month, count))
+        elif _COMPARISON_WINDOW.search(words) or re.search(
+            r"\b(?:nua dau|sau thang dau|6 thang dau) nam truoc\b", words,
+        ):
+            ranges.append((year - 1, month, count))
+    if len(ranges) != 2 or ranges[0][0] <= ranges[1][0] or ranges[0][1:] != ranges[1][1:]:
+        return ()
+    return tuple((
+        date(year, month - count + 1, 1), date(year, month, monthrange(year, month)[1]),
+    ) for year, month, count in ranges)
+
+
+def _combined_metric_request(words: str) -> tuple[str, tuple[str, str]] | None:
+    """Recognize formulas whose addition is explicit and whose periods must agree."""
+    if not _combined_comparison_periods(words):
+        return None
+    if (
+        _COMBINED_EXPENSES.search(words) and "doanh thu thuan" in words
+        and re.search(r"\b(?:chiem|ty le|ty trong|chia cho)\b", words)
+        and "diem phan tram" in words
+    ):
+        return "percentage_point_difference", ("chi phí bán hàng", "chi phí quản lý doanh nghiệp")
+    if (
+        (pair := _SUM_OF_REPORTED_LINES.search(words)) and "phan tram" in words
+        and re.search(r"\b(?:tang|giam|thay doi|tang truong)\b", words[pair.end():])
+        and not re.search(r"\b(?:diem phan tram|ty trong|cagr)\b", words)
+        and not metric_names(pair[1]) & metric_names(pair[2])
+    ):
+        return "percent_change", (pair[1], pair[2])
+    return None
+
+
+def _verified_combined_metric_plan(expression, final, steps, leaves, request, periods) -> bool:
+    operation, metrics = request
+    unit = "percent" if operation == "percent_change" else "percentage_point"
+    if expression.result_unit != unit:
+        return False
+    wanted = [metric_names(metric) for metric in metrics]
+    expected_order = None
+    for argument, (start, end) in zip(final.args, periods, strict=True):
+        step = steps.get(argument)
+        if operation == "percentage_point_difference":
+            if not step or step.op != "percent_of_total":
+                return False
+            revenue = leaves.get(step.args[1])
+            if not revenue or not re.fullmatch(
+                r"doanh thu thuan(?: (?:ve |tu )?ban hang va cung cap dich vu)?", _fold(revenue.metric),
+            ) or (revenue.time_scope.start, revenue.time_scope.end) != (start, end):
+                return False
+            step = steps.get(step.args[0])
+        if not step or step.op != "add" or len(step.args) != 2:
+            return False
+        summands = [leaves.get(ref) for ref in step.args]
+        if any(not leaf or (leaf.time_scope.start, leaf.time_scope.end) != (start, end)
+               for leaf in summands):
+            return False
+        order = tuple(next((index for index, names in enumerate(wanted)
+                            if metric_names(leaf.metric) & names), -1) for leaf in summands)
+        if set(order) != {0, 1} or (expected_order is not None and order != expected_order):
+            return False
+        expected_order = order
+    return True
+
+
 def _inventory_calendar_dates(question: str) -> list[str]:
     words = _fold(question)
     if not re.search(r"\bdau nam\b(?!\s+(?:truoc|20\d{2}))", words):
@@ -3798,6 +3907,56 @@ def _inventory_calendar_dates(question: str) -> list[str]:
         return []
     start = date(end.year, 1, 1)
     return [end.isoformat(), start.isoformat()] if end > start else []
+
+
+def _derived_half_year_margin_periods(words: str) -> tuple[str, str] | tuple[()]:
+    """Recognize a comparison against H1 explicitly derived from Q3 and YTD."""
+    if not (
+        re.search(r"\bbien (?:loi nhuan|lai) gop\b", words)
+        and re.search(r"\b(?:so voi|cao hon|thap hon|cao hay thap|chenh lech)\b", words)
+        and re.search(r"\b(?:sau|6) thang dau nam\b", words)
+        and re.search(r"\bluy ke (?:chin|9) thang\s+(?:tru|bot)\s+(?:rieng )?quy (?:iii|3)\b", words)
+        and not re.search(r"\b(?:khong|dung) (?:lay|dung) luy ke\b", words)
+        and not re.search(r"\bgia von\b", words)
+    ):
+        return ()
+    years = set(re.findall(r"\bquy (?:iii|3) (?:nam )?(20\d{2})\b", words))
+    if len(years) != 1:
+        return ()
+    [year] = years
+    return f"{year}-01-01/{year}-09-30", f"{year}-07-01/{year}-09-30"
+
+
+def _uses_derived_half_year_margin(expression, periods: tuple[str, str]) -> bool:
+    """Require exactly the two margins and their four reported monetary cells."""
+    steps = {step.id: step for step in expression.steps}
+    leaves = {leaf.id: leaf for leaf in expression.inputs}
+    final = steps[expression.result]
+    if expression.result_unit != "percentage_point" or len(steps) != 5 or len(leaves) != 4:
+        return False
+    quarter, opening = (steps.get(arg) for arg in final.args)
+    if not quarter or not opening or quarter.op != "percent_of_total" or opening.op != quarter.op:
+        return False
+    concepts = (
+        {"gross_profit", "loi nhuan gop ve ban hang va cung cap dich vu"},
+        {"doanh thu thuan", "doanh thu thuan ban hang va cung cap dich vu"},
+    )
+    for quarter_id, opening_id, names in zip(
+        quarter.args, opening.args, concepts, strict=True,
+    ):
+        difference = steps.get(opening_id)
+        if not difference or difference.op != "period_difference" or difference.args[1] != quarter_id:
+            return False
+        for leaf_id, period in zip(difference.args, periods, strict=True):
+            if not (leaf := leaves.get(leaf_id)):
+                return False
+            if (
+                leaf.time_scope.kind != "date_range"
+                or f"{leaf.time_scope.start}/{leaf.time_scope.end}" != period
+                or not names & metric_names(leaf.metric)
+            ):
+                return False
+    return True
 
 
 def _financial_expression_intent(question: str) -> tuple[str, str] | None:
@@ -3823,6 +3982,16 @@ def _financial_expression_intent(question: str) -> tuple[str, str] | None:
             "Use four input cells and all three subtract steps. Keep the requested quarter versus "
             "year-to-date distinction, and do not use interest expense as total finance expense."
         )
+    elif combined := _combined_metric_request(words):
+        expected, (first, second) = combined
+        guidance = f"For each exact period add the printed rows '{first}' and '{second}'. "
+        if expected == "percent_change":
+            guidance += "Use those two totals in percent_change(current_total, prior_total)."
+        else:
+            guidance += (
+                "Use percent_of_total(expense_sum, Doanh thu thuần) in each period, then "
+                "percentage_point_difference(current_share, prior_share). Do not use an operating profit row."
+            )
     elif inventory_collateral_intent(question):
         expected = "percentage_point_difference"
         guidance = (
@@ -3832,6 +4001,17 @@ def _financial_expression_intent(question: str) -> tuple[str, str] | None:
             "by total inventory at each date using percent_of_total, then subtract opening "
             "share from closing share using percentage_point_difference. "
             "For these note inputs omit table, row code and source ID."
+        )
+    elif _derived_half_year_margin_periods(words):
+        expected = "percentage_point_difference"
+        guidance = (
+            "Use exactly four reported INCOME STATEMENT cells: printed Lợi nhuận gộp and "
+            "Doanh thu thuần, each for year-to-date nine months and standalone Q3. "
+            "Use two period_difference(YTD_cell,Q3_cell) steps to get H1 gross profit and "
+            "H1 net revenue. The Q3 rate divides Q3 gross profit by Q3 net revenue; the H1 "
+            "rate divides the two derived H1 amounts. Use percent_of_total for both. "
+            "Return percentage_point_difference(Q3_rate,H1_rate). Do not look up a gross "
+            "margin cell, subtract two rates to derive H1, or source a printed H1 cell."
         )
     elif (
         re.search(r"\bbien (?:loi nhuan|lai) gop\b", words)
@@ -3848,7 +4028,12 @@ def _financial_expression_intent(question: str) -> tuple[str, str] | None:
     elif re.search(r"\b(?:loi nhuan|lai) gop\b", words) and re.search(
         r"\bdoanh thu\b.*\bgia von\b", words,
     ):
-        if re.search(r"\b(?:tang truong|bao nhieu phan tram|so voi cung ky)\b", words):
+        if re.search(r"\bbien (?:loi nhuan|lai) gop\b", words) and not re.search(
+            r"\b(?:tang truong|so voi cung ky)\b", words,
+        ):
+            expected = "percent_of_total"
+            guidance = "subtract sales minus cost, then percent_of_total(gross_profit, same_sales)"
+        elif re.search(r"\b(?:tang truong|bao nhieu phan tram|so voi cung ky)\b", words):
             expected = "percent_change"
             guidance = "calculate sales minus cost in each period, then percent_change(new, old)"
         else:
@@ -3870,17 +4055,60 @@ def _financial_expression_intent(question: str) -> tuple[str, str] | None:
     return expected, guidance
 
 
+def _upgrade_reported_gross_margin(task: QueryTask, words: str) -> QueryTask:
+    """Compile a typed margin proposal whose numerator requires the two named source rows."""
+    window = task.time_scope
+    if (
+        task.expression or task.depends_on or task.operation != "calculate"
+        or task.parameters.formula != "percent_of_total" or len(task.parameters.operands) != 2
+        or len(task.metrics) != 3 or task.constraints.row_code or task.constraints.column
+        or not table_matches(task.constraints.table, {"statement": "income_statement"})
+        or window.kind not in {"date_range", "calendar_period"} or not window.start or not window.end
+        or not re.search(r"\bbien (?:loi nhuan|lai) gop\b", words)
+    ):
+        return task
+    gross, revenue = task.parameters.operands
+    cost = [metric for metric in task.metrics if _fold(metric).startswith("gia von ") or _fold(metric) == "gia von"]
+    if (
+        "gross_profit" not in metric_names(gross) or not _fold(revenue).startswith("doanh thu thuan")
+        or len(cost) != 1 or not all(name in task.metrics for name in (gross, revenue))
+    ):
+        return task
+    period = {"kind": "date_range", "start": window.start, "end": window.end}
+    return QueryTask.model_validate({
+        **task.model_dump(), "metrics": [], "parameters": {},
+        "expression": {"inputs": [
+            {"id": key, "metric": metric, "time_scope": period, "table": "income_statement"}
+            for key, metric in (("sales", revenue), ("cost", cost[0]))
+        ], "steps": [
+            {"id": "gross", "op": "subtract", "args": ["sales", "cost"]},
+            {"id": "margin", "op": "percent_of_total", "args": ["gross", "sales"]},
+        ], "result": "margin", "result_unit": "percent"},
+    })
+
+
 def _require_financial_expression_result(plan: QueryPlan) -> None:
     """Catch plans that would publish only the inputs or an intermediate result."""
-    if plan.action != "execute" or plan.services != ["financial"]:
+    if plan.action != "execute" or "financial" not in plan.services:
         return
-    intent = _financial_expression_intent(plan.original_question)
+    tasks = [task for task in plan.tasks if task.service == "financial"]
+    question = plan.original_question if plan.services == ["financial"] else " ".join(
+        task.interpreted_question for task in tasks
+    )
+    intent = _financial_expression_intent(question)
     if not intent:
         return
     expected, guidance = intent
-    words = _fold(plan.original_question)
+    words = _fold(question)
 
-    for task in plan.tasks:
+    if expected == "percent_of_total" and plan.services != ["financial"]:
+        plan.tasks = [
+            _upgrade_reported_gross_margin(task, words) if task.service == "financial" else task
+            for task in plan.tasks
+        ]
+        tasks = [task for task in plan.tasks if task.service == "financial"]
+
+    for task in tasks:
         expression = task.expression
         if expression is None:
             continue
@@ -3898,10 +4126,14 @@ def _require_financial_expression_result(plan: QueryPlan) -> None:
 
         if final.op != expected:
             continue
-        if inventory_collateral_intent(plan.original_question):
+        if periods := _derived_half_year_margin_periods(words):
+            if _uses_derived_half_year_margin(expression, periods):
+                return
+            continue
+        if inventory_collateral_intent(question):
             if not is_inventory_collateral_difference(expression):
                 continue
-            if expected_dates := _inventory_calendar_dates(plan.original_question):
+            if expected_dates := _inventory_calendar_dates(question):
                 current, opening = sorted({leaf.time_scope.date for leaf in leaves.values()}, reverse=True)
                 start = date.fromisoformat(expected_dates[1])
                 if current.isoformat() != expected_dates[0] or opening not in {
@@ -3930,11 +4162,37 @@ def _require_financial_expression_result(plan: QueryPlan) -> None:
                 if periods[0].end > periods[1].end and (not supplied or supplied == actual):
                     return
             continue
+        if combined := _combined_metric_request(words):
+            if _verified_combined_metric_plan(
+                expression, final, steps, leaves, combined, _combined_comparison_periods(words),
+            ):
+                return
+            continue
         if expected == "subtract" and not is_gross_step(final):
             continue
         if expected == "percent_change" and not all(is_gross_step(steps.get(arg)) for arg in final.args):
             continue
         if expected == "percent_of_total":
+            if re.search(r"\bbien (?:loi nhuan|lai) gop\b", words):
+                gross = steps.get(final.args[0])
+                if is_gross_step(gross) and gross.args[0] == final.args[1]:
+                    sales, cost = (leaves[arg] for arg in gross.args)
+                    if sales.time_scope != cost.time_scope:
+                        continue
+                    half_years = set(_HALF_YEAR.findall(words))
+                    if len(half_years) == 1:
+                        year = int(next(iter(half_years)))
+                        if (sales.time_scope.start, sales.time_scope.end) != (date(year, 1, 1), date(year, 6, 30)):
+                            continue
+                    if (
+                        re.search(r"\bdoanh thu thuan (?:(?:ve |tu )?cung cap )?dich vu\b", words)
+                        and "doanh thu thuan cung cap dich vu" not in metric_names(sales.metric)
+                    ):
+                        continue
+                    if has_requested_scope(question) and not has_requested_scope(question, scope=task.constraints.scope):
+                        continue
+                    return
+                continue
             average = steps.get(final.args[1])
             if average is None or average.op != "mean" or len(average.args) != 2:
                 continue
@@ -4013,8 +4271,11 @@ def _reported_tail_periods(question: str) -> list[str]:
     return [f"{year}-01-01/{end}", f"{year}-{start_month:02d}-01/{end}"]
 
 
-async def _plan_financial_expression(question, context, intent, gateway, user_id):
+async def plan_financial_expression(question, context, gateway, user_id):
     """Send only the spreadsheet-style question, relevant documents and expression schema."""
+    intent = _financial_expression_intent(question)
+    if not intent:
+        return None
     selected = context.get("selected_report") or {}
     documents = [doc for doc in context.get("documents", []) if doc.get("id")]
     subject_tickers = {document.get("ticker") for document in documents}
@@ -4040,6 +4301,7 @@ async def _plan_financial_expression(question, context, intent, gateway, user_id
         "For a part of a period use period_difference(YTD, trailing period); for CAGR use "
         "cagr(new, old); for ratios use percent_of_total(numerator, denominator) or ratio. "
         "For gross margin subtract cost from sales before dividing by those same sales. "
+        "Preserve explicit account qualifiers: service-only revenue is not sales and services revenue. "
         "Compare percentages using percentage_point_difference(new, old). "
         "All input and earlier step IDs must feed the named final result. "
         "Read riêng quý as stand-alone quarter, not a company scope. "
@@ -4057,12 +4319,22 @@ async def _plan_financial_expression(question, context, intent, gateway, user_id
         payload["required_input_periods_ytd_then_trailing"] = periods
         instructions += " Use the supplied two periods as the source cell periods."
     words = _fold(question)
+    derived_margin_periods = _derived_half_year_margin_periods(words)
+    if derived_margin_periods:
+        payload["required_input_periods_ytd_then_trailing"] = derived_margin_periods
+        instructions += " Use those two periods exactly for both monetary metrics."
     financial_spread = _is_financial_spread_change(words)
     collateral = inventory_collateral_intent(question)
     if financial_spread:
         if periods := _spread_quarter_periods(words):
             payload["required_periods_current_then_prior"] = periods
             instructions += " Use both supplied periods exactly for the four source cells."
+    combined = _combined_metric_request(words)
+    if combined:
+        payload["required_periods_current_then_prior"] = [
+            f"{start.isoformat()}/{end.isoformat()}" for start, end in _combined_comparison_periods(words)
+        ]
+        instructions += " Use those exact periods and use the same order of summands in both periods."
     if collateral and (dates := _inventory_calendar_dates(question)):
         payload["required_dates_current_then_opening"] = dates
         instructions += " Use those dates exactly; 'đầu năm' is a balance at the opening date."
@@ -4077,13 +4349,20 @@ async def _plan_financial_expression(question, context, intent, gateway, user_id
         )
         try:
             draft = json.loads(raw)
+            if derived_margin_periods and re.search(
+                r"\b(?:bctc|bao cao(?: tai chinh)?) tong hop\b", words,
+            ):
+                draft["scope"] = "combined"
             if collateral and re.search(r"\b(?:cua ca nhom|bao cao hop nhat)\b", words):
                 draft["scope"] = "consolidated"
             expression = draft["expression"]
             expression["inputs"] = [
                 _formula_cell_locator(leaf, draft["scope"]) for leaf in expression["inputs"]
             ]
-            if financial_spread:
+            if (
+                financial_spread or derived_margin_periods
+                or combined and combined[0] == "percentage_point_difference"
+            ):
                 for leaf in expression["inputs"]:
                     leaf["table"] = "income_statement"
             if any(leaf.get("source_id") for leaf in expression["inputs"]):
@@ -4183,8 +4462,9 @@ async def interpret_question(
     pending = pending_clarification(context)
     if pending and (bound := _bind_catalog_entity_reply(question, pending, context)):
         return _ground_plan(bound, context)
-    if pending is None and (intent := _financial_expression_intent(question)):
-        if plan := await _plan_financial_expression(question, context, intent, gateway, user_id):
+    separate_news_request = saved_only_news_requested(question) or _NEWS_CONTENT_REQUEST.search(_fold(question))
+    if pending is None and not separate_news_request:
+        if plan := await plan_financial_expression(question, context, gateway, user_id):
             return plan
     response_schema = QUERY_PLAN_PROVIDER_SCHEMA
     reply_instructions = ""

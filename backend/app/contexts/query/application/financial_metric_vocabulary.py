@@ -34,18 +34,27 @@ FINANCIAL_PROFIT_ALIASES = {
 
 FINANCIAL_METRIC_ALIASES = {
     **FINANCIAL_PROFIT_ALIASES,
+    "net_revenue": ("doanh thu thuần", "doanh thu thuần bán hàng và cung cấp dịch vụ"),
     "current_liabilities": ("short_term_liabilities", "nợ phải trả ngắn hạn", "nợ ngắn hạn"),
     "customer_deposits": (
         "tiền gửi của khách hàng", "tiền gửi khách hàng", "tiền khách hàng gửi vào",
     ),
     "selling_expenses": ("selling_costs", "chi phí bán hàng"),
     "cost_of_goods_sold": ("cogs", "giá vốn", "giá vốn hàng bán", "chi phí hàng bán"),
+    "loan_receivables": ("các khoản cho vay", "khoản cho vay"),
     "customer_loan_loss_allowance": (
         "allowance_for_credit_losses_on_customer_loans",
         "loan_loss_provision",
         "dự phòng rủi ro cho vay khách hàng",
     ),
     "net_interest_income": ("thu nhập lãi thuần", "tiền lãi thuần"),
+    "net_foreign_exchange_trading_income": (
+        "lãi thuần từ hoạt động kinh doanh ngoại hối", "lãi thuần từ kinh doanh ngoại hối",
+        "lãi thuần kinh doanh ngoại hối",
+    ),
+    "net_service_income": (
+        "lãi thuần từ hoạt động dịch vụ", "lãi thuần hoạt động dịch vụ", "lãi thuần từ dịch vụ",
+    ),
     "fvtpl_financial_assets": (
         "FVTPL",
         "tài sản tài chính loại FVTPL",

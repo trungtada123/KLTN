@@ -181,7 +181,8 @@ describe("plan results", () => {
     expect(html).toContain(worker.answer);
     expect(html).toContain("Trang 12");
     expect(html).toContain("Mở nguồn PDF");
-    expect(html).toContain("Bản nháp · Cần người kiểm tra");
+    expect(html).toContain("Cần kiểm tra lại");
+    expect(html).not.toContain("Bản nháp");
     expect(html).not.toContain('aria-label="Tổng hợp"');
   });
 
@@ -252,6 +253,36 @@ describe("plan results", () => {
     expect(html).toContain("Đã hết thời gian chờ báo cáo.");
     expect(html).toContain("Mở nguồn PDF");
     expect(html).toContain("Giá thị trường: 40 đồng.");
+  });
+
+  it("shows a single concise planner error when no source was queried", () => {
+    const answer = "Chưa xác định được cách xử lý câu hỏi. Lượt này chưa truy vấn nguồn.";
+    const html = renderResult({ ...base, answer, dataset_snapshot_id: "not_queried", warnings: ["ai_query_plan_invalid"] });
+    expect(html.match(/Chưa xác định được cách xử lý câu hỏi\./g)).toHaveLength(1);
+    expect(html).toContain("Bước phân tích chưa hợp lệ");
+    expect(html).toContain('href="/evidence/trace-a"');
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+    expect(html).not.toContain("Kết quả nghiên cứu");
+  });
+
+  it("keeps checked financial rows once when a separate calculation lacks its inputs", () => {
+    const source = { ...worker, answer: "Lãi sau thuế riêng quý III là 7.546.104.911 đồng." };
+    const reason = "Bước lập phép tính chưa xác định được thứ tự các toán hạng.";
+    const problem: QuerySection = {
+      task_id: "calculation", service: "financial", status: "review_required", answer: reason,
+      claims: [], warnings: ["financial_calculation_plan_incomplete"],
+    };
+    const html = renderResult({ ...base, synthesis: { answer: "7.546.104.911 đồng thuộc quý III.", source_refs: ["s"] }, sections: [
+      problem,
+      { ...problem, task_id: "dependency", status: "source_limited", reason: "dependency_not_complete", answer: "Thiếu kết quả từ bước trước." },
+      { ...problem, task_id: "lookup", status: "partial", answer: source.answer, warnings: [], source_turns: [source] },
+    ] });
+    expect(html.match(/7\.546\.104\.911 đồng/g)).toHaveLength(1);
+    expect(html.match(new RegExp(reason, "g"))).toHaveLength(1);
+    expect(html).not.toContain('aria-label="Tổng hợp"');
+    expect(html).not.toContain("Thiếu kết quả từ bước trước");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+    expect(html).toContain("Mở nguồn PDF");
   });
 
   it("shows the known outage before a generic source limitation", () => {
@@ -432,6 +463,33 @@ describe("plan results", () => {
     expect(unverified.match(/Mở nguồn PDF/g)).toHaveLength(2);
   });
 
+  it("does not repeat verified operands already printed in the conclusion and keeps their PDF controls", () => {
+    const inputs = [
+      { label: "Doanh thu thuần", source_id: "revenue", value: "177661419641", amount: "177.661.419.641 đồng" },
+      { label: "Giá vốn", source_id: "cost", value: "126525372761", amount: "126.525.372.761 đồng" },
+    ];
+    const sources = inputs.map(({ label, source_id, amount }, index) => ({
+      ...worker, turn_id: source_id, answer: `${label} là ${amount}.`,
+      citations: [{ source_id, page: 9, row: index + 4, col: 4, quote: amount }],
+      publication_validation: { valid: true, source_id },
+    }));
+    const proofs = inputs.map(({ amount: _amount, ...input }) => ({ ...input, unit: "vnd", document_id: "report-a", kind: "pinned_exact_cell" }));
+    const paragraph = "Biên lãi gộp là 28,78%.";
+    const html = renderResult({ ...base, status: "success", financial_summary: {
+      answer: `${paragraph}\n\nDoanh thu thuần ${inputs[0]!.amount}, giá vốn ${inputs[1]!.amount}.`,
+      mode: "fallback", elapsed_ms: 1, task_ids: ["calculation"],
+    }, sections: [{
+      task_id: "calculation", service: "financial", status: "complete", answer: paragraph,
+      claims: [], warnings: [], source_turns: sources, verified_numerics: proofs,
+      publication_validation: { valid: true, source_ids: inputs.map((input) => input.source_id) },
+      calculation: { formula: "expression", value: "28.78", operand_proofs: proofs },
+    }] });
+    expect(html.match(/177\.661\.419\.641 đồng/g)).toHaveLength(1);
+    expect(html.match(/126\.525\.372\.761 đồng/g)).toHaveLength(1);
+    expect(html).toContain("Mở nguồn PDF · Doanh thu thuần · Trang 9 · Cột 4");
+    expect(html).toContain("Mở nguồn PDF · Giá vốn · Trang 9 · Cột 4");
+  });
+
   it.each([true, false])("shows a same-period comparison once with both source links (%s verified)", (verified) => {
     const current = { ...worker, answer: "Sáu tháng đầu 2025 là 12.511.958 triệu đồng.\nĐối chiếu ở cột 3." };
     const prior = { ...worker, turn_id: "prior-turn", answer: "Cùng kỳ 2024 là 13.422.487 triệu đồng.\nĐối chiếu ở cột 4.",
@@ -451,7 +509,7 @@ describe("plan results", () => {
     expect(html.match(/Mở nguồn PDF/g)).toHaveLength(2);
     expect(html).toContain(conclusion);
     expect(html.includes("Đã đối chiếu nguồn PDF")).toBe(verified);
-    expect(html.includes("Bản nháp · Cần người kiểm tra")).toBe(!verified);
+    expect(html.includes("Cần kiểm tra lại")).toBe(!verified);
   });
 
   it("keeps independent calculations with their own sources when the summary spans reports", () => {
@@ -504,7 +562,7 @@ describe("plan results", () => {
     expect(html.match(/120 đồng/g)).toHaveLength(1);
     expect(html).toContain("Mở nguồn PDF");
     expect(html.includes("Đã đối chiếu nguồn PDF")).toBe(verified);
-    expect(html.includes("Bản nháp · Cần người kiểm tra")).toBe(!verified);
+    expect(html.includes("Cần kiểm tra lại")).toBe(!verified);
   });
 
   it("keeps a missing calculation and deduplicates identical source candidates within one report", () => {
@@ -593,9 +651,9 @@ describe("plan results", () => {
         question: "Cho mình xem tổng tài sản theo BCTC hợp nhất TCB năm 2025.",
       },
     };
-    const html = renderResult({ ...base, sections: [missing] });
-    expect(html).toContain("Kho chưa có BCTC hợp nhất TCB năm 2035.");
-    expect(html).toContain("Xem BCTC hợp nhất TCB năm 2025 (31/12/2025)");
+    const html = renderResult({ ...base, sections: [missing, { ...missing, task_id: "same-report-missing" }] });
+    expect(html.match(/Kho chưa có BCTC hợp nhất TCB năm 2035\./g)).toHaveLength(1);
+    expect(html.match(/Xem BCTC hợp nhất TCB năm 2025 \(31\/12\/2025\)/g)).toHaveLength(1);
     expect(html).not.toContain("Mở nguồn PDF");
     expect(html).not.toContain("Đoạn tham khảo");
   });

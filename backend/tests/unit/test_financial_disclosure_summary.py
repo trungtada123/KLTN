@@ -4,11 +4,21 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from app.contexts.query.application.financial_accounting_intent import bind_explicit_accounting_question
+from app.contexts.query.application.financial_disclosure_aspects import (
+    apply_verified_inventory_policy,
+    requested_disclosure_aspects,
+)
 from app.contexts.query.application.financial_disclosure_summary import (
     compose_financial_disclosures,
 )
 
 PASSAGE = "Tài sản và nợ phải trả được quy đổi theo tỷ giá giao dịch thực tế cuối kỳ."
+INVENTORY_SCENARIO = (
+    "Theo thuyết minh hợp nhất nửa đầu 2026, nếu AAA nhập xăng cùng loại hai lần với giá khác nhau rồi bán một phần "
+    "thì lấy giá lô nào trước? Nếu cuối kỳ có bằng chứng giá trị thuần có thể thực hiện được thấp hơn giá gốc thì "
+    "công ty xử lý ra sao? Nếu món bán là xe bồn thì cách tính giá có đổi không?"
+)
 
 
 def report():
@@ -27,6 +37,85 @@ def gateway(text, ref="P1", quote="theo tỷ giá giao dịch thực tế cuối
         "text": text, "evidence": [{"ref": ref, "quote": quote}],
     }]}]}
     return SimpleNamespace(_allow=Mock(), _generate=AsyncMock(return_value=json.dumps(draft)))
+
+
+def test_inventory_hypothetical_pins_the_named_consolidated_half_year():
+    context = {"documents": [
+        {"id": identity, "ticker": "AAA", "scope": scope, "title": title, "edition_end": end}
+        for identity, scope, title, end in (
+            ("group-h1", "consolidated", "Báo cáo hợp nhất 6 tháng 2026", "2026-06-30"),
+            ("group-q3", "consolidated", "Báo cáo hợp nhất quý 3 2026", "2026-09-30"),
+            ("own-h1", "separate", "Báo cáo riêng 6 tháng 2026", "2026-06-30"),
+        )
+    ]}
+    [task] = bind_explicit_accounting_question(INVENTORY_SCENARIO, context).tasks
+    assert task.operation == "narrative" and task.constraints.document_id == "group-h1"
+    assert [task.time_scope.start.isoformat(), task.time_scope.end.isoformat()] == ["2026-01-01", "2026-06-30"]
+    assert bind_explicit_accounting_question(INVENTORY_SCENARIO + " Nợ ngắn hạn là bao nhiêu?", context) is None
+
+
+def test_inventory_policy_requires_evidence_that_net_realisable_value_is_lower():
+    quote = (
+        "Giá trị hàng tồn kho đối với xe bồn theo phương pháp thực tế đích danh.\n"
+        "Giá trị hàng tồn kho đối với xăng dầu được tính theo phương pháp nhập trước xuất trước.\n"
+        "Dự phòng giảm giá hàng tồn kho được trích lập khi có bằng chứng tin cậy rằng "
+        "giá trị thuần có thể thực hiện được không thấp hơn giá gốc."
+    )
+    assert apply_verified_inventory_policy(INVENTORY_SCENARIO, [quote]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_vehicle_policy", [True, False])
+async def test_inventory_application_checks_each_aspect_on_ai_failure(with_vehicle_policy):
+    pricing = "Giá trị hàng tồn kho đối với xăng dầu được tính theo phương pháp nhập trước xuất trước."
+    if with_vehicle_policy:
+        pricing = "Giá trị hàng tồn kho đối với xe bồn theo phương pháp thực tế đích danh.\n" + pricing
+    quote = pricing + ("\nDự phòng giảm giá hàng tồn kho được trích lập khi có bằng chứng tin cậy về sự suy giảm "
+                      "của giá trị thuần có thể thực hiện được so với giá gốc của hàng tồn kho.")
+    public, section = report()
+    public["citations"] = [{"source_id": "inventory", "page": 14, "quote": quote}]
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(return_value=public["citations"]))
+    transport = SimpleNamespace(_allow=Mock(), _generate=AsyncMock(side_effect=TimeoutError))
+    assert await compose_financial_disclosures(
+        INVENTORY_SCENARIO, [section], reports, "owner", transport, user_id="guest", deadline=monotonic() + 5,
+    )
+    transport._generate.assert_awaited_once()
+    assert section["financial"]["citations"] == public["citations"]
+    if with_vehicle_policy:
+        assert section["status"] == "complete"
+        assert all(term in section["answer"] for term in ("lô nhập trước", "giá thực tế đích danh", "thấp hơn giá gốc"))
+    else:
+        assert section["status"] == "partial" and "giá thực tế đích danh" not in section["answer"]
+
+
+@pytest.mark.asyncio
+async def test_inventory_cost_policy_does_not_imply_physical_dispatch_order():
+    quote = (
+        "Giá trị hàng tồn kho đối với xe bồn theo phương pháp thực tế đích danh.\n"
+        "Giá trị hàng tồn kho đối với xăng dầu được tính theo phương pháp nhập trước xuất trước.\n"
+        "Dự phòng giảm giá hàng tồn kho được trích lập khi có bằng chứng tin cậy rằng "
+        "giá trị thuần có thể thực hiện được thấp hơn giá gốc."
+    )
+    public, section = report()
+    public["citations"] = [{"source_id": "inventory", "page": 14, "quote": quote}]
+    public["request_context"] = {"disclosure_required_sources": {
+        aspect.label: ["inventory"] for aspect in requested_disclosure_aspects(INVENTORY_SCENARIO)
+    }}
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(return_value=public["citations"]))
+    transport = gateway(
+        "Với xăng dầu, dùng phương pháp nhập trước xuất trước, nghĩa là lô hàng nhập vào trước sẽ được xuất bán trước.",
+        quote="xăng dầu được tính theo phương pháp nhập trước xuất trước",
+    )
+
+    await compose_financial_disclosures(
+        INVENTORY_SCENARIO, [section], reports, "owner", transport, user_id="guest", deadline=monotonic() + 5,
+    )
+
+    assert section["status"] == "complete"
+    assert "tính giá xuất kho xăng dầu" in section["answer"]
+    assert "sẽ được xuất bán trước" not in section["answer"]
+    assert "thứ tự bán hàng thực tế" in section["financial"]["request_context"]["summary_failure"]
+    assert section["financial"]["citations"] == public["citations"]
 
 
 @pytest.mark.asyncio

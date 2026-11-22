@@ -18,9 +18,15 @@ from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.query.application.answer_synthesis import synthesize_answer
 from app.contexts.query.application.clarification_reply import pending_clarification
 from app.contexts.query.application.domain_requests import news_request_from_task
+from app.contexts.query.application.financial_accounting_intent import bind_explicit_accounting_question
 from app.contexts.query.application.financial_attribution_plan import bind_reported_profit_attribution
 from app.contexts.query.application.financial_calculation_summary import compose_financial_calculations
 from app.contexts.query.application.financial_disclosure_summary import compose_financial_disclosures
+from app.contexts.query.application.financial_multi_point import (
+    attach_financial_addendum,
+    bind_multi_point_financial,
+    split_financial_breakdown_addendum,
+)
 from app.contexts.query.application.financial_scope import (
     bind_component_scope_followup,
     bind_missing_annual_report_operands,
@@ -51,9 +57,10 @@ from app.contexts.query.application.plan_continuation import (
 )
 from app.contexts.query.application.plan_execution import execute_query_plan
 from app.contexts.query.application.progress import report_progress
-from app.contexts.query.application.query_plan import QueryPlan, QueryTask
+from app.contexts.query.application.query_plan import FINANCIAL_MULTI_POINT_FORMULAS, QueryPlan, QueryTask
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
+    independent_financial_news,
     recover_financial_equality,
     recover_literal_market_quote,
     recover_market_close_comparison,
@@ -70,12 +77,15 @@ from app.contexts.query.infrastructure.public_query_context import build_public_
 from app.contexts.query.infrastructure.query_interpreter import (
     InterpretationError,
     interpret_question,
+    plan_financial_expression,
     resolve_plan_news_source_modes,
 )
 from app.core.gemini_pool_budget import _deadline
 from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.integrations import financial_ai_dialogue
 from app.integrations.financial_query_tasks import FinancialTaskExecutor, lookup_composition_facts
+from app.integrations.financial_report_selection import fold as fold_financial_text
+from app.integrations.financial_report_selection import has_requested_scope
 from app.integrations.financial_reports import ReportError
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -909,6 +919,41 @@ def _news_baseline(db, task, conversation_id, current_turn_id, as_of):
     return None
 
 
+def _complete_financial_archive_lookup(plan, sections, independent_request) -> bool:
+    """Recognize two independently sufficient, source-backed answers."""
+    if not independent_request or plan.action != "execute" or len(plan.tasks) != 2:
+        return False
+    financial_clause, archived = independent_request
+    tasks = {task.service: task for task in plan.tasks}
+    if tasks.keys() != {"financial", "news"} or any(task.depends_on for task in plan.tasks):
+        return False
+    financial, news = tasks["financial"], tasks["news"]
+    if (
+        financial.operation != "lookup" or len(financial.metrics) != 1
+        or "lan luot" in fold_financial_text(financial_clause)
+        or news.operation != archived.operation or news.constraints.source_mode not in {"saved", "snapshot"}
+        or news.time_scope.date != archived.time_scope.date
+        or [entity.ticker for entity in news.entities] != [entity.ticker for entity in archived.entities]
+    ):
+        return False
+    by_service = {section["service"]: section for section in sections}
+    if any(section["status"] != "complete" or not section["answer"].strip() for section in sections):
+        return False
+    finance_result = by_service["financial"]
+    proof = finance_result.get("verified_numeric") or {}
+    public = finance_result.get("financial") or {}
+    validation = public.get("publication_validation") or {}
+    source_id = proof.get("source_id")
+    scope = proof.get("scope")
+    return bool(
+        scope and has_requested_scope(financial_clause, scope=scope)
+        and source_id and validation.get("valid") is True and validation.get("source_id") == source_id
+        and any(citation.get("source_id") == source_id for citation in public.get("citations", []))
+        and any(evidence.get("source_url") for claim in by_service["news"]["claims"]
+                for evidence in claim.get("evidence", []))
+    )
+
+
 async def execute_owned_ai_query(
     request,
     *,
@@ -1001,6 +1046,7 @@ async def execute_owned_ai_query(
         )
         recovered_mixed = False
         recovered_comparison = False
+        financial_addendum = None
         if plan is None and reports is not None and reports.unified_chat_enabled:
             if pending:
                 plan = recover_revenue_choice(request.question, pending, context)
@@ -1010,7 +1056,13 @@ async def execute_owned_ai_query(
                 plan = bind_reported_profit_attribution(request.question, context)
             if plan is None and pending is None:
                 plan = bind_missing_annual_report_operands(request.question, context)
-            if plan is None:
+            if plan is None and pending is None:
+                plan = bind_multi_point_financial(request.question, context)
+            if plan is None and pending is None:
+                plan = bind_explicit_accounting_question(request.question, context)
+            if plan is None and pending is None and financial_ai:
+                financial_addendum = split_financial_breakdown_addendum(request.question, context)
+            if plan is None and financial_addendum is None:
                 plan = bind_catalog_period_comparison(request.question, context)
         if (
             plan is None and pending is None and settings.news_enabled
@@ -1027,13 +1079,48 @@ async def execute_owned_ai_query(
                     request.question, context, as_of=request.context.as_of or clock,
                     default_mode=settings.news_mode, ticker=request.context.ticker,
                 )
+        independent_request = (
+            independent_financial_news(
+                request.question, context, as_of=request.context.as_of or clock, ticker=request.context.ticker,
+            )
+            if plan is None and pending is None and financial_ai and settings.news_enabled
+            and settings.query_mixed_financial_enabled and not request.options.force_refresh else None
+        )
+        independent = independent_request
+        financial_clause = None
+        financial_planning_failure = None
+        financial_addendum_failure = None
         if plan is None:
             report_progress("routing", "running", "AI đang phân tích câu hỏi và chọn chức năng")
             try:
-                async with asyncio.timeout(min(
-                    settings.gemini_pool_request_timeout_seconds, max(0, deadline - time.monotonic()),
-                )):
-                    plan = await interpret_question(request.question, context, user_id, gateway)
+                if independent:
+                    clause, archive_task = independent
+                    # Leave a share of the request deadline for the archived News lookup.
+                    async with asyncio.timeout(min(
+                        settings.gemini_pool_request_timeout_seconds,
+                        max(0.0, deadline - time.monotonic()) * 0.5,
+                    )):
+                        financial_plan = await plan_financial_expression(clause, context, gateway, user_id)
+                    if financial_plan:
+                        financial_plan = require_financial_scope_choice(financial_plan, context)
+                        plan = QueryPlan.model_validate({
+                            **financial_plan.model_dump(), "original_question": request.question,
+                            "tasks": [*financial_plan.tasks, archive_task],
+                        })
+                        financial_clause = clause
+                    independent = None
+                if plan is None:
+                    async with asyncio.timeout(min(
+                        settings.gemini_pool_request_timeout_seconds, max(0, deadline - time.monotonic()),
+                    )):
+                        if financial_addendum:
+                            primary, addition = financial_addendum
+                            extra = await interpret_question(addition, context, user_id, gateway)
+                            plan = attach_financial_addendum(request.question, primary, extra)
+                            if plan is None:
+                                raise InterpretationError("Phần hỏi thêm chưa có kế hoạch tính cho đủ hai mốc.")
+                        else:
+                            plan = await interpret_question(request.question, context, user_id, gateway)
                 interpreted_by_ai = True
             except tuple(_PLANNER_ERRORS) as exc:
                 code, message = next(value for kind, value in _PLANNER_ERRORS.items()
@@ -1048,7 +1135,29 @@ async def execute_owned_ai_query(
                     getattr(exc, "provider_status_codes", ()),
                     getattr(exc, "provider_transport_errors", ()),
                 )
-                if comparison_recovery_plan:
+                if financial_addendum:
+                    primary, addition = financial_addendum
+                    unavailable = QueryTask(task_id="financial_addendum_unplanned", service="financial",
+                                            operation="calculate", interpreted_question=addition)
+                    plan = QueryPlan(original_question=request.question, action="execute",
+                                     tasks=[*primary.tasks, unavailable])
+                    financial_addendum_failure = {
+                        "status": "unavailable", "warnings": [code],
+                        "answer": "Phần hỏi thêm chưa được xác minh cho cả hai mốc. " + message,
+                    }
+                elif independent:
+                    financial_clause, archive_task = independent
+                    unavailable = QueryTask(
+                        task_id="financial_unplanned", service="financial", operation="calculate",
+                        interpreted_question=financial_clause,
+                    )
+                    plan = QueryPlan(original_question=request.question, action="execute", tasks=[unavailable, archive_task])
+                    financial_planning_failure = {
+                        "status": "unavailable", "warnings": [code],
+                        "answer": message + " Phần báo cáo tài chính chưa được truy vấn.",
+                    }
+                    recovered_news = True
+                elif comparison_recovery_plan:
                     plan = comparison_recovery_plan
                     recovered_comparison = True
                     base["warnings"].append("market_close_comparison_planner_fallback")
@@ -1060,7 +1169,7 @@ async def execute_owned_ai_query(
                         request.question, context, as_of=request.context.as_of or clock,
                         default_mode=settings.news_mode, ticker=request.context.ticker,
                     )
-                if plan is not None and not recovered_comparison:
+                if plan is not None and not (recovered_comparison or financial_addendum_failure):
                     recovered_news = True
                     base["warnings"].append(
                         "market_news_planner_fallback" if recovered_mixed else "news_planner_fallback"
@@ -1075,7 +1184,7 @@ async def execute_owned_ai_query(
                     "routing", "warning", message,
                     "Đang xử lý phần yêu cầu đã xác định rõ.", agents=plan.services,
                 )
-            if interpreted_by_ai and pending is None and settings.news_enabled and (
+            if interpreted_by_ai and financial_clause is None and pending is None and settings.news_enabled and (
                 should_ground_news_request(request.question)
             ):
                 literal = bounded_news_plan(
@@ -1089,7 +1198,7 @@ async def execute_owned_ai_query(
                     else:
                         plan = ground_disclosure_plan(plan, literal)
         recover_financial_equality(plan)
-        if interpreted_by_ai:
+        if interpreted_by_ai and financial_clause is None:
             plan = require_financial_scope_choice(plan, context)
         resolve_plan_news_source_modes(plan, context)
         # The channel's explicit refresh control must not depend on whether
@@ -1358,16 +1467,21 @@ async def execute_owned_ai_query(
 
         executors = {"market": market, "news": news, "general": general}
         if reports is not None and reports.unified_chat_enabled:
+            financial_question = financial_clause or plan.original_question
             financial_as_of = min(clock, request.context.as_of or clock).astimezone(
                 ZoneInfo("Asia/Ho_Chi_Minh"),
             ).date()
             financial_executor = FinancialTaskExecutor(
                 reports, owner, execution_deadline, as_of=financial_as_of,
                 defer_scalar_composition=compose_scalar,
-                original_question=plan.original_question,
+                original_question=financial_question,
             )
             async def financial(task, dependencies):
-                if message := unproven_financial_component_scope(task, plan.original_question, context):
+                if financial_addendum_failure is not None and task.task_id == "financial_addendum_unplanned":
+                    return financial_addendum_failure
+                if financial_planning_failure is not None:
+                    return financial_planning_failure
+                if message := unproven_financial_component_scope(task, financial_question, context):
                     return {
                         "status": "source_limited", "answer": message, "claims": [],
                         "warnings": ["financial_component_scope_unverified"],
@@ -1508,7 +1622,7 @@ async def execute_owned_ai_query(
             )
         financial_summary = None
         if financial_ai and not clarification:
-            question = plan.original_question
+            question = financial_clause or plan.original_question
             if plan.request_relation == "clarification_reply":
                 question = "\n".join(task.interpreted_question for task in plan.tasks)
             financial_summary, summarized = await compose_financial_calculations(
@@ -1533,11 +1647,15 @@ async def execute_owned_ai_query(
             for section in sections if section["service"] == "market"
         )
         standalone_news = len(sections) == len(plan.tasks) == 1 and plan.services == ["news"]
+        verified_financial_breakdown = (
+            len(plan.tasks) == 1 and plan.tasks[0].parameters.formula in FINANCIAL_MULTI_POINT_FORMULAS
+        )
         # The News executor has already synthesized and checked this answer.
         # The cross-section editor is useful when combining independent tasks.
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
                 and not verified_close_comparison and not scoped_session_range
                 and not standalone_news
+                and not verified_financial_breakdown
                 and not clarification and not financial_summary
                 and not (handled_disclosure and plan.services == ["financial"])
                 and not (composed_financial and len(sections) == 1)):
@@ -1577,9 +1695,10 @@ async def execute_owned_ai_query(
                     base["synthesis"] = synthesis
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
-                # Independent, explicit close/news sections already answer the
-                # complete question once both domain results are verified.
-                if synthesis is None and close_fallback is None:
+                if (
+                    synthesis is None and close_fallback is None
+                    and not _complete_financial_archive_lookup(plan, sections, independent_request)
+                ):
                     base["status"] = "partial"
         return json_values(base)
     except HTTPException:

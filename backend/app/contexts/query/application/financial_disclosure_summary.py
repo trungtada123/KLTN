@@ -6,7 +6,10 @@ import logging
 import re
 from time import monotonic
 
-from app.contexts.query.application.financial_disclosure_aspects import requested_disclosure_aspects
+from app.contexts.query.application.financial_disclosure_aspects import (
+    apply_verified_inventory_policy,
+    requested_disclosure_aspects,
+)
 from app.contexts.query.application.progress import report_progress
 
 logger = logging.getLogger(__name__)
@@ -15,6 +18,11 @@ _QUOTE_PREFIX = "Báo cáo ghi nguyên văn."
 _NUMBER = re.compile(r"(?<!\w)[−-]?\d+(?:[.,/]\d+)*")
 _RATE = re.compile(r"(?<!\w)[−-]?\d+(?:[.,]\d+)?\s*%")
 _HYPOTHETICAL = re.compile(r"\b(?:nếu|giả sử|giả định)\b([^?!\n]+)", re.IGNORECASE)
+_FIFO_DISPATCH = re.compile(
+    r"\blô (?:hàng )?nhập (?:vào )?trước\s*,?\s*(?:sẽ|được|phải)\b"
+    r"[^.!?;]{0,24}\b(?:xuất(?: kho| bán)?|bán) (?:ra )?trước\b",
+    re.IGNORECASE,
+)
 _DURATION = re.compile(
     r"(?<![\w/.,%+−-])(?P<amount>\d{1,3})\s+(?P<unit>ngày|tháng|năm)\b(?!\s+(?:\d|năm\s+\d))",
     re.IGNORECASE,
@@ -44,6 +52,8 @@ Viết thẳng kết luận, rồi giải thích từng ý được hỏi bằng
 Khi phân loại, nêu rõ nhóm nào áp dụng và dẫn cả tiêu đề mục và chú thích nếu chúng có trong nguồn.
 Giữ ngoại lệ và điều kiện đi kèm, phân biệt kỳ, đơn vị,
 phạm vi hợp nhất và riêng. Ưu tiên quy tắc cụ thể cho tình huống được hỏi.
+Với phương pháp nhập trước, xuất trước, hãy nói giá của lô nào được dùng để tính giá xuất kho.
+Chỉ mô tả thứ tự xuất hàng thực tế nếu nguồn xác nhận riêng việc đó.
 Chỉ dùng chứng cứ trong chính mục dưới đây. Bỏ đoạn lạc chủ đề. Nếu thiếu căn cứ cho một ý,
 để ý đó chưa trả lời. Các phần thiếu đã ghi trong missing, hệ thống sẽ tự hiển thị chúng.
 Nếu có required_sources, trả lời từng ý nêu trong đó và dùng ít nhất một nguồn được chỉ rõ cho ý đó.
@@ -125,6 +135,10 @@ def _render(raw, entries, assumptions):
             if (_numbers(reported_text) - _numbers(entry["report"] + " " + source_text)
                     or _rates(text) - _rates(source_text)):
                 raise ValueError("financial disclosure introduced a number")
+            if _FIFO_DISPATCH.search(text) and any(
+                aspect.label == "cách tính giá xuất kho xăng dầu" for aspect in required
+            ):
+                raise ValueError("nêu giá lô dùng để tính giá xuất kho, tránh suy ra thứ tự bán hàng thực tế")
             literal = _quote_text(text).rstrip(".?!").casefold()
             if len(literal.split()) >= 10 and any(literal in _quote_text(quote).casefold() for quote in quotes):
                 raise ValueError("financial disclosure repeated a whole source passage")
@@ -140,8 +154,18 @@ def _render(raw, entries, assumptions):
     return results
 
 
-def _publish_incomplete(targets, reason):
+def _publish_incomplete(targets, reason, verified_applications=None):
     for section, public, missing in targets:
+        if not missing and (application := (verified_applications or {}).get(section["task_id"])):
+            section["answer"] = application
+            section["financial"] = {
+                **public, "answer": application,
+                "request_context": {
+                    **(public.get("request_context") or {}), "answer_path": "verified_policy_application",
+                    "summary_failure": reason,
+                },
+            }
+            continue
         answer = "Đã tìm được đoạn liên quan trong PDF. Bước AI diễn giải theo câu hỏi chưa hoàn tất."
         if missing:
             answer += "\n\nNguồn hiện có chưa xác nhận được phần " + ", ".join(missing) + "."
@@ -196,9 +220,16 @@ async def compose_financial_disclosures(
         })
     if not targets:
         return False
+    verified_applications = {
+        entry["id"]: application for entry in entries
+        if not entry["missing"] and (application := apply_verified_inventory_policy(
+            entry["request"], [source["text"] for source in entry["sources"]],
+        ))
+    }
     remaining = min(8.0, deadline - monotonic())
     if not entries or remaining <= 0.2:
-        _publish_incomplete(targets.values(), "evidence_unavailable" if not entries else "deadline")
+        _publish_incomplete(targets.values(), "evidence_unavailable" if not entries else "deadline",
+                            verified_applications)
         return True
     started = monotonic()
     payload = {"question": question[:2400], "requests": [
@@ -234,7 +265,7 @@ async def compose_financial_disclosures(
     except Exception as error:
         logger.info("Financial disclosure synthesis incomplete: %s%s", type(error).__name__,
                     f": {error}" if type(error) is ValueError else "")
-        _publish_incomplete(targets.values(), failure or type(error).__name__)
+        _publish_incomplete(targets.values(), failure or type(error).__name__, verified_applications)
         return True
     for identity, (answer, point_sources) in rendered.items():
         section, public, missing = targets[identity]

@@ -1352,6 +1352,11 @@ def _validate_edit(
         source = "\n".join(_support_text(fact, market_answer) for fact in cited)
         folded_text = _fold_synthesis(text)
         folded_source = _fold_synthesis(source)
+        if re.search(
+            r"\bkho(?: tin)?(?: luu tru| da luu)? (?:khong|chua) (?:co|chua|luu) "
+            r"(?:lien ket|duong dan|link) (?:nguon )?goc\b", folded_text,
+        ) and any(item.get("source_url") for fact in cited for item in fact.get("evidence", [])):
+            raise ValueError("generated citation notice conflicts with an attached source link")
         dated_text = _remove_verified_publication_mentions(folded_text, cited) if required_answer_ids else folded_text
         _check_month_years(dated_text, folded_source)
         if has_missing_items and _MISSING_EVIDENCE_ASSERTION.search(folded_text):

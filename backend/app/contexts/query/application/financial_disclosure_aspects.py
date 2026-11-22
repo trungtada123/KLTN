@@ -37,9 +37,39 @@ _DEPOSIT_CLASSIFICATION = re.compile(
     r"(?=.*\b(?:con lai|con (?:khoang )?(?:\d+|[a-z]+) (?:ngay|thang|nam))\b)"
     r"(?=.*\b(?:xep vao|thuoc nhom|phan loai|tuong duong tien|dau tu (?:tai chinh )?ngan han)\b)"
 )
+_INVENTORY_SELLING_PRICE = re.compile(
+    r"^(?=.*\b(?:xang|xang dau|xe bon)\b)(?=.*\b(?:xuat kho|ban|lay gia lo)\b)"
+    r"(?=.*\b(?:lay gia|tinh gia|phuong phap|lo nao truoc)\b)"
+)
+_INVENTORY_WRITEDOWN = re.compile(
+    r"^(?=.*\bgia tri thuan co the thuc hien duoc\b)(?=.*\bgia goc\b)"
+    r"(?=.*\b(?:du phong|xu ly|lam gi)\b)"
+)
 
 
 _ASPECTS = (
+    DisclosureAspect(
+        "cách tính giá xuất kho xăng dầu",
+        re.compile(r"^(?=.*\b(?:xang|xang dau)\b)" + _INVENTORY_SELLING_PRICE.pattern[1:]),
+        re.compile(r"\bxang(?: dau)?\b[^.!?]{0,160}\bnhap truoc\W+xuat truoc\b"),
+        re.compile(r"^(?=.*\bxang(?: dau)?\b)(?=.*\b(?:nhap truoc\W+xuat truoc|lo nhap truoc)\b)"),
+    ),
+    DisclosureAspect(
+        "điều kiện lập dự phòng giảm giá hàng tồn kho",
+        _INVENTORY_WRITEDOWN,
+        re.compile(r"\bdu phong giam gia hang ton kho\b[^.!?]{0,90}\bduoc trich lap khi\b"
+                   r"[^.!?]{0,80}\bbang chung tin cay\b[^.!?]{0,80}"
+                   r"(?:\bsuy giam cua gia tri thuan co the thuc hien duoc so voi gia goc\b|"
+                   r"\bgia tri thuan co the thuc hien duoc thap hon gia goc\b)"),
+        re.compile(r"^(?=.*\b(?:lap|trich) (?:lap )?du phong\b)(?=.*\bgia tri thuan\b)"
+                   r"(?=.*\b(?:thap hon|giam so voi) gia goc\b)"),
+    ),
+    DisclosureAspect(
+        "cách tính giá xuất kho xe bồn",
+        re.compile(r"^(?=.*\bxe bon\b)" + _INVENTORY_SELLING_PRICE.pattern[1:]),
+        re.compile(r"\bxe bon\b[^.!?]{0,100}\b(?:thuc te )?dich danh\b"),
+        re.compile(r"^(?=.*\bxe bon\b)(?=.*\bdich danh\b)"),
+    ),
     DisclosureAspect(
         "thời điểm bắt đầu khấu hao",
         re.compile(r"\b(?:khi nao|bao gio|luc nao)\b[^?!.]{0,60}\bkhau hao\b"
@@ -78,3 +108,35 @@ _ASPECTS = (
 def requested_disclosure_aspects(question: str) -> list[DisclosureAspect]:
     text = _fold(question)
     return [aspect for aspect in _ASPECTS if aspect.request_terms.search(text)]
+
+
+def inventory_policy_scenario(question: str) -> bool:
+    text = _fold(question)
+    if re.search(r"\b(?:bao nhieu|doanh thu|lai gop|lai sau thue|hien tai|con bao nhieu)\b", text):
+        return False
+    clauses = [clause.strip() for clause in re.split(r"[?!.;]+", text) if clause.strip()]
+    return bool(
+        _INVENTORY_SELLING_PRICE.search(text) and _INVENTORY_WRITEDOWN.search(text)
+        and all(_INVENTORY_SELLING_PRICE.search(clause) or _INVENTORY_WRITEDOWN.search(clause)
+                for clause in clauses)
+    )
+
+
+def apply_verified_inventory_policy(question: str, quotes: list[str]) -> str | None:
+    """Render only the policy applications directly supported by the selected passages."""
+    if not inventory_policy_scenario(question):
+        return None
+    aspects = requested_disclosure_aspects(question)
+    if not aspects or not all(any(aspect.source_span(quote.splitlines()) for quote in quotes) for aspect in aspects):
+        return None
+    applications = {
+        "cách tính giá xuất kho xăng dầu": "Khi tính giá xuất kho xăng dầu, công ty lấy giá của lô nhập trước.",
+        "điều kiện lập dự phòng giảm giá hàng tồn kho": (
+            "Công ty trích lập dự phòng giảm giá hàng tồn kho khi có bằng chứng tin cậy rằng "
+            "giá trị thuần có thể thực hiện được thấp hơn giá gốc."
+        ),
+        "cách tính giá xuất kho xe bồn": "Với xe bồn, dùng giá thực tế đích danh của chính chiếc xe được bán.",
+    }
+    if not all(aspect.label in applications for aspect in aspects):
+        return None
+    return "\n\n".join(applications[aspect.label] for aspect in aspects)

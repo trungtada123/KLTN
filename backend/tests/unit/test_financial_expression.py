@@ -69,6 +69,44 @@ def test_gross_margin_difference_reuses_revenue_operands_and_returns_intermediat
     assert f"{Decimal(steps[3]['value']):.2f}" == "48.62"
 
 
+def test_quarter_gross_margin_compares_to_half_year_derived_from_the_same_source_cells():
+    proofs = {
+        "gross_ytd": cell("gross_ytd", "Lợi nhuận gộp", 182733127939, "2026-09-30", "2026-01-01"),
+        "sales_ytd": cell("sales_ytd", "Doanh thu thuần", 1913975926435, "2026-09-30", "2026-01-01"),
+        "gross_q3": cell("gross_q3", "Lợi nhuận gộp", 57751003438, "2026-09-30", "2026-07-01"),
+        "sales_q3": cell("sales_q3", "Doanh thu thuần", 653024336037, "2026-09-30", "2026-07-01"),
+    }
+    plan = expression(proofs, [
+        ("gross_h1", "period_difference", ["gross_ytd", "gross_q3"]),
+        ("sales_h1", "period_difference", ["sales_ytd", "sales_q3"]),
+        ("q3", "percent_of_total", ["gross_q3", "sales_q3"]),
+        ("h1", "percent_of_total", ["gross_h1", "sales_h1"]),
+        ("change", "percentage_point_difference", ["q3", "h1"]),
+    ], "percentage_point")
+
+    value, steps = evaluate_financial_expression(plan, proofs)
+
+    assert [step["value"] for step in steps[:2]] == ["124982124501", "1260951590398"]
+    assert (steps[3]["period_start"], steps[3]["day"]) == ("2026-01-01", "2026-06-30")
+    assert f"{Decimal(steps[2]['value']):.2f}" == "8.84"
+    assert f"{Decimal(steps[3]['value']):.2f}" == "9.91"
+    assert f"{Decimal(value):.4f}" == "-1.0681"
+
+    unrelated = {
+        "gross_h1": cell("gross_h1", "Lợi nhuận gộp", 124982124501, "2026-06-30", "2026-01-01"),
+        "sales_h1": cell("sales_h1", "Doanh thu thuần", 1260951590398, "2026-06-30", "2026-01-01"),
+        "gross_q3": proofs["gross_q3"],
+        "sales_q3": proofs["sales_q3"],
+    }
+    unsupported = expression(unrelated, [
+        ("q3", "percent_of_total", ["gross_q3", "sales_q3"]),
+        ("h1", "percent_of_total", ["gross_h1", "sales_h1"]),
+        ("change", "percentage_point_difference", ["q3", "h1"]),
+    ], "percentage_point")
+    with pytest.raises(FinancialExpressionError, match="incompatible_percentages"):
+        evaluate_financial_expression(unsupported, unrelated)
+
+
 def test_period_comparison_subtracts_the_reported_signed_expense_before_comparing():
     proofs = {
         "income": cell("income", "Doanh thu hoạt động tài chính", 126341894594,

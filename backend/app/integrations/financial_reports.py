@@ -22,7 +22,10 @@ from typing import Any
 from uuid import uuid4
 
 from app.contexts.query.application.domain_requests import financial_question_from_task
-from app.contexts.query.application.financial_disclosure_aspects import requested_disclosure_aspects
+from app.contexts.query.application.financial_disclosure_aspects import (
+    inventory_policy_scenario,
+    requested_disclosure_aspects,
+)
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
@@ -1615,6 +1618,7 @@ class FinancialReports:
             raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
         if task.operation == "narrative" and (
             (scope_requires_read and requested_scope != "unspecified") or task.constraints.section_ref
+            or inventory_policy_scenario(original_question or task.interpreted_question)
         ):
             return self._search_registered_narrative(owner, selected, task)
         # Recheck the registered PDF, not merely its model-visible title.
@@ -1852,6 +1856,14 @@ class FinancialReports:
 
         selected, remaining_parts, attempts = {}, {}, []
         related_ids = ()
+        if inventory_policy_scenario(question):
+            _retain_required_disclosure_aspects(question, excerpts, selected, remaining_parts)
+            if selected and not remaining_parts:
+                context["disclosure_validation"] = [["verified"]]
+                return self._publish_registered_disclosure(
+                    owner, document, task, excerpts, selected, remaining_parts, related_ids, context,
+                    analysis_incomplete=False,
+                )
         feedback = ()
         interrupted = False
         deadline = monotonic() + self._ai_timeout()

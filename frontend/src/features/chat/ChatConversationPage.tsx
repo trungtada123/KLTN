@@ -231,6 +231,14 @@ const incompleteStatuses: Record<string, string> = {
   review_required: "Cần rà soát nguồn",
 };
 
+function plannerFailureIssue(result: QueryResponse) {
+  if (result.status !== "partial" || result.dataset_snapshot_id !== "not_queried"
+    || result.claims.length || result.sections?.length || result.clarification) return undefined;
+  return primaryQueryIssue(result.warnings.filter((warning) => (
+    /^(?:ai_query_planner_(?:timeout|unavailable|rate_limited)|ai_query_plan_invalid|ai_query_unavailable_(?:TimeoutError|GeminiUnavailable|GeminiRateLimitError|ValidationError))$/.test(warning)
+  )));
+}
+
 function AssistantAnswer({ result, service, question }: { result: QueryResponse; service?: QuerySection["service"]; question?: string }) {
   const newsCounts = uniqueNewsCounts(result.claims);
   const isNews = service === "news" || newsCounts.articles > 0 || result.dataset_snapshot_id.startsWith("news-");
@@ -430,6 +438,11 @@ function isVerifiedFinancialCell(proof: unknown): boolean {
       || proof.kind === "registered_split_cell" || proof.kind === "registered_note_amount");
 }
 
+const FINANCIAL_BREAKDOWN_PROOF_COUNTS = new Map([
+  ["combined_asset_share", 6], ["growth_and_margin", 4], ["deposit_loan_ratio", 4],
+  ["liquidity_and_working_capital", 4], ["reconcile_component_changes", 6], ["change_contribution", 4],
+]);
+
 function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
   if (section.status !== "complete" || !section.calculation) return false;
   const { operand_proofs: proofs, comparison, formula, factor } = section.calculation;
@@ -439,6 +452,11 @@ function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
   )) return false;
 
   if (!Array.isArray(proofs)) return false;
+  const breakdownCount = typeof formula === "string" ? FINANCIAL_BREAKDOWN_PROOF_COUNTS.get(formula) : undefined;
+  if (breakdownCount !== undefined) {
+    return comparison === undefined && proofs.length === breakdownCount && proofs.every(isVerifiedFinancialCell)
+      && hasVerifiedFinancialComparison(section);
+  }
   if (formula === "expression") {
     const operandIds = new Set(proofs.map((proof) => proof?.source_id));
     const verifiedIds = section.verified_numerics?.map((proof) => proof.source_id);
@@ -539,6 +557,14 @@ function plannedResultBlocks(result: QueryResponse): PlannedResultBlock[] {
           }
         }
       }
+      const previous = blocks.at(-1);
+      if (previous && !previous.sources?.length && section.status !== "complete"
+        && !section.financial_stop && !section.claims?.length && previous.sections.every((item) => (
+          item.service === "financial" && item.status !== "complete" && !item.financial_stop && !item.claims?.length
+        ))) {
+        previous.sections.push(section);
+        continue;
+      }
       blocks.push({ sections: [section] });
       continue;
     }
@@ -631,6 +657,34 @@ function financialConclusions(
   return conclusions;
 }
 
+function financialOperandsInSummary(summary: string, sections: QuerySection[], sources: FinancialReportTurn[]) {
+  const amounts = new Map<string, number>();
+  for (const match of summary.matchAll(/(?<![\d.,−-])([-−]?\d+(?:\.\d{3})*)\s+(triệu đồng|đồng)(?!\p{L})/gu)) {
+    const key = `${match[1]!.replaceAll(".", "").replace("−", "-")}:${match[2]}`;
+    amounts.set(key, (amounts.get(key) ?? 0) + 1);
+  }
+  const byAmount = new Map<string, Map<FinancialReportTurn, string>>();
+  for (const section of sections) {
+    const proofs = section.calculation?.operand_proofs;
+    if (!Array.isArray(proofs)) continue;
+    for (const proof of proofs) {
+      if (typeof proof.value !== "string" || !/^-?\d+$/.test(proof.value) || typeof proof.label !== "string") continue;
+      const unit = proof.unit === "vnd" ? "đồng" : proof.unit === "million_vnd" ? "triệu đồng" : undefined;
+      if (!unit) continue;
+      const key = `${proof.value}:${unit}`;
+      const source = sources.find((turn) => turn.document_id && turn.document_id === proof.document_id
+        && turn.status === "draft" && turn.citations.length === 1 && turn.citations[0]?.source_id === proof.source_id
+        && turn.publication_validation?.valid && turn.publication_validation.source_id === proof.source_id);
+      if (!source) continue;
+      const matching = byAmount.get(key) ?? new Map<FinancialReportTurn, string>();
+      matching.set(source, proof.label.split(/<br\s*\/?>/i)[0]!.trim());
+      byAmount.set(key, matching);
+    }
+  }
+  return new Map([...byAmount].filter(([key, sources]) => (amounts.get(key) ?? 0) >= sources.size)
+    .flatMap(([, sources]) => [...sources]));
+}
+
 export function PlanQueryResult({ result, current, question, disabled = false, documents = [], onFinancialReply, onPlanReply, onFinancialAlternative, financialRetry }: {
   result: QueryResponse;
   current: boolean;
@@ -642,8 +696,17 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
   onFinancialAlternative?: (question: string) => void;
   financialRetry?: (source: FinancialReportTurn) => FinancialRetry | undefined;
 }) {
+  const planningIssue = plannerFailureIssue(result);
+  if (planningIssue) return <section className="chat-answer financial-report-exchange" aria-label="Trạng thái phân tích câu hỏi">
+    <p className="financial-report-status">{planningIssue.title}</p>
+    <MarkdownAnswer text={queryProgressLabel(result.answer.trim() || planningIssue.detail)} />
+    {result.trace_id && <Link className="chat-history-button" to={`/evidence/${result.trace_id}`}>Mở trang truy vết đầy đủ</Link>}
+  </section>;
   const comparison = result.sections?.length === 1 ? marketCloseComparison(result.sections[0]) : null;
-  const synthesisAnswer = comparison ? undefined : result.synthesis?.answer.trim();
+  const hasOnlyFinancialDetails = !!result.sections?.length && !!result.conversation_id
+    && result.sections.every((section) => section.service === "financial");
+  const synthesisAnswer = comparison || (hasOnlyFinancialDetails && result.status === "partial")
+    ? undefined : result.synthesis?.answer.trim();
   const summarizedTasks = result.financial_summary?.task_ids;
   const isSummarizedCalculation = (section: QuerySection) =>
     (summarizedTasks === undefined || summarizedTasks.includes(section.task_id)) && hasVerifiedFinancialCalculation(section);
@@ -652,6 +715,7 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
     || (result.sections ?? []).some((section) => section.service === "market" && hasSimulatedMarketClaims(section.claims));
   const plannerPartialFallback = "ai_query_planner_partial_fallback";
   const shownFinancialOutages = new Set<string>();
+  const shownFinancialStops = new Set<string>();
   const blocks = plannedResultBlocks(result);
   const summarySections = (result.sections ?? []).filter(isSummarizedCalculation);
   const summaryBlock = financialSummary && summarySections.length > 0
@@ -696,11 +760,6 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
           </>}
         </section>;
       }
-      if (section.service === "financial" && section.status === "unavailable" && !sources?.length && !section.claims?.length) {
-        const outage = JSON.stringify([section.reason, section.answer, [...new Set(warnings)].sort()]);
-        if (shownFinancialOutages.has(outage)) return null;
-        shownFinancialOutages.add(outage);
-      }
       if (result.conversation_id && sources?.length) {
         const stopTitle = section.financial_stop && sections.every((item) => item.financial_stop === section.financial_stop)
           ? financialStopTitle(section) : undefined;
@@ -720,8 +779,10 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
             if (title && title !== stopTitle) notices.add(title);
           } else {
             const issue = primaryQueryIssue(sectionWarnings(item));
-            if (issue) notices.add(issue.detail);
-            else if (item.calculation && !hasVerifiedFinancialCalculation(item)) {
+            if (issue) {
+              const answer = item.answer?.trim().replace(/[.!?]$/, "");
+              if (!answer || answer === issue.title) notices.add(issue.detail);
+            } else if (item.calculation && !hasVerifiedFinancialCalculation(item)) {
               notices.add("Chưa xác nhận kết quả tính. Cần đối chiếu các ô nguồn.");
             }
           }
@@ -745,6 +806,7 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
             {inlineSummary && <MarkdownAnswer text={inlineSummary} />}
             {conclusions.map((answer) => <MarkdownAnswer key={answer} text={answer} />)}
           </>}
+          summarizedOperands={inlineSummary ? financialOperandsInSummary(inlineSummary, summarySections, sources) : undefined}
           relatedSources={relatedSources}
         />;
       }
@@ -752,6 +814,9 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
         const alternative = section.financial_stop === "report_missing" ? section.financial_alternative : undefined;
         const alternativeQuestion = alternative?.question ?? "";
         const title = financialStopTitle(section);
+        const stop = JSON.stringify([section.financial_stop, section.answer.trim(), alternative?.document_id, alternativeQuestion]);
+        if (shownFinancialStops.has(stop)) return null;
+        shownFinancialStops.add(stop);
         return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label="Kết quả báo cáo tài chính">
           {title && <p className="financial-report-status">{title}</p>}
           <div className="financial-report-answer">{queryProgressLabel(section.answer)}</div>
@@ -761,6 +826,21 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
               Xem {alternative.title} ({alternative.period_end.split("-").reverse().join("/")})
             </button>
           )}
+        </section>;
+      }
+      if (section.service === "financial" && !sources?.length && section.status !== "complete" && !section.claims?.length) {
+        const causes = sections.filter((item) => item.reason !== "dependency_not_complete");
+        const messages = [...new Set((causes.length ? causes : sections).map((item) => (
+          item.answer?.trim() || primaryQueryIssue(sectionWarnings(item))?.detail || "Chưa thể hoàn tất phần báo cáo tài chính."
+        )))];
+        if (messages.every((message) => shownFinancialOutages.has(message))) return null;
+        return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label="Kết quả báo cáo tài chính">
+          <p className="financial-report-status">Cần kiểm tra lại</p>
+          {messages.filter((message) => !shownFinancialOutages.has(message)).map((message) => {
+            shownFinancialOutages.add(message);
+            return <p key={message} className="financial-report-answer">{queryProgressLabel(message)}</p>;
+          })}
+          {result.trace_id && <Link className="chat-history-button" to={`/evidence/${result.trace_id}`}>Mở trang truy vết đầy đủ</Link>}
         </section>;
       }
       return <AssistantAnswer key={section.task_id} service={section.service} question={question} result={{
@@ -1476,7 +1556,8 @@ function ChatWorkspace() {
                   <div className="chat-assistant-avatar chat-assistant-avatar-large" aria-hidden="true"><img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" /></div>
                   <div className="chat-assistant-content">
                     <ProgressPanel turn={turn} now={now} active={active} onCancel={cancelActive} />
-                    {turn.response?.sections?.length || turn.response?.clarification || turn.response?.synthesis?.answer ? <PlanQueryResult
+                    {turn.response && (turn.response.sections?.length || turn.response.clarification || turn.response.synthesis?.answer
+                      || (!financial && plannerFailureIssue(turn.response))) ? <PlanQueryResult
                       result={{ ...turn.response!, turn_id: turn.response!.turn_id ?? turn.id }}
                       question={turn.question}
                       current={latestCompletedTurn?.id === turn.id && latestTurn?.id === turn.id}

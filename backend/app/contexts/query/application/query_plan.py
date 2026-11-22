@@ -115,6 +115,14 @@ FINANCIAL_FACTOR_PATTERN = r"^[+-]?[0-9]{1,18}(?:\.[0-9]{1,12})?$"
 FINANCIAL_TWO_PERIOD_FORMULAS = {
     "compare_absolute_changes", "percent_of_total_change", "magnitude_share_change",
 }
+FINANCIAL_MULTI_POINT_FORMULAS = {
+    "combined_asset_share": 3,
+    "growth_and_margin": 2,
+    "deposit_loan_ratio": 2,
+    "liquidity_and_working_capital": 2,
+    "reconcile_component_changes": 3,
+    "change_contribution": 2,
+}
 
 
 def _ordered_growth_windows(intervals: list[TimeInterval]) -> bool:
@@ -147,6 +155,8 @@ class TaskParameters(PlanModel):
         "subtract", "add", "sum_minus", "multiply", "mean", "ratio", "percent_change",
         "percent_of_total", "loss_margin", "compare_absolute_changes", "percent_of_total_change",
         "magnitude_share_change", "compare_growth_windows",
+        "combined_asset_share", "growth_and_margin", "deposit_loan_ratio", "liquidity_and_working_capital",
+        "reconcile_component_changes", "change_contribution",
     ] | None = None
     factor: str | None = Field(default=None, max_length=32, pattern=FINANCIAL_FACTOR_PATTERN)
     adjustment: Literal["unadjusted", "adjusted", "unspecified"] = "unspecified"
@@ -531,6 +541,15 @@ class QueryTask(PlanModel):
             raise ValueError(
                 "Growth comparison needs one metric and four ordered quarter and YTD windows"
             )
+        if self.parameters.formula in FINANCIAL_MULTI_POINT_FORMULAS and (
+            self.service != "financial" or self.operation != "calculate" or len(self.entities) != 1
+            or self.depends_on or len(self.metrics) != FINANCIAL_MULTI_POINT_FORMULAS[self.parameters.formula]
+            or len(set(self.metrics)) != len(self.metrics) or self.time_scope.kind != "comparison"
+            or len(self.time_scope.intervals) != 2 or self.parameters.operands != self.metrics
+            or (self.time_scope.intervals[0].date or self.time_scope.intervals[0].end)
+            <= (self.time_scope.intervals[1].date or self.time_scope.intervals[1].end)
+        ):
+            raise ValueError("Financial breakdown needs its ordered source metrics and two periods")
         if self.operation == "reported_comparison" and (
             self.service != "financial" or len(self.metrics) != 1 or self.depends_on
             or self.parameters.formula or self.parameters.operands or self.aggregation != "none"

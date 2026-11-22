@@ -41,6 +41,23 @@ def _verified_section():
 
 
 @pytest.mark.asyncio
+async def test_equivalent_printed_labels_keep_a_cross_report_decrease_unsigned():
+    section = _verified_section()
+    section["calculation"].update(formula="subtract", unit="vnd", value="-4252268675")
+    current, previous = section["calculation"]["operand_proofs"]
+    current["label"] = "I. Tiền và các khoản tương đương tiền"
+    previous["label"] = "Tiền và các khoản tương đương tiền"
+    gateway = SimpleNamespace(_allow=Mock(), _generate=AsyncMock(
+        return_value=json.dumps({"answer": "Tiền và các khoản tương đương tiền giảm {result1}."}),
+    ))
+    summary, _ = await compose_financial_calculations(
+        "Tiền và các khoản tương đương tiền tăng hay giảm bao nhiêu?", [section], gateway,
+        user_id="guest", deadline=monotonic() + 10, settings=None,
+    )
+    assert summary["answer"] == "Tiền và các khoản tương đương tiền giảm 4.252.268.675 đồng."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model_omits_period_values", [False, True])
 async def test_period_comparison_summary_preserves_both_calculated_currency_values(model_omits_period_values):
     section = _verified_section()

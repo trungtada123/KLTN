@@ -423,6 +423,15 @@ def test_editor_accepts_grounded_paraphrase_for_semantic_review():
     assert len(accepted) == 2
 
 
+def test_editor_rejects_claim_that_archive_lacks_link_for_cited_article():
+    facts = evidence_facts(result())
+    paragraphs = [{"text": fact["statement"], "fact_ids": [fact["id"]], "role": "answer"}
+                  for fact in facts]
+    paragraphs[0]["text"] += " Kho tin lưu trữ không chứa liên kết nguồn gốc (link gốc) của bài viết."
+    with pytest.raises(ValueError, match="conflicts with an attached source link"):
+        _validate_edit({"paragraphs": paragraphs}, facts)
+
+
 @pytest.mark.asyncio
 async def test_gateway_failure_preserves_full_rules_answer_and_original_claims():
     gateway = Gateway()

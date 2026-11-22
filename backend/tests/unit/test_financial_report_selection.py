@@ -7,6 +7,17 @@ from app.integrations.financial_report_selection import (
     select_report,
 )
 
+
+def test_explicit_full_year_does_not_use_a_quarterly_report():
+    question = (
+        "Theo báo cáo tài chính hợp nhất cả năm 2025 của FPT, "
+        "doanh thu thuần cả năm 2025 là bao nhiêu?"
+    )
+    interim = {"ticker": "FPT", "period": "Báo cáo hợp nhất quý 3 2026"}
+    annual = {"ticker": "FPT", "period": "Báo cáo hợp nhất năm 2025"}
+    assert filter_requested_report_editions([interim], question) == []
+    assert filter_requested_report_editions([interim, annual], question) == [annual]
+
 DOCS = [
     dict(document_id=doc, ticker=doc.upper(), period=period, status="ready")
     for doc, period in (

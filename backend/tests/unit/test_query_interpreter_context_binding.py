@@ -1319,6 +1319,68 @@ async def test_expression_compares_financial_income_less_signed_expenses_in_matc
     assert all(leaf.row_code is None for leaf in plan.tasks[0].expression.inputs)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mistake", ["same_extent", "rate_difference", "swapped", "wrong_metric"])
+async def test_derived_half_year_margin_requires_source_amounts_before_ratios(mistake):
+    question = (
+        "Trong BCTC tổng hợp AAA quý III/2026, biên lợi nhuận gộp riêng quý III cao hơn "
+        "hay thấp hơn sáu tháng đầu năm? Dùng lũy kế 9 tháng trừ quý III để suy ra sáu tháng đầu năm."
+    )
+    context = {
+        **CATALOG,
+        "documents": [
+            {"id": "aaa-combined", "ticker": "AAA", "scope": "combined", "edition_end": "2026-09-30"},
+            {"id": "aaa-own", "ticker": "AAA", "scope": "separate", "edition_end": "2026-09-30"},
+        ],
+    }
+    ytd = "2026-01-01/2026-09-30"
+    quarter = "2026-07-01/2026-09-30"
+    expression = {
+        "inputs": [
+            {"id": key, "metric": metric, "period": period}
+            for key, metric, period in (
+                ("gross_ytd", "Lợi nhuận gộp", ytd), ("sales_ytd", "Doanh thu thuần", ytd),
+                ("gross_q3", "Lợi nhuận gộp", quarter), ("sales_q3", "Doanh thu thuần", quarter),
+            )
+        ],
+        "steps": [
+            {"id": "gross_h1", "op": "period_difference", "args": ["gross_ytd", "gross_q3"]},
+            {"id": "sales_h1", "op": "period_difference", "args": ["sales_ytd", "sales_q3"]},
+            {"id": "quarter", "op": "percent_of_total", "args": ["gross_q3", "sales_q3"]},
+            {"id": "first_half", "op": "percent_of_total", "args": ["gross_h1", "sales_h1"]},
+            {"id": "delta", "op": "percentage_point_difference", "args": ["quarter", "first_half"]},
+        ],
+        "result": "delta", "result_unit": "percentage_point",
+    }
+    invalid = deepcopy(expression)
+    if mistake == "same_extent":
+        invalid["inputs"][0]["period"] = quarter
+    elif mistake == "rate_difference":
+        invalid["steps"] = [
+            {"id": "quarter", "op": "percent_of_total", "args": ["gross_q3", "sales_q3"]},
+            {"id": "first_half", "op": "percent_of_total", "args": ["gross_ytd", "sales_ytd"]},
+            invalid["steps"][-1],
+        ]
+    elif mistake == "swapped":
+        invalid["steps"][-1]["args"].reverse()
+    else:
+        invalid["inputs"][0]["metric"] = "Lợi nhuận sau thuế"
+    gateway = CorrectionGateway(*(
+        json.dumps({"scope": "separate", "expression": formula})
+        for formula in (invalid, expression)
+    ))
+
+    plan = await interpret_question(question, context, "owner", gateway)
+
+    assert len(gateway.inputs) == 2
+    assert gateway.inputs[0]["required_input_periods_ytd_then_trailing"] == [ytd, quarter]
+    assert "H1 gross profit" in gateway.inputs[1]["plan_correction"]
+    [task] = plan.tasks
+    assert task.constraints.document_id == "aaa-combined"
+    assert {leaf.table for leaf in task.expression.inputs} == {"income_statement"}
+    assert task.expression.result == "delta"
+
+
 @pytest.mark.parametrize("variant", ["untrusted_value", "forward_reference", "unused_input", "script"])
 def test_expression_has_only_sourced_inputs_and_connected_bounded_steps(variant):
     question = "CAGR lãi sau thuế của AAA là bao nhiêu?"

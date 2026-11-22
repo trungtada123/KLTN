@@ -49,12 +49,14 @@ _PERIOD_BASE = (
 _PERIOD_YEAR = r"\s*(?:[/.-]\s*|(?:nam\s+)?)\s*(?P<year>20\d\d)\b"
 PERIOD = re.compile(rf"\b(?:{_PERIOD_BASE}|(?P<year_only>nam)){_PERIOD_YEAR}")
 _EDITION_PERIOD = re.compile(
-    rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien|giua nien do|nua dau(?: nam)?)|(?P<year_only>nam))"
+    rf"\b(?:{_PERIOD_BASE}|(?P<half_year>ban nien|giua nien do|nua dau(?: nam)?)|"
+    rf"(?P<year_only>(?:ca\s+)?nam))"
     r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
     rf"(?:\s+\(?{_ASSURANCE}\)?)?{_PERIOD_YEAR}"
 )
 EDITION_PREFIX = (
-    r"\b(?:ban|bctc|bao cao(?:\s+(?:tinh hinh )?tai chinh)?)"
+    r"\b(?:ban|bctc|thuyet minh|(?:thuyet minh\s+)?bao cao"
+    r"(?:\s+(?:(?:tinh hinh )?tai chinh|luu chuyen tien te))?)"
     r"(?:\s+(?:rieng|hop nhat|cong ty me|tong hop))?"
 )
 SCOPE = re.compile(r"\b(hop nhat|rieng|cong ty me|tong hop)\b")

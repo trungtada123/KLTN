@@ -85,6 +85,55 @@ def test_bank_income_heading_matches_primary_statement():
     )
 
 
+@pytest.mark.parametrize("abbreviation", ["CDKT", "BCĐKT"])
+def test_balance_sheet_abbreviation_does_not_match_other_statements(abbreviation):
+    assert table_matches(abbreviation, {"statement": "statement_of_financial_position"})
+    assert not table_matches(abbreviation, {"statement": "cash_flow"})
+
+
+def test_loan_receivables_alias_keeps_specific_accounts_distinct():
+    request = task(metrics=["loan_receivables"], constraints={})
+    source = cell(label="Các khoản cho vay")
+    assert row_matches(request, source)
+    assert not row_matches(request, {**source, "label": "Dự phòng rủi ro cho vay khách hàng"})
+
+
+@pytest.mark.parametrize(("metric", "printed", "neighbor"), [
+    ("Doanh thu thuần", "3. DT thuần về bán hàng và cung cấp dịch vụ (10=01-02)",
+     "DT thuần từ hoạt động tài chính"),
+    ("Lợi nhuận gộp", "5. LN gộp về bán hàng và cung cấp dịch vụ (20=10-11)",
+     "LN gộp của công ty mẹ"),
+])
+def test_primary_statement_expands_only_equivalent_abbreviated_labels(metric, printed, neighbor):
+    request = task(metrics=[metric], constraints={"table": "income_statement"})
+    source = cell(label=printed, statement="income")
+    assert row_matches(request, source, printed_names=True)
+    assert not row_matches(request, {**source, "label": neighbor}, printed_names=True)
+    assert not row_matches(request, {**source, "statement": "cash_flow", "heading": ""})
+
+
+def test_balance_total_matches_a_section_letter_and_footnote_marker():
+    request = task(metrics=["A- TÀI SẢN NGẮN HẠN (**)"], constraints={})
+    source = cell(label="TÀI SẢN NGẮN HẠN<br>(100=110+130+140+160)", code="100")
+    assert row_matches(request, source, printed_names=True)
+    assert not row_matches(request, {**source, "label": "TÀI SẢN DÀI HẠN"}, printed_names=True)
+
+
+def test_service_only_sales_and_cost_keep_their_primary_statement_labels():
+    revenue = cell(label="Doanh thu thuần về cung cấp dịch vụ<br>(10=01-02)", code="10", statement="income")
+    costs = cell(label="Giá vốn dịch vụ cung cấp", code="11", statement="income")
+    assert row_matches(task(metrics=["Doanh thu thuần cung cấp dịch vụ"], constraints={}),
+                       revenue, printed_names=True)
+    assert row_matches(task(metrics=["Doanh thu thuần dịch vụ"], constraints={}),
+                       revenue, printed_names=True)
+    assert not row_matches(task(metrics=["Doanh thu thuần bán hàng và cung cấp dịch vụ"], constraints={}),
+                           revenue, printed_names=True)
+    request = task(metrics=["Giá vốn"], constraints={})
+    assert row_matches(request, costs)
+    assert not row_matches(request, {**costs, "code": "101"})
+    assert not row_matches(request, {**costs, "statement": "notes", "heading": ""})
+
+
 def test_operating_cash_flow_matches_cash_flow_statement_only():
     request = task(metrics=["operating_cash_flow"], constraints={})
     source = cell(label="Lưu chuyển tiền thuần từ hoạt động kinh doanh")

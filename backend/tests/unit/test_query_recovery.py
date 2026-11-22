@@ -1,9 +1,11 @@
 from datetime import UTC, date, datetime
 
 import pytest
+from app.contexts.news.application.planner import infer_news_mode
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
     bind_literal_news_categories,
+    independent_financial_news,
     recover_company_reply,
     recover_explicit_plan,
     recover_financial_equality,
@@ -34,6 +36,50 @@ CONTEXT = {
         )
     ],
 }
+
+
+INDEPENDENT_FINANCIAL_NEWS_QUESTION = (
+    "Theo BCTC riêng HPG 6 tháng đầu 2025, doanh thu thuần cung cấp dịch vụ và giá vốn lần lượt bao nhiêu; "
+    "tính biên lợi nhuận gộp trên doanh thu thuần. Tách riêng: chỉ trong kho tin đã lưu, "
+    "tìm bài HPG ngày 08/04/2025 nói về phương án cổ tức, cho link gốc."
+)
+
+
+def test_independent_financial_news_keeps_semicolon_inside_financial_clause():
+    financial, news = independent_financial_news(
+        INDEPENDENT_FINANCIAL_NEWS_QUESTION, CONTEXT,
+        as_of=datetime(2026, 11, 22, tzinfo=UTC), ticker=None,
+    )
+    assert financial.endswith("tính biên lợi nhuận gộp trên doanh thu thuần.")
+    assert "08/04/2025" not in financial and "6 tháng" not in news.interpreted_question
+    assert news.entities[0].ticker == "HPG"
+    assert news.time_scope.date == date(2025, 4, 8)
+    assert news.constraints.source_mode == "snapshot"
+
+
+@pytest.mark.parametrize("question,extra", [
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION, {"selected_report": {"id": "report-a"}}),
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION.replace("BCTC riêng", "BCTC"), {}),
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION.replace(" Tách riêng:", " Cho biết nợ vay ngắn hạn nữa. Tách riêng:"), {}),
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION + " Dựa vào bài đó, giải thích biên lãi.", {}),
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION + " Từ hai thông tin, rút ra nhận xét chung.", {}),
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION + " Nêu nhận xét chung.", {}),
+    (INDEPENDENT_FINANCIAL_NEWS_QUESTION + " Tìm thêm trên web.", {}),
+    ("Giá đóng cửa HPG ngày 20/11/2026 là bao nhiêu? Chỉ xem kho tin đã lưu, tìm bài HPG ngày 08/04/2025.", {}),
+    ("BCTC riêng HPG nửa đầu 2025 ghi gì?", {}),
+])
+def test_independent_financial_news_declines_linked_configured_or_other_flows(question, extra):
+    assert independent_financial_news(
+        question, {**CONTEXT, **extra}, as_of=datetime(2026, 11, 22, tzinfo=UTC), ticker=None,
+    ) is None
+
+
+@pytest.mark.parametrize("question", [
+    "Bài HPG chỉ trong kho tin đã lưu thôi à? Tìm thêm trên web.",
+    "Nếu không tìm thấy bài chỉ trong kho tin, tìm thêm trên web.",
+])
+def test_archive_mention_in_a_clause_does_not_override_explicit_web_search(question):
+    assert infer_news_mode(question, assume_news=True) == "live"
 
 
 SESSION_RANGE_QUESTION = (
