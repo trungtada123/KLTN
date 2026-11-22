@@ -1036,6 +1036,31 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("available", [True, False])
+def test_exact_past_close_uses_verified_source_without_a_model_call(client, monkeypatch, available):
+    browser, market, _ = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 22, 5, tzinfo=UTC)
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError("An exact dated close is answerable from the pinned history")
+
+    async def close(task, **kwargs):
+        assert kwargs["prefer_scoped_sql"] and task.operation == "quote"
+        assert task.time_scope.date == date(2026, 11, 20) and task.entities[0].ticker == "AAA"
+        inputs = [{"date": "2026-11-20", "value": Decimal(45000)}] if available else []
+        value = dict(status="ANSWERABLE" if inputs else "NO_DATA", inputs=inputs,
+                     value=Decimal(45000) if inputs else None, sample_count=len(inputs))
+        return {"status": "complete" if inputs else "source_limited", "market": {"entities": {"AAA": value}}}
+
+    monkeypatch.setattr(runtime, "interpret_question", no_model)
+    monkeypatch.setattr(runtime, "synthesize_answer", no_model)
+    monkeypatch.setattr(market, "execute", close)
+    body = ask(browser, new_conversation(browser), "Giá đóng cửa AAA ngày 20/11/2026 là bao nhiêu?").json()
+    assert body["status"] == ("success" if available else "partial"), body
+    assert ("45.000" in body["answer"]) is available
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
 def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):
     browser, market, _ = client

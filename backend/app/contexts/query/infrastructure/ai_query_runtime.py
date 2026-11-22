@@ -64,6 +64,7 @@ from app.contexts.query.application.query_recovery import (
     recover_financial_equality,
     recover_literal_market_quote,
     recover_market_close_comparison,
+    recover_market_dated_close,
     recover_market_news_close,
     recover_market_session_range,
     recover_revenue_choice,
@@ -1032,6 +1033,11 @@ async def execute_owned_ai_query(
         )
         scoped_session_range = session_range_plan is not None
         plan = plan or session_range_plan
+        dated_close_plan = (
+            recover_market_dated_close(request.question, context, as_of=request.context.as_of or clock)
+            if plan is None and pending is None and not request.options.force_refresh else None
+        )
+        plan = plan or dated_close_plan
         comparison_recovery_plan = (
             recover_market_close_comparison(request.question, context)
             if plan is None and pending is None and not request.options.force_refresh else None
@@ -1223,7 +1229,7 @@ async def execute_owned_ai_query(
                     task = task.model_copy(update=updates)
                 tasks.append(task)
             plan = plan.model_copy(update={"tasks": tasks})
-        scoped_recovery = scoped_session_range or recovered_mixed or recovered_comparison
+        scoped_recovery = scoped_session_range or dated_close_plan is not None or recovered_mixed or recovered_comparison
         plan = question_led_market_plan(plan, scoped_close=scoped_recovery)
         close_fallback = None
         if (mixed_recovery_plan and not recovered_mixed and len(plan.tasks) == 2
@@ -1653,7 +1659,7 @@ async def execute_owned_ai_query(
         # The News executor has already synthesized and checked this answer.
         # The cross-section editor is useful when combining independent tasks.
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
-                and not verified_close_comparison and not scoped_session_range
+                and not verified_close_comparison and not scoped_session_range and dated_close_plan is None
                 and not standalone_news
                 and not verified_financial_breakdown
                 and not clarification and not financial_summary

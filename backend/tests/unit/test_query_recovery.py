@@ -12,6 +12,7 @@ from app.contexts.query.application.query_recovery import (
     recover_literal_financial_plan,
     recover_literal_market_quote,
     recover_market_close_comparison,
+    recover_market_dated_close,
     recover_market_news_close,
     recover_market_session_range,
     recover_named_news_plan,
@@ -597,6 +598,21 @@ def test_unqualified_price_does_not_override_a_selected_report():
     assert recover_literal_market_quote(
         "Giá TCB bao nhiêu?", {**CONTEXT, "selected_report": {"document_id": "report"}},
     ) is None
+
+
+def test_exact_past_close_keeps_ticker_and_day_without_capturing_other_market_intents():
+    clock = datetime(2026, 11, 22, 12, tzinfo=UTC)
+    question = "Giá đóng cửa Hòa Phát (HPG) ngày 20/11/2026 là bao nhiêu?"
+    [task] = recover_market_dated_close(question, CONTEXT, as_of=clock).tasks
+    assert task.entities[0].ticker == "HPG"
+    assert task.time_scope.date == date(2026, 11, 20)
+    assert task.operation == "quote" and task.quote_kind == "daily_close"
+    for unbound in (
+        question.replace("20/11", "22/11"), question.replace("20/11", "31/11"),
+        question.replace("HPG", "FPT"), question.replace("đóng cửa", "mở cửa"),
+        question + " Và khối lượng thì sao?", question.replace("là bao nhiêu", "đã điều chỉnh là bao nhiêu"),
+    ):
+        assert recover_market_dated_close(unbound, CONTEXT, as_of=clock) is None
 
 
 def test_recovers_three_independent_requests_without_losing_dates_or_saved_mode():

@@ -454,6 +454,31 @@ def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | No
     return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 
+def _dated_market_close(question: str, context: dict) -> QueryTask | None:
+    text = fold_price_text(question).strip(" .?!")
+    match = _DATED_CLOSE.fullmatch(text)
+    cue = parse_price_request(question)
+    if not match or not cue.requested_date or cue.wants_intraday or cue.force_refresh:
+        return None
+    if not (entity := _literal_price_entity(match, question, context)):
+        return None
+    return QueryTask(
+        task_id="literal_market_close", service="market", operation="quote", interpreted_question=question,
+        entities=[entity], metrics=["price_bars.close"], quote_kind="daily_close",
+        time_scope={"kind": "date", "date": cue.requested_date},
+    )
+
+
+def recover_market_dated_close(question: str, context: dict, *, as_of: datetime) -> QueryPlan | None:
+    """Use the published daily bar when an exact, past session was requested."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    task = _dated_market_close(question, context)
+    if task is None or task.time_scope.date >= as_of.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date():
+        return None
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
+
+
 def recover_market_news_close(
     question: str, context: dict, *, as_of: datetime, default_news_mode: str,
     allow_partial: bool = False,
@@ -469,8 +494,6 @@ def recover_market_news_close(
     price_text = fold_price_text(price).strip(" .?!")
     news_text = fold_price_text(news)
     news_dates = _dates(news_text)
-    match = _DATED_CLOSE.fullmatch(price_text)
-    cue = parse_price_request(price)
     if (
         not saved_only_news_requested(news) or not _PUBLISHED_ON.search(news_text)
         or _RELATION.search(price_text)
@@ -478,23 +501,14 @@ def recover_market_news_close(
         or len(news_dates) != 1 or news_dates[0] is None
     ):
         return None
-    entity = (
-        _literal_price_entity(match, price, context)
-        if match and cue.requested_date and not (cue.wants_intraday or cue.force_refresh) else None
-    )
-    if entity is None and not allow_partial:
+    market = _dated_market_close(price, context)
+    if market is None and not allow_partial:
         return None
     archived = bounded_news_plan(news, context, as_of=as_of, default_mode=default_news_mode)
     if not archived or archived.tasks[0].time_scope.date != news_dates[0]:
         return None
-    fields = {"operation": "query"}
-    if entity:
-        fields = {
-            "operation": "quote", "entities": [entity], "metrics": ["price_bars.close"],
-            "quote_kind": "daily_close", "time_scope": {"kind": "date", "date": cue.requested_date},
-        }
-    market = QueryTask(task_id="literal_market_close", service="market",
-                       interpreted_question=price, **fields)
+    market = market or QueryTask(task_id="literal_market_close", service="market", operation="query",
+                                 interpreted_question=price)
     tasks = {"market": market, "news": archived.tasks[0]}
     return QueryPlan(original_question=question, action="execute",
                      tasks=[tasks[key] for key in by_service])
