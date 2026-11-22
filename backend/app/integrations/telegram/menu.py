@@ -38,7 +38,7 @@ SECTIONS = {
         "Ví dụ bấm Giá phiên gần nhất rồi gửi FPT. "
         "Dùng /cancel để hủy, /new để bắt đầu lại. "
         "Lệnh nâng cao: /history FPT 1y, /compare FPT VCB, /technical FPT, "
-        "/watch FPT và /news saved FPT. Danh mục SSI xem trên web.",
+        "/watch FPT, /news saved FPT và /portfolio.",
     ),
     "portfolio": (
         icon_label("portfolio", "Danh mục SSI"),
@@ -53,7 +53,7 @@ SECTIONS = {
 }
 
 
-def menu_content(web_url: str, section: str | None = None) -> tuple[str, dict]:
+def menu_content(web_url: str, section: str | None = None, *, offer_portfolio_link: bool = False) -> tuple[str, dict]:
     if section in SECTIONS:
         title, content = SECTIONS[section]
         rows = [[{"text": "Quay lại menu", "callback_data": "astro:menu"}]]
@@ -69,6 +69,9 @@ def menu_content(web_url: str, section: str | None = None) -> tuple[str, dict]:
                 [{"text": "Mở danh mục", "url": web_url + "/portfolio"}],
                 [{"text": "Kết nối SSI", "url": web_url + "/connections"}],
             ]
+            if offer_portfolio_link:
+                content = "Liên kết tài khoản Astro Fi một lần để xem tóm tắt Danh mục Cash trong chat riêng."
+                rows.insert(0, [{"text": "Liên kết tài khoản Astro Fi", "callback_data": "astro:portfolio_link"}])
         if section in {"market", "more"}:
             rows = [
                 [{"text": SECTIONS[key][0], "callback_data": "astro:" + key} for key in pair]

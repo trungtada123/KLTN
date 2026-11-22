@@ -1,9 +1,10 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, KeyRound, UserRound } from "lucide-react";
-import { Link, Navigate, useLocation, useNavigate } from "react-router";
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router";
 
 import { useAuth } from "./AuthSession";
 import { safeAuthNext } from "./authNavigation";
+import { TelegramAccountPanel } from "./TelegramAccountPanel";
 
 function AuthCard({ title, description, icon, children }: {
   title: string; description: string; icon: ReactNode; children: ReactNode;
@@ -134,12 +135,22 @@ export function RegisterPage() {
 export function AccountPage() {
   const auth = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [currentPassword, setCurrentPassword] = useState("");
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const username = auth.user?.username ?? "";
+  const requestedChallenge = searchParams.get("telegram_link");
+  const challenge = requestedChallenge === null || /^[A-Za-z0-9_-]{22}$/.test(requestedChallenge)
+    ? requestedChallenge : "";
+
+  function removeTelegramChallenge() {
+    const next = new URLSearchParams(searchParams);
+    next.delete("telegram_link");
+    setSearchParams(next, { replace: true });
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -160,14 +171,20 @@ export function AccountPage() {
   }
 
   return <AuthCard title="Tài khoản Astro Fi" icon={<KeyRound size={24} />}
-    description={auth.user ? `Tên đăng nhập: ${username}. Sau khi đổi mật khẩu, bạn cần đăng nhập lại trên các thiết bị.` : "Chức năng tài khoản chưa được bật trên bản này."}>
-    {auth.user && <form className="auth-form" onSubmit={submit}>
-      <input type="text" name="username" autoComplete="username" value={username} readOnly hidden />
-      <PasswordField label="Mật khẩu hiện tại" name="current_password" value={currentPassword} onChange={setCurrentPassword} />
-      <PasswordField label="Mật khẩu mới" value={password} onChange={setPassword} create />
-      <PasswordField label="Nhập lại mật khẩu mới" name="password_confirmation" value={confirmation} onChange={setConfirmation} create />
-      <Feedback error={error} />
-      <button type="submit" disabled={busy}>{busy ? "Đang đổi mật khẩu…" : "Đổi mật khẩu"}<ArrowRight size={17} /></button>
-    </form>}
+    description={auth.user ? `Tên đăng nhập: ${username}.` : "Chức năng tài khoản chưa được bật trên bản này."}>
+    {auth.user && <>
+      <TelegramAccountPanel key={`${auth.user.id}:${challenge ?? "none"}`} challenge={challenge} username={username}
+        accountId={auth.user.id} removeChallenge={removeTelegramChallenge} />
+      <h2 className="auth-section-title">Đổi mật khẩu</h2>
+      <p className="auth-description">Sau khi đổi mật khẩu, bạn cần đăng nhập lại trên các thiết bị.</p>
+      <form className="auth-form" onSubmit={submit}>
+        <input type="text" name="username" autoComplete="username" value={username} readOnly hidden />
+        <PasswordField label="Mật khẩu hiện tại" name="current_password" value={currentPassword} onChange={setCurrentPassword} />
+        <PasswordField label="Mật khẩu mới" value={password} onChange={setPassword} create />
+        <PasswordField label="Nhập lại mật khẩu mới" name="password_confirmation" value={confirmation} onChange={setConfirmation} create />
+        <Feedback error={error} />
+        <button type="submit" disabled={busy}>{busy ? "Đang đổi mật khẩu…" : "Đổi mật khẩu"}<ArrowRight size={17} /></button>
+      </form>
+    </>}
   </AuthCard>;
 }

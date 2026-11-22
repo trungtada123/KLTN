@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
@@ -183,6 +184,9 @@ async def _read_ssi_payloads(
         if isinstance(value, asyncio.CancelledError):
             raise value
     balance, positions, ppmmr = result
+    for required in (balance, positions):
+        if isinstance(required, httpx.HTTPStatusError) and required.response.status_code == 401:
+            raise required
     if isinstance(balance, Exception) or isinstance(positions, Exception):
         raise RuntimeError("SSI required portfolio endpoint is unavailable")
     if not isinstance(balance, dict):

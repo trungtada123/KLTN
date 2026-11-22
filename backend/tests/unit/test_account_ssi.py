@@ -1,19 +1,23 @@
 """Account-bound SSI keys and sessions, exercised without contacting SSI."""
 
+import json
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
 import pytest
-from app.api.v1 import auth, credentials, identity, portfolio
+from app.api.v1 import auth, credentials, identity, portfolio, telegram_account
 from app.contexts.identity.application.credential_vault import (
     CredentialCipher,
     InMemoryCredentialVault,
     ProviderService,
     SqlAlchemyCredentialVault,
 )
+from app.contexts.portfolio.application import telegram_cash
 from app.core import account_identity, session_identity
 from app.core.config import Settings
 from app.db.models import (
@@ -25,6 +29,8 @@ from app.db.models import (
     UserRecord,
 )
 from app.db.session import get_db
+from app.integrations.telegram.state import SQLiteTelegramState
+from app.integrations.telegram_bot import TelegramBot
 from cryptography.fernet import Fernet
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -52,7 +58,7 @@ def account_ssi(monkeypatch, tmp_path):
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     cipher = CredentialCipher(settings.credential_encryption_key)
-    for module in (auth, credentials, portfolio, session_identity, account_identity):
+    for module in (auth, credentials, portfolio, session_identity, account_identity, telegram_account):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
     monkeypatch.setattr(account_identity, "_session_factory", lambda _url: factory)
     monkeypatch.setattr(credentials, "_global_fcdata_credentials", lambda: None)
@@ -71,7 +77,7 @@ def account_ssi(monkeypatch, tmp_path):
             yield SqlAlchemyCredentialVault(db, cipher)
 
     app = FastAPI()
-    for router in (auth.router, identity.router, credentials.router, portfolio.router):
+    for router in (auth.router, identity.router, credentials.router, portfolio.router, telegram_account.router):
         app.include_router(router, prefix="/api/v1")
     app.dependency_overrides[get_db] = database
     app.dependency_overrides[credentials.request_vault] = sql_vault
@@ -133,6 +139,129 @@ def account_ssi(monkeypatch, tmp_path):
         factory=factory, cipher=cipher, username=username,
     )
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_telegram_cash_link_uses_the_web_account_and_can_be_revoked(account_ssi, monkeypatch, tmp_path):
+    owner, owner_id = account_ssi.browser()
+    other, other_id = account_ssi.browser()
+    account_ssi.authenticated(owner, owner_id)
+    settings = account_ssi.settings.model_copy(update={
+        "ssi_live_enabled": True,
+        "telegram_bot_token": "12345678:" + "x" * 35,
+        "telegram_web_url": "https://astro-fi.example",
+    })
+    bot = TelegramBot(settings, state=SQLiteTelegramState(tmp_path / "telegram.sqlite"), pace_outbound=False)
+    path = "/api/v1/account/telegram"
+    owner_header = {"X-AstroFi-Expected-Account": owner_id}
+    other_header = {"X-AstroFi-Expected-Account": other_id}
+    provider_calls = []
+    fail_balance = False
+    unlink_on_balance = False
+
+    class Trading:
+        def __init__(self, token, *, endpoints):
+            assert token == "synthetic-provider-access-token"
+
+        async def account_info(self):
+            provider_calls.append("accounts")
+            return {"data": [
+                {"accountNo": "synthetic-margin", "accountType": "Margin"},
+                {"accountNo": "synthetic-cash", "accountType": "Cash"},
+            ]}
+
+        async def balance(self, account, *, client_id):
+            assert account == "synthetic-cash"
+            if fail_balance:
+                response = httpx.Response(401, request=httpx.Request("GET", "https://ssi.example"))
+                response.raise_for_status()
+            if unlink_on_balance:
+                assert owner.delete(path, headers=owner_header).status_code == 204
+            return {"equity": {"accountNo": account, "accountBalance": "-168"}}
+
+        async def positions(self, account, *, client_id):
+            assert account == "synthetic-cash"
+            return {"equity": [
+                {"accountNo": account, "symbol": "FPT", "quantity": "2"},
+                {"accountNo": account, "symbol": "HPG", "quantity": "0"},
+            ]}
+
+        async def ppmmr_account(self, account):
+            assert account == "synthetic-cash"
+            return {"equity": {"accountNo": account, "totalEquity": "1200000"}}
+
+    monkeypatch.setattr(telegram_cash, "SsiTradingClient", Trading)
+    messages = []
+
+    def handle(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "answerCallbackQuery":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        assert method == "sendMessage", "Private data must stay out of the research API"
+        messages.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": len(messages)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as channel:
+        async def show(chat_id, *, sender=None, chat_type="private"):
+            await bot.handle_update(channel, {"message": {
+                "text": "/portfolio", "from": {"id": chat_id if sender is None else sender},
+                "chat": {"id": chat_id, "type": chat_type},
+            }})
+
+        async def make_proof(chat_id):
+            await bot.handle_update(channel, {"callback_query": {
+                "id": "synthetic-callback", "from": {"id": chat_id}, "data": "astro:portfolio_link",
+                "message": {"chat": {"id": chat_id, "type": "private"}},
+            }})
+            message = messages[-1]
+            assert message["protect_content"] is True
+            code = re.search(r"Mã xác nhận: (\w+)", message["text"])[1]
+            url = message["reply_markup"]["inline_keyboard"][0][0]["url"]
+            assert code not in url
+            assert urlsplit(url).path == "/account"
+            return {"challenge": parse_qs(urlsplit(url).query)["telegram_link"][0], "code": code}
+
+        await show(-42, chat_type="group")
+        await show(42, sender=99)
+        assert not provider_calls and not messages
+        await show(42)
+        assert messages[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "astro:portfolio_link"
+        assert not provider_calls
+        proof = await make_proof(42)
+        assert TestClient(account_ssi.app).post(path, json=proof).status_code == 401
+        assert other.post(path, json=proof, headers=owner_header).status_code == 409
+        assert owner.post(path, json=proof, headers={**owner_header, "Origin": "https://elsewhere.example"}).status_code == 403
+        wrong_code = ("A" if proof["code"].startswith("B") else "B") + proof["code"][1:]
+        assert other.post(path, json={**proof, "code": wrong_code}, headers=other_header).status_code == 410
+        assert owner.get(path).json() == {"linked": False}
+        linked = owner.post(path, json=proof, headers=owner_header)
+        assert linked.json() == {"linked": True} and "no-store" in linked.headers["cache-control"]
+        assert other.post(path, json=proof, headers=other_header).status_code == 410
+        assert other.get(path).json() == {"linked": False}
+        second_proof = await make_proof(99)
+        assert owner.post(path, json=second_proof, headers=owner_header).status_code == 409
+
+        await show(99)
+        assert not provider_calls
+        await show(42)
+        assert provider_calls == ["accounts"]
+        message = messages[-1]
+        assert message["protect_content"] is True
+        assert "Tiền mặt: -168" in message["text"]
+        assert "Tài sản ròng SSI báo: 1.200.000" in message["text"]
+        assert "Số mã đang nắm giữ: 1" in message["text"]
+        assert "synthetic-" not in message["text"]
+
+        fail_balance = True
+        await show(42)
+        assert "xác thực lại" in messages[-1]["text"]
+        assert "1.200.000" not in messages[-1]["text"]
+        fail_balance = False
+        unlink_on_balance = True
+        await show(42)
+        assert owner.get(path).json() == {"linked": False}
+        assert "1.200.000" not in messages[-1]["text"]
+        assert messages[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "astro:portfolio_link"
 
 
 def test_account_ssi_requires_active_login_and_ignores_spoofed_identity(account_ssi):

@@ -136,6 +136,30 @@ class AccountRateRecord(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class TelegramAccountLinkRecord(Base):
+    __tablename__ = "telegram_account_links"
+    __table_args__ = (
+        UniqueConstraint("bot_id", "user_id", name="uq_telegram_account_links_bot_owner"),
+        CheckConstraint(
+            "(user_id IS NULL AND linked_at IS NULL AND challenge IS NOT NULL "
+            "AND code_hash IS NOT NULL AND expires_at IS NOT NULL) OR "
+            "(user_id IS NOT NULL AND linked_at IS NOT NULL AND challenge IS NULL "
+            "AND code_hash IS NULL AND expires_at IS NULL)",
+            name="ck_telegram_account_links_state",
+        ),
+    )
+
+    bot_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("account_logins.user_id", ondelete="CASCADE"), index=True
+    )
+    challenge: Mapped[str | None] = mapped_column(String(22), unique=True)
+    code_hash: Mapped[str | None] = mapped_column(String(64))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ProviderCredentialRecord(Base):
     __tablename__ = "provider_credentials"
     __table_args__ = (

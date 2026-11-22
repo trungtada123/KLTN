@@ -4,6 +4,11 @@
 .auth-icon { display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; margin-bottom: 18px; border: 1px solid var(--brand-primary-border); border-radius: 14px; color: var(--brand-primary); background: var(--brand-primary-light); }
 .auth-card h1 { font-size: 25px; margin: 0 0 10px; line-height: 1.3; }
 .auth-description { color: var(--text-secondary); font-size: 14px; line-height: 1.65; margin: 0 0 24px; }
+.auth-section-title, .auth-telegram h2 { margin: 0 0 10px; font-size: 17px; }
+.auth-telegram { display: grid; gap: 12px; border-bottom: 1px solid var(--border-main); padding-bottom: 22px; margin-bottom: 22px; }
+.auth-telegram h2, .auth-telegram p { margin: 0; }
+.auth-telegram p { font-size: 14px; line-height: 1.6; }
+.auth-telegram > button { justify-self: start; }
 .auth-form { display: grid; gap: 17px; }
 .auth-field { display: grid; gap: 7px; color: var(--text-main); font-size: 13px; font-weight: 600; }
 .auth-field input { width: 100%; min-width: 0; padding: 11px 12px; border: 1px solid var(--border-main); border-radius: 9px; color: var(--text-main); background: var(--bg-surface); font: inherit; font-size: 15px; }

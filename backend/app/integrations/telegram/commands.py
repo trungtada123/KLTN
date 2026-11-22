@@ -25,7 +25,7 @@ WatchAction = Literal["list", "add", "remove", "clear"]
 MenuSection = Literal["ask", "financial", "market", "news", "watch", "help", "more", "portfolio"]
 CallbackAction = Literal[
     "menu", "new_question", "ask", "financial", "market", "news", "watch", "help",
-    "price", "chart", "compare", "more", "news_saved", "news_live", "reports", "portfolio",
+    "price", "chart", "compare", "more", "news_saved", "news_live", "reports", "portfolio", "portfolio_link",
 ]
 
 _TICKER = re.compile(r"^[A-Za-z]{2,5}$")
@@ -49,6 +49,7 @@ _CALLBACKS: dict[str, CallbackAction] = {
     "astro:compare": "compare",
     "astro:more": "more",
     "astro:portfolio": "portfolio",
+    "astro:portfolio_link": "portfolio_link",
 }
 
 _GUIDED_PROMPTS = {
@@ -142,7 +143,7 @@ def parse_command(text: str) -> CommandResult:
         return CommandResult(kind="status" if command == "/status" else "source", command=command)
     if command == "/portfolio":
         if argument:
-            return _error(command, "Dùng /portfolio để mở danh mục trên web.")
+            return _error(command, "Dùng /portfolio để xem Danh mục SSI.")
         return CommandResult(kind="menu", command=command, menu_section="portfolio")
     if command == "/cancel":
         if argument:

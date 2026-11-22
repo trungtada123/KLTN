@@ -13,6 +13,7 @@ from app.api.v1 import (
     portfolio,
     query,
     telegram,
+    telegram_account,
     traces,
 )
 
@@ -30,3 +31,4 @@ api_router.include_router(market.router)
 api_router.include_router(portfolio.router)
 api_router.include_router(credentials.router)
 api_router.include_router(telegram.router)
+api_router.include_router(telegram_account.router)

@@ -18,7 +18,9 @@ from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.contexts.identity.application.telegram_link import TelegramAlreadyLinked
 from app.core.config import Settings
 from app.integrations.telegram.backend_client import (
     BackendQueryError,
@@ -39,6 +41,12 @@ from app.integrations.telegram.financial_sources import (
 )
 from app.integrations.telegram.interaction import begin_guided, cancel_guided, resolve_interaction
 from app.integrations.telegram.menu import COMMANDS, menu_content
+from app.integrations.telegram.portfolio import (
+    cash_message,
+    create_portfolio_link,
+    portfolio_link_available,
+    read_linked_cash,
+)
 from app.integrations.telegram.presentation import (
     format_query_response as format_query_response,
 )
@@ -152,7 +160,7 @@ class RequestLimiter:
 
 
 def _private_question(text: str) -> bool:
-    """Keep account questions on the web while allowing public report balances."""
+    """Keep account data out of the public research pipeline."""
     normalized = text.casefold().replace("đ", "d").replace("&", " va ")
     unaccented = "".join(
         c for c in unicodedata.normalize("NFD", normalized) if not unicodedata.combining(c)
@@ -280,7 +288,8 @@ class TelegramBot:
         return await transport.call(method, payload)
 
     async def _send(
-        self, client: httpx.AsyncClient, chat_id: int, text: str, *, markup: dict | None = None
+        self, client: httpx.AsyncClient, chat_id: int, text: str, *, markup: dict | None = None,
+        protect: bool = False,
     ) -> None:
         parts = split_telegram_text(text)
         for index, part in enumerate(parts):
@@ -291,18 +300,66 @@ class TelegramBot:
             }
             if markup and index == len(parts) - 1:
                 payload["reply_markup"] = markup
+            if protect:
+                payload["protect_content"] = True
             await self._telegram_call(client, "sendMessage", payload)
 
     async def _menu(
         self, client: httpx.AsyncClient, chat_id: int, section: str | None = None,
+        *, offer_portfolio_link: bool = False,
     ) -> None:
         cancel_guided(self.state, chat_id)
-        text, markup = menu_content(self.web_url, section)
+        text, markup = menu_content(self.web_url, section, offer_portfolio_link=offer_portfolio_link)
         await self._send(
             client,
             chat_id,
             text,
             markup=markup,
+        )
+
+    async def _show_portfolio(self, client: httpx.AsyncClient, chat_id: int) -> None:
+        if not portfolio_link_available(self.settings):
+            await self._menu(client, chat_id, "portfolio")
+            return
+        cancel_guided(self.state, chat_id)
+        _, buttons = menu_content(self.web_url, "portfolio")
+        try:
+            summary = await asyncio.to_thread(read_linked_cash, self.settings, self._bot_id, chat_id)
+        except (SQLAlchemyError, ValueError, TimeoutError) as exc:
+            logger.warning("Telegram Cash read failed: %s", type(exc).__name__)
+            await self._send(client, chat_id, "Chưa đọc được Danh mục. Bạn có thể mở Danh mục trên web.",
+                             markup=buttons)
+            return
+        if summary is None:
+            await self._menu(client, chat_id, "portfolio", offer_portfolio_link=True)
+            return
+        await self._send(client, chat_id, cash_message(summary), markup=buttons, protect=summary.status == "ok")
+
+    async def _link_portfolio(self, client: httpx.AsyncClient, chat_id: int) -> None:
+        if not portfolio_link_available(self.settings):
+            await self._menu(client, chat_id, "portfolio")
+            return
+        cancel_guided(self.state, chat_id)
+        try:
+            challenge, code = await asyncio.to_thread(create_portfolio_link, self.settings, self._bot_id, chat_id)
+        except TelegramAlreadyLinked:
+            await self._send(client, chat_id, "Đã liên kết tài khoản Astro Fi. Gõ /portfolio để xem Danh mục.",
+                             markup={"inline_keyboard": [[{"text": "Quản lý liên kết", "url": self.web_url + "/account"}]]})
+            return
+        except (SQLAlchemyError, ValueError) as exc:
+            logger.warning("Telegram account link failed: %s", type(exc).__name__)
+            await self._send(client, chat_id, "Chưa tạo được liên kết Astro Fi. Bạn có thể thử lại sau.")
+            return
+        await self._send(
+            client, chat_id,
+            "Liên kết tài khoản Astro Fi\n\n"
+            f"Mã xác nhận: {code}\n"
+            "Mở trang Astro Fi bên dưới, đăng nhập đúng tài khoản và nhập mã này để xác nhận. "
+            "Mã dùng một lần trong 10 phút.",
+            markup={"inline_keyboard": [[{
+                "text": "Xác nhận trên Astro Fi", "url": self.web_url + "/account?telegram_link=" + challenge,
+            }]]},
+            protect=True,
         )
 
     async def _prompt_for_ticker(
@@ -679,6 +736,14 @@ class TelegramBot:
                 return
             if action == "reports":
                 await self._show_report_catalog(client, chat_id)
+            elif action in {"portfolio", "portfolio_link"}:
+                if not self.limiter.allow(str(chat_id)):
+                    await self._send(client, chat_id, "Đã đạt giới hạn lượt hỏi. Chờ khoảng một phút rồi thử lại.")
+                    return
+                if action == "portfolio_link":
+                    await self._link_portfolio(client, chat_id)
+                else:
+                    await self._show_portfolio(client, chat_id)
             elif action in {"news_saved", "news_live"}:
                 command = "/news saved" if action == "news_saved" else "/news live"
                 await self._prompt_for_ticker(client, chat_id, command)
@@ -760,7 +825,10 @@ class TelegramBot:
         if command.kind == "prompt" and command.pending_command:
             await self._prompt_for_ticker(client, chat_id, command.pending_command)
         elif command.kind == "menu":
-            await self._menu(client, chat_id, command.menu_section)
+            if command.menu_section == "portfolio":
+                await self._show_portfolio(client, chat_id)
+            else:
+                await self._menu(client, chat_id, command.menu_section)
         elif command.kind == "financial_catalog":
             await self._show_report_catalog(client, chat_id, command.query or "")
         elif command.kind == "chart":
@@ -799,7 +867,7 @@ class TelegramBot:
             if command.kind == "source":
                 status += (
                     "\n\nTin tức giữ nguồn và mức xác minh riêng, không mặc định là SSI. "
-                    "Phiên SSI cá nhân không chia sẻ với bot."
+                    "Bạn có thể xem Danh mục Cash chỉ đọc trong chat riêng sau khi liên kết tài khoản Astro Fi."
                 )
             await self._send(client, chat_id, status)
         elif command.kind == "error":
@@ -827,7 +895,7 @@ class TelegramBot:
             )
         elif command.kind == "query" and command.query:
             if _private_question(command.query):
-                await self._menu(client, chat_id, "portfolio")
+                await self._show_portfolio(client, chat_id)
                 return
             if chat_id in self._busy:
                 await self._send(
