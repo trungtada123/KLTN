@@ -12,6 +12,7 @@ from app.contexts.news.application.planner import (
     requires_news,
     resolve_news_mode,
     resolve_tickers,
+    saved_only_news_requested,
 )
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.domain.models import NewsDocument
@@ -80,6 +81,24 @@ def test_mode_selector_overrides_intent_but_historical_boundary_always_wins():
     assert resolve_news_mode("Tin mới nhất HPG", "snapshot") == "snapshot"
     assert resolve_news_mode("Tin mới nhất HPG", "live", historical=True) == "snapshot"
     assert resolve_news_mode("Tin HPG", "live", default_mode="snapshot") == "live"
+
+
+@pytest.mark.parametrize("boundary", ["? ", ". ", "! ", "; ", "\n"])
+def test_web_request_does_not_inherit_negation_from_the_preceding_sentence(boundary):
+    question = f"TCB có tin kinh doanh trong 72 giờ qua không{boundary}Tìm thêm trên web."
+
+    assert not saved_only_news_requested(question)
+    assert infer_news_mode(question) == "live"
+    assert resolve_news_mode(question, default_mode="snapshot") == "live"
+
+
+@pytest.mark.parametrize("restriction", ["Không tìm thêm trên web.", "Đừng tìm trên web."])
+def test_explicit_web_restriction_still_overrides_live_selection(restriction):
+    question = f"TCB có tin kinh doanh trong 72 giờ qua không? {restriction}"
+
+    assert saved_only_news_requested(question)
+    assert infer_news_mode(question) == "snapshot"
+    assert resolve_news_mode(question, requested_mode="live") == "snapshot"
 
 
 def test_explicit_web_source_on_an_already_classified_news_followup():

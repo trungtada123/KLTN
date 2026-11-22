@@ -1532,8 +1532,12 @@ async def execute_owned_ai_query(
             == "NOT_REQUIRED_TYPED_CLOSE_COMPARISON"
             for section in sections if section["service"] == "market"
         )
+        standalone_news = len(sections) == len(plan.tasks) == 1 and plan.services == ["news"]
+        # The News executor has already synthesized and checked this answer.
+        # The cross-section editor is useful when combining independent tasks.
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
                 and not verified_close_comparison and not scoped_session_range
+                and not standalone_news
                 and not clarification and not financial_summary
                 and not (handled_disclosure and plan.services == ["financial"])
                 and not (composed_financial and len(sections) == 1)):

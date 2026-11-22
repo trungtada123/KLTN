@@ -35,9 +35,9 @@ from app.contexts.news.application.ports import NewsRanker
 from app.contexts.news.application.research_intent import query_news_intent
 from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidence, NewsQuery
 from app.contexts.news.infrastructure.retrieval import (
-    article_matches_ticker,
     document_matches_ticker,
     is_related_story_span,
+    passage_matches_ticker,
     requested_event_clause_matches,
     retained_article_ranges,
     retrieve_news,
@@ -406,7 +406,7 @@ def _select_quotes(
         spans = [
             span for span in spans
             if not span[2].rstrip().endswith(("...", "…"))
-            and article_matches_ticker("", span[2], query.tickers[0], query.question)
+            and passage_matches_ticker(document, span[2], query.tickers[0], query.question)
         ]
     detail_matches = _excerpt_detail_matches(query, document, spans, details) if details else {}
     mentioned_amounts = (
@@ -490,7 +490,9 @@ def _select_quotes(
             scoped_topic_passages(focus, document.title, [status_quote])
         ))
         and not is_related_story_span(status_quote)
-        and (not issuer_digest or article_matches_ticker("", status_quote, query.tickers[0], query.question))
+        and (not issuer_digest or passage_matches_ticker(
+            document, status_quote, query.tickers[0], query.question,
+        ))
     ):
         offset, status_end = status_span
         if not terms_only and not _contains_prompt_injection(status_quote):

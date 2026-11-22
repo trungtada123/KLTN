@@ -4,7 +4,13 @@ import json
 
 import httpx
 import pytest
-from app.contexts.news.infrastructure.providers import SearxNGSearchProvider
+from app.contexts.news.application.source_status import discovery_outcome
+from app.contexts.news.infrastructure.providers import (
+    DiscoveryResult,
+    LiveNewsCollector,
+    NewsProviderError,
+    SearxNGSearchProvider,
+)
 from app.contexts.news.infrastructure.sources import SOURCE_BY_ID
 
 
@@ -82,3 +88,39 @@ async def test_each_parallel_group_preserves_its_own_partial_status():
     )
     assert len(results) == 1
     assert warnings == ["SearxNG discovery incomplete for publishers."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_candidate,expected", [(True, "partial"), (False, "failed")])
+async def test_failed_feeds_distinguish_partial_search_from_full_outage(
+    monkeypatch, has_candidate, expected,
+):
+    collector = LiveNewsCollector(searxng_url="http://searxng:8080")
+    monkeypatch.setattr(collector, "_search_sources", lambda *_: [SOURCE_BY_ID["cafef"]])
+
+    async def failing_feed(*_):
+        raise NewsProviderError("RSS unavailable")
+
+    async def search(*_):
+        if not has_candidate:
+            return [], ["SearxNG discovery failed for publishers."]
+        candidate = DiscoveryResult(
+            source_id="cafef", url="https://cafef.vn/fpt-news-123.chn", title="Tin FPT",
+        )
+        return [candidate], ["SearxNG discovery incomplete for publishers."]
+
+    async def no_citable_documents(*_, **__):
+        return [], [], 0
+
+    monkeypatch.setattr(collector, "_feed_candidates", failing_feed)
+    monkeypatch.setattr(collector, "_discover", search)
+    monkeypatch.setattr(collector, "_collect_discoveries", no_citable_documents)
+    collected = await collector.collect("Tin FPT")
+    documents, warnings = collected
+
+    outcome = discovery_outcome(
+        mode="live", historical=False, attempted=True,
+        warnings=warnings, collector_stats=collected.stats,
+    )
+    assert not documents
+    assert outcome["status"] == expected

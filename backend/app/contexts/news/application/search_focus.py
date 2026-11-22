@@ -430,6 +430,19 @@ _DIVIDEND_PLAN_ALIASES = (
     "phương án cổ tức", "phương án trả cổ tức", "phương án chi trả cổ tức",
     "kế hoạch cổ tức", "kế hoạch trả cổ tức", "kế hoạch chi trả cổ tức",
 )
+_BUSINESS_TOPIC = r"(?:hoat dong kinh doanh|kinh doanh|business operations)"
+_BUSINESS_NEWS = re.compile(rf"\b(?:tin (?:ve )?{_BUSINESS_TOPIC}|business news)\b")
+_BUSINESS_EVIDENCE = (
+    "kết quả kinh doanh", "doanh thu", "lợi nhuận", "sản lượng", "đơn hàng",
+    "ký hợp đồng", "trúng thầu", "ra mắt sản phẩm", "ra mắt dịch vụ", "mở rộng sản xuất",
+    "revenue", "earnings", "signed a contract", "product launch",
+)
+_REGISTERED_SHARE_TRADE = re.compile(
+    r"(?:giao dich )?dang ky (?:giao dich )?"
+    r"(?P<side>mua|ban)(?: (?:co phieu|co phan|quyen mua(?: co phieu)?))?"
+)
+_REGISTERED_PURCHASE = ("đăng ký mua", "đăng ký nhận chuyển nhượng")
+_REGISTERED_SALE = ("đăng ký bán", "đăng ký chuyển nhượng")
 
 _BRAND_RANKING = re.compile(
     r"\b(?:bang xep hang|xep hang|top) (?:[0-9]+ )?(?:cac )?thuong hieu "
@@ -468,6 +481,14 @@ def _recent_topic_group(phrase: str, original: str) -> tuple[str, ...]:
 
 
 def _recent_topic_groups(phrase: str, original: str) -> tuple[tuple[str, ...], ...]:
+    if re.fullmatch(_BUSINESS_TOPIC, phrase) or phrase == "business news":
+        return (_BUSINESS_EVIDENCE,)
+    if trade := _REGISTERED_SHARE_TRADE.fullmatch(phrase):
+        side = trade["side"]
+        if re.search(rf"\bdang ky (?:giao dich )?{side}\b", original):
+            actions = _REGISTERED_PURCHASE if side == "mua" else _REGISTERED_SALE
+            assets = ("quyền mua",) if _contains(original, "quyen mua") else ("cổ phiếu", "cổ phần")
+            return actions, assets
     # These reporting phrases name the same dividend plan. Match the complete
     # topic so cash/share qualifiers keep their more specific source contract.
     if phrase in {fold_text(alias) for alias in _DIVIDEND_PLAN_ALIASES}:
@@ -675,6 +696,8 @@ def bind_recent_topics(
     )
     if event and not event_repeats_topics:
         topics.append(event)
+    if not topics and (business := _BUSINESS_NEWS.search(original)):
+        topics.append(business[0].removeprefix("tin ").removeprefix("ve "))
     groups: list[tuple[str, ...]] = []
     ipo_policy = bool(_IPO_REQUEST.search(original) and _REGULATORY_REQUEST.search(original))
     if ipo_policy:
@@ -740,6 +763,20 @@ def bind_recent_topics(
     if any("IPO" in group for group in groups) and _VIETNAM_ALIASES in groups:
         groups[groups.index(_VIETNAM_ALIASES)] = _VIETNAM_IPO_ALIASES
     subjects = " ".join(group[0] for group in focus.subject_groups[:3])
+    # Each branch of a literal two-topic alternative can satisfy the request
+    # on its own. Preserve compound groups that need evidence for both parts.
+    if len(topics) == len(groups) == 2 and _BUSINESS_EVIDENCE in groups:
+        left, right = map(fold_text, topics)
+        if _contains(original, f"{left} hoặc {right}") or _contains(original, f"{right} hoặc {left}"):
+            queries = tuple(
+                f"{subjects} {_display_phrase(group[0], question)}".strip() for group in groups
+            )
+            return replace(
+                focus,
+                required_topic_groups=(tuple(dict.fromkeys((*groups[0], *groups[1]))),),
+                search_queries=queries,
+                require_topic_passage=True,
+            )
     keywords = " ".join(_display_phrase(group[0], question) for group in groups)
     query = f"{subjects} {keywords}".strip()
     # Keep the core topic and any issuer. For issuer-free requests, keep a

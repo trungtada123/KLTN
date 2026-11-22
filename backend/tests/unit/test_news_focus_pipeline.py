@@ -53,7 +53,7 @@ def test_latest_issuer_business_news_does_not_require_a_category_phrase_in_the_s
     ).model_copy(update={"country": "VN"})
 
     assert query.window_end - query.window_start == timedelta(hours=48)
-    assert not query.topics and not query.search_focus.required_topic_groups
+    assert not query.topics
     assert [source.id for source in retrieve_news(query, [official]).documents] == [official.id]
 
 

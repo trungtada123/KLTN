@@ -579,6 +579,21 @@ def document_matches_ticker(
     return _ticker_match(document, ticker, question)
 
 
+def passage_matches_ticker(
+    document: NewsDocument, passage: str, ticker: str, question: str,
+) -> bool:
+    if article_matches_ticker("", passage, ticker, question):
+        return True
+    # An issuer missing from the local catalog can still be named by its
+    # instrument in a passage. Require corroboration from the headline.
+    if is_catalog_ticker(ticker) or not article_matches_ticker(document.title, "", ticker, question):
+        return False
+    return bool(re.search(
+        rf"(?i:\b(?:cổ phiếu|cổ phần|shares (?:of|in))\s+){re.escape(ticker)}(?!\w)",
+        passage,
+    ))
+
+
 def _topic_terms_match(document: NewsDocument, topics: set[str]) -> bool:
     if not topics:
         return False

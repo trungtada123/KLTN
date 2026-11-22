@@ -56,14 +56,64 @@ _PROJECT_REVENUE_SOURCE = re.compile(
 _LAND_LEASE = re.compile(r"\b(?:thue dat|cho thue|dien tich thue)\b")
 _LAND_CONVERSION = re.compile(r"\b(?:chuyen muc dich|chuyen doi dat)\b")
 _AREA_VALUE = re.compile(r"\b\d[\d.,]*\s*(?:m ?2|met vuong|ha|hecta)\b")
-_SHARE_PURCHASE = re.compile(r"\bmua (?:vao |thanh cong )?\d[\d.,]*(?:\s+(?:trieu|nghin))?\s+co phieu\b")
+_TRADE_ACTION = r"mua|ban|nhan chuyen nhuong|chuyen nhuong"
+_TRADE_INSTRUMENT = r"quyen mua(?: co phieu)?|co phieu|co phan"
+_TRADE_AMOUNT = r"\d[\d.,]*(?:\s+(?:ty|trieu|nghin|ngan))?"
+_TRADE_REQUEST = re.compile(
+    rf"\b(?:(?P<stage>dang ky|du kien|se|sap|thuc te(?: da)?|da)\s+)?"
+    rf"(?P<action>{_TRADE_ACTION})(?: (?:vao|ra|duoc|thanh cong))* "
+    rf"(?:bao nhieu|may)\b(?:\s+(?P<unit>{_TRADE_INSTRUMENT})\b)?"
+)
+_TRADE_QUANTITY = re.compile(
+    rf"\b(?P<action>{_TRADE_ACTION})(?: (?:vao|ra|duoc|thanh cong|khoang|gan|hon))*\s+"
+    rf"(?P<amount>{_TRADE_AMOUNT})\s+(?P<unit>{_TRADE_INSTRUMENT})\b"
+)
+_TRADE_ZERO = re.compile(
+    rf"\b(?:khong|chua) (?P<action>{_TRADE_ACTION})(?: (?:vao|ra|duoc))*\s+"
+    rf"(?P<unit>{_TRADE_INSTRUMENT}) nao\b"
+)
+_TRADE_PLAN_PREFIX = re.compile(
+    r"\b(?P<stage>dang ky|du kien|sap|se|ke hoach)"
+    r"(?: (?:giao dich|thuc hien|dat|tiep tuc))*\s*$"
+)
+_TRADE_UNCERTAIN_PREFIX = re.compile(
+    r"\b(?:chua|khong|co the|neu|de|muon|tuong duong|duoc quyen)"
+    r"(?:\s+\w+){0,4}\s*$"
+)
+_TRADE_RIGHTS_EQUIVALENCE = re.compile(
+    rf"\btuong duong(?: voi)?(?: (?:duoc quyen|quyen|co the)?\s*mua)?"
+    rf"(?: (?:gan|khoang|hon))?\s+{_TRADE_AMOUNT}\s+(?:co phieu|co phan)\b"
+)
+_INSIDER_QUANTITY_TARGETS = {
+    ("registered", "mua", "shares"): "insider_registered_purchase",
+    ("registered", "ban", "shares"): "insider_registered_sale",
+    ("executed", "mua", "shares"): "insider_share_quantity",
+    ("executed", "ban", "shares"): "insider_executed_sale",
+    ("registered", "mua", "rights"): "insider_registered_rights_purchase",
+    ("registered", "ban", "rights"): "insider_registered_rights_sale",
+    ("executed", "mua", "rights"): "insider_executed_rights_purchase",
+    ("executed", "ban", "rights"): "insider_executed_rights_sale",
+}
+_INSIDER_EXPLICIT_PLANS = {"dang ky", "du kien", "se", "sap"}
+_TRADE_PLANNED_CONTEXT = re.compile(
+    r"\b(?:dang ky|du kien|sap|se|ke hoach|neu|gia su)\b"
+)
+_TRADE_EXECUTED_CONTEXT = re.compile(
+    rf"\b(?:da (?:{_TRADE_ACTION})|(?:{_TRADE_ACTION}) (?:duoc|thanh cong)|"
+    r"bao cao ket qua|sau khi (?:mua|ban))\b"
+)
 _INSIDER_CONTEXT = re.compile(
-    r"\b(?:nguoi noi bo|nguoi lien quan|vo|chong|nguoi nha|lanh dao|giam doc|chu tich)\b"
+    r"\b(?:nguoi noi bo|nguoi lien quan|vo|chong|nguoi nha|lanh dao|giam doc|"
+    r"chu tich|co dong lon|thanh vien hdqt)\b"
 )
 _SHARE_TRADE_END = re.compile(
     r"\b(?:giao dich|thuc hien|hoan tat)\b[^!?;]{0,90}\b(?:den ngay|ket thuc|hoan tat vao ngay)\b"
 )
-_SHARE_TRADE_OWNERSHIP = re.compile(r"\b(?:sau giao dich|sau khi mua)\b")
+_SHARE_TRADE_OWNERSHIP = re.compile(r"\b(?:sau giao dich|sau khi (?:mua|ban))\b")
+_INSIDER_OWNERSHIP_QUESTION = re.compile(
+    r"\b(?:con )?(?:nam(?: giu)?|so huu|giu) (?:lai )?(?:bao nhieu|may) "
+    r"(?:phan tram|%)"
+)
 _BRAND_VALUATION = re.compile(
     r"\b(?:gia tri thuong hieu|thuong hieu[^.!?]{0,30}dinh gia)\b"
 )
@@ -378,6 +428,24 @@ _EQUIPMENT = re.compile(
 _WHICH_EQUIPMENT = re.compile(
     r"\b(?:lo|thiet bi|may moc|day chuyen) nao\b|\bwhich (?:equipment|furnaces?|lines?)\b"
 )
+_NEXT_STEP_QUESTION = re.compile(
+    r"\b(?:san sang|chuan bi) (?:cho |de )?"
+    r"(?:buoc (?:tiep theo |ke tiep )?nao|giai doan nao|viec gi|lam gi)\b"
+    r"|\b(?:what (?:next step|stage) (?:was|were|is|are)\b[^?!;]{0,55}\b(?:ready|prepar\w*)"
+    r"|(?:ready|prepar\w*) for (?:what|which) (?:next )?(?:step|stage))\b"
+)
+_NEXT_STEP_LINK = re.compile(
+    r"\b(?:(?:buoc )?chuan bi(?: quan trong)? (?:de|cho)|san sang (?:de|cho)|"
+    r"buoc (?:tiep theo|ke tiep) la|(?:prepared|preparation|ready) (?:to|for)|"
+    r"(?:the )?next step (?:was|is|will be)(?: to)?)\s+"
+)
+_NEXT_STEP_ACTION = re.compile(
+    r"(?:chinh thuc )?(?:dua\b[^?!.;]{1,110}\bvao (?:hoat dong|van hanh|san xuat)|"
+    r"(?:khoi dong|trien khai|thi cong|khoi cong|khai truong|khai mac|van hanh|"
+    r"chay thu|thu nghiem|ra mat|dua vao su dung|kiem dinh|ban giao|tich hop|"
+    r"giai doan (?:tiep theo|ke tiep|[0-9]+)|"
+    r"begin|start|commission|launch|test|open|build|deploy|introduce)\b\s+[^?!.;,]{2,})"
+)
 _MONTH = re.compile(
     r"\b(?:thang\s+(?:0?[1-9]|1[0-2])|quy\s+[1-4iv]+|q[1-4])\b"
     r"|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
@@ -445,8 +513,17 @@ TARGET_LABELS = {
     "land_leased_area": "diện tích thuê đất",
     "land_converted_area": "diện tích đất chuyển mục đích",
     "insider_share_quantity": "số cổ phiếu đã mua",
+    "insider_executed_sale": "số cổ phiếu đã bán",
+    "insider_registered_purchase": "số cổ phiếu đăng ký mua",
+    "insider_registered_sale": "số cổ phiếu đăng ký bán",
+    "insider_registered_rights_purchase": "số quyền mua đăng ký nhận chuyển nhượng",
+    "insider_registered_rights_sale": "số quyền mua đăng ký chuyển nhượng",
+    "insider_executed_rights_purchase": "số quyền mua đã nhận chuyển nhượng",
+    "insider_executed_rights_sale": "số quyền mua đã chuyển nhượng",
     "insider_trade_end": "ngày kết thúc giao dịch",
     "insider_trade_ownership": "tỷ lệ sở hữu sau giao dịch",
+    "insider_planned_trade_end": "ngày dự kiến kết thúc giao dịch",
+    "insider_planned_trade_ownership": "tỷ lệ sở hữu dự kiến sau giao dịch",
     "brand_valuation": "giá trị thương hiệu theo bảng xếp hạng",
     "brand_private_bank_rank": "vị trí trong nhóm ngân hàng tư nhân",
     "swap_tenor": "kỳ hạn hoán đổi ngoại tệ",
@@ -475,6 +552,7 @@ TARGET_LABELS = {
     "appointment": "người được bổ nhiệm",
     "appointment_date": "thời điểm bắt đầu nhiệm vụ",
     "merger_reason": "lý do đề xuất sáp nhập theo nguồn",
+    "next_project_step": "bước tiếp theo được chuẩn bị",
     "planned_milestone": "mốc chuẩn bị hoặc kế hoạch",
     "observed_milestone": "mốc hoàn thành hoặc vận hành đã được xác nhận",
     "operating_milestone": "thiết bị hoặc dây chuyền đã vận hành",
@@ -578,6 +656,39 @@ def _asks_earlier_and_later_milestones(question: str, text: str) -> bool:
     return False
 
 
+def _insider_trade_side(action: str) -> str:
+    return "mua" if action in {"mua", "nhan chuyen nhuong"} else "ban"
+
+
+def _insider_trade_instrument(unit: str) -> str:
+    return "rights" if unit.startswith("quyen") else "shares"
+
+
+def _insider_trade_requirements(text: str) -> tuple[str, ...]:
+    if not _INSIDER_CONTEXT.search(text):
+        return ()
+    requests = list(_TRADE_REQUEST.finditer(text))
+    units = {_insider_trade_instrument(unit) for request in requests if (unit := request["unit"])}
+    targets = []
+    for request in requests:
+        unit = (
+            _insider_trade_instrument(request["unit"]) if request["unit"]
+            else next(iter(units)) if len(units) == 1 else None
+        )
+        if unit is None:
+            continue
+        stage = "registered" if request["stage"] in _INSIDER_EXPLICIT_PLANS else "executed"
+        targets.append(_INSIDER_QUANTITY_TARGETS[stage, _insider_trade_side(request["action"]), unit])
+    if not targets:
+        return ()
+    planned_only = all(target.startswith("insider_registered_") for target in targets)
+    if re.search(r"\b(?:ket thuc|hoan tat) (?:ngay nao|khi nao)\b", text):
+        targets.append("insider_planned_trade_end" if planned_only else "insider_trade_end")
+    if _OWNERSHIP.search(text) or _INSIDER_OWNERSHIP_QUESTION.search(text):
+        targets.append("insider_planned_trade_ownership" if planned_only else "insider_trade_ownership")
+    return tuple(dict.fromkeys(targets))
+
+
 def coverage_requirements(question: str) -> tuple[str, ...]:
     """Return requirements only when the question makes these outputs explicit."""
     if project := saved_project_history(question):
@@ -588,12 +699,8 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
         return ("land_leased_area", "land_converted_area") if _LAND_CONVERSION.search(text) else (
             "land_leased_area",
         )
-    if _INSIDER_CONTEXT.search(text) and re.search(r"\bmua bao nhieu co phieu\b", text):
-        return (
-            "insider_share_quantity",
-            *(("insider_trade_end",) if re.search(r"\b(?:ket thuc|hoan tat) (?:ngay nao|khi nao)\b", text) else ()),
-            *(("insider_trade_ownership",) if _OWNERSHIP.search(text) else ()),
-        )
+    if insider_trade := _insider_trade_requirements(text):
+        return insider_trade
     if _BRAND_VALUATION.search(text) and "bao nhieu" in text:
         if "ngan hang tu nhan" in text:
             return ("brand_valuation", "brand_private_bank_rank")
@@ -690,6 +797,7 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
         ) else ("appointment",)
     if _MERGER.search(text) and _ASK_REASON.search(text):
         return ("merger_reason",)
+    next_step = _NEXT_STEP_QUESTION.search(text)
     if _MILESTONE.search(text) and (
         _PROJECT.search(text) or (scope := named_news_scope(question)) and scope.project
     ):
@@ -702,12 +810,13 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
         )
         return tuple(
             key for key, found in (
+                ("next_project_step", next_step),
                 ("planned_milestone", (both or planned) and not equipment),
                 ("observed_milestone", wants_actual and (not equipment or _WHOLE.search(text))),
                 ("operating_milestone", equipment),
             ) if found
         )
-    return ()
+    return ("next_project_step",) if next_step else ()
 
 
 def disclosure_history_requested(question: str) -> bool:
@@ -889,6 +998,58 @@ def _matching_corporate_targets(text: str, title: str, requested: str) -> set[st
     return matched
 
 
+def _matching_insider_trade_targets(text: str, title: str, requested: str) -> set[str]:
+    matched = set()
+    for clause in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        planned = _TRADE_PLANNED_CONTEXT.search(clause)
+        executed = _TRADE_EXECUTED_CONTEXT.search(clause)
+        for quantity in _TRADE_QUANTITY.finditer(clause):
+            prefix = clause[:quantity.start()].rsplit(", ", 1)[-1]
+            plan = _TRADE_PLAN_PREFIX.search(prefix)
+            if _TRADE_UNCERTAIN_PREFIX.search(prefix):
+                continue
+            side = _insider_trade_side(quantity["action"])
+            unit = _insider_trade_instrument(quantity["unit"])
+            if plan:
+                if plan["stage"] != "dang ky" and re.search(r"\bdang ky\b", requested):
+                    continue
+                matched.add(_INSIDER_QUANTITY_TARGETS["registered", side, unit])
+                if unit == "rights" and _TRADE_RIGHTS_EQUIVALENCE.search(
+                    clause[quantity.end():quantity.end() + 160]
+                ):
+                    matched.add(_INSIDER_QUANTITY_TARGETS["registered", side, "shares"])
+            elif executed or not (planned or _TRADE_PLANNED_CONTEXT.search(title)):
+                matched.add(_INSIDER_QUANTITY_TARGETS["executed", side, unit])
+        for zero in _TRADE_ZERO.finditer(clause):
+            prefix = clause[:zero.start()].rsplit(", ", 1)[-1]
+            if _TRADE_UNCERTAIN_PREFIX.search(prefix) or _TRADE_PLANNED_CONTEXT.search(prefix):
+                continue
+            matched.add(_INSIDER_QUANTITY_TARGETS[
+                "executed", _insider_trade_side(zero["action"]), _insider_trade_instrument(zero["unit"]),
+            ])
+        if _SHARE_TRADE_END.search(clause) and _DAY.search(clause):
+            if planned:
+                matched.add("insider_planned_trade_end")
+            elif not _NOT_CONFIRMED.search(clause):
+                matched.add("insider_trade_end")
+        if (
+            _SHARE_TRADE_OWNERSHIP.search(clause) and _OWNERSHIP.search(clause)
+            and _PERCENT_VALUE.search(clause)
+        ):
+            reported_after_execution = (
+                clause.lstrip().startswith("sau giao dich,")
+                and _TRADE_EXECUTED_CONTEXT.search(title)
+                and not _TRADE_PLANNED_CONTEXT.search(title)
+                and not _CONDITIONAL_OWNERSHIP.search(clause)
+                and not re.search(r"\b(?:neu|gia su)\b", clause)
+            )
+            if planned and not reported_after_execution:
+                matched.add("insider_planned_trade_ownership")
+            elif not re.search(r"\b(?:chua|khong)\b", clause):
+                matched.add("insider_trade_ownership")
+    return matched
+
+
 def matching_news_answer_targets(
     requirements: tuple[str, ...],
     quote: str,
@@ -910,17 +1071,8 @@ def matching_news_answer_targets(
         if "land_converted_area" in requirements and _LAND_CONVERSION.search(text):
             matched.add("land_converted_area")
         return frozenset(matched)
-    if "insider_share_quantity" in requirements:
-        if _SHARE_PURCHASE.search(text) and not _NOT_CONFIRMED.search(text):
-            matched.add("insider_share_quantity")
-        if "insider_trade_end" in requirements and _SHARE_TRADE_END.search(text) and _DAY.search(text):
-            matched.add("insider_trade_end")
-        if (
-            "insider_trade_ownership" in requirements and _SHARE_TRADE_OWNERSHIP.search(text)
-            and _OWNERSHIP.search(text) and _PERCENT_VALUE.search(text)
-        ):
-            matched.add("insider_trade_ownership")
-        return frozenset(matched)
+    if any(target.startswith("insider_") for target in requirements):
+        return frozenset(_matching_insider_trade_targets(text, title, requested).intersection(requirements))
     if "brand_valuation" in requirements:
         if _BRAND_VALUE.search(text):
             matched.add("brand_valuation")
@@ -1045,6 +1197,10 @@ def matching_news_answer_targets(
                 and not _NOT_CONFIRMED.search(clause)
             ):
                 matched.add("actual_payment")
+    if "next_project_step" in requirements and any(
+        _NEXT_STEP_ACTION.match(text, link.end()) for link in _NEXT_STEP_LINK.finditer(text)
+    ):
+        matched.add("next_project_step")
     if _PROJECT.search(text) or _PROJECT.search(title) or _EQUIPMENT.search(text):
         dated = _DAY.search(text) or _MONTH.search(text)
         if "planned_milestone" in requirements and _PLAN.search(text) and dated:

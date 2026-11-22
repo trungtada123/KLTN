@@ -707,6 +707,7 @@ _NEWS_SOURCE_CONTEXT = re.compile(
     r"\b(?:tin|news|articles?|bai bao|bai viet|thu vien tin|"
     r"co (?:thong tin |cap nhat )?gi moi)\b"
 )
+_NEWS_SOURCE_BOUNDARY = re.compile(r"[.!?;…\r\n]+")
 _SAVED_NEWS_ONLY = re.compile(
     r"\b(?:chi (?:doc|tra|xem|dung|su dung|tim trong)(?: (?:tin|cac bai|nguon))?"
     r" (?:kho(?: tin)?|(?:da )?luu)"
@@ -716,9 +717,9 @@ _SAVED_NEWS_ONLY = re.compile(
     r"|(?:no|without) (?:a )?(?:web (?:search|lookup)|browsing))\b"
 )
 _EXPLICIT_WEB_NEWS = re.compile(
-    r"\b(?:(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: (?:tin(?: tuc)?|bai bao))?"
+    r"\b(?:(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: them)?(?: (?:tin(?: tuc)?|bai bao))?"
     r" (?:tren |tu )?(?:web|internet|online)"
-    r"|(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat) (?:tin(?: tuc)?|bai bao)"
+    r"|(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: them)? (?:tin(?: tuc)?|bai bao)"
     r"(?: [a-z0-9]+){0,10} (?:tren|tu) (?:web|internet|online)"
     r"|(?:tin(?: tuc)?|bai bao) (?:tren |tu )(?:web|internet|online)"
     r"|search (?:the )?(?:web|internet)|(?:web|online) news)\b"
@@ -745,15 +746,21 @@ _NEWS_REQUEST_FRAMING = re.compile(
 )
 
 
+def _news_source_intent_text(question: str) -> str:
+    # A question-ending "không?" must stay separate from the next instruction.
+    return " | ".join(_slug(clause) for clause in _NEWS_SOURCE_BOUNDARY.split(question))
+
+
 def infer_news_mode(question: str, *, assume_news: bool = False) -> str | None:
     """Recognize explicit news-source intent when the UI selector is automatic."""
     folded = _slug(question)
     if not assume_news and not _NEWS_SOURCE_CONTEXT.search(folded):
         return None
-    if _SAVED_NEWS_ONLY.search(folded):
+    source_text = _news_source_intent_text(question)
+    if _SAVED_NEWS_ONLY.search(source_text):
         return "snapshot"
     # A reference to saved articles can be the comparison target of a live search.
-    if _EXPLICIT_WEB_NEWS.search(folded):
+    if _EXPLICIT_WEB_NEWS.search(source_text):
         return "live"
     # "Latest saved news" still asks to read the saved corpus.
     if re.search(_SAVED_NEWS_PHRASES, folded):
@@ -767,7 +774,7 @@ def infer_news_mode(question: str, *, assume_news: bool = False) -> str | None:
 
 def saved_only_news_requested(question: str) -> bool:
     """An explicit restriction on external sources remains in force."""
-    return bool(_SAVED_NEWS_ONLY.search(_slug(question)))
+    return bool(_SAVED_NEWS_ONLY.search(_news_source_intent_text(question)))
 
 
 def resolve_news_mode(

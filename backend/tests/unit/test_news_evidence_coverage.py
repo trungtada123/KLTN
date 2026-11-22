@@ -16,6 +16,104 @@ from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
 
 
+@pytest.mark.parametrize(("action", "registered_target", "executed_target"), [
+    ("mua", "insider_registered_purchase", "insider_share_quantity"),
+    ("bán", "insider_registered_sale", "insider_executed_sale"),
+])
+def test_insider_quantity_binds_action_to_registration_or_execution(
+    action, registered_target, executed_target,
+):
+    question = (
+        f"Chủ tịch TCB đăng ký {action} bao nhiêu cổ phiếu "
+        f"và thực tế đã {action} được bao nhiêu?"
+    )
+    targets = coverage_requirements(question)
+    registered = f"Chủ tịch TCB đã đăng ký {action} 1,2 triệu cổ phiếu."
+    executed = f"Báo cáo kết quả cho biết ông đã {action} thành công 700.000 cổ phiếu."
+    opposite = "bán" if action == "mua" else "mua"
+
+    assert targets == (registered_target, executed_target)
+    assert matching_news_answer_targets(targets, registered, question=question) == {registered_target}
+    assert matching_news_answer_targets(targets, executed, question=question) == {executed_target}
+    assert matching_news_answer_targets(
+        targets, f"Cổ đông lớn đăng ký {opposite} 1,2 triệu cổ phiếu.", question=question,
+    ) == set()
+    assert matching_news_answer_targets(
+        targets, f"Ông không đăng ký {action} 1,2 triệu cổ phiếu.", question=question,
+    ) == set()
+    assert matching_news_answer_targets(
+        targets, f"Ông dự kiến {action} 1,2 triệu cổ phiếu.", question=question,
+    ) == set()
+
+
+def test_rights_quantity_and_equivalent_shares_require_explicit_units():
+    separate_amounts = (
+        "Chủ tịch SMC đăng ký nhận chuyển nhượng 27,4 triệu quyền mua cổ phiếu. "
+        "Sau đó ông đã mua 800 cổ phiếu SMC."
+    )
+    equivalent = (
+        "Chủ tịch SMC đăng ký nhận chuyển nhượng 27,4 triệu quyền mua cổ phiếu "
+        "từ cổ đông hiện hữu, tương đương được quyền mua 13,7 triệu cổ phiếu mới."
+    )
+    previous = (
+        "Trong đợt trước, Chủ tịch SMC không mua vào quyền mua cổ phiếu nào "
+        "trong tổng số 27,4 triệu quyền mua đã đăng ký."
+    )
+    unrelated = (
+        "Chủ tịch SMC đăng ký nhận chuyển nhượng 27,4 triệu quyền mua cổ phiếu. "
+        "Một cổ đông khác có lượng quyền tương đương 13,7 triệu cổ phiếu."
+    )
+    shares_question = "Chủ tịch SMC đăng ký mua bao nhiêu cổ phiếu và đã mua bao nhiêu cổ phiếu?"
+    rights_question = (
+        "Chủ tịch SMC đăng ký nhận chuyển nhượng bao nhiêu quyền mua cổ phiếu "
+        "và đã nhận chuyển nhượng bao nhiêu quyền mua cổ phiếu?"
+    )
+    shares_targets = coverage_requirements(shares_question)
+    rights_targets = coverage_requirements(rights_question)
+    assert shares_targets == ("insider_registered_purchase", "insider_share_quantity")
+    assert rights_targets == ("insider_registered_rights_purchase", "insider_executed_rights_purchase")
+    assert matching_news_answer_targets(shares_targets, equivalent, question=shares_question) == {
+        "insider_registered_purchase",
+    }
+    assert matching_news_answer_targets(rights_targets, equivalent, question=rights_question) == {
+        "insider_registered_rights_purchase",
+    }
+    assert matching_news_answer_targets(shares_targets, separate_amounts, question=shares_question) == {
+        "insider_share_quantity",
+    }
+    assert not matching_news_answer_targets(shares_targets, unrelated, question=shares_question)
+    assert not matching_news_answer_targets(shares_targets, previous, question=shares_question)
+    assert matching_news_answer_targets(rights_targets, previous, question=rights_question) == {
+        "insider_executed_rights_purchase",
+    }
+
+
+def test_insider_result_covers_remaining_holding_percentage_asked_in_plain_language():
+    question = (
+        "Người nhà Tổng giám đốc DIG đã mua bao nhiêu cổ phiếu, "
+        "giao dịch kết thúc khi nào và còn nắm bao nhiêu phần trăm?"
+    )
+    targets = coverage_requirements(question)
+    assert targets == ("insider_share_quantity", "insider_trade_end", "insider_trade_ownership")
+    assert matching_news_answer_targets(
+        targets, "Sau giao dịch, tỷ lệ sở hữu của cổ đông tại công ty là 0,14%.",
+        question=question,
+    ) == {"insider_trade_ownership"}
+    ownership = "Sau giao dịch, bà Hương sẽ tăng tỷ lệ sở hữu tại công ty lên 0,14%."
+    assert matching_news_answer_targets(
+        targets, ownership, context="Người nhà Tổng Giám đốc đã mua 1 triệu cổ phiếu",
+        question=question,
+    ) == {"insider_trade_ownership"}
+    assert not matching_news_answer_targets(
+        targets, ownership, context="Người nhà Tổng Giám đốc đăng ký mua 1 triệu cổ phiếu",
+        question=question,
+    )
+    assert not matching_news_answer_targets(
+        targets, "Nếu giao dịch hoàn tất, tỷ lệ sở hữu dự kiến sau khi mua là 0,14%.",
+        question=question,
+    )
+
+
 def test_merger_reason_requires_an_explanation_in_the_relevant_passage():
     question = "Sao doanh nghiệp lại muốn sáp nhập thêm đơn vị thành viên vậy?"
     requirements = coverage_requirements(question)
@@ -549,6 +647,56 @@ async def test_project_timeline_requires_evidence_for_both_requested_stages(miss
     if missing_stage:
         assert "Chưa tìm được đoạn nguồn đủ căn cứ." in answer["answer"]
         assert "news_answer_coverage_incomplete" in answer["warnings"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("question", "support"),
+    [
+        (
+            "Vậy hồi tháng 8 nhà máy đã sẵn sàng cho bước nào? Dẫn đúng bài tháng 8 giúp tôi.",
+            "Việc đưa lò thổi oxy và lò tinh luyện RH vào hoạt động là bước chuẩn bị quan trọng "
+            "để đưa lò cao số 2 của dự án vào hoạt động, tiến tới hoàn thành dự án trong tháng 9/2025.",
+        ),
+        (
+            "Vậy lúc đó nhà máy chuẩn bị để làm gì?",
+            "Sau đợt lắp đặt, bước tiếp theo là chạy thử hệ thống trong điều kiện thực tế.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("has_support", [True, False])
+async def test_project_step_followup_checks_the_requested_detail(question, support, has_support):
+    published = datetime(2025, 8, 12, tzinfo=UTC)
+    distractors = (
+        "Máy đúc phôi thép tấm dày số 02 đã được đưa vào hoạt động. "
+        "Nhà máy đã sẵn sàng. Công ty tiếp tục phát triển dòng sản phẩm chất lượng cao."
+    )
+    document = NewsDocument(
+        id="august", source_id="project-fixture", source_name="Publisher", source_type="primary",
+        canonical_url="https://example.test/project/august", title="HPG cập nhật tiến độ nhà máy",
+        text=f"{distractors} {support}" if has_support else distractors,
+        published_at=published, first_seen_at=published, ingested_at=published, available_at=published,
+        tickers=["HPG"],
+    )
+    query = NewsQuery(
+        question=question, tickers=["HPG"], keywords=["HPG"], mode="snapshot", explicit_window=True,
+        as_of=datetime(2026, 11, 22, tzinfo=UTC),
+        window_start=datetime(2025, 8, 1, tzinfo=UTC), window_end=datetime(2025, 9, 1, tzinfo=UTC),
+    )
+
+    result = NewsService().answer(query, [document])
+    answer = await synthesize_news_result(question, result, None, user_id="test", allow_model=False)
+
+    if has_support:
+        assert answer["status"] == "success"
+        assert support in answer["answer"]
+        assert "Máy đúc phôi" not in answer["answer"]
+        [claim] = answer["claims"]
+        assert claim["evidence"][0]["source_document_id"] == document.id
+    else:
+        assert answer["status"] != "success"
+        assert "news_answer_coverage_incomplete" in answer["warnings"]
+        assert "Chưa tìm được đoạn nguồn đủ căn cứ." in answer["answer"]
 
 
 def test_proposed_revision_and_other_year_cannot_prove_a_decision():

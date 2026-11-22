@@ -69,9 +69,10 @@ def archived_evidence_lookup(question: str) -> bool:
 
 
 def explicit_archive_facts(question: str) -> bool:
-    return archived_evidence_lookup(question) and bool({
-        "land_leased_area", "insider_share_quantity", "brand_valuation",
-    }.intersection(coverage_requirements(question)))
+    return archived_evidence_lookup(question) and any(
+        target in {"land_leased_area", "brand_valuation"} or target.startswith("insider_")
+        for target in coverage_requirements(question)
+    )
 
 
 def _saved_milestone_history(question: str) -> bool:

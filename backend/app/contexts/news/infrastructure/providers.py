@@ -1513,10 +1513,10 @@ class LiveNewsCollector:
                         warnings.append("SearxNG discovery provider failed.")
                     else:
                         if self.searxng_url:
-                            _collection_stat(
-                                "discovery_failures" if search_warnings
-                                else "successful_discovery_provider_count"
-                            )
+                            if searched or not search_warnings:
+                                _collection_stat("successful_discovery_provider_count")
+                            if search_warnings:
+                                _collection_stat("discovery_failures")
                         discovered.extend(searched)
                         warnings.extend(search_warnings)
                 for source, task in zip(archives, archive_tasks, strict=True):
