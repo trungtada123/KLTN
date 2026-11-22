@@ -431,7 +431,14 @@ _DIVIDEND_PLAN_ALIASES = (
     "kế hoạch cổ tức", "kế hoạch trả cổ tức", "kế hoạch chi trả cổ tức",
 )
 _BUSINESS_TOPIC = r"(?:hoat dong kinh doanh|kinh doanh|business operations)"
-_BUSINESS_NEWS = re.compile(rf"\b(?:tin (?:ve )?{_BUSINESS_TOPIC}|business news)\b")
+_BUSINESS_NEWS = re.compile(
+    rf"\b(?:tin(?: (?:tuc|gi|moi))* (?:ve )?(?P<topic>{_BUSINESS_TOPIC})|business news)\b"
+)
+_BUSINESS_LIST_ITEM = rf"(?:{_BUSINESS_TOPIC}|doanh thu|loi nhuan|hop dong|co tuc)"
+_BUSINESS_ALTERNATIVES = re.compile(
+    rf"\b(?:ve|about) (?P<items>(?:{_BUSINESS_LIST_ITEM} ){{1,3}}(?:hoac|or) "
+    rf"{_BUSINESS_LIST_ITEM})\b"
+)
 _BUSINESS_EVIDENCE = (
     "kết quả kinh doanh", "doanh thu", "lợi nhuận", "sản lượng", "đơn hàng",
     "ký hợp đồng", "trúng thầu", "ra mắt sản phẩm", "ra mắt dịch vụ", "mở rộng sản xuất",
@@ -696,8 +703,11 @@ def bind_recent_topics(
     )
     if event and not event_repeats_topics:
         topics.append(event)
-    if not topics and (business := _BUSINESS_NEWS.search(original)):
-        topics.append(business[0].removeprefix("tin ").removeprefix("ve "))
+    if not topics:
+        if alternatives := _BUSINESS_ALTERNATIVES.search(original):
+            topics.extend(re.findall(_BUSINESS_LIST_ITEM, alternatives["items"]))
+        elif business := _BUSINESS_NEWS.search(original):
+            topics.append(business["topic"] or "business news")
     groups: list[tuple[str, ...]] = []
     ipo_policy = bool(_IPO_REQUEST.search(original) and _REGULATORY_REQUEST.search(original))
     if ipo_policy:
