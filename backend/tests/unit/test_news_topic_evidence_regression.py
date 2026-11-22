@@ -48,6 +48,8 @@ def answer_ipo_question(document: NewsDocument) -> dict[str, object]:
     ("tin kinh doanh", ["kinh doanh"], {"operations"}),
     ("tin về hoạt động kinh doanh hoặc cổ tức", ["hoạt động kinh doanh", "cổ tức"],
      {"operations", "dividend"}),
+    ("tin về doanh thu, hợp đồng hoặc hoạt động kinh doanh",
+     ["hoạt động kinh doanh", "doanh thu", "hợp đồng"], {"operations"}),
 ])
 def test_recent_business_news_requires_operating_evidence(topic, planned_topics, expected):
     question = f"Trong 48 giờ qua FPT có {topic} gì mới? Tìm thêm trên web."

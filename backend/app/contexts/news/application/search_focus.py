@@ -763,17 +763,18 @@ def bind_recent_topics(
     if any("IPO" in group for group in groups) and _VIETNAM_ALIASES in groups:
         groups[groups.index(_VIETNAM_ALIASES)] = _VIETNAM_IPO_ALIASES
     subjects = " ".join(group[0] for group in focus.subject_groups[:3])
-    # Each branch of a literal two-topic alternative can satisfy the request
-    # on its own. Preserve compound groups that need evidence for both parts.
-    if len(topics) == len(groups) == 2 and _BUSINESS_EVIDENCE in groups:
-        left, right = map(fold_text, topics)
-        if _contains(original, f"{left} hoặc {right}") or _contains(original, f"{right} hoặc {left}"):
+    # A literal list ending in an alternative can be answered by any listed
+    # topic. Preserve compound groups that need evidence for both parts.
+    if len(topics) == len(groups) and len(groups) >= 2 and _BUSINESS_EVIDENCE in groups:
+        ordered = sorted(map(fold_text, topics), key=original.find)
+        prefix = " ".join(ordered[:-1])
+        if any(_contains(original, f"{prefix} {joiner} {ordered[-1]}") for joiner in ("hoac", "or")):
             queries = tuple(
                 f"{subjects} {_display_phrase(group[0], question)}".strip() for group in groups
             )
             return replace(
                 focus,
-                required_topic_groups=(tuple(dict.fromkeys((*groups[0], *groups[1]))),),
+                required_topic_groups=(tuple(dict.fromkeys(term for group in groups for term in group)),),
                 search_queries=queries,
                 require_topic_passage=True,
             )
