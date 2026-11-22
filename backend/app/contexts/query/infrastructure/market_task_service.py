@@ -358,6 +358,7 @@ class MarketTaskService:
         deadline=None,
         prefer_scoped_sql: bool = False,
         fallback_close: QueryTask | None = None,
+        session_range: bool = False,
         audit_sink: dict | None = None,
     ) -> dict:
         if as_of is not None and as_of.tzinfo is None:
@@ -379,6 +380,7 @@ class MarketTaskService:
                     trace,
                     prefer_scoped_sql,
                     fallback_close,
+                    session_range,
                 )
         except TimeoutError:
             if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
@@ -434,10 +436,11 @@ class MarketTaskService:
         trace,
         prefer_scoped_sql=False,
         fallback_close=None,
+        session_range=False,
     ):
-        if task.operation == "query":
+        if task.operation == "query" or session_range:
             return await self._execute_question(
-                task, user_id, as_of, snapshot_id, refresh, trace, fallback_close,
+                task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
             )
         if self.pinned_scope is not None:
             pin = self.pinned_scope
@@ -561,8 +564,10 @@ class MarketTaskService:
             "dataset_snapshot_id": dataset_id or scope.snapshot_id or "ssi-live-observation",
         }
 
-    async def _execute_question(self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close):
-        """Resolve public datasets, leaving ticker/date/measure choice to model SQL."""
+    async def _execute_question(
+        self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
+    ):
+        """Resolve the public snapshot for generated SQL or a bound calculation."""
         explicit_snapshot = snapshot_id is not None or self.pinned_scope is not None
         if (
             not explicit_snapshot and as_of is None
@@ -614,10 +619,12 @@ class MarketTaskService:
         if refresh["mode"] == "not_started":
             refresh.update(mode="fixed_source_replay" if explicit_snapshot else "collector_cache", attempted=False)
         calendar_anchor = scope.as_of if explicit_snapshot else boundary
+        exact_task = {"session_range": task} if session_range else {}
         try:
             result = await execute_market_query(question=task.interpreted_question,
                 engine=self.async_engine, projections=projections, catalog=build_data_catalog(),
-                calendar_anchor=calendar_anchor, gateway=self.gateway, user_id=user_id, trace=trace)
+                calendar_anchor=calendar_anchor, gateway=self.gateway, user_id=user_id, trace=trace,
+                **exact_task)
         except (GeminiUnavailable, GeminiRateLimitError):
             if fallback_close is None:
                 raise
@@ -639,6 +646,8 @@ class MarketTaskService:
             "history_as_of": scope.as_of.isoformat(), "observation_as_of":
                 (scope.as_of if explicit_snapshot else boundary).isoformat(),
             "observations_immutable": explicit_snapshot}
-        return {"status": "complete", "market_query": result, "claims": [],
+        complete = not session_range or result["rows"][0]["used_sessions"] == task.time_scope.count
+        return {"status": "complete" if complete else "source_limited",
+                "market_query": result, "claims": [],
                 "sql_trace": trace, "source_update": refresh,
                 "dataset_snapshot_id": scope.snapshot_id or "market-observation"}

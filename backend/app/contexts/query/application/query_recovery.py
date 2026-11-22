@@ -74,6 +74,17 @@ _CLOSE_COMPARISON = re.compile(
       r"(?: va (?:bao nhieu )?(?:phan tram|%))?)?"
     + _PRICE_POLITENESS
 )
+_SESSION_RANGE_AVERAGE = re.compile(
+    r"(?:hay )?(?:tinh|cho (?:minh|toi|tui) biet) (?:muc )?(?:trung binh|binh quan)"
+    r"(?: cua)?(?: ty le)? \(\s*(?:gia cao nhat|high)\s*(?:-|−|tru)\s*"
+    r"(?:gia thap nhat|low)\s*\)\s*(?:/|÷|chia(?: cho)?)\s*(?:gia mo cua|open)"
+    r"\s*(?:\*|×|x|nhan)\s*100 (?:trong|qua|tren) (?P<count>[1-9]\d{0,2}) "
+    r"phien(?: giao dich)? gan nhat cua " + _PRICE_SUBJECT
+    + r"(?:,? (?:tinh )?(?:toi|den)(?: het)?(?: ngay)? (?P<cutoff>" + _DATE.pattern + r"))?"
+    + r"(?:[.,;?]? (?:cho biet|ghi|neu)(?: da tinh du| da tinh| duoc dung| luon)? "
+    r"(?:bao nhieu phien|so phien(?: da tinh| duoc dung)?))?"
+    + _PRICE_POLITENESS
+)
 _PUBLISHED_ON = re.compile(r"\b(?:dang|xuat ban) (?:dung |vao )?ngay " + _DATE.pattern)
 _ADDITIONAL_REQUEST = re.compile(
     r"\b(?:va|dong thoi|kem theo) (?:cho biet|cho (?:minh|toi|tui) (?:xem|biet)|"
@@ -500,6 +511,27 @@ def recover_market_close_comparison(question: str, context: dict) -> QueryPlan |
         quote_kind="daily_close", time_scope={
             "kind": "comparison", "intervals": [{"date": day} for day in sorted(days)],
         },
+    )
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
+
+
+def recover_market_session_range(question: str, context: dict) -> QueryPlan | None:
+    """Bind an explicit average of per-session (high - low) * 100 / open."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    match = _SESSION_RANGE_AVERAGE.fullmatch(text)
+    if not match or not (entity := _literal_price_entity(match, question, context)):
+        return None
+    cutoff = match["cutoff"]
+    day = parse_price_request(cutoff).requested_date if cutoff else None
+    if cutoff and day is None:
+        return None
+    task = QueryTask(
+        task_id="market_session_range", service="market", operation="aggregate",
+        interpreted_question=question, entities=[entity], metrics=["session_range_percent"],
+        aggregation="mean", time_scope={"kind": "rolling", "unit": "trading_sessions",
+                                       "count": int(match["count"]), "end": day},
     )
     return QueryPlan(original_question=question, action="execute", tasks=[task])
 

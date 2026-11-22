@@ -400,6 +400,135 @@ async def test_exact_close_comparison_recovery_keeps_both_pinned_prices(database
         assert output["status"] != "ANSWERABLE" and output["value"] is None
 
 
+@pytest.mark.parametrize("explicit_end", [False, True])
+@pytest.mark.parametrize("source_case", ["all_zero", "mixed", "invalid_denominators"])
+async def test_known_session_range_keeps_zero_sessions_and_does_not_backfill(
+    database, source_case, explicit_end
+):
+    from datetime import time
+    from decimal import Decimal
+    from zoneinfo import ZoneInfo
+
+    from app.contexts.market.application.data_catalog import build_data_catalog, resolve_market_scope
+    from app.contexts.market.infrastructure.sql_projections import build_market_projection_sql
+    from app.contexts.query.infrastructure.market_query_execution import execute_market_query
+    from app.db.models import InstrumentRecord, MarketFullSnapshotRecord, PriceBarRecord
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import Session
+
+    engine, dsn, original_snapshot = database
+    vn = ZoneInfo("Asia/Ho_Chi_Minh")
+    with Session(engine) as db:
+        mapping = {row.ticker: row.id for row in db.scalars(select(InstrumentRecord))}
+        universe_id = db.scalar(
+            select(MarketFullSnapshotRecord.universe_id).where(
+                MarketFullSnapshotRecord.snapshot_id == original_snapshot
+            )
+        )
+        target = db.scalar(text("SELECT MIN(ts)::timestamptz FROM price_bars"))
+    target_day = target.astimezone(vn).date()
+    days = []
+    day = target_day
+    while len(days) < 4:
+        if day.weekday() < 5:
+            days.append(day)
+        day -= timedelta(days=1)
+    days.reverse()
+    now = datetime.now(UTC)
+    cutoff = closed_cutoff(now)
+    bars = normalize_ohlc(
+        {"data": [
+            {
+                "symbol": "AAA",
+                "timestamp": datetime.combine(day, time.min, vn).isoformat(),
+                "open": 100,
+                # The oldest 100% session must never replace an invalid input
+                # inside the requested last-three-session window.
+                "high": 200 if index == 0 else (
+                    120 if index == 3 and source_case != "all_zero" else 100
+                ),
+                "low": 100,
+                "close": 100,
+                "volume": 0,
+            }
+            for index, day in enumerate(days)
+        ]},
+        ticker="AAA", available_at=now,
+    )
+    store.store_symbol(
+        engine, "AAA", mapping["AAA"], bars, cutoff, now, full=True,
+        quality={"asset_type": "Stock"}, history_days=400,
+    )
+    snapshot_id = store.publish_full(engine, universe_id, mapping, cutoff)
+    assert snapshot_id and snapshot_id != original_snapshot
+    with Session(engine) as db:
+        scope = resolve_market_scope(
+            db, providers=["ssi-fcdata-v3"], as_of=datetime.now(UTC), snapshot_id=snapshot_id
+        )
+        schema = db.scalar(text("SELECT current_schema()"))
+    projections = build_market_projection_sql(scope, schema=schema, tickers=["AAA"])
+    if source_case == "invalid_denominators":
+        # Canonical OHLC constraints forbid missing/zero opens. Override only
+        # the public read-only projection to exercise that defensive boundary.
+        open_sql = (
+            f"CASE WHEN p.ts::date = DATE '{days[1].isoformat()}' THEN NULL "
+            f"WHEN p.ts::date = DATE '{days[2].isoformat()}' THEN 0 ELSE p.open END"
+        )
+        columns = ", ".join(
+            f'{open_sql} AS "open"' if column.name == "open" else f'p."{column.name}"'
+            for column in PriceBarRecord.__table__.columns
+        )
+        projections["price_bars"] = (
+            f"SELECT {columns} FROM ({projections['price_bars']}) AS p"
+        )
+    requested_time = {"kind": "rolling", "unit": "trading_sessions", "count": 3}
+    if explicit_end:
+        requested_time["end"] = target_day.isoformat()
+    task = QueryTask(
+        task_id="session_range", service="market", operation="aggregate", aggregation="mean",
+        interpreted_question="Biên độ (cao nhất - thấp nhất) / mở cửa bình quân ba phiên của AAA",
+        entities=[{"mention": "AAA", "ticker": "AAA"}],
+        metrics=["session_range_percent"], time_scope=requested_time,
+    )
+
+    class NoModelGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            raise AssertionError("A confirmed session-range statistic must not call Gemini")
+
+    gateway = NoModelGateway("")
+    audit = {}
+    async_engine = create_async_engine(dsn)
+    try:
+        result = await execute_market_query(
+            question=task.interpreted_question, engine=async_engine, projections=projections,
+            catalog=build_data_catalog(), calendar_anchor=cutoff, gateway=gateway,
+            user_id="qa-owner", trace=audit, session_range=task,
+        )
+    finally:
+        await async_engine.dispose()
+
+    assert not gateway.prompts
+    assert audit["sql_origin"] == "scoped"
+    assert audit["database_boundary"]["read_only"] == "on"
+    assert result["row_count"] == 1
+    row = result["rows"][0]
+    assert row["ticker"] == "AAA"
+    assert str(row["start_date"]) == days[1].isoformat()
+    assert str(row["end_date"]) == target_day.isoformat()
+    assert row["requested_sessions"] == 3
+    assert row["used_sessions"] == (1 if source_case == "invalid_denominators" else 3)
+    # Independent gold from the four explicit source rows: latest three are
+    # 0/0/0%, 0/0/20%, or undefined/undefined/20%, respectively.
+    expected = {
+        "all_zero": Decimal(0),
+        "mixed": Decimal(20) / Decimal(3),
+        "invalid_denominators": Decimal(20),
+    }[source_case]
+    assert abs(Decimal(str(row["average_percent"])) - expected) < Decimal("1e-10")
+
+
 async def test_question_led_supports_statistical_sql_and_keeps_undefined_values_null(database):
     engine, dsn, _sid = database
 

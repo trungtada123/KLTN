@@ -106,6 +106,18 @@ describe("plan results", () => {
     expect(html).toContain("trace-a");
   });
 
+  it("renders a session range percentage without a price change sign", () => {
+    const html = renderResult({ ...base, status: "success", sections: [{
+      task_id: "market-range", service: "market", status: "complete", answer: "Biên độ bình quân",
+      claims: [], warnings: [], market_query: {
+        columns: [{ name: "average_percent", description: "Biên độ bình quân", kind: "number", unit: "%" }],
+        rows: [{ average_percent: "4.2875044754744" }], row_count: 1,
+        interpretation: "", assumptions: [], verification: "scoped_session_range",
+      },
+    }] });
+    expect(html).toContain(">4,29%</td>");
+  });
+
   it("keeps unequal or missing trading periods visible without a comparison headline", () => {
     const original = priceComparison.market_query!;
     const rows = original.rows.map((row, index) => index === 1

@@ -33,9 +33,11 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(amount) ? amount : null;
 }
 
-function formatPercent(amount: number): string {
-  if (amount !== 0 && Math.abs(amount) < 0.005) return `${amount < 0 ? "Giảm" : "Tăng"} <0,01%`;
-  return `${amount > 0 ? "+" : ""}${PERCENT.format(amount === 0 ? 0 : amount)}%`;
+function formatPercent(amount: number, isChange = true): string {
+  if (amount !== 0 && Math.abs(amount) < 0.005) {
+    return isChange ? `${amount < 0 ? "Giảm" : "Tăng"} <0,01%` : "<0,01%";
+  }
+  return `${isChange && amount > 0 ? "+" : ""}${PERCENT.format(amount === 0 ? 0 : amount)}%`;
 }
 
 function marketDate(value: unknown): string | null {
@@ -52,14 +54,14 @@ function marketDate(value: unknown): string | null {
   return time === "00:00:00" && stamp.getUTCMilliseconds() === 0 ? day : `${day} ${time}`;
 }
 
-function displayCell(value: unknown, column: Column): string {
+function displayCell(value: unknown, column: Column, percentIsChange = true): string {
   if (value == null) return "—";
   const raw = String(value);
   if (column.kind === "date") return marketDate(value) ?? raw;
   if (column.kind === "boolean" && typeof value === "boolean") return value ? "Có" : "Không";
   if (column.kind !== "number") return raw;
   const amount = finiteNumber(value);
-  if (marketUnit(column) === "%" && amount !== null) return formatPercent(amount);
+  if (marketUnit(column) === "%" && amount !== null) return formatPercent(amount, percentIsChange);
   const match = DECIMAL.exec(raw);
   if (!match) return raw;
   const [, sign = "", digits = "", decimals = ""] = match;
@@ -154,6 +156,7 @@ export function MarketSqlAnswer({ section, traceId, comparison }: {
   const simulated = hasSimulatedMarketClaims(section.claims);
   const hasMissingData = query.rows.some(row => query.columns.some(column => row[column.name] == null));
   const source = query.source_context;
+  const percentIsChange = query.verification !== "scoped_session_range";
   return <section className="chat-answer market-sql-answer" aria-label="Kết quả SQL thị trường">
     {comparison ? <header className="market-answer-heading">
       <h3>{comparison.period ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa"}</h3>
@@ -180,7 +183,9 @@ export function MarketSqlAnswer({ section, traceId, comparison }: {
         })}</tr></thead>
         <tbody>{query.rows.map((row, index) => <tr key={index}>{query.columns.map(column => <td
           key={column.name} title={row[column.name] == null ? undefined : String(row[column.name])}
-          className={column.kind === "number" ? "market-answer-number" : undefined}>{displayCell(row[column.name], column)}</td>)}</tr>)}</tbody>
+          className={column.kind === "number" ? "market-answer-number" : undefined}>
+          {displayCell(row[column.name], column, percentIsChange)}
+        </td>)}</tr>)}</tbody>
       </table>}
     </div>}
     {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}

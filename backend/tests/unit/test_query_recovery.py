@@ -11,6 +11,7 @@ from app.contexts.query.application.query_recovery import (
     recover_literal_market_quote,
     recover_market_close_comparison,
     recover_market_news_close,
+    recover_market_session_range,
     recover_named_news_plan,
     recover_revenue_choice,
     recover_saved_award_plan,
@@ -33,6 +34,123 @@ CONTEXT = {
         )
     ],
 }
+
+
+SESSION_RANGE_QUESTION = (
+    "Tính trung bình của (giá cao nhất − giá thấp nhất) ÷ giá mở cửa × 100 "
+    "trong 7 phiên gần nhất của HPG, tính đến hết 20/11/2026. "
+    "Cho biết đã tính đủ bao nhiêu phiên."
+)
+SESSION_RANGE_CONTEXT = {
+    **CONTEXT,
+    "calendar_anchor": "2026-11-22T05:00:00+00:00",
+    "entities": [
+        *CONTEXT["entities"],
+        {"id": "AAV", "ticker": "AAV", "aliases": [], "services": ["market"]},
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "question,ticker,count,end",
+    [
+        (SESSION_RANGE_QUESTION, "HPG", 7, date(2026, 11, 20)),
+        (SESSION_RANGE_QUESTION.replace("HPG", "AAV"), "AAV", 7, date(2026, 11, 20)),
+        (
+            SESSION_RANGE_QUESTION.replace("HPG", "hòa phát"),
+            "HPG", 7, date(2026, 11, 20),
+        ),
+        (
+            SESSION_RANGE_QUESTION.replace("HPG", "techcombank (TCB)"),
+            "TCB", 7, date(2026, 11, 20),
+        ),
+        (
+            SESSION_RANGE_QUESTION.replace("−", "-").replace("÷", "/").replace("×", "*")
+            .replace("7 phiên", "5 phiên").replace("HPG", "AAV")
+            .replace("20/11/2026", "2026-11-20"),
+            "AAV", 5, date(2026, 11, 20),
+        ),
+        (
+            SESSION_RANGE_QUESTION.replace("HPG", "hpg")
+            .replace(", tính đến hết 20/11/2026", ""),
+            "HPG", 7, None,
+        ),
+    ],
+)
+def test_literal_session_range_binds_formula_identity_and_actual_session_window(
+    question, ticker, count, end,
+):
+    plan = recover_market_session_range(question, SESSION_RANGE_CONTEXT)
+
+    assert plan is not None and plan.action == "execute"
+    assert plan.original_question == question
+    [task] = plan.tasks
+    assert task.service == "market" and task.operation == "aggregate"
+    assert task.aggregation == "mean"
+    assert task.interpreted_question == question
+    assert len(task.entities) == 1 and task.entities[0].ticker == ticker
+    assert task.metrics == ["session_range_percent"]
+    assert task.time_scope.kind == "rolling"
+    assert task.time_scope.unit == "trading_sessions"
+    assert task.time_scope.count == count
+    assert task.time_scope.end == end
+    assert task.time_scope.start is None and task.time_scope.date is None
+    assert not task.time_scope.intervals
+    assert not task.depends_on and not task.missing_fields
+    assert not task.constraints.refresh
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        SESSION_RANGE_QUESTION.replace("÷ giá mở cửa", "÷ giá đóng cửa"),
+        SESSION_RANGE_QUESTION.replace("÷ giá mở cửa", "÷ giá thấp nhất"),
+        SESSION_RANGE_QUESTION.replace("giá cao nhất − giá thấp nhất", "giá đóng cửa − giá mở cửa"),
+        SESSION_RANGE_QUESTION.replace("× 100", "× 1000"),
+        SESSION_RANGE_QUESTION.replace("× 100", ""),
+        SESSION_RANGE_QUESTION.replace("trung bình", "tổng"),
+        SESSION_RANGE_QUESTION.replace("7 phiên gần nhất", "7 ngày gần nhất"),
+        SESSION_RANGE_QUESTION.replace("7 phiên", "0 phiên"),
+        SESSION_RANGE_QUESTION.replace("7 phiên", "10001 phiên"),
+        SESSION_RANGE_QUESTION.replace("HPG", "XYZ"),
+        SESSION_RANGE_QUESTION.replace("HPG", "ACB"),
+        SESSION_RANGE_QUESTION.replace("HPG", "gas"),
+        SESSION_RANGE_QUESTION.replace("HPG", "HPG và FPT"),
+        SESSION_RANGE_QUESTION.replace("HPG", "FPT Retail (FPT)"),
+        SESSION_RANGE_QUESTION.replace("của HPG, ", ""),
+        SESSION_RANGE_QUESTION.replace("20/11/2026", "31/02/2026"),
+        SESSION_RANGE_QUESTION.replace("20/11/2026", "2026-13-20"),
+        SESSION_RANGE_QUESTION.replace("20/11/2026", "20/11"),
+        SESSION_RANGE_QUESTION.replace("20/11/2026", "19/11/2026 và 20/11/2026"),
+        SESSION_RANGE_QUESTION.replace("tính đến hết 20/11/2026", "từ 16/11/2026 đến 20/11/2026"),
+        SESSION_RANGE_QUESTION + " Tìm thêm tin mới về HPG.",
+        SESSION_RANGE_QUESTION + " Và giá đóng cửa FPT ngày 20/11/2026 là bao nhiêu?",
+        SESSION_RANGE_QUESTION + " Vì sao HPG biến động mạnh?",
+        SESSION_RANGE_QUESTION + " Dự đoán giá ngày mai.",
+        SESSION_RANGE_QUESTION + " Xem tài khoản của tôi còn bao nhiêu tiền.",
+        SESSION_RANGE_QUESTION + " Dẫn nguồn và cho biết tổng tài sản HPG.",
+        SESSION_RANGE_QUESTION.replace(
+            "Cho biết đã tính đủ bao nhiêu phiên.",
+            "Cho biết đã tính đủ bao nhiêu phiên và tổng khối lượng giao dịch.",
+        ),
+        "Tính ATR 7 phiên của HPG đến hết 20/11/2026.",
+        "Tính (trung bình giá cao nhất − trung bình giá thấp nhất) ÷ trung bình giá mở cửa "
+        "× 100 trong 7 phiên gần nhất của HPG, tính đến hết 20/11/2026.",
+    ],
+)
+def test_literal_session_range_declines_changed_formula_ambiguous_scope_and_extra_requests(
+    question,
+):
+    assert recover_market_session_range(question, SESSION_RANGE_CONTEXT) is None
+
+
+def test_literal_session_range_does_not_override_selected_financial_report():
+    context = {
+        **SESSION_RANGE_CONTEXT,
+        "selected_report": {"document_id": "hpg-report", "ticker": "HPG"},
+    }
+
+    assert recover_market_session_range(SESSION_RANGE_QUESTION, context) is None
 
 
 @pytest.mark.parametrize(

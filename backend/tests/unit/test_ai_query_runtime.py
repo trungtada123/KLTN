@@ -905,6 +905,101 @@ def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failu
     assert "05/11/2026" in body["answer"] and "06/11/2026" in body["answer"]
 
 
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("provider_failure", ["unavailable", "rate_limited"])
+@pytest.mark.parametrize("used_sessions", [7, 3])
+def test_explicit_session_range_http_does_not_require_planner_or_final_model(
+    client, monkeypatch, provider_failure, used_sessions,
+):
+    browser, market, fixture_planner_calls = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 22, 5, tzinfo=UTC)
+    with closing(browser.app.dependency_overrides[get_db]()) as sessions:
+        db = next(sessions)
+        db.add(InstrumentRecord(id="instrument-aav", ticker="AAV", exchange="HNX",
+                                company_name="AAV", currency="VND", sector="General"))
+        db.commit()
+    question = (
+        "Tính trung bình của (giá cao nhất − giá thấp nhất) ÷ giá mở cửa × 100 "
+        "trong 7 phiên gần nhất của AAV, tính đến hết 20/11/2026. "
+        "Cho biết đã tính đủ bao nhiêu phiên."
+    )
+    planner_calls, synthesis_calls, executions = [], [], []
+
+    async def unavailable_planner(*args, **kwargs):
+        planner_calls.append((args, kwargs))
+        if provider_failure == "rate_limited":
+            raise runtime.GeminiRateLimitError("controlled rate limit")
+        raise runtime.GeminiUnavailable("controlled provider unavailable", status_code=503)
+
+    async def forbidden_synthesis(*args, **kwargs):
+        synthesis_calls.append((args, kwargs))
+        raise AssertionError("An exact verified session-range answer needs no model editor")
+
+    async def session_range(task, **kwargs):
+        executions.append((task, kwargs))
+        assert kwargs["session_range"] is True
+        assert task.operation == "aggregate" and task.aggregation == "mean"
+        assert task.metrics == ["session_range_percent"]
+        assert [entity.ticker for entity in task.entities] == ["AAV"]
+        assert task.time_scope.kind == "rolling" and task.time_scope.unit == "trading_sessions"
+        assert task.time_scope.count == 7 and task.time_scope.end == date(2026, 11, 20)
+        audit = kwargs["audit_sink"]
+        audit.update(sql_origin="scoped", sql_generation="NOT_REQUIRED_SESSION_RANGE")
+        return {
+            "status": "complete" if used_sessions == 7 else "source_limited",
+            "market_query": {
+                "columns": [
+                    {"name": "ticker", "description": "Mã", "unit": "none", "kind": "text"},
+                    {"name": "average_percent", "description": "Biên độ bình quân",
+                     "unit": "%", "kind": "number"},
+                    {"name": "used_sessions", "description": "Số phiên đã tính",
+                     "unit": "phiên", "kind": "number"},
+                ],
+                "rows": [{"ticker": "AAV", "average_percent": "4.2875",
+                          "requested_sessions": 7, "used_sessions": used_sessions,
+                          "start_date": "2026-11-12" if used_sessions == 7 else "2026-11-18",
+                          "end_date": "2026-11-20"}],
+                "row_count": 1, "verification": "scoped_session_range",
+                "interpretation": "Trung bình của từng tỷ lệ (high-low)/open*100, gồm phiên 0%.",
+                "assumptions": [],
+            },
+            "claims": [], "sql_trace": audit,
+            "source_update": {"mode": "fixed_source_replay", "attempted": False},
+            "dataset_snapshot_id": "market-session-range-controlled",
+        }
+
+    monkeypatch.setattr(runtime, "interpret_question", unavailable_planner)
+    monkeypatch.setattr(runtime, "synthesize_answer", forbidden_synthesis)
+    monkeypatch.setattr(market, "execute", session_range)
+    conversation = new_conversation(browser)
+    response = ask(browser, conversation, question)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("success" if used_sessions == 7 else "partial"), body
+    assert len(executions) == 1
+    assert not planner_calls and not fixture_planner_calls and not synthesis_calls
+    assert "synthesis" not in body
+    assert body["dataset_snapshot_id"] == "market-session-range-controlled"
+    assert "AAV" in body["answer"] and "4,29%" in body["answer"]
+    assert "20/11/2026" in body["answer"] and f"({used_sessions} phiên)" in body["answer"]
+    assert ("3/7" in body["answer"]) == (used_sessions == 3)
+    [section] = body["sections"]
+    assert section["status"] == ("complete" if used_sessions == 7 else "source_limited")
+    assert section["market_query"]["verification"] == "scoped_session_range"
+    assert section["market_query"]["rows"][0]["average_percent"] == "4.2875"
+    assert section["market_query"]["rows"][0]["used_sessions"] == used_sessions
+    [task] = body["query_plan"]["tasks"]
+    assert task["operation"] == "aggregate" and task["metrics"] == ["session_range_percent"]
+    assert task["time_scope"]["count"] == 7 and task["time_scope"]["end"] == "2026-11-20"
+    history = browser.get(
+        f"/api/v1/conversations/{conversation}", headers={"X-Conversation-Key": OWNER},
+    ).json()
+    saved = history["turns"][0]["response"]
+    assert saved["query_plan"] == body["query_plan"]
+    assert saved["sections"][0]["market_query"] == section["market_query"]
+
+
 def test_disclosure_misroute_does_not_execute_market(client, monkeypatch):
     browser, market, _ = client
     seen = []

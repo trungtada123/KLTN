@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from app.contexts.query.application.market_sql_results import VN
+from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.market_query_generation import generate_market_query
 from app.contexts.query.infrastructure.market_sql_ast import prepare_market_sql
 from app.contexts.query.infrastructure.market_sql_execution import _bounded_rows, _hash
@@ -38,9 +40,61 @@ def _repair_feedback(error):
     return None
 
 
+async def _session_range_result(connection, task, projections, calendar_anchor, audit):
+    scope = task.time_scope
+    ticker = task.entities[0].ticker
+    params = {"ticker": ticker, "cutoff": scope.end or calendar_anchor.astimezone(VN).date(),
+              "sessions": scope.count}
+    sql = f"""
+        WITH requested_instrument AS (
+            SELECT id, COUNT(*) OVER () AS matches
+            FROM ({projections['instruments']}) AS i WHERE ticker = :ticker
+        ), recent_sessions AS (
+            SELECT p.ts::date AS session_date,
+                   CASE WHEN COUNT(*) = 1 AND MIN(p.open) > 0 AND MIN(p.high) >= MIN(p.low)
+                        THEN (MIN(p.high) - MIN(p.low)) * 100 / NULLIF(MIN(p.open), 0)
+                   END AS range_percent
+            FROM ({projections['price_bars']}) AS p
+            JOIN requested_instrument AS i ON i.id = p.instrument_id AND i.matches = 1
+            WHERE p.ts::date <= :cutoff
+            GROUP BY p.ts::date ORDER BY p.ts::date DESC LIMIT :sessions
+        )
+        SELECT MIN(session_date) AS start_date, MAX(session_date) AS end_date,
+               AVG(range_percent) AS average_percent, COUNT(range_percent) AS used_sessions
+        FROM recent_sessions
+    """
+    report_progress("market", "running", "Đang tính biên độ từ các phiên SSI đã công bố")
+    values = (await connection.execute(text(sql), params)).mappings().one()
+    row = {"ticker": ticker, **values, "requested_sessions": scope.count}
+    audit.update(
+        sql_origin="scoped", sql_generation="NOT_REQUIRED_TYPED_SESSION_RANGE",
+        executed_sql=sql, sql_parameters=params, sql_sha256=_hash(sql),
+        calculation_method="mean((high - low) * 100 / open)",
+        status="COMPLETED", phase="completed", rows=[row], rows_sha256=_hash([row]),
+    )
+    return {
+        "columns": [
+            {"name": name, "description": label, "unit": unit, "kind": kind}
+            for name, label, unit, kind in (
+                ("ticker", "Mã", "", "text"),
+                ("start_date", "Phiên đầu", "", "date"),
+                ("end_date", "Phiên cuối", "", "date"),
+                ("average_percent", "Biên độ bình quân", "%", "number"),
+                ("used_sessions", "Số phiên đã tính", "phiên", "number"),
+                ("requested_sessions", "Số phiên yêu cầu", "phiên", "number"),
+            )
+        ],
+        "rows": [row], "row_count": 1, "verification": "scoped_session_range",
+        "interpretation": "Bình quân tỷ lệ (giá cao nhất − giá thấp nhất) / giá mở cửa × 100.",
+        "assumptions": ["Phiên có biên độ 0% được tính. Phiên thiếu giá hoặc có giá mở cửa "
+                        "không hợp lệ bị loại khỏi phép tính."],
+    }
+
+
 async def execute_market_query(*, question: str, engine, projections: dict[str, str],
                                catalog: dict, calendar_anchor: datetime, gateway, user_id: str,
-                               trace: dict | None = None, max_rows: int = 500):
+                               trace: dict | None = None, max_rows: int = 500,
+                               session_range: QueryTask | None = None):
     """The caller supplies trusted public projections and the assigned question.
 
     Safety, output shape and resource checks do not determine the business query.
@@ -80,6 +134,10 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 if read_only != "on":
                     raise ValueError("Market SQL transaction must be read-only")
                 audit["database_boundary"] = {"read_only": read_only}
+                if session_range is not None:
+                    return await _session_range_result(
+                        connection, session_range, public_projections, calendar_anchor, audit,
+                    )
                 samples = {}
                 audit["phase"] = "sampling_public_market"
                 report_progress("market", "running", "Đang đọc schema và mẫu dữ liệu thị trường")

@@ -58,6 +58,7 @@ from app.contexts.query.application.query_recovery import (
     recover_literal_market_quote,
     recover_market_close_comparison,
     recover_market_news_close,
+    recover_market_session_range,
     recover_revenue_choice,
 )
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
@@ -502,6 +503,19 @@ def render_market_section(
         table = section["market_query"]
         rows = table.get("rows", [])
         columns = table.get("columns", [])
+        if table.get("verification") == "scoped_session_range":
+            row = rows[0]
+            ticker, used, requested = row["ticker"], row["used_sessions"], row["requested_sessions"]
+            value = row["average_percent"]
+            if value is None:
+                answer = f"**{ticker}:** Chưa có phiên đủ dữ liệu để tính biên độ bình quân."
+            else:
+                percent = f"{Decimal(value):.2f}%".replace(".", ",")
+                period = f"{_session_label(row['start_date'])} đến {_session_label(row['end_date'])}"
+                answer = f"**{ticker}:** Biên độ bình quân **{percent}**, từ {period} ({used} phiên)."
+            if used < requested:
+                answer += f" Nguồn SSI chỉ có {used}/{requested} phiên đủ dữ liệu để tính."
+            return {**section, "answer": answer, "claims": []}
         answer = "Không tìm thấy dữ liệu thị trường phù hợp."
         if rows:
             answer = f"Tìm thấy {len(rows)} dòng dữ liệu thị trường."
@@ -967,6 +981,12 @@ async def execute_owned_ai_query(
         bound_dividend = False
         recovered_news = False
         pending = pending_clarification(context) if plan is None else None
+        session_range_plan = (
+            recover_market_session_range(request.question, context)
+            if plan is None and pending is None and not request.options.force_refresh else None
+        )
+        scoped_session_range = session_range_plan is not None
+        plan = plan or session_range_plan
         comparison_recovery_plan = (
             recover_market_close_comparison(request.question, context)
             if plan is None and pending is None and not request.options.force_refresh else None
@@ -1094,7 +1114,7 @@ async def execute_owned_ai_query(
                     task = task.model_copy(update=updates)
                 tasks.append(task)
             plan = plan.model_copy(update={"tasks": tasks})
-        scoped_recovery = recovered_mixed or recovered_comparison
+        scoped_recovery = scoped_session_range or recovered_mixed or recovered_comparison
         plan = question_led_market_plan(plan, scoped_close=scoped_recovery)
         close_fallback = None
         if (mixed_recovery_plan and not recovered_mixed and len(plan.tasks) == 2
@@ -1144,7 +1164,9 @@ async def execute_owned_ai_query(
             audit = {}
             market_traces[task.task_id] = audit
             recovery = {}
-            if scoped_recovery:
+            if scoped_session_range:
+                recovery["session_range"] = True
+            elif scoped_recovery:
                 recovery["prefer_scoped_sql"] = True
             elif close_fallback:
                 recovery["fallback_close"] = close_fallback.model_copy(update={"task_id": task.task_id})
@@ -1511,7 +1533,7 @@ async def execute_owned_ai_query(
             for section in sections if section["service"] == "market"
         )
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
-                and not verified_close_comparison
+                and not verified_close_comparison and not scoped_session_range
                 and not clarification and not financial_summary
                 and not (handled_disclosure and plan.services == ["financial"])
                 and not (composed_financial and len(sections) == 1)):
