@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.ai_query_runtime import render_market_section
+from app.integrations.telegram.presentation import render_answer
 
 
 def task(**changes):
@@ -21,6 +22,37 @@ def task(**changes):
             **changes,
         }
     )
+
+
+@pytest.mark.parametrize("symbols", [("FPT", "VCB"), ("FPT", "VCB", "SSI", "HPG", "ACB")])
+def test_market_query_rows_keep_verified_observations_in_telegram(symbols):
+    closes = ["46850", "50300", "32100", "24600", "123400"]
+    rows = [
+        {"ticker": ticker, "session": "2026-11-23", "close": price}
+        for ticker, price in zip(symbols, closes[:len(symbols)], strict=True)
+    ]
+    table = {
+        "rows": rows,
+        "columns": [
+            {"name": "ticker", "description": "Mã", "kind": "text"},
+            {"name": "session", "description": "Phiên", "kind": "date"},
+            {
+                "name": "close", "description": "Giá đóng cửa",
+                "kind": "number", "unit": "đồng/cổ phiếu",
+            },
+        ],
+    }
+    result = render_market_section(task(), {"status": "complete", "market_query": table})
+    telegram = "\n".join(render_answer({**result, "status": "success"}).parts)
+
+    assert "Mã: FPT · Phiên: 2026-11-23 · Giá đóng cửa: 46.850 đồng/cổ phiếu" in telegram
+    assert "Mã: VCB · Phiên: 2026-11-23 · Giá đóng cửa: 50.300 đồng/cổ phiếu" in telegram
+    assert result["market_query"]["rows"] == rows
+    if len(rows) > 4:
+        assert "Hiển thị 4/5 dòng dữ liệu thị trường." in telegram
+        assert "Mã: ACB" not in telegram
+    else:
+        assert "Hiển thị" not in telegram
 
 
 @pytest.mark.parametrize("mode", ["fixed_source_replay", "refresh_failed", "historical"])

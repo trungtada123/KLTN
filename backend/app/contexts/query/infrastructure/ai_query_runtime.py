@@ -530,32 +530,39 @@ def render_market_section(
         answer = "Không tìm thấy dữ liệu thị trường phù hợp."
         if rows:
             answer = f"Tìm thấy {len(rows)} dòng dữ liệu thị trường."
-        # Secondary channels only receive the answer text. Keep a compact
-        # single-row result readable even if the final model editor fails.
-        if len(rows) == 1 and 0 < len(columns) <= 8:
-            lines = []
-            for column in columns:
-                value = rows[0].get(column["name"])
-                label = column.get("description") or column["name"]
-                unit = column.get("unit") or ""
-                if value is None:
-                    shown = "chưa có dữ liệu"
-                elif column.get("kind") == "number":
-                    try:
-                        number = Decimal(str(value))
-                    except InvalidOperation:
-                        number = None
-                    shown = "chưa có dữ liệu"
-                    if number is not None and number.is_finite():
-                        shown = _format_market_money(number)
-                        if unit and unit != "none":
-                            shown += unit if unit == "%" else f" {unit}"
-                else:
-                    shown = str(value)
-                    if len(shown) > 160:
-                        shown = shown[:159] + "…"
-                lines.append(f"{label.strip()}: {shown}")
-            answer = "\n".join(lines)
+        # Keep verified cells visible to clients without a table renderer.
+        if rows and 0 < len(columns) <= 8:
+            multiple_rows = len(rows) > 1
+            rows_preview = []
+            for row in rows[:4]:
+                cells = []
+                for column in columns:
+                    value = row.get(column["name"])
+                    label = (column.get("description") or column["name"]).strip()
+                    unit = column.get("unit") or ""
+                    if value is None:
+                        shown = "chưa có dữ liệu"
+                    elif column.get("kind") == "number":
+                        try:
+                            number = Decimal(str(value))
+                        except InvalidOperation:
+                            number = None
+                        shown = "chưa có dữ liệu"
+                        if number is not None and number.is_finite():
+                            shown = _format_market_money(number)
+                            if unit and unit != "none":
+                                shown += unit if unit == "%" else f" {unit}"
+                    else:
+                        shown = str(value)
+                        if len(shown) > 160:
+                            shown = shown[:159] + "…"
+                    if multiple_rows and len(label) > 80:
+                        label = label[:79] + "…"
+                    cells.append(f"{label}: {shown}")
+                rows_preview.append("• " + " · ".join(cells) if multiple_rows else "\n".join(cells))
+            answer = "\n".join(rows_preview)
+            if len(rows) > len(rows_preview):
+                answer += f"\nHiển thị {len(rows_preview)}/{len(rows)} dòng dữ liệu thị trường."
         update = section.get("source_update", {})
         if update.get("mode") == "refresh_failed":
             answer += " Lượt này chưa cập nhật được SSI. Kết quả dựa trên dữ liệu đã công bố."

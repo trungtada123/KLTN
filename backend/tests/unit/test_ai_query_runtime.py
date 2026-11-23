@@ -1061,6 +1061,47 @@ def test_exact_past_close_uses_verified_source_without_a_model_call(client, monk
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("second_available", [True, False])
+def test_same_session_closes_use_verified_prices_without_ai(client, monkeypatch, second_available):
+    browser, market, _ = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 23, 12, tzinfo=UTC)
+    with closing(browser.app.dependency_overrides[get_db]()) as sessions:
+        db = next(sessions)
+        db.add(InstrumentRecord(id="instrument-b", ticker="BBB", exchange="HOSE",
+                                company_name="Beta", currency="VND", sector="General"))
+        db.commit()
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError("Explicit session and symbols should use published close sources")
+
+    async def close(task, **kwargs):
+        assert kwargs["prefer_scoped_sql"] and task.operation == "quote"
+        assert task.time_scope.date == date(2026, 11, 23)
+        assert [entity.ticker for entity in task.entities] == ["AAA", "BBB"]
+        entities = {
+            ticker: {"status": "ANSWERABLE", "value": Decimal(amount), "sample_count": 1,
+                     "inputs": [{"date": "2026-11-23", "value": Decimal(amount)}]}
+            for ticker, amount in (("AAA", 46850), ("BBB", 50300))
+        }
+        if not second_available:
+            entities["BBB"] = {"status": "NO_DATA", "inputs": [], "value": None}
+        return {"status": "complete" if second_available else "source_limited",
+                "market": {"entities": entities}}
+
+    monkeypatch.setattr(runtime, "interpret_question", no_model)
+    monkeypatch.setattr(runtime, "synthesize_answer", no_model)
+    monkeypatch.setattr(market, "execute", close)
+    question = "So sánh giá đóng cửa AAA và BBB trong phiên 23/11/2026. Mỗi mã đóng cửa bao nhiêu?"
+    response = ask(browser, new_conversation(browser), question)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == ("success" if second_available else "partial"), result
+    assert all(item in result["answer"] for item in ("AAA", "BBB", "46.850"))
+    assert ("50.300" in result["answer"]) is second_available
+    assert ("Chưa có đủ dữ liệu" in result["answer"]) is not second_available
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
 def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):
     browser, market, _ = client
