@@ -1,0 +1,87 @@
+x-financial-model-cache: &financial-model-cache
+  type: ${BCTC_MODEL_CACHE_TYPE:-volume}
+  source: ${BCTC_MODEL_CACHE_SOURCE:-financial_models}
+  target: /var/lib/astrofi/financial-models
+
+services:
+  financial-init:
+    image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
+    pull_policy: never
+    command: ["python", "/opt/astrofi-docker-financial/runtime.py", "init"]
+    environment:
+      PYTHONPATH: /app/backend:/opt/astrofi-financial-r2
+      UV_PYTHON_INSTALL_DIR: /var/lib/astrofi/financial-worker/python
+      UV_LINK_MODE: copy
+      UV_NO_CACHE: "true"
+      SENTENCE_TRANSFORMERS_HOME: /var/lib/astrofi/financial-models/sentence_transformers
+      TIKTOKEN_CACHE_DIR: /var/lib/astrofi/financial-models/tiktoken
+      BCTC_DOWNLOAD_MODELS: ${BCTC_DOWNLOAD_MODELS:-false}
+    volumes:
+      - ../docker/financial:/opt/astrofi-docker-financial:ro
+      - ../../scripts/financial-r2:/opt/astrofi-financial-r2:ro
+      - type: bind
+        source: ${BCTC_RELEASE_DIR:?Set BCTC_RELEASE_DIR to the extracted financial release}
+        target: /srv/financial/release
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BCTC_R2_WORKER_DIR:?Set BCTC_R2_WORKER_DIR to the pinned R2 worker directory}
+        target: /srv/financial/r2-worker
+        read_only: true
+        bind:
+          create_host_path: false
+      - financial_worker:/var/lib/astrofi/financial-worker
+      - *financial-model-cache
+    restart: "no"
+
+  api:
+    command: ["python", "/opt/astrofi-docker-financial/runtime.py", "serve"]
+    env_file:
+      - path: ${ASTROFI_BCTC_ENV_FILE:-./bctc.local.env}
+        required: false
+    environment:
+      PYTHONPATH: /app/backend:/opt/astrofi-financial-r2
+      FINANCIAL_REPORTS_ENABLED: "true"
+      FINANCIAL_REPORTS_UNIFIED_CHAT_ENABLED: "true"
+      FINANCIAL_REPORTS_EXPLICIT_FAST_PATH: "true"
+      FINANCIAL_REPORTS_TARGETED_RETRY: "true"
+      FINANCIAL_REPORTS_WORKER_CPU_THREADS: ${BCTC_WORKER_CPU_THREADS:-2}
+      FINANCIAL_REPORTS_PYTHON: /var/lib/astrofi/financial-worker/worker-python
+      FINANCIAL_REPORTS_SOURCE_HISTORY: /var/lib/astrofi/financial-state/report-sources.sqlite3
+      QUERY_MIXED_FINANCIAL_ENABLED: "true"
+      SENTENCE_TRANSFORMERS_HOME: /var/lib/astrofi/financial-models/sentence_transformers
+      TIKTOKEN_CACHE_DIR: /var/lib/astrofi/financial-models/tiktoken
+    volumes:
+      - ../docker/financial:/opt/astrofi-docker-financial:ro
+      - ../../scripts/financial-r2:/opt/astrofi-financial-r2:ro
+      - type: bind
+        source: ${BCTC_RELEASE_DIR:?Set BCTC_RELEASE_DIR to the extracted financial release}
+        target: /srv/financial/release
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BCTC_R2_WORKER_DIR:?Set BCTC_R2_WORKER_DIR to the pinned R2 worker directory}
+        target: /srv/financial/r2-worker
+        read_only: true
+        bind:
+          create_host_path: false
+      - financial_worker:/var/lib/astrofi/financial-worker:ro
+      - <<: *financial-model-cache
+        read_only: true
+      - financial_state:/var/lib/astrofi/financial-state
+      - type: volume
+        source: financial_output
+        target: /srv/financial/release/bundle/workspace/finagent_v1_1/.runtime_cache
+        volume:
+          nocopy: true
+    depends_on:
+      financial-init:
+        condition: service_completed_successfully
+
+volumes:
+  financial_worker:
+  financial_models:
+  financial_state:
+  financial_output:

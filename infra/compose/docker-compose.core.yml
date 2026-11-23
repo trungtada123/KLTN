@@ -1,12 +1,20 @@
+x-backend: &backend
+  image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
+  build:
+    context: ../..
+    dockerfile: infra/docker/api/Dockerfile
+    target: runtime
+
+x-database: &database
+  DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
+
 services:
   postgres:
     image: postgres:18-alpine
     environment:
       POSTGRES_DB: finagent
       POSTGRES_USER: finagent
-      POSTGRES_PASSWORD: finagent
-    ports:
-      - "5432:5432"
+      POSTGRES_PASSWORD: ${ASTROFI_POSTGRES_PASSWORD:-finagent}
     volumes:
       - postgres_core_data:/var/lib/postgresql
     healthcheck:
@@ -16,21 +24,38 @@ services:
       retries: 10
 
   api:
-    build:
-      context: ../..
-      dockerfile: infra/docker/api/Dockerfile
+    <<: *backend
+    env_file:
+      - path: ${ASTROFI_API_ENV_FILE:-./.env.docker-api}
+        required: false
     environment:
-      DATABASE_URL: postgresql+psycopg://finagent:finagent@postgres:5432/finagent
-      APP_ENV: development
+      <<: *database
+      APP_ENV: ${ASTROFI_APP_ENV:-development}
+      ACCOUNT_AUTH_ENABLED: "true"
+      ALLOWED_HOSTS: ${ASTROFI_ALLOWED_HOSTS:-api,localhost,127.0.0.1}
+      FRONTEND_ORIGIN: ${ASTROFI_FRONTEND_ORIGIN:-http://127.0.0.1:${ASTROFI_WEB_PORT:-5173}}
+      CORS_ORIGINS: ${ASTROFI_CORS_ORIGINS:-http://127.0.0.1:${ASTROFI_WEB_PORT:-5173},http://localhost:${ASTROFI_WEB_PORT:-5173}}
+      IDENTITY_SESSION_STORE: /app/.runtime/identity/browser-sessions.sqlite3
+      GEMINI_POOL_STATE_PATH: /app/.runtime/gemini-pool.sqlite3
       MARKET_DATA_MODE: database
-      MARKET_DATA_SNAPSHOT_ID: market-fixture-2026-09-09-v1
+      MARKET_AUTO_ENABLED: "false"
+      MARKET_DATA_SNAPSHOT_ID: ${ASTROFI_MARKET_SNAPSHOT_ID-market-fixture-2026-09-09-v1}
+      NEWS_MODE: ${ASTROFI_NEWS_MODE:-fixture}
+      NEWS_ARTIFACT_DIR: /app/.runtime/news
       # Portfolio database mode is enabled only after a user imports an SSI
       # snapshot; the core profile keeps the deterministic demo available.
       PORTFOLIO_DATA_MODE: fixture
       CREDENTIAL_STORAGE_MODE: database
       QUERY_TRACE_MODE: database
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${ASTROFI_API_PORT:-8000}:8000"
+    volumes:
+      - api_runtime:/app/.runtime
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
     depends_on:
       postgres:
         condition: service_healthy
@@ -38,20 +63,22 @@ services:
         condition: service_completed_successfully
 
   market-init:
-    build:
-      context: ../..
-      dockerfile: infra/docker/api/Dockerfile
+    <<: *backend
     environment:
-      DATABASE_URL: postgresql+psycopg://finagent:finagent@postgres:5432/finagent
+      <<: *database
+      ASTROFI_SEED_MARKET: ${ASTROFI_SEED_MARKET:-true}
     command:
       - sh
-      - -c
-      - >-
-        alembic upgrade head &&
-        python scripts/bootstrap_market_core.py
-        --database-url "$DATABASE_URL"
-        --snapshot-id market-fixture-2026-09-09-v1
-        --as-of 2026-09-09T08:00:00+00:00
+      - -ec
+      - |
+        alembic upgrade head
+        if [ "$$ASTROFI_SEED_MARKET" = true ]; then
+          python scripts/bootstrap_market_core.py \
+            --database-url "$$DATABASE_URL" \
+            --skip-published \
+            --snapshot-id market-fixture-2026-09-09-v1 \
+            --as-of 2026-09-09T08:00:00+00:00
+        fi
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,10 +88,13 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/frontend/Dockerfile
+      target: web
     ports:
-      - "5173:80"
+      - "127.0.0.1:${ASTROFI_WEB_PORT:-5173}:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
 
 volumes:
   postgres_core_data:
+  api_runtime:

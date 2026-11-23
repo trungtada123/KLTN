@@ -1,0 +1,24 @@
+services:
+  admin-api:
+    image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
+    pull_policy: never
+    command: ["uvicorn", "app.admin_main:app", "--host", "0.0.0.0", "--port", "8001"]
+    env_file: ${ASTROFI_ADMIN_ENV_FILE:?Set ASTROFI_ADMIN_ENV_FILE to the private Admin env file}
+    environment:
+      DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
+      ADMIN_ENABLED: "true"
+      ADMIN_COOKIE_SECURE: "false"
+      ADMIN_ORIGINS: http://localhost:${ASTROFI_ADMIN_PORT:-5174},http://127.0.0.1:${ASTROFI_ADMIN_PORT:-5174}
+    depends_on:
+      api:
+        condition: service_healthy
+
+  admin-web:
+    build:
+      context: ../..
+      dockerfile: infra/docker/frontend/Dockerfile
+      target: admin-web
+    ports:
+      - "127.0.0.1:${ASTROFI_ADMIN_PORT:-5174}:80"
+    depends_on:
+      - admin-api

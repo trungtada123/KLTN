@@ -46,6 +46,23 @@ def telegram_success(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.asyncio
+async def test_worker_calls_backend_at_configured_compose_host(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TELEGRAM_API_BASE_URL", "http://api:8000/")
+    bot = make_bot(tmp_path)
+    urls = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.add(str(request.url))
+        return httpx.Response(200, json={"mode": "database"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert "snapshot" in await bot._backend_status(client)
+
+    assert bot.api_url == "http://api:8000/api/v1/query"
+    assert urls == {"http://api:8000/api/v1/health", "http://api:8000/api/v1/ready"}
+
+
+@pytest.mark.asyncio
 async def test_unknown_news_source_keeps_name_but_never_emits_unsafe_citation(tmp_path) -> None:
     bot = make_bot(tmp_path)
     telegram_payloads: list[dict[str, object]] = []

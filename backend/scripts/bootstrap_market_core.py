@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.contexts.market.application.ingestion import ingest_market_snapshot
 from app.contexts.market.application.snapshots import publish_market_snapshot
 from app.contexts.market.infrastructure.fixture_provider import FixtureMarketDataProvider
-from app.db.models import Base
+from app.db.models import Base, DatasetSnapshotRecord
 from scripts.seed_market_universe import seed_database
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -27,6 +27,7 @@ def main() -> None:
     parser.add_argument("--snapshot-id", default="market-fixture-2026-09-09-v1")
     parser.add_argument("--as-of", default=DEFAULT_AS_OF.isoformat())
     parser.add_argument("--create-schema", action="store_true")
+    parser.add_argument("--skip-published", action="store_true")
     args = parser.parse_args()
     as_of = datetime.fromisoformat(args.as_of)
     if as_of.tzinfo is None:
@@ -35,6 +36,11 @@ def main() -> None:
     if args.create_schema:
         Base.metadata.create_all(engine)
     with Session(engine, expire_on_commit=False) as session:
+        if args.skip_published:
+            existing = session.get(DatasetSnapshotRecord, args.snapshot_id)
+            if existing is not None and existing.status == "published":
+                print(json.dumps({"snapshot_id": existing.id, "status": "already_published"}))
+                return
         instruments, memberships = seed_database(session)
         session.commit()
         result = ingest_market_snapshot(
