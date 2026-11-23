@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from itertools import islice
+from zoneinfo import ZoneInfo
 
 from app.contexts.query.application.query_plan import FINANCIAL_FACTOR_PATTERN
 
@@ -12,6 +13,7 @@ _MAX_REFS = 32
 _MAX_PER_TASK = 8
 _MAX_SESSIONS = 64
 _MAX_EXCERPT = 1000
+_MARKET_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _PRIVATE_TEXT = re.compile(
     r"https?://\S+|(?:AIza[A-Za-z0-9_-]{25,}|AQ\.[A-Za-z0-9_-]{30,})", re.I
 )
@@ -89,13 +91,16 @@ def _context(task):
 def _market_query(section):
     table = _dict(section.get("market_query"))
     columns = [column for column in _items(table.get("columns"), 32) if isinstance(column, dict)]
-    lineage = _dict(_dict(section.get("sql_trace")).get("column_lineage"))
+    trace = _dict(section.get("sql_trace"))
+    lineage = _dict(trace.get("column_lineage"))
     if lineage:
         # Constant labels may help display a SQL table, but they are not source
         # evidence and must not become observed dates or fabricated narratives.
         columns = [column for column in columns if lineage.get(column.get("name"))]
+    ticker_source = "instruments.ticker"
     ticker_column = next((name for name, sources in lineage.items()
-                          if sources == ["instruments.ticker"]), "ticker")
+                          if sources in ([ticker_source], (ticker_source,))), "ticker")
+    session_columns = _dict(trace.get("same_session_columns"))
     if table.get("rows") == []:
         yield ("empty",), {"kind": "passage", "required": True,
             "text": "Truy vấn SQL đã thực thi nhưng không tìm thấy dòng dữ liệu phù hợp với yêu cầu.",
@@ -123,12 +128,18 @@ def _market_query(section):
             if column.get("kind") != "number" or (value := _number(row.get(name))) is None:
                 continue
             numeric = True
+            session_price = None
+            if name == session_columns.get("metric"):
+                session_price = _market_session_price(
+                    section, table, trace, session_columns, row, lineage,
+                )
             yield (index, name), {
                 "kind": "number", "metric": _text(column.get("description") or name, 240),
                 "value": value, "unit": _text(column.get("unit"), 80) or "",
                 "ticker": _symbol(row.get(ticker_column)), "operation": "query",
                 "row_context": _text(context, 500),
                 "verification": table.get("verification"), "source": {"name": "SSI FCData · SQL"},
+                **({"same_session_price": session_price} if session_price else {}),
             }
         if not numeric:
             text = "; ".join(str(column.get("description") or column.get("name")) + ": "
@@ -136,6 +147,36 @@ def _market_query(section):
                 for column in columns)
             yield (index, "text"), {"kind": "passage", "text": _text(text, 1000),
                                       "source": {"name": "SSI FCData · SQL"}}
+
+
+def _market_session_price(section, table, trace, columns, row, lineage):
+    """Project the observed date and instrument currency independently of model labels."""
+    if (section.get("status") != "complete"
+            or table.get("verification") != "read_only_sql_execution"
+            or trace.get("sql_origin") != "model" or trace.get("status") != "COMPLETED"
+            or _dict(trace.get("model_review")).get("performed") is not True):
+        return None
+    measure = columns.get("measure")
+    if measure not in {"price_bars.open", "price_bars.high", "price_bars.low", "price_bars.close"}:
+        return None
+    sources = {"ticker": "instruments.ticker", "day": "price_bars.ts", "metric": measure}
+    if "currency" in columns:
+        sources["currency"] = "instruments.currency"
+    if any(lineage.get(columns.get(role)) not in ([source], (source,))
+           for role, source in sources.items()):
+        return None
+    ticker = _symbol(row.get(columns["ticker"]))
+    raw_day = row.get(columns["day"])
+    day = _iso(raw_day, day=True)
+    if day is None and (timestamp := _iso(raw_day)):
+        day = datetime.fromisoformat(timestamp).astimezone(_MARKET_TZ).date().isoformat()
+    instrument = _dict(_dict(section.get("_market_session_instruments")).get(ticker))
+    currency = instrument.get("currency")
+    if (not ticker or not day or instrument.get("asset_type") != "Stock"
+            or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency)
+            or ("currency" in columns and row.get(columns["currency"]) != currency)):
+        return None
+    return {"ticker": ticker, "day": day, "metric": measure, "currency": currency}
 
 
 def _market(section, task):

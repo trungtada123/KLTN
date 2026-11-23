@@ -164,6 +164,9 @@ export function MarketSqlAnswer({ section, traceId, comparison }: {
     </header> : <h3 className="chat-answer-kicker">{simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường"}</h3>}
     {comparison && simulated && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
     {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
+    {section.warnings?.includes("market_interpretation_unavailable") && <p className="market-answer-note">
+      Đã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất.
+    </p>}
     {query.rows.length > 0 && <div className="market-answer-table" tabIndex={0} aria-label="Bảng kết quả truy vấn">
       {comparison ? <table className="market-answer-comparison">
         <thead><tr><th scope="col">Mã</th><th scope="col">Đầu kỳ</th><th scope="col">Cuối kỳ</th><th scope="col">Thay đổi</th></tr></thead>

@@ -1270,8 +1270,12 @@ async def execute_owned_ai_query(
         # Keep a bounded part of the shared turn for the final AI. A slow
         # unrelated branch must not consume all time after another has evidence.
         available = max(0.0, deadline - time.monotonic())
+        standalone_market_query = (
+            len(plan.tasks) == 1 and plan.services == ["market"]
+            and plan.tasks[0].operation == "query" and not scoped_session_range
+        )
         reserve = min(settings.gemini_pool_request_timeout_seconds, available * 0.3) if (
-            settings.query_synthesis_enabled and "market" in plan.services
+            settings.query_synthesis_enabled and "market" in plan.services and not standalone_market_query
         ) else 0.0
         execution_deadline = deadline - reserve
         market_traces = {}
@@ -1512,6 +1516,10 @@ async def execute_owned_ai_query(
                     section["sql_trace"] = {**interrupted, "status": "INTERRUPTED"}
         financial_context = {}
         synthesis_sections = []
+        market_instruments = {
+            entity["ticker"]: {"currency": entity.get("currency"), "asset_type": entity.get("asset_type")}
+            for entity in context["entities"] if entity.get("ticker") and "market" in entity.get("services", ())
+        }
         for section in sections:
             lookup = section.pop("_financial_lookup_context", None)
             if lookup:
@@ -1524,6 +1532,8 @@ async def execute_owned_ai_query(
                         "unit": lookup["unit"],
                     },
                 }
+            if section.get("market_query") and market_instruments:
+                section = {**section, "_market_session_instruments": market_instruments}
             synthesis_sections.append(section)
         for section in sections:
             if failure := _SECTION_FAILURES.get(section.get("reason")):
@@ -1676,6 +1686,12 @@ async def execute_owned_ai_query(
             if plan.request_relation == "clarification_reply":
                 synthesis_question = "\n".join(task.interpreted_question for task in plan.tasks)
             standalone_lookup = len(sections) == 1 and bool(financial_context)
+            market_rows_ready = (
+                standalone_market_query and len(sections) == 1
+                and sections[0]["status"] == "complete"
+                and (sections[0].get("sql_trace") or {}).get("sql_origin") == "model"
+                and bool((sections[0].get("market_query") or {}).get("rows"))
+            )
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
             report_progress(
@@ -1706,9 +1722,14 @@ async def execute_owned_ai_query(
                     request_context["answer_path"] = "top5_and_verified_cell"
                 else:
                     base["synthesis"] = synthesis
+                    if market_rows_ready and synthesis.get("market_session_comparison"):
+                        base["answer"] = synthesis["answer"]
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
-                if (
+                if synthesis is None and market_rows_ready:
+                    sections[0]["warnings"].append("market_interpretation_unavailable")
+                    base["answer"] += "\n\nĐã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất."
+                elif (
                     synthesis is None and close_fallback is None
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):

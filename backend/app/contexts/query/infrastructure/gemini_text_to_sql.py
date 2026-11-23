@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 from app.contexts.market.application.data_catalog import render_query_dictionary
 from app.core.config import get_settings
+from app.core.gemini_pool_budget import remaining_budget
 from app.core.gemini_pool_config import configured_pool, pool_requested
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
@@ -38,6 +39,27 @@ class GeminiUnavailable(RuntimeError):
         self.status_code = status_code
         self.provider_status_codes = provider_status_codes
         self.provider_transport_errors = provider_transport_errors
+
+
+_TRANSIENT_MARKET_PROVIDER_CODES = frozenset({408, 500, 502, 503, 504})
+
+
+def _market_provider_attempt(error: GeminiUnavailable) -> dict[str, Any]:
+    return {
+        "status": "unavailable",
+        "reason": error.reason or "unavailable",
+        "provider_status_codes": list(error.provider_status_codes),
+        "provider_transport_errors": list(error.provider_transport_errors),
+    }
+
+
+def _market_retryable(error: GeminiUnavailable | TimeoutError) -> bool:
+    if isinstance(error, TimeoutError):
+        return True
+    return error.reason == "provider_unavailable" and (
+        error.status_code in _TRANSIENT_MARKET_PROVIDER_CODES
+        or (error.status_code is None and bool(error.provider_transport_errors))
+    )
 
 
 # Public chat may query shared market data. Private portfolio tables are
@@ -513,6 +535,69 @@ class GeminiTextToSql:
         """Clear in-memory counters for tests or an administrative restart."""
         self._states.clear()
 
+    async def generate_for_market(
+        self,
+        prompt: str,
+        *,
+        response_schema: dict[str, Any] | None = None,
+        max_output_tokens: int | None = None,
+        audit: list[dict[str, Any]] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        """Keep one logical generation within its budget, including an optional second model."""
+        settings = get_settings()
+        primary = settings.gemini_model
+        alternate = settings.gemini_market_fallback_model
+
+        async def attempt(model: str, timeout: float | None = None) -> str:
+            details: dict[str, Any] = {"model": model, "status": "failed"}
+            params = dict(response_schema=response_schema, max_output_tokens=max_output_tokens)
+            try:
+                if timeout is None:
+                    result = await self._generate(prompt, **params)
+                elif pool_requested(settings):
+                    # The pool releases its lease and reports attempted statuses on timeout.
+                    result = await self._generate(
+                        prompt, model_override=model, timeout_seconds=timeout, **params
+                    )
+                else:
+                    async with asyncio.timeout(timeout):
+                        result = await self._generate(prompt, model_override=model, **params)
+            except GeminiUnavailable as error:
+                details.update(_market_provider_attempt(error))
+                raise
+            except GeminiRateLimitError:
+                details["status"] = "rate_limited"
+                raise
+            except TimeoutError:
+                details["status"] = "timeout"
+                raise
+            except asyncio.CancelledError:
+                details["status"] = "cancelled"
+                raise
+            else:
+                details["status"] = "ok"
+                return result
+            finally:
+                if audit is not None:
+                    audit.append(details)
+
+        if not alternate or alternate == primary:
+            return await attempt(primary)
+        budget = remaining_budget(settings.gemini_pool_request_timeout_seconds)
+        if timeout_seconds is not None:
+            budget = min(budget, timeout_seconds)
+        if budget <= 0:
+            raise TimeoutError("Market model request deadline expired")
+        deadline = time.monotonic() + budget
+        try:
+            return await attempt(primary, budget * 0.65)
+        except (GeminiUnavailable, TimeoutError) as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not _market_retryable(error):
+                raise
+            return await attempt(alternate, remaining)
+
     async def _generate(
         self,
         prompt: str,
@@ -520,9 +605,11 @@ class GeminiTextToSql:
         response_schema: dict[str, Any] | None = None,
         max_output_tokens: int | None = None,
         financial_settings=None,
+        model_override: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> str:
         settings = financial_settings or get_settings()
-        model = (
+        model = model_override or (
             settings.financial_reports_gemini_model
             if financial_settings is not None else settings.gemini_model
         )
@@ -551,12 +638,14 @@ class GeminiTextToSql:
                 generate_with_pool,
             )
 
+            timeout = (settings.gemini_pool_request_timeout_seconds if timeout_seconds is None
+                       else timeout_seconds)
             try:
                 payload = await generate_with_pool(
                     pool,
                     model=model,
                     body=body,
-                    timeout_seconds=settings.gemini_pool_request_timeout_seconds,
+                    timeout_seconds=timeout,
                     **({"workload": "financial"} if financial_settings is not None else {}),
                 )
             except PoolRateLimited:
@@ -581,6 +670,8 @@ class GeminiTextToSql:
 
     async def _generate_legacy(self, url: str, body: dict, settings) -> dict:
         last_error: Exception | None = None
+        statuses: list[int] = []
+        transport: list[str] = []
         for attempt in range(2):
             try:
                 async with httpx.AsyncClient(timeout=12) as client:
@@ -589,15 +680,26 @@ class GeminiTextToSql:
                         headers={"x-goog-api-key": settings.gemini_api_key},
                         json=body,
                     )
+                    statuses.append(response.status_code)
                     if response.status_code == 429:
                         raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời")
                     if 400 <= response.status_code < 500:
-                        raise GeminiUnavailable(f"Gemini request rejected ({response.status_code})")
+                        reason = ("provider_unavailable" if response.status_code == 408
+                                  else "request_rejected")
+                        raise GeminiUnavailable(
+                            f"Gemini request rejected ({response.status_code})", reason=reason,
+                            status_code=response.status_code, provider_status_codes=tuple(statuses),
+                            provider_transport_errors=tuple(transport),
+                        )
                     if response.status_code >= 500 and attempt < 1:
                         await asyncio.sleep(0.25)
                         continue
                     if response.status_code >= 500:
-                        raise GeminiUnavailable("Gemini provider unavailable")
+                        raise GeminiUnavailable(
+                            "Gemini provider unavailable", reason="provider_unavailable",
+                            status_code=response.status_code, provider_status_codes=tuple(statuses),
+                            provider_transport_errors=tuple(transport),
+                        )
                     response.raise_for_status()
                     payload: Any = response.json()
                     break
@@ -607,10 +709,17 @@ class GeminiTextToSql:
                 raise
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
+                transport_error = isinstance(exc, httpx.TransportError)
+                if transport_error:
+                    transport.append(type(exc).__name__)
                 if attempt < 1:
                     await asyncio.sleep(0.25)
                     continue
-                raise GeminiUnavailable("Gemini provider unavailable") from exc
+                raise GeminiUnavailable(
+                    "Gemini provider unavailable",
+                    reason="provider_unavailable" if transport_error else "invalid_response",
+                    provider_status_codes=tuple(statuses), provider_transport_errors=tuple(transport),
+                ) from exc
         else:
             raise GeminiUnavailable("Gemini provider unavailable") from last_error
         return payload

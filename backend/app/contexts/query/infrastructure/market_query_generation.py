@@ -192,13 +192,18 @@ is no hand-written fallback. Do not inspect private schemas or system tables.
 
 async def generate_market_query(*, market_question, catalog, calendar_anchor, gateway,
                                 user_id, market_samples=None, previous_draft=None,
-                                repair_feedback=None) -> MarketQueryDraft:
+                                repair_feedback=None, audit=None) -> MarketQueryDraft:
     prompt = build_market_query_prompt(market_question=market_question, catalog=catalog,
                                        calendar_anchor=calendar_anchor, market_samples=market_samples,
                                        previous_draft=previous_draft, repair_feedback=repair_feedback)
     gateway._allow(user_id, calls=1)
-    raw = await gateway._generate(prompt, response_schema=_RESPONSE_SCHEMA,
-                                  max_output_tokens=4096)
+    market_generate = getattr(gateway, "generate_for_market", None)
+    if market_generate is None:
+        raw = await gateway._generate(prompt, response_schema=_RESPONSE_SCHEMA, max_output_tokens=4096)
+    else:
+        raw = await market_generate(
+            prompt, response_schema=_RESPONSE_SCHEMA, max_output_tokens=4096, audit=audit,
+        )
     if not isinstance(raw, str) or len(raw) > 50000:
         raise ValueError("Market SQL draft must be bounded JSON")
     draft = MarketQueryDraft.model_validate_json(raw)

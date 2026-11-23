@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     llm_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_market_fallback_model: str = Field(
+        default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?$"
+    )
     gemini_requests_per_minute: int = 15
     gemini_requests_per_day: int = 500
     # Empty numbered slots leave the existing single-key transports unchanged.

@@ -30,6 +30,106 @@ def test_comparison_uses_the_verified_sessions_and_computes_the_gap():
         synthesis._render_draft(draft, evidence)
 
 
+def _same_session_section(rows):
+    columns = {"ticker": "symbol", "day": "session", "metric": "observed", "currency": "currency",
+               "measure": "price_bars.close"}
+    kinds = {"symbol": "text", "session": "date", "observed": "number", "currency": "text"}
+    return {
+        "service": "market", "task_id": "prices", "status": "complete", "claims": [],
+        "_market_session_instruments": {
+            "AAA": {"currency": "VND", "asset_type": "Stock"},
+            "BBB": {"currency": "VND", "asset_type": "Stock"},
+        },
+        "sql_trace": {
+            "sql_origin": "model", "status": "COMPLETED", "model_review": {"performed": True},
+            "same_session_columns": columns,
+            "column_lineage": {
+                "symbol": ["instruments.ticker"], "session": ["price_bars.ts"],
+                "observed": ["price_bars.close"], "currency": ["instruments.currency"],
+            },
+        },
+        "market_query": {
+            "verification": "read_only_sql_execution",
+            "columns": [
+                {"name": name, "kind": kind, "unit": "VND/cổ phiếu" if kind == "number" else ""}
+                for name, kind in kinds.items()
+            ],
+            "rows": rows,
+        },
+    }
+
+
+@pytest.mark.parametrize("second_value,conclusion", [
+    ("16750", "BBB có giá cao hơn AAA."), ("15300", "Các mã có cùng mức giá"),
+])
+@pytest.mark.parametrize("market_editor", [True, False])
+async def test_model_can_group_checked_same_session_prices(second_value, conclusion, market_editor):
+    section = _same_session_section([
+        {"symbol": "AAA", "session": "2026-11-23T17:00:00+00:00",
+         "observed": "15300", "currency": "VND"},
+        {"symbol": "BBB", "session": "2026-11-24", "observed": second_value, "currency": "VND"},
+    ])
+
+    def compare(prompt):
+        evidence = json.loads(prompt.rsplit("\n", 1)[1])["evidence"]
+        assert [row["same_session_price"]["day"] for row in evidence] == ["2026-11-24"] * 2
+        return _draft({"kind": "market_session_compare", "refs": ["E1", "E2"]})
+
+    class Gateway:
+        def _allow(self, user_id, *, calls):
+            assert calls == 1
+
+        async def _generate(self, prompt, **kwargs):
+            assert not market_editor
+            return compare(prompt)
+
+    class MarketGateway(Gateway):
+        async def generate_for_market(self, prompt, *, timeout_seconds, **kwargs):
+            assert 0 < timeout_seconds <= 2 and kwargs["response_schema"] is synthesis._SCHEMA
+            return compare(prompt)
+
+    gateway = MarketGateway() if market_editor else Gateway()
+    result, warning = await synthesis.synthesize_answer(
+        "So sánh giá đóng cửa AAA và BBB", [section], gateway,
+        user_id="owner", deadline=monotonic() + 2,
+    )
+    assert warning is None and result["market_session_comparison"] is True
+    answer = result["answer"]
+    assert answer.count("24/11/2026") == 1 and "+00:00" not in answer
+    assert "AAA 15.300 đồng/cổ phiếu" in answer
+    assert f"BBB {int(second_value):,}".replace(",", ".") in answer
+    assert conclusion in answer and "SSI FCData" in answer and "1.450" not in answer
+    assert result["source_refs"] == ["E1", "E2"]
+
+
+@pytest.mark.parametrize(
+    "problem", ["date", "currency", "lineage", "review", "ticker", "missing", "duplicate"],
+)
+def test_same_session_editor_rejects_noncomparable_or_incomplete_prices(problem):
+    rows = [{"symbol": symbol, "session": "2026-11-23", "observed": "100", "currency": "VND"}
+            for symbol in ("AAA", "BBB")]
+    section = _same_session_section(rows)
+    if problem == "date":
+        rows[1]["session"] = "2026-11-24"
+    elif problem == "currency":
+        rows[1]["currency"] = "USD"
+        section["_market_session_instruments"]["BBB"]["currency"] = "USD"
+    elif problem == "lineage":
+        section["sql_trace"]["column_lineage"]["session"] = ["quote_events.event_time"]
+    elif problem == "review":
+        section["sql_trace"]["model_review"]["performed"] = False
+    elif problem == "ticker":
+        rows[1]["symbol"] = "AAA"
+    elif problem == "missing":
+        rows.append({"symbol": "CCC", "session": "2026-11-23", "observed": None, "currency": "VND"})
+    evidence = synthesis.synthesis_evidence([section])
+    blocks = [{"kind": "market_session_compare", "refs": ["E1", "E2"]}]
+    if problem == "duplicate":
+        blocks.append({"kind": "number", "refs": ["E1"]})
+    with pytest.raises(ValueError):
+        synthesis._render_draft(_draft(*blocks), evidence)
+
+
 def test_sign_change_uses_ordered_proofs_across_financial_tasks():
     fields = {
         "service": "financial", "metric": "Lưu chuyển tiền thuần", "unit": "vnd",

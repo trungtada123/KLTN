@@ -47,21 +47,24 @@ nhận câu hỏi và evidence từ các ô SQL. Nhãn `read_only_sql_execution`
 truy vấn đã chạy, không tự chứng minh đúng mọi ý nghĩa nghiệp vụ. Summary có
 ngân sách riêng; bảng đầy đủ vẫn được giữ và có thông báo khi summary chỉ một phần.
 
-Provider lỗi không được thay bằng SQL mẫu rồi gọi đó là AI SQL. Trace giữ
+Khi cấu hình `GEMINI_MARKET_FALLBACK_MODEL`, bước hiểu câu hỏi Thị trường rõ
+ràng, sinh SQL, rà SQL và sửa SQL có thể thử một model khác nếu model chính
+gặp lỗi dịch vụ tạm thời. Bước rà dùng lại bản SQL ban đầu. Trace SQL ghi
+model và trạng thái của từng lần gọi theo bước. Trace cũng giữ
 `sql_origin=model`, `initial_sql`, `raw_sql`, `model_review`, SQL thực thi và lineage.
 Lỗi AI có reason riêng `market_ai_unavailable` hoặc `market_ai_rate_limited`;
 không đánh đồng với thiếu dữ liệu thị trường hoặc lỗi snapshot.
 Thiếu dữ liệu không được điền 0 hoặc thay giá phiên cũ thành hôm nay.
-NULL/kết quả rỗng có evidence bắt buộc ở bước tổng hợp. Nếu AI cuối không hoàn
-tất thì toàn lượt là partial, vẫn giữ kết quả SQL đã có. Trace timeout giữ phase
+NULL/kết quả rỗng có evidence bắt buộc ở bước tổng hợp. Với lượt chỉ hỏi Thị
+trường đã chạy SQL thành công và có dòng kết quả, lỗi ở AI cuối giữ kết quả và
+hiện lưu ý phần diễn giải chưa hoàn tất. Trace timeout giữ phase
 của đúng lượt, không lấy trace từ một request khác.
 
 Ngân sách mặc định: cả lượt 90 giây (`GEMINI_POOL_TURN_TIMEOUT_SECONDS`), request
 model 24 giây, kết nối tối đa 5 giây và mỗi SQL 5 giây. Mốc ngày dùng giờ Việt Nam.
-Đây là giới hạn tài nguyên, không phải thay thế provider khi provider trả 503.
 Tổng hợp cuối dùng cùng cấu hình ngân sách request model (không còn cắt cứng
 8 giây) và không vượt deadline toàn lượt. Runtime dành tối đa 30% thời gian còn
-lại, không quá một request, cho bước này trước khi chạy các nhánh.
+lại, không quá một request, cho bước này khi câu Market có thêm nhánh khác.
 Tiến độ hiển thị riêng bước sinh/rà/thực thi/sửa SQL. Chẩn đoán provider chỉ giữ
 mã HTTP và loại lỗi transport, không giữ nội dung response nhạy cảm.
 

@@ -256,6 +256,73 @@ async def test_question_led_provider_failure_never_returns_typed_sql_fallback(da
     assert "raw_sql" not in result["sql_trace"]
 
 
+async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(database, monkeypatch):
+    from time import monotonic
+
+    from app.contexts.query.application.answer_synthesis import synthesize_answer
+    from app.contexts.query.infrastructure import gemini_text_to_sql as transport
+
+    engine, dsn, snapshot_id = database
+    with engine.connect() as db:
+        day = db.scalar(text("SELECT CAST(min(ts) AS date) FROM price_bars"))
+    settings = Settings(
+        database_url=dsn.render_as_string(hide_password=False),
+        gemini_model="primary-test", gemini_market_fallback_model="alternate-test",
+        gemini_pool_enabled=False,
+    )
+    monkeypatch.setattr(transport, "get_settings", lambda: settings)
+    gateway = transport.GeminiTextToSql()
+    source_sql = (
+        "SELECT i.ticker AS ticker, CAST(p.ts AS date) AS session, p.close AS close "
+        "FROM price_bars p JOIN instruments i ON p.instrument_id = i.id "
+        f"WHERE CAST(p.ts AS date) = DATE '{day.isoformat()}' AND i.ticker IN ('AAA', 'BBB') "
+        "ORDER BY i.ticker"
+    )
+    draft = {
+        "sql": source_sql, "interpretation": "Giá đóng cửa cùng phiên", "assumptions": [],
+        "columns": [
+            {"name": "ticker", "description": "Mã", "kind": "text", "unit": ""},
+            {"name": "session", "description": "Phiên", "kind": "date", "unit": ""},
+            {"name": "close", "description": "Giá đóng cửa", "kind": "number", "unit": "VND"},
+        ],
+    }
+    review_inputs = []
+
+    async def provider(prompt, *, model_override, **kwargs):
+        if "INPUT_DATA_JSON:" not in prompt:
+            return json.dumps({"paragraphs": [{"kind": "market_session_compare", "refs": ["E1", "E2"]}]})
+        candidate = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1]).get("candidate_to_review")
+        if candidate:
+            review_inputs.append((model_override, candidate["sql"]))
+            if model_override == "primary-test":
+                raise transport.GeminiUnavailable("Unavailable", reason="provider_unavailable", status_code=503)
+        return json.dumps(draft)
+
+    monkeypatch.setattr(gateway, "_generate", provider)
+    service = MarketTaskService(settings=settings, sync_engine=engine, gateway=gateway, client_provider=None)
+    question = f"So sánh giá đóng cửa AAA và BBB trong phiên {day:%d/%m/%Y}"
+    task = QueryTask(task_id="price", service="market", operation="query", interpreted_question=question)
+    try:
+        result = await service.execute(task, user_id="qa-owner", snapshot_id=snapshot_id)
+    finally:
+        await service.close()
+
+    assert review_inputs == [("primary-test", source_sql), ("alternate-test", source_sql)]
+    assert result["status"] == "complete"
+    trace = result["sql_trace"]
+    assert trace["sql_origin"] == "model" and trace["raw_sql"] == source_sql
+    assert trace["database_boundary"]["read_only"] == "on"
+    assert [attempt["model"] for attempt in trace["model_attempts"]["review"]] == ["primary-test", "alternate-test"]
+    assert [(row["ticker"], row["close"]) for row in result["market_query"]["rows"]] == [("AAA", 100), ("BBB", 100)]
+    instruments = {ticker: {"asset_type": "Stock", "currency": "VND"} for ticker in ("AAA", "BBB")}
+    section = {**result, "task_id": "price", "service": "market", "_market_session_instruments": instruments}
+    synthesis, warning = await synthesize_answer(
+        question, [section], gateway, user_id="qa-owner", deadline=monotonic() + 2,
+    )
+    assert warning is None and synthesis["market_session_comparison"]
+    assert "cùng mức giá" in synthesis["answer"]
+
+
 @pytest.mark.parametrize("has_session", [True, False])
 async def test_explicit_dated_close_falls_back_to_read_only_pinned_history(database, has_session):
     from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable

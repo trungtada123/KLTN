@@ -12,7 +12,7 @@ from app.contexts.query.application.answer_synthesis_evidence import (
     synthesis_evidence,
 )
 
-_KINDS = ["number", "excerpt", "compare", "sign_change", "explanation"]
+_KINDS = ["number", "excerpt", "compare", "market_session_compare", "sign_change", "explanation"]
 _SCHEMA = {
     "type": "OBJECT",
     "required": ["paragraphs"],
@@ -42,10 +42,13 @@ Chỉ trả JSON theo schema. Mỗi đoạn cần dẫn ref của bằng chứng
   Đây là kiến thức khái niệm, không phải số liệu quan sát hoặc nguồn đã xác minh.
 - compare: hai ref số thị trường cùng tác vụ, chỉ tiêu, đơn vị và cùng tập phiên.
   Hệ thống tính chênh lệch và nói mã nào cao hơn, hoặc bằng nhau.
-- Với bằng chứng operation=query từ bảng SQL tổng quát: dùng number cho từng ref
-  số, không dùng compare/sign_change và không tự tính thêm. Phép tính/so sánh do
-  SQL thực hiện; row_context xác định dòng kết quả. Không suy ra các dòng có cùng
-  tập phiên chỉ vì câu hỏi cùng nói N phiên. Bao phủ mọi ref số được cung cấp.
+- market_session_compare: chỉ khi người dùng yêu cầu so sánh, dùng hai đến bốn ref
+  số có same_session_price với cùng chỉ tiêu, ngày quan sát, loại tiền và khác mã.
+  Gộp các ref đó vào một đoạn, không lặp lại ở đoạn khác. Hệ thống trình bày từng mức
+  giá và giá nào cao hơn.
+- Với bằng chứng operation=query khác từ bảng SQL tổng quát: dùng number cho từng
+  ref số. Phép tính do SQL thực hiện; row_context xác định dòng kết quả. Không suy
+  ra các dòng có cùng tập phiên chỉ vì câu hỏi cùng nói N phiên. Bao phủ mọi ref số.
 - Bằng chứng required=true mô tả dữ liệu thiếu hoặc kết quả rỗng: bắt buộc có
   đoạn excerpt trích đúng thông báo đó, không được bỏ qua để chỉ nêu số có sẵn.
 - sign_change: một ref kết quả trừ BCTC có hai operand_refs, chỉ dùng khi cần
@@ -187,6 +190,39 @@ def _compare(first: dict, second: dict) -> str:
     )
 
 
+def _market_session_compare(facts: list[dict]) -> str:
+    prices = [fact.get("same_session_price") or {} for fact in facts]
+    first = prices[0]
+    keys = ("metric", "day", "currency")
+    if (
+        any(fact.get("kind") != "number" or fact.get("service") != "market"
+            or fact.get("operation") != "query" or fact.get("task_id") != facts[0].get("task_id")
+            for fact in facts)
+        or any(not price.get("ticker")
+               or not all(price.get(key) and price[key] == first.get(key) for key in keys)
+               for price in prices)
+        or len({price["ticker"] for price in prices}) != len(prices)
+    ):
+        raise ValueError("session comparison needs prices from the same observed day and currency")
+    metric = _MARKET_LABELS[first["metric"].removeprefix("price_bars.")].capitalize()
+    unit = "đồng/cổ phiếu" if first["currency"] == "VND" else f"{first['currency']}/cổ phiếu"
+    amounts = {price["ticker"]: Decimal(fact["value"])
+               for price, fact in zip(prices, facts, strict=True)}
+    entries = [f"• {ticker} {_display_amount(amount, unit)}" for ticker, amount in amounts.items()]
+    high, low = max(amounts.values()), min(amounts.values())
+    if high == low:
+        conclusion = "Các mã có cùng mức giá."
+    else:
+        highest = ", ".join(ticker for ticker, amount in amounts.items() if amount == high)
+        lowest = ", ".join(ticker for ticker, amount in amounts.items() if amount == low)
+        if len(prices) == 2:
+            conclusion = f"{highest} có giá cao hơn {lowest}."
+        else:
+            conclusion = f"{highest} có giá cao nhất, {lowest} có giá thấp nhất."
+    heading = f"{metric} phiên {_day(first['day'])}"
+    return "\n".join([heading, *entries, "", conclusion, "Nguồn SSI FCData."])
+
+
 def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:
     refs = fact.get("operand_refs") or []
     if fact["service"] != "financial" or fact.get("formula") != "subtract" or len(refs) != 2:
@@ -223,13 +259,16 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         raise ValueError("invalid synthesis paragraph count")
     used, paragraphs, seen = [], [], set()
     covered_numbers = set()
+    session_comparison_refs = set()
     for block in blocks:
         if not isinstance(block, dict) or set(block) - {"kind", "refs", "excerpt"}:
             raise ValueError("invalid synthesis paragraph")
         kind, refs = block.get("kind"), block.get("refs")
+        min_refs = 2 if kind in ("compare", "market_session_compare") else 1
+        max_refs = 4 if kind == "market_session_compare" else min_refs
         if (
             kind not in _KINDS or not isinstance(refs, list)
-            or len(refs) != (2 if kind == "compare" else 1)
+            or not min_refs <= len(refs) <= max_refs
             or any(not isinstance(ref, str) or ref not in by_ref for ref in refs)
             or len(set(refs)) != len(refs)
         ):
@@ -267,6 +306,10 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         elif kind == "compare":
             line = _compare(*facts)
             covered_numbers.update(refs)
+        elif kind == "market_session_compare":
+            line = _market_session_compare(facts)
+            covered_numbers.update(refs)
+            session_comparison_refs.update(refs)
         elif kind == "sign_change":
             line, operands = _sign_change(first, by_ref)
             facts.extend(operands)
@@ -281,10 +324,16 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         raise ValueError("synthesis omitted a verified figure")
     if {row["ref"] for row in evidence if row.get("required")} - set(used):
         raise ValueError("synthesis omitted a required data limitation")
+    if any(used.count(ref) != 1 for ref in session_comparison_refs):
+        raise ValueError("synthesis repeated a same-session price")
     answer = "\n\n".join(paragraphs)
     if len(answer) > 2200:
         raise ValueError("synthesis exceeds display budget")
-    return {"answer": answer, "source_refs": list(dict.fromkeys(used))}
+    result = {"answer": answer, "source_refs": list(dict.fromkeys(used))}
+    if (len(blocks) == 1 and blocks[0]["kind"] == "market_session_compare"
+            and len(used) == len(evidence)):
+        result["market_session_comparison"] = True
+    return result
 
 
 async def synthesize_answer(
@@ -311,11 +360,26 @@ async def synthesize_answer(
                 "để trả lời và ưu tiên ô đã xác minh khi câu hỏi yêu cầu một số."
             )
         prompt = instructions + "\n" + json.dumps(payload, ensure_ascii=False)
+        market_editor = None
+        if len(sections) == 1:
+            section = sections[0]
+            trace = section.get("sql_trace") or {}
+            market_query = section.get("market_query") or {}
+            if (section.get("service") == "market"
+                    and section.get("status") in {"complete", "partial"}
+                    and market_query.get("verification") == "read_only_sql_execution"
+                    and trace.get("sql_origin") == "model" and trace.get("status") == "COMPLETED"):
+                market_editor = getattr(gateway, "generate_for_market", None)
         async with asyncio.timeout(remaining):
             gateway._allow(user_id, calls=1)
-            draft = await gateway._generate(prompt, response_schema=_SCHEMA, max_output_tokens=1200)
+            options = {"response_schema": _SCHEMA, "max_output_tokens": 1200}
+            if market_editor is None:
+                draft = await gateway._generate(prompt, **options)
+            else:
+                draft = await market_editor(prompt, timeout_seconds=remaining, **options)
         result = _render_draft(draft, evidence)
         if limited:
+            result.pop("market_session_comparison", None)
             result["answer"] += (
                 "\n\nPhần tổng hợp chỉ trình bày một phần dữ kiện; "
                 "xem đầy đủ bảng, chuỗi dữ liệu và nguồn ở các kết quả bên dưới."
@@ -323,6 +387,7 @@ async def synthesize_answer(
         evidence_tasks = {fact["task_id"] for fact in evidence}
         if any(section.get("status") != "complete" or section.get("task_id") not in evidence_tasks
                for section in sections):
+            result.pop("market_session_comparison", None)
             result["answer"] += "\n\nCác yêu cầu còn giới hạn và nguồn chi tiết nằm bên dưới."
         return result, None
     except asyncio.CancelledError:

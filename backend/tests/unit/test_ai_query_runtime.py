@@ -1096,6 +1096,48 @@ def test_multiple_closes_on_one_date_require_model_sql(client, monkeypatch, prov
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("editor_available", [True, False])
+def test_market_sql_rows_remain_visible_and_channels_use_validated_comparison(
+    client, monkeypatch, editor_available,
+):
+    from app.integrations.telegram.presentation import render_answer
+
+    browser, market, _ = client
+    prices = [{"ticker": "AAA", "close": "12300"}, {"ticker": "BBB", "close": "45600"}]
+    comparison = "BBB đóng cửa ở 45.600 đồng/cổ phiếu, cao hơn AAA ở 12.300 đồng/cổ phiếu."
+
+    async def execute(task, **kwargs):
+        assert task.operation == "query"
+        return {
+            "status": "complete", "sql_trace": {"sql_origin": "model", "phase": "completed"},
+            "market_query": {
+                "columns": [{"name": "ticker", "kind": "text"}, {"name": "close", "kind": "number"}],
+                "rows": prices,
+            },
+        }
+
+    async def synthesize(question, sections, *args, **kwargs):
+        assert sections[0]["market_query"]["rows"] == prices
+        if not editor_available:
+            return None, "query_synthesis_unavailable"
+        return {"answer": comparison, "source_refs": ["E1", "E2"], "market_session_comparison": True}, None
+
+    monkeypatch.setattr(market, "execute", execute)
+    monkeypatch.setattr(runtime, "synthesize_answer", synthesize)
+    result = ask(browser, new_conversation(browser), "So sánh giá đóng cửa AAA và BBB").json()
+    assert result["status"] == "success", result
+    assert result["sections"][0]["market_query"]["rows"] == prices
+    telegram_text = "\n".join(render_answer(result).parts)
+    assert "12.300" in telegram_text and "45.600" in telegram_text
+    if editor_available:
+        assert result["synthesis"]["answer"] == comparison
+        assert result["answer"] == comparison and comparison in telegram_text
+    else:
+        assert "market_interpretation_unavailable" in result["sections"][0]["warnings"]
+        assert "Phần diễn giải tự động chưa hoàn tất" in telegram_text
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
 def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):
     browser, market, _ = client

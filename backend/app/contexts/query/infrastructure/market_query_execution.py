@@ -122,6 +122,18 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         return prepared
 
     audit.update(status="STARTED", mode="question_led_text_to_sql", sql_origin="model")
+    model_attempts = {}
+    audit["model_attempts"] = model_attempts
+
+    async def generate(phase, *, samples, previous_draft=None, feedback=None):
+        attempts = []
+        model_attempts[phase] = attempts
+        return await generate_market_query(
+            market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
+            market_samples=samples, gateway=gateway, user_id=user_id,
+            previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
+        )
+
     try:
         async with engine.connect() as connection:
             async with connection.begin():
@@ -149,9 +161,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         cap=3, byte_cap=100000)
                 audit["phase"] = "generating_sql"
                 report_progress("market", "running", "AI đang sinh SQL từ câu hỏi và schema")
-                draft = await generate_market_query(
-                    market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id)
+                draft = await generate("generation", samples=samples)
                 audit["initial_sql"] = draft.sql
                 try:
                     prepared = prepare(draft)
@@ -162,10 +172,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
-                reviewed = await generate_market_query(
-                    market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id, previous_draft=draft,
-                    repair_feedback=feedback)
+                reviewed = await generate("review", samples=samples, previous_draft=draft, feedback=feedback)
                 audit["model_review"] = {"performed": True, "sql_changed": reviewed.sql != draft.sql}
                 if reviewed != draft:
                     prepared = None
@@ -181,6 +188,9 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         audit.update(executed_sql=prepared.executed_sql,
                                      column_lineage=prepared.column_lineage,
                                      source_columns=prepared.source_columns)
+                        audit.pop("same_session_columns", None)
+                        if prepared.same_session_columns:
+                            audit["same_session_columns"] = prepared.same_session_columns
                         # A failed PG statement must be rolled back before model
                         # repair; the outer read-only snapshot remains unchanged.
                         async with connection.begin_nested():
@@ -201,10 +211,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
                         audit["phase"] = "repairing_sql"
                         report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
-                        draft = await generate_market_query(
-                            market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                            market_samples=samples, gateway=gateway, user_id=user_id,
-                            previous_draft=draft, repair_feedback=feedback)
+                        draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
                         prepared = None
                 result = {"columns": [column.model_dump() for column in draft.columns],
                           "rows": rows, "row_count": len(rows),
