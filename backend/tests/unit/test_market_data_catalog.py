@@ -25,6 +25,7 @@ from app.db.models import (
     MarketDataRevisionRecord,
     MarketFeatureBuildRecord,
     MarketFeatureRecord,
+    MarketFullSnapshotRecord,
     MarketFundamentalRecord,
     PriceBarRecord,
     QuoteEventRecord,
@@ -341,6 +342,50 @@ def test_feature_implementation_matches_the_declared_scale_with_independent_numb
     # 0.00000475. Annualized percent is sqrt(variance * 252) * 100.
     expected_volatility = (Decimal("0.00000475") * 252).sqrt() * 100
     assert abs(values.volatility20 - expected_volatility) < Decimal("1e-20")
+
+
+def test_scope_prefers_whole_market_but_respects_explicit_legacy_scope(market_session):
+    market_session.add(
+        UniverseVersionRecord(
+            id="full-old",
+            slug="ssi-market-all",
+            version=1,
+            effective_at=day(2),
+            criteria_json={},
+            content_hash="full-old",
+            status="published",
+        )
+    )
+    market_session.commit()
+    assert scope(market_session).universe_id == "full-old"
+    assert scope(market_session, universe_slug=SSI_UNIVERSE_SLUG).universe_id == "universe"
+
+
+def test_full_snapshot_uses_pinned_universe_after_new_listing_discovery(market_session):
+    for version in (1, 2):
+        market_session.add(
+            UniverseVersionRecord(
+                id=f"full-{version}",
+                slug="ssi-market-all",
+                version=version,
+                effective_at=day(version),
+                criteria_json={},
+                content_hash=f"full-{version}",
+                status="published",
+            )
+        )
+    publish_market_snapshot(
+        market_session,
+        snapshot_id="pinned-full",
+        revision_id="old",
+        feature_build_id="build-old",
+        as_of=day(3),
+    )
+    market_session.add(
+        MarketFullSnapshotRecord(snapshot_id="pinned-full", universe_id="full-1", manifest={})
+    )
+    market_session.commit()
+    assert scope(market_session, snapshot_id="pinned-full").universe_id == "full-1"
 
 
 def test_scope_does_not_include_staged_future_or_foreign_revisions(market_session):

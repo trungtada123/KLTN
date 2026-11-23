@@ -7,6 +7,7 @@ param(
   [string]$Hostname = "app.trungai.io.vn",
   [switch]$SkipTunnel,
   [switch]$SkipDataWarmup,
+  [switch]$RestartBackend,
   [switch]$NoWait
 )
 
@@ -22,6 +23,7 @@ $runtimeRoot = Join-Path $repoRoot ".runtime"
 New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
 $env:FINAGENT_BACKEND_URL = "http://127.0.0.1:$BackendPort"
 $env:API_PORT = "$BackendPort"
+if (-not $env:PGCONNECT_TIMEOUT) { $env:PGCONNECT_TIMEOUT = '5' }
 $startedProcesses = @{}
 
 function Fail([string]$Message) {
@@ -54,6 +56,28 @@ function Get-Listener([int]$Port) {
     Select-Object -First 1
 }
 
+function Stop-ManagedBackend([int]$ListenerId) {
+  $pidPath = Join-Path $runtimeRoot 'launch-api.pid'
+  $launcherId = 0
+  if (-not (Test-Path -LiteralPath $pidPath) -or
+      -not [int]::TryParse((Get-Content -LiteralPath $pidPath -Raw).Trim(), [ref]$launcherId)) { return $false }
+
+  $listener = Get-CimInstance Win32_Process -Filter "ProcessId=$ListenerId" -ErrorAction SilentlyContinue
+  $launcher = Get-CimInstance Win32_Process -Filter "ProcessId=$launcherId" -ErrorAction SilentlyContinue
+  $apiCommand = '(?:^|\s)-m\s+uvicorn\s+app\.main:app\s+.*--port\s+' + $BackendPort + '(?:\s|$)'
+  if (-not $listener -or -not $launcher -or $launcher.ExecutablePath -ne $python -or
+      $listener.CommandLine -notmatch $apiCommand -or $launcher.CommandLine -notmatch $apiCommand -or
+      ($ListenerId -ne $launcherId -and $listener.ParentProcessId -ne $launcherId)) { return $false }
+
+  Write-Host "[WARN] Restarting FinAgent backend (PID $ListenerId)." -ForegroundColor Yellow
+  Stop-Process -Id $ListenerId -Force -ErrorAction Stop
+  for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    if (-not (Get-Listener $BackendPort)) { return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  return $false
+}
+
 function Wait-Http([string]$Url, [string]$Label, [int]$Attempts = 30) {
   for ($i = 1; $i -le $Attempts; $i++) {
     if ($startedProcesses.ContainsKey($Label)) {
@@ -82,7 +106,8 @@ function Get-Json([string]$Url, [hashtable]$Headers = @{}, [int]$TimeoutSeconds 
   try {
     return Invoke-RestMethod -Uri $Url -Headers $Headers -UseBasicParsing -TimeoutSec $TimeoutSeconds
   } catch {
-    Fail "Khong doc duoc ${Url}: $($_.Exception.Message)"
+    Write-Host "[WARN] Khong doc duoc ${Url}: $($_.Exception.Message)" -ForegroundColor Yellow
+    return $null
   }
 }
 
@@ -107,6 +132,9 @@ if (-not $SkipTunnel -and -not (Test-Path -LiteralPath $tunnelScript)) {
 $node = Get-Command node -ErrorAction SilentlyContinue
 if (-not $node) { Fail "Node.js chua co trong PATH. Kiem tra bang: node --version" }
 $vite = Join-Path $repoRoot 'frontend\node_modules\vite\bin\vite.js'
+if (-not (Test-Path -LiteralPath $vite)) {
+  $vite = Join-Path $repoRoot 'node_modules\vite\bin\vite.js'
+}
 if (-not (Test-Path -LiteralPath $vite)) { Fail "Vite missing. Install workspace dependencies with pnpm install." }
 if (-not $SkipTunnel -and -not (Test-Path -LiteralPath $cloudflared)) {
   if (Get-Command cloudflared -ErrorAction SilentlyContinue) {
@@ -123,11 +151,12 @@ $backendHealth = "http://127.0.0.1:$BackendPort/api/v1/health"
 $frontendUrl = "http://127.0.0.1:$FrontendPort/"
 $backendHealthy = Test-Http $backendHealth
 $existingBackend = Get-Listener $BackendPort
-if ($backendHealthy) {
+if ($backendHealthy -and -not $RestartBackend) {
   Write-Host "[OK] Backend is healthy; reusing existing service." -ForegroundColor Green
-} elseif ($existingBackend) {
-  Fail "Port $BackendPort is occupied by PID $($existingBackend.OwningProcess), but backend health failed."
 } else {
+  if ($existingBackend -and -not (Stop-ManagedBackend $existingBackend.OwningProcess)) {
+    Fail "Port $BackendPort is occupied by PID $($existingBackend.OwningProcess), and the launcher could not safely restart it."
+  }
   Write-Host "Starting backend..."
   $startedProcesses["Backend health"] = Start-ServiceProcess "api" $python @('-u', '-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', "$BackendPort") $backendRoot
   Wait-Http $backendHealth "Backend health"
@@ -143,10 +172,26 @@ try {
   Write-Host "[WARN] Telegram did not start. Run scripts/start-telegram.ps1 -CheckOnly to check local configuration." -ForegroundColor Yellow
 }
 
+$existingFrontend = Get-Listener $FrontendPort
+if ($existingFrontend) {
+  if (Test-Http $frontendUrl) {
+    Write-Host "[OK] Frontend dang chay (PID $($existingFrontend.OwningProcess)); tai su dung." -ForegroundColor Green
+  } else {
+    Fail "Cong $FrontendPort dang bi PID $($existingFrontend.OwningProcess) su dung nhung frontend khong phan hoi. Khong khoi dong them."
+  }
+} else {
+  Write-Host "Starting frontend..."
+  $startedProcesses["Frontend local"] = Start-ServiceProcess "web" $node.Source @("`"$vite`"", '--configLoader', 'runner', '--host', '0.0.0.0', '--port', "$FrontendPort", '--strictPort') (Join-Path $repoRoot 'frontend')
+  Wait-Http $frontendUrl "Frontend local"
+}
+Wait-Http "${frontendUrl}api/v1/health" "Frontend API proxy"
+
 if (-not $SkipDataWarmup) {
   $userHeaders = @{ "X-User-ID" = "demo-user" }
   $liveStatus = Get-Json "http://127.0.0.1:$BackendPort/api/v1/connections/ssi/live-status" $userHeaders
-  if (-not $liveStatus.ready_for_fcdata) {
+  if ($null -eq $liveStatus) {
+    Write-Host "[WARN] SSI readiness could not be checked. See .runtime logs and /api/v1/ready." -ForegroundColor Yellow
+  } elseif (-not $liveStatus.ready_for_fcdata) {
     Write-Host "[WARN] SSI requires FCData credentials. News and the app remain available; no fixture fallback." -ForegroundColor Yellow
   } else {
     $session = Post-Json "http://127.0.0.1:$BackendPort/api/v1/connections/ssi/fcdata/sessions" $userHeaders 20
@@ -165,20 +210,6 @@ if (-not $SkipDataWarmup) {
 } else {
   Write-Host "[WARN] SSI warmup skipped; background workers still run." -ForegroundColor Yellow
 }
-
-$existingFrontend = Get-Listener $FrontendPort
-if ($existingFrontend) {
-  if (Test-Http $frontendUrl) {
-    Write-Host "[OK] Frontend dang chay (PID $($existingFrontend.OwningProcess)); tai su dung." -ForegroundColor Green
-  } else {
-    Fail "Cong $FrontendPort dang bi PID $($existingFrontend.OwningProcess) su dung nhung frontend khong phan hoi. Khong khoi dong them."
-  }
-} else {
-  Write-Host "Starting frontend..."
-  $startedProcesses["Frontend local"] = Start-ServiceProcess "web" $node.Source @("`"$vite`"", '--host', '0.0.0.0', '--port', "$FrontendPort", '--strictPort') (Join-Path $repoRoot 'frontend')
-  Wait-Http $frontendUrl "Frontend local"
-}
-Wait-Http "${frontendUrl}api/v1/health" "Frontend API proxy"
 
 if (-not $SkipTunnel) {
   $cert = Join-Path $env:USERPROFILE ".cloudflared\cert.pem"

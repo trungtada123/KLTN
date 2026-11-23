@@ -5,6 +5,22 @@ import { apiBase } from "./apiBase";
 const CONVERSATION_KEY_STORAGE = "astrofi_conversation_key_v1";
 const SELECTED_CONVERSATION_STORAGE = "astrofi_selected_conversation_v1";
 const CONVERSATION_DRAFT_STORAGE = "astrofi_chat_draft_v1";
+let browserOwner: string | null = null;
+let browserOwnerVersion = 0;
+let accountSelection: string | null = null;
+let accountDraft = "";
+
+export function setConversationBrowserOwner(owner: string | null) {
+  if (browserOwner === owner) return;
+  browserOwner = owner;
+  browserOwnerVersion += 1;
+  accountSelection = null;
+  accountDraft = "";
+}
+
+export function conversationBrowserOwnerVersion() {
+  return browserOwnerVersion;
+}
 
 function storageValue(key: string) {
   try {
@@ -15,10 +31,14 @@ function storageValue(key: string) {
 }
 
 export function selectedConversationId() {
-  return storageValue(SELECTED_CONVERSATION_STORAGE);
+  return browserOwner ? accountSelection : storageValue(SELECTED_CONVERSATION_STORAGE);
 }
 
 export function saveSelectedConversationId(id: string | null) {
+  if (browserOwner) {
+    accountSelection = id;
+    return;
+  }
   try {
     if (id) globalThis.localStorage?.setItem(SELECTED_CONVERSATION_STORAGE, id);
     else globalThis.localStorage?.removeItem(SELECTED_CONVERSATION_STORAGE);
@@ -28,10 +48,14 @@ export function saveSelectedConversationId(id: string | null) {
 }
 
 export function readChatDraft() {
-  return storageValue(CONVERSATION_DRAFT_STORAGE) ?? "";
+  return browserOwner ? accountDraft : storageValue(CONVERSATION_DRAFT_STORAGE) ?? "";
 }
 
 export function saveChatDraft(question: string) {
+  if (browserOwner) {
+    accountDraft = question;
+    return;
+  }
   try {
     if (question) globalThis.localStorage?.setItem(CONVERSATION_DRAFT_STORAGE, question);
     else globalThis.localStorage?.removeItem(CONVERSATION_DRAFT_STORAGE);
@@ -56,14 +80,23 @@ function conversationKey() {
   return key;
 }
 
-export function conversationKeyHeader() {
-  return { "X-Conversation-Key": conversationKey() };
+export function conversationKeyHeader(): Record<string, string> {
+  return browserOwner ? {} : { "X-Conversation-Key": conversationKey() };
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const ownerVersion = browserOwnerVersion;
   const headers = new Headers(init.headers);
-  headers.set("X-Conversation-Key", conversationKeyHeader()["X-Conversation-Key"]);
-  const response = await fetch(`${apiBase}/conversations${path}`, { ...init, headers });
+  if (!browserOwner) headers.set("X-Conversation-Key", conversationKey());
+  const timeout = AbortSignal.timeout(15000);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  const response = await fetch(`${apiBase}/conversations${path}`, { ...init, headers, signal, credentials: "include" }).catch((error: unknown) => {
+    if (timeout.aborted && signal.reason === timeout.reason) {
+      throw new Error("Máy chủ phản hồi quá chậm. Hãy kiểm tra kết nối rồi thử lại.");
+    }
+    throw error;
+  });
+  if (ownerVersion !== browserOwnerVersion) throw new DOMException("Phiên đăng nhập đã thay đổi.", "AbortError");
   if (!response.ok) {
     const body = await response.text().catch(() => "");
     let message = `Không thể tải lịch sử trò chuyện (mã ${response.status}).`;
@@ -79,7 +112,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw error;
   }
   if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  const payload = await response.json() as T;
+  if (ownerVersion !== browserOwnerVersion) throw new DOMException("Phiên đăng nhập đã thay đổi.", "AbortError");
+  return payload;
 }
 
 export const conversationApi = {

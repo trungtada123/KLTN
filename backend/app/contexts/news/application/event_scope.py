@@ -7,7 +7,7 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date
 
-from app.contexts.news.application.search_focus import fold_text
+from app.contexts.news.application.search_focus import fold_text, literal_project_types
 
 _PROJECT = re.compile(r"\b(?:dự án|du an|project)\s+([^.,;?!:\n]+)", re.IGNORECASE)
 _NAME_TOKEN = re.compile(r"[\w]+(?:-[\w]+)*")
@@ -24,6 +24,16 @@ _ACTION_YEAR = re.compile(r"\b(?:trong nam|vao nam|ngay nao nam|dai hoi nam) (20
 _DIVIDEND_YEAR_PAIR = re.compile(r"\b20\d{2} (?:va|voi|so voi) (?:nam )?(20\d{2})\b")
 _CASH = re.compile(r"\b(?:co tuc(?: bang)? tien mat|bang tien mat)\b")
 _DIVIDEND_FORM_CHOICE = re.compile(r"\b(?:tien(?: mat)? hay co phieu|co phieu hay tien(?: mat)?)\b")
+_DIVIDEND_TOPIC = re.compile(r"\b(?:co tuc|dividends?)\b")
+_DIVIDEND_REVISION_REQUEST = re.compile(
+    r"\b(?:thay doi (?:gi|ra sao|the nao|tu|sang)|da thay doi|co (?:bi )?thay doi|"
+    r"doi (?:ra sao|the nao|sang (?:gi|hinh thuc nao))|"
+    r"doi (?:phuong an|hinh thuc|ty le)|sua (?:doi )?phuong an|"
+    r"dieu chinh (?:phuong an|ra sao|the nao)|tu [^.;?!]{1,80} sang [^.;?!]{1,80}|"
+    r"(?:what|how) [^.;?!]{0,35} chang(?:e|ed)|chang(?:e|ed) from)\b"
+)
+_INITIAL_DIVIDEND_PLAN = re.compile(r"\b(?:phuong an|de xuat) (?:ban dau|luc dau)\b")
+_FINAL_DIVIDEND_PLAN = re.compile(r"\b(?:phuong an (?:cuoi|chot)|muc (?:cuoi cung|da chot))\b")
 _DIVIDEND_AMOUNT = re.compile(
     r"\b(?:muc co tuc|ty le co tuc|co tuc(?: bang)? tien mat"
     r"(?: \w+){0,6} (?:bao nhieu|the nao|ra sao)|"
@@ -42,9 +52,30 @@ _MONTH_RANGE = re.compile(
 )
 _OTHER_TIME_SCOPE = re.compile(
     r"\b(?:(?:tu|den|toi|truoc|sau) (?:ngay |nam )?\d+|(?:ngay|thang|quy|tuan) \d+|"
-    r"hom (?:nay|qua)|gan day|\d+ (?:ngay|tuan|thang|nam) qua|"
+    r"hom (?:nay|qua)|gan day|\d+ (?:gio|ngay|tuan|thang|nam) qua|"
     r"(?:tuan|thang|quy|nam) (?:nay|truoc)|(?:ngay|thang|nam) dang)\b"
 )
+_SAVED_PROJECT_SOURCE = re.compile(
+    r"\b(?:theo|trong|dung|xem|doc|tra) (?:kho tin(?: da luu)?|(?:kho )?tin da luu|bai da luu)\b"
+)
+_PROJECT_PARTNER = re.compile(
+    r"(?i:\b(?:với|cùng|with)\s+)(?P<name>[^\W\d_][\w-]*(?:\s+[A-Z][\w-]*)*)"
+)
+_PROJECT_INVESTMENT_ASK = re.compile(
+    r"\b(?:dau tu|rot von|ro?t|von dau tu|kinh phi|investment|invest|funding)\b.{0,48}"
+    r"\b(?:bao nhieu|may|how much)\b|\b(?:bao nhieu|how much)\b.{0,35}\b(?:von|dau tu|investment)\b"
+)
+_PROJECT_SERVICE_ASK = re.compile(
+    r"\b(?:cung cap dich vu|mo dich vu|chay dich vu|cho thue|commercial services?|offer services?)\b"
+    r".{0,48}\b(?:khi nao|luc nao|thang nao|thoi diem nao|ngay nao|when)\b"
+    r"|\b(?:khi nao|luc nao|thang nao|thoi diem nao|ngay nao|when)\b.{0,48}"
+    r"\b(?:cung cap dich vu|mo dich vu|chay dich vu|cho thue|offer services?)\b"
+)
+_PROJECT_ACTUAL_REVENUE_ASK = re.compile(
+    r"\b(?:doanh thu (?:thuc te|da ghi nhan|da thu)|(?:thuc te|da) (?:thu|tao ra|ghi nhan) "
+    r"(?:duoc )?doanh thu|actual revenues?|revenues? (?:actually )?(?:earned|recorded|generated))\b"
+)
+_OTHER_SAVED_EVENT = re.compile(r"\b(?:co tuc|phat hanh co phieu|thoai von|bo nhiem|tin moi nhat)\b")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +85,33 @@ class NamedNewsScope:
     fiscal_year: int | None = None
     action_year: int | None = None
     evolution: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectHistory:
+    project: str
+    partner: str
+    targets: tuple[str, ...]
+
+
+def saved_project_history(question: str) -> ProjectHistory | None:
+    """Bind related archival questions to one project and its literal named partner."""
+    folded = fold_text(question)
+    if not _SAVED_PROJECT_SOURCE.search(folded) or _OTHER_SAVED_EVENT.search(folded):
+        return None
+    targets = tuple(key for key, pattern in (
+        ("project_planned_investment", _PROJECT_INVESTMENT_ASK),
+        ("project_service_schedule", _PROJECT_SERVICE_ASK),
+        ("project_actual_revenue", _PROJECT_ACTUAL_REVENUE_ASK),
+    ) if pattern.search(folded))
+    projects = literal_project_types(question)
+    partners = {match["name"] for match in _PROJECT_PARTNER.finditer(question)
+                if match["name"][0].isupper() and fold_text(match["name"]) not in {"viet nam", "vietnam"}}
+    if len(projects) != 1 or len(partners) != 1 or len(targets) < 2:
+        return None
+    project, = projects
+    partner, = partners
+    return ProjectHistory(project, partner, targets)
 
 
 def normalize_dividend_question(question: str) -> str:
@@ -67,6 +125,18 @@ def dividend_fiscal_years(text: str) -> set[int]:
 
 def asks_dividend_form_choice(text: str) -> bool:
     return bool(_DIVIDEND_FORM_CHOICE.search(fold_text(text)))
+
+
+def asks_dividend_revision(question: str) -> bool:
+    text = fold_text(normalize_dividend_question(question))
+    return bool(_DIVIDEND_TOPIC.search(text) and (
+        _DIVIDEND_REVISION_REQUEST.search(text)
+        or (_INITIAL_DIVIDEND_PLAN.search(text) and _FINAL_DIVIDEND_PLAN.search(text))
+        or re.search(
+            r"\b(?:ban dau|luc dau)\b.{0,65}\bnghi quyet\b.{0,35}\b(?:quyet dinh|thong qua)\b",
+            text,
+        )
+    ))
 
 
 def has_only_dividend_fiscal_year(question: str, year: int) -> bool:
@@ -95,12 +165,13 @@ def named_news_scope(question: str) -> NamedNewsScope | None:
         return None
     if len(dividends) == 1:
         fiscal_year = next(iter(dividends))
-        cash_only = _CASH.search(folded) and not asks_dividend_form_choice(folded)
+        revision = asks_dividend_revision(question)
+        cash_only = _CASH.search(folded) and not (asks_dividend_form_choice(folded) or revision)
         return NamedNewsScope(
             label=f"cổ tức{' tiền mặt' if cash_only else ''} năm {fiscal_year}",
             fiscal_year=fiscal_year,
             action_year=action_year,
-            evolution=bool(
+            evolution=revision or bool(
                 (_DIVIDEND_AMOUNT.search(folded) or re.search(r"\b(?:la )?bao nhieu\b", folded))
                 and _DIVIDEND_PAYMENT.search(folded)
             ),

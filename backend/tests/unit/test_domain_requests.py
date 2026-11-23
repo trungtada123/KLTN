@@ -27,6 +27,20 @@ def task(service="news", **updates):
     return QueryTask.model_validate(data)
 
 
+def test_live_dividend_revision_search_prioritizes_a_decision_for_the_requested_year():
+    question = "Cổ tức năm 2024 của FPT đã thay đổi từ tiền mặt sang cổ phiếu thế nào?"
+    query = news_request_from_task(task(
+        operation="evolution", interpreted_question=question,
+        entities=[{"mention": "FPT", "ticker": "FPT"}],
+        constraints={"source_mode": "live"},
+    ), as_of=NOW, literal_question=question)
+
+    variants = query_news_focus(query).search_queries
+    assert "FPT" in variants[0] and "2024" in variants[0]
+    assert "nghị quyết điều chỉnh phương án" in variants[0]
+    assert len(variants) <= 3 and query.top_k == 8
+
+
 @pytest.mark.parametrize(
     "operation", ["latest", "evolution", "impact", "compare_previous_read", "verify"]
 )

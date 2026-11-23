@@ -82,6 +82,8 @@ def test_model_gets_one_retry_with_specific_validation_feedback(monkeypatch):
     }
     response = {"answer": "{metric} {scope} của {company} tại {date} là {amount} {unit}."}
     calls = []
+    timestamps = iter((0.0, 0.25))
+    monkeypatch.setattr(financial_ai_dialogue, "monotonic", lambda: next(timestamps))
 
     def generate(_settings, prompt, data, _schema, *, timeout):
         calls.append((prompt, data.copy(), timeout))

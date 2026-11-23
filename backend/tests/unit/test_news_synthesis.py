@@ -1,12 +1,14 @@
 """Final agent regressions: coverage, grounding, durable reuse and provenance."""
 
 from copy import deepcopy
+from time import monotonic
 from unittest.mock import AsyncMock
 
 import pytest
 from app.contexts.query.application.news_synthesis import (
     PROMPT_VERSION,
     _conditional_analysis,
+    _localized_publication_facts,
     _validate_edit,
     compose_rules,
     evidence_facts,
@@ -125,6 +127,127 @@ async def test_targeted_news_shows_one_excerpt_for_two_supported_items():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("omit_stage", [False, True])
+async def test_targeted_timeline_uses_verified_paraphrase_or_keeps_all_stages(omit_stage):
+    data = result()
+    stages = (
+        "FPT đang chuẩn bị các hạng mục để đưa dự án vào vận hành.",
+        "FPT xác nhận đã hoàn thành đồng bộ các hạng mục của dự án.",
+    )
+    for claim, line in zip(data["claims"], stages, strict=True):
+        claim["statement"] = line
+        claim["evidence"][0].update(quote=line, char_end=len(line))
+    data["_news_answer_coverage"] = {
+        "planned_milestone": [data["claims"][0]["id"]],
+        "observed_milestone": [data["claims"][1]["id"]],
+    }
+    paragraphs = [
+        {"text": "Lúc đầu, FPT vẫn đang chuẩn bị để vận hành dự án.", "fact_ids": ["f0"], "role": "answer"},
+        {"text": "Sau đó, FPT công bố toàn bộ dự án đã hoàn thành.", "fact_ids": ["f1"], "role": "answer"},
+    ]
+    gateway = Gateway()
+    gateway.synthesize_news.side_effect = None
+    gateway.synthesize_news.return_value = {"paragraphs": paragraphs[:1] if omit_stage else paragraphs}
+    final = await synthesize_news_result("Dự án FPT lúc đầu và sau đó thế nào?", data, gateway, user_id="test")
+    context = gateway.synthesize_news.await_args.kwargs["interpretation_context"]
+    assert [item["fact_ids"] for item in context["requested_answer_items"]] == [["f0"], ["f1"]]
+    assert all(link in final["answer"] for link in ("https://example.test/0", "https://example.test/1"))
+    if omit_stage:
+        assert "news_final_synthesis_rules" in final["warnings"]
+        assert all(line in final["answer"] for line in stages)
+        gateway.verify_news_synthesis.assert_not_awaited()
+    else:
+        assert "news_final_synthesis_llm" in final["warnings"]
+        assert all(item["text"] in final["answer"] for item in paragraphs)
+        assert all(line not in final["answer"] for line in stages)
+        gateway.verify_news_synthesis.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_editor_deadline_retains_verified_news_result():
+    gateway = Gateway()
+    final = await synthesize_news_result(
+        "Tin tức FPT", result(), gateway, user_id="test", deadline=monotonic(),
+    )
+    assert "news_final_synthesis_unavailable" in final["warnings"]
+    assert all(url in final["answer"] for url in ("https://example.test/0", "https://example.test/1"))
+    gateway.synthesize_news.assert_not_awaited()
+
+
+def test_editor_checks_same_date_and_money_across_source_languages():
+    data = result()
+    statement = "FPT plans to invest USD 200 million on 1/10/2025."
+    claim = data["claims"][0]
+    claim["statement"] = statement
+    claim["evidence"][0]["quote"] = statement
+    facts = evidence_facts({**data, "claims": [claim]})
+    reply = {
+        "paragraphs": [{
+            "text": "FPT dự kiến đầu tư 200 triệu USD vào 01/10/2025.",
+            "fact_ids": ["f0"], "role": "answer",
+        }],
+    }
+    assert _validate_edit(reply, facts)
+    changed_date = deepcopy(reply)
+    changed_date["paragraphs"][0]["text"] = reply["paragraphs"][0]["text"].replace("01/10", "10/01")
+    with pytest.raises(ValueError, match="time"):
+        _validate_edit(changed_date, facts)
+    changed_currency = deepcopy(reply)
+    changed_currency["paragraphs"][0]["text"] = reply["paragraphs"][0]["text"].replace("USD", "đồng")
+    with pytest.raises(ValueError, match="monetary unit"):
+        _validate_edit(changed_currency, facts)
+
+
+def test_focused_editor_distinguishes_publication_from_event_date():
+    data = result()
+    claim = data["claims"][0]
+    claim["evidence"][0]["published_at"] = "2026-09-30T17:00:00+00:00"
+    facts = _localized_publication_facts(evidence_facts({**data, "claims": [claim]}))
+    assert facts[0]["evidence"][0]["publication_date"] == "01/10/2026"
+    assert claim["evidence"][0]["published_at"] == "2026-09-30T17:00:00+00:00"
+    required = frozenset({"f0"})
+    reply = {"paragraphs": [{
+        "text": "Bài đăng tháng 10/2026 nêu doanh thu FPT là 100 tỷ đồng.",
+        "fact_ids": ["f0"], "role": "answer",
+    }]}
+    assert _validate_edit(reply, facts, required_answer_ids=required)
+    reply["paragraphs"][0]["text"] = "FPT đạt doanh thu 100 tỷ đồng vào tháng 10/2026."
+    with pytest.raises(ValueError, match="time"):
+        _validate_edit(reply, facts, required_answer_ids=required)
+    reply["paragraphs"][0]["text"] = "Bài đăng ngày 03/10/2026 nêu doanh thu FPT là 100 tỷ đồng."
+    with pytest.raises(ValueError, match="publication date"):
+        _validate_edit(reply, facts, required_answer_ids=required)
+    reply["paragraphs"][0]["text"] = "Bài báo không công bố số đã thực hiện."
+    with pytest.raises(ValueError, match="evidence scope"):
+        _validate_edit(reply, facts, required_answer_ids=required, has_missing_items=True)
+
+
+@pytest.mark.parametrize(("source", "required_fields", "omission", "complete", "message"), [
+    (
+        "Bên mua dự kiến chào mua công khai thêm 18,19% vốn công ty.",
+        {"requires_ownership_transaction": True},
+        "Tỷ lệ này còn phụ thuộc vào thương vụ dự kiến.",
+        "Bên mua còn cần hoàn tất đợt chào mua công khai thêm 18,19% vốn.",
+        "transaction detail",
+    ),
+    (
+        "Lợi nhuận sau thuế dự kiến đạt 18.579 tỷ đồng so với mục tiêu ban đầu là 2.162 tỷ đồng.",
+        {"required_target_values": ("18.579", "2.162")},
+        "Mục tiêu mới là 18.579 tỷ đồng.",
+        "Mục tiêu tăng từ 2.162 tỷ đồng lên 18.579 tỷ đồng.",
+        "requested target comparison",
+    ),
+])
+def test_focused_editor_must_state_requested_detail(source, required_fields, omission, complete, message):
+    fact = {"id": "f0", "statement": source, **required_fields}
+    paragraphs = [{"text": omission, "role": "answer", "fact_ids": ["f0"]}]
+    with pytest.raises(ValueError, match=message):
+        _validate_edit({"paragraphs": paragraphs}, [fact], required_answer_ids=frozenset({"f0"}))
+    paragraphs[0]["text"] = complete
+    assert _validate_edit({"paragraphs": paragraphs}, [fact], required_answer_ids=frozenset({"f0"}))
+
+
+@pytest.mark.asyncio
 async def test_rules_final_agent_composes_all_articles_without_altering_evidence():
     data = result()
     original = deepcopy(data["claims"])
@@ -136,6 +259,25 @@ async def test_rules_final_agent_composes_all_articles_without_altering_evidence
     assert final["claims"] == original
     gateway.synthesize_news.assert_not_awaited()
     assert "news_final_synthesis_rules" in final["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_model_cannot_replace_a_requested_excerpt_with_a_mention_of_its_article():
+    data = result()
+    first, detail = data["claims"]
+    detail["evidence"][0].update(
+        source_document_id=first["evidence"][0]["source_document_id"],
+        source_url=first["evidence"][0]["source_url"],
+    )
+    data["_news_requested_detail_claim_ids"] = [detail["id"]]
+    gateway = Gateway()
+    gateway.synthesize_news = AsyncMock(return_value={"paragraphs": [{
+        "text": first["statement"], "fact_ids": ["f0"], "role": "answer",
+    }]})
+    final = await synthesize_news_result("Tin tức FPT", data, gateway, user_id="test")
+    assert detail["statement"] in final["answer"]
+    assert "news_synthesis_rejected_mandatory" in final["warnings"]
+    gateway.verify_news_synthesis.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -281,6 +423,15 @@ def test_editor_accepts_grounded_paraphrase_for_semantic_review():
     assert len(accepted) == 2
 
 
+def test_editor_rejects_claim_that_archive_lacks_link_for_cited_article():
+    facts = evidence_facts(result())
+    paragraphs = [{"text": fact["statement"], "fact_ids": [fact["id"]], "role": "answer"}
+                  for fact in facts]
+    paragraphs[0]["text"] += " Kho tin lưu trữ không chứa liên kết nguồn gốc (link gốc) của bài viết."
+    with pytest.raises(ValueError, match="conflicts with an attached source link"):
+        _validate_edit({"paragraphs": paragraphs}, facts)
+
+
 @pytest.mark.asyncio
 async def test_gateway_failure_preserves_full_rules_answer_and_original_claims():
     gateway = Gateway()
@@ -413,7 +564,7 @@ def test_editor_cannot_group_distinct_events_or_drop_an_article():
 
 
 def test_synthesis_cache_prompt_version_is_bumped_for_new_contract():
-    assert PROMPT_VERSION == "news-final-v10-calendar-months"
+    assert PROMPT_VERSION == "news-final-v11-requested-items"
 
 
 def test_conditional_analysis_is_topic_specific_and_does_not_call_every_share_story_a_price_story():

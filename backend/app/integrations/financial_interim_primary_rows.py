@@ -23,13 +23,36 @@ _BALANCE_TITLE = re.compile(
     r"tai ngay (\d{1,2}) thang (\d{1,2}) nam (20\d{2})"
 )
 _INCOME_TITLE = re.compile(r"(?:bao cao )?ket qua hoat dong kinh doanh (\d{1,2}) thang nam (20\d{2})")
+_NAMED_COMPARISON_TITLE = re.compile(
+    r"bao cao (ket qua hoat dong kinh doanh|luu chuyen tien te) "
+    r"(?:rieng|hop nhat|tong hop) giua nien do(?: tiep theo)? "
+    r"cho ky hoat dong (\d{1,2}) thang ket thuc ngay (\d{1,2}) thang (\d{1,2}) nam (20\d{2})"
+)
+_NAMED_COMPARISON_NOTE = re.compile(
+    r"\bso lieu so sanh (?:tren )?(bao cao ket qua hoat dong kinh doanh "
+    r"[^.]{0,180}?) la so lieu cua bao cao tai chinh [^.]{0,100}? "
+    r"ky hoat dong (\d{1,2}) thang ket thuc ngay (\d{1,2}) thang (\d{1,2}) nam (20\d{2})\b"
+)
+_SCOPED_INCOME_TITLE = re.compile(
+    r"bao cao ket qua hoat dong kinh doanh (rieng|hop nhat|tong hop)"
+)
+_SCOPED_REPORT_SPAN = re.compile(
+    r"bao cao tai chinh (rieng|hop nhat|tong hop) cho ky hoat dong "
+    r"tu ngay (\d{1,2}) thang (\d{1,2}) nam (20\d{2}) "
+    r"den ngay (\d{1,2}) thang (\d{1,2}) nam (20\d{2})"
+)
+_PRINTED_UNIT = re.compile(r"\bdon vi(?: tinh)? (vnd|dong viet nam|trieu vnd|trieu dong)$")
+_QUARTER_NAMES = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "1": 1, "2": 2, "3": 3, "4": 4}
+_ATTRIBUTION_LABEL = re.compile(
+    r"loi nhuan(?: lo)? sau thue cua co dong (cong ty me|khong kiem soat) (61|62)"
+)
 _ROLE = {"so cuoi nam": "closing", "so cuoi ky": "closing",
          "so dau nam": "opening", "so dau ky": "opening"}
 _CODE = re.compile(r"\d{2,4}[a-z]?")
 
 
 def _plain(text):
-    return " ".join(re.findall(r"\w+", fold(text)))
+    return " ".join(re.findall(r"[^\W_]+", fold(text)))
 
 
 def _date(day, month, year):
@@ -160,6 +183,177 @@ def _continuation(previous, table, records):
     )
 
 
+def _named_comparison_rows(index, rows, records_by_page):
+    """Resolve Kỳ này/Kỳ trước with the local title and the comparative-data note."""
+    notes = []
+    for records in records_by_page.values():
+        for record in records:
+            text = " ".join(fold(record["text"]).split())
+            for match in _NAMED_COMPARISON_NOTE.finditer(text):
+                end = _date(*match.group(3, 4, 5))
+                if end:
+                    notes.append((match[1], int(match[2]), end, record["source_unit_id"]))
+    if not notes:
+        return rows
+    periods = {}
+    for table in index["tables"].values():
+        grounding = table.get("grounding") or {}
+        if type((grounding.get("range") or {}).get("start")) is not int:
+            continue
+        title, match = _local_title(records_by_page[table["page"]], table, _NAMED_COMPARISON_TITLE)
+        if not match or not (end := _date(*match.group(3, 4, 5))):
+            continue
+        statement, months = match[1], int(match[2])
+        if not 1 <= months <= end.month or end.day != monthrange(end.year, end.month)[1]:
+            continue
+        earlier = date(end.year - 1, end.month, monthrange(end.year - 1, end.month)[1])
+        matching_notes = [source for subject, count, day, source in notes
+                          if statement in subject and (count, day) == (months, earlier)]
+        if len(matching_notes) != 1:
+            continue
+        headers = [(cell, role) for cell in table["cells"]
+                   if cell["row"] <= 3 and cell.get("colspan", 1) == cell.get("rowspan", 1) == 1
+                   and (role := _plain(cell["markdown"])) in {"ky nay", "ky truoc"}
+                   and _canonical(index, table, cell)]
+        if len(headers) != 2 or {role for _, role in headers} != {"ky nay", "ky truoc"}:
+            continue
+        (first, _), (second, _) = headers
+        if first["row"] != second["row"] or first["col"] == second["col"]:
+            continue
+        for cell, role in headers:
+            closing = end if role == "ky nay" else earlier
+            starting = date(closing.year, closing.month - months + 1, 1)
+            periods[table["table_id"], cell["col"]] = _column(
+                index, table, cell, starting, closing, "duration", title,
+                [cell["id"], matching_notes[0]],
+            )
+    return [
+        {**row, **period}
+        if (period := periods.get((row["table_id"], row["col"])))
+        and row["period_status"] == "UNRESOLVED" and row["period_reason"] == "MISSING_SOURCE_PERIOD"
+        and row.get("scope") and row.get("unit")
+        and period["column_labels"][0] in row["column_labels"]
+        else row
+        for row in rows
+    ]
+
+
+def _scoped_income_columns(index, table, records):
+    start_position = (table.get("grounding", {}).get("range") or {}).get("start")
+    if type(start_position) is not int:
+        return None
+    local = [record for record in records
+             if 0 <= start_position - record["grounding"]["range"]["end"] <= 320]
+    titles = [(record, found) for record in local
+              if (found := _SCOPED_INCOME_TITLE.fullmatch(_plain(record["text"])))]
+    spans = [(record, found) for record in local
+             if (found := _SCOPED_REPORT_SPAN.fullmatch(_plain(record["text"])))]
+    if len(titles) != 1 or len(spans) != 1 or titles[0][1][1] != spans[0][1][1]:
+        return None
+    span, match = spans[0]
+    start, end = _date(*match.group(2, 3, 4)), _date(*match.group(5, 6, 7))
+    if not start or not end or start != date(end.year, 1, 1) or end.month not in {3, 6, 9, 12}:
+        return None
+    if end.day != monthrange(end.year, end.month)[1]:
+        return None
+    scope = _SCOPE[match[1]]
+    headers = [cell for cell in table["cells"] if cell["row"] < 3 and _canonical(index, table, cell)]
+    units = [(record, found) for record in [*local, *(index["registry"][c["id"]] for c in headers)]
+             if (found := _PRINTED_UNIT.search(_plain(record["text"])))]
+    if len(units) != 1:
+        return None
+    unit_source, unit_match = units[0]
+    unit = "million_vnd" if unit_match[1].startswith("trieu ") else "vnd"
+    title, _ = titles[0]
+    columns = {}
+    for header in headers:
+        group = _plain(header["markdown"])
+        ytd = group == "luy ke"
+        if header.get("colspan", 1) != 2 or (
+            not ytd and (not group.startswith("quy ") or
+                         _QUARTER_NAMES.get(group.removeprefix("quy ")) != end.month // 3)
+        ):
+            continue
+        children = [cell for cell in headers if cell["row"] == header["row"] + 1
+                    and header["col"] <= cell["col"] < header["col"] + 2
+                    and cell.get("colspan", 1) == cell.get("rowspan", 1) == 1]
+        year_labels = {f"nam {end.year}": end.year, f"nam {end.year - 1}": end.year - 1}
+        if len(children) != 2 or {_plain(cell["markdown"]) for cell in children} != year_labels.keys():
+            continue
+        for cell in children:
+            year = year_labels[_plain(cell["markdown"])]
+            beginning = date(year, 1 if ytd else end.month - 2, 1)
+            closing = date(year, end.month, monthrange(year, end.month)[1])
+            columns[cell["col"]] = _column(
+                index, table, cell, beginning, closing, "duration", title,
+                [span["source_unit_id"], header["id"], cell["id"]],
+            )
+            columns[cell["col"]]["column_labels"].insert(0, header["markdown"])
+    return scope, unit, unit_source, title, columns
+
+
+def _scoped_income_rows(index, rows, records_by_page):
+    """Resolve grouped quarter/YTD headers from the statement's own dated cover line."""
+    unresolved = defaultdict(list)
+    for row in rows:
+        if row["period_status"] == "UNRESOLVED" and row["period_reason"] == "MISSING_SOURCE_PERIOD":
+            unresolved[row["table_id"]].append(row)
+    replacements = {}
+    for table_id, candidates in unresolved.items():
+        table = index["tables"][table_id]
+        if not (context := _scoped_income_columns(index, table, records_by_page[table["page"]])):
+            continue
+        scope, unit, unit_source, title, columns = context
+        if not columns:
+            continue
+        state = index["contexts"].get(table_id, {})
+        if state.get("scope_conflict") or state.get("scope") not in {None, scope}:
+            continue
+        cells = {cell["id"]: cell for cell in table["cells"]}
+        peers = defaultdict(list)
+        first_value_column = min(columns)
+        for cell in cells.values():
+            if cell["col"] < first_value_column:
+                peers[cell["row"]].append(cell)
+        for row in candidates:
+            value = cells.get(row["source_id"])
+            column = columns.get(row["col"])
+            if not (
+                column and value and _canonical(index, table, value)
+                and (_NUMBER.fullmatch(row["quote"]) or _COMMA_GROUPED_NUMBER.fullmatch(row["quote"]))
+                and row["scope"] in {None, scope} and row["unit"] in {None, unit}
+                and all(abs(column["column_box"][edge] - row["box"][edge]) <= 0.04
+                        for edge in ("xmin", "xmax"))
+            ):
+                continue
+            row_cells = [cell for cell in peers[row["row"]] if _canonical(index, table, cell)]
+            label = row["label"]
+            code = row["code"]
+            labels = [cell for cell in row_cells if
+                      re.sub(r"^\d+[. ]+", "", _plain(cell["markdown"])) == _plain(label)]
+            codes = [cell for cell in row_cells if cell["markdown"] == code]
+            if code is None and scope == "consolidated" and len(labels) == 1:
+                merged = _ATTRIBUTION_LABEL.fullmatch(_plain(labels[0]["markdown"]))
+                if merged and labels[0].get("colspan", 1) == 2 and (merged[1], merged[2]) in {
+                    ("cong ty me", "61"), ("khong kiem soat", "62"),
+                }:
+                    code = merged[2]
+                    label = re.sub(rf"\s+{code}\s*$", "", label).lstrip("- ")
+                    codes = labels
+            if not code or code in {"70", "71"} or len(labels) != 1 or len(codes) != 1:
+                continue
+            replacements[row["source_id"]] = {
+                **row, **{key: data for key, data in column.items() if key != "column_box"},
+                "period_reason": "REGISTERED_SCOPED_INCOME_HEADERS", "scope": scope, "unit": unit,
+                "statement": "income_statement", "heading": title["text"].strip(),
+                "label": label, "code": code, "row_source_id": labels[0]["id"],
+                "code_source_id": codes[0]["id"], "unit_source_id": unit_source["source_unit_id"],
+                "unit_page": unit_source["page"], "unit_quote": unit_source["text"],
+                "unit_box": unit_source["grounding"]["box"],
+            }
+    return [replacements.get(row["source_id"], row) for row in rows]
+
+
 def recover_interim_rows(index, rows, candidates, resolve_source_context):
     """Attach independently printed periods, scope and unit to existing registered cells."""
     records_by_page = defaultdict(list)
@@ -172,6 +366,8 @@ def recover_interim_rows(index, rows, candidates, resolve_source_context):
             and type((grounding.get("range") or {}).get("end")) is int
         ):
             records_by_page[record["page"]].append(record)
+    rows = _named_comparison_rows(index, rows, records_by_page)
+    rows = _scoped_income_rows(index, rows, records_by_page)
     declarations = _declarations(record for values in records_by_page.values() for record in values)
     if not declarations:
         return rows

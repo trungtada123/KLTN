@@ -33,6 +33,14 @@ _LITERAL_TOPIC_ALIASES = {
     "hang muc": ("hạng mục", "category", "categories"),
 }
 
+# Bilingual search vocabulary for project types. Company and partner names
+# still come from the request, independently of these lexical alternatives.
+_PROJECT_ALIASES = (
+    ("nhà máy AI", "nhà máy trí tuệ nhân tạo", "AI Factory", "AI Factories"),
+    ("trung tâm dữ liệu", "data center", "data centre"),
+    ("nhà máy bán dẫn", "semiconductor plant", "semiconductor fab"),
+)
+
 
 def fold_text(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text.casefold().replace("đ", "d"))
@@ -43,6 +51,20 @@ def fold_text(text: str) -> str:
 def _contains(text: str, alias: str) -> bool:
     phrase = fold_text(alias)
     return bool(phrase and re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text))
+
+
+def project_aliases(project: str) -> tuple[str, ...]:
+    folded = fold_text(project)
+    return next((group for group in _PROJECT_ALIASES if any(
+        fold_text(alias) == folded for alias in group
+    )), (project,))
+
+
+def literal_project_types(question: str) -> tuple[str, ...]:
+    folded = fold_text(question)
+    return tuple(group[0] for group in _PROJECT_ALIASES if any(
+        _contains(folded, alias) for alias in group
+    ))
 
 
 # These are search alternatives for direction/event classes, not declarations
@@ -404,6 +426,30 @@ _RECENT_TOPIC_ALIASES = (
         ("Basel", "BCBS", "Basel Committee on Banking Supervision"),
     ),
 )
+_DIVIDEND_PLAN_ALIASES = (
+    "phương án cổ tức", "phương án trả cổ tức", "phương án chi trả cổ tức",
+    "kế hoạch cổ tức", "kế hoạch trả cổ tức", "kế hoạch chi trả cổ tức",
+)
+_BUSINESS_TOPIC = r"(?:hoat dong kinh doanh|kinh doanh|business operations)"
+_BUSINESS_NEWS = re.compile(
+    rf"\b(?:tin(?: (?:tuc|gi|moi))* (?:ve )?(?P<topic>{_BUSINESS_TOPIC})|business news)\b"
+)
+_BUSINESS_LIST_ITEM = rf"(?:{_BUSINESS_TOPIC}|doanh thu|loi nhuan|hop dong|co tuc)"
+_BUSINESS_ALTERNATIVES = re.compile(
+    rf"\b(?:ve|about) (?P<items>(?:{_BUSINESS_LIST_ITEM} ){{1,3}}(?:hoac|or) "
+    rf"{_BUSINESS_LIST_ITEM})\b"
+)
+_BUSINESS_EVIDENCE = (
+    "kết quả kinh doanh", "doanh thu", "lợi nhuận", "sản lượng", "đơn hàng",
+    "ký hợp đồng", "trúng thầu", "ra mắt sản phẩm", "ra mắt dịch vụ", "mở rộng sản xuất",
+    "revenue", "earnings", "signed a contract", "product launch",
+)
+_REGISTERED_SHARE_TRADE = re.compile(
+    r"(?:giao dich )?dang ky (?:giao dich )?"
+    r"(?P<side>mua|ban)(?: (?:co phieu|co phan|quyen mua(?: co phieu)?))?"
+)
+_REGISTERED_PURCHASE = ("đăng ký mua", "đăng ký nhận chuyển nhượng")
+_REGISTERED_SALE = ("đăng ký bán", "đăng ký chuyển nhượng")
 
 _BRAND_RANKING = re.compile(
     r"\b(?:bang xep hang|xep hang|top) (?:[0-9]+ )?(?:cac )?thuong hieu "
@@ -442,10 +488,27 @@ def _recent_topic_group(phrase: str, original: str) -> tuple[str, ...]:
 
 
 def _recent_topic_groups(phrase: str, original: str) -> tuple[tuple[str, ...], ...]:
+    if re.fullmatch(_BUSINESS_TOPIC, phrase) or phrase == "business news":
+        return (_BUSINESS_EVIDENCE,)
+    if trade := _REGISTERED_SHARE_TRADE.fullmatch(phrase):
+        side = trade["side"]
+        if re.search(rf"\bdang ky (?:giao dich )?{side}\b", original):
+            actions = _REGISTERED_PURCHASE if side == "mua" else _REGISTERED_SALE
+            assets = ("quyền mua",) if _contains(original, "quyen mua") else ("cổ phiếu", "cổ phần")
+            return actions, assets
+    # These reporting phrases name the same dividend plan. Match the complete
+    # topic so cash/share qualifiers keep their more specific source contract.
+    if phrase in {fold_text(alias) for alias in _DIVIDEND_PLAN_ALIASES}:
+        return (_DIVIDEND_PLAN_ALIASES,)
     if _PRIVATE_EQUITY_OFFERING.fullmatch(phrase):
         return _PRIVATE_EQUITY_ALIASES, _PRIVATE_EQUITY_TERMS
     if re.fullmatch(_ROBOTICS_COMPETITION, phrase):
         return (_ROBOTICS_COMPETITION_TERMS,)
+    if re.fullmatch(r"hop tac (?:ve |trong )?(?:san xuat|phat trien) thep", phrase):
+        return (
+            (*_PARTNERSHIP_TERMS, "phối hợp"),
+            ("sản xuất thép", "loại thép", "dòng thép", "mác thép", "steel production"),
+        )
     if _TAX_DECLARATION_REQUEST.search(original) and _SANCTION_REQUEST.search(original):
         if _TAX_PENALTY_TOPIC.fullmatch(phrase):
             return _TAX_DECLARATION_TERMS, _SANCTION_TERMS
@@ -640,6 +703,11 @@ def bind_recent_topics(
     )
     if event and not event_repeats_topics:
         topics.append(event)
+    if not topics:
+        if alternatives := _BUSINESS_ALTERNATIVES.search(original):
+            topics.extend(re.findall(_BUSINESS_LIST_ITEM, alternatives["items"]))
+        elif business := _BUSINESS_NEWS.search(original):
+            topics.append(business["topic"] or "business news")
     groups: list[tuple[str, ...]] = []
     ipo_policy = bool(_IPO_REQUEST.search(original) and _REGULATORY_REQUEST.search(original))
     if ipo_policy:
@@ -705,6 +773,21 @@ def bind_recent_topics(
     if any("IPO" in group for group in groups) and _VIETNAM_ALIASES in groups:
         groups[groups.index(_VIETNAM_ALIASES)] = _VIETNAM_IPO_ALIASES
     subjects = " ".join(group[0] for group in focus.subject_groups[:3])
+    # A literal list ending in an alternative can be answered by any listed
+    # topic. Preserve compound groups that need evidence for both parts.
+    if len(topics) == len(groups) and len(groups) >= 2 and _BUSINESS_EVIDENCE in groups:
+        ordered = sorted(map(fold_text, topics), key=original.find)
+        prefix = " ".join(ordered[:-1])
+        if any(_contains(original, f"{prefix} {joiner} {ordered[-1]}") for joiner in ("hoac", "or")):
+            queries = tuple(
+                f"{subjects} {_display_phrase(group[0], question)}".strip() for group in groups
+            )
+            return replace(
+                focus,
+                required_topic_groups=(tuple(dict.fromkeys(term for group in groups for term in group)),),
+                search_queries=queries,
+                require_topic_passage=True,
+            )
     keywords = " ".join(_display_phrase(group[0], question) for group in groups)
     query = f"{subjects} {keywords}".strip()
     # Keep the core topic and any issuer. For issuer-free requests, keep a

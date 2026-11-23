@@ -4,6 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from app.api.v1 import credentials
 from app.api.v1 import portfolio as api
 from app.contexts.market.infrastructure.ssi_v3_stream import SsiV3MarketEvent
 from app.contexts.portfolio.infrastructure.ssi_capture import capture_ssi_snapshot
@@ -140,11 +141,13 @@ def boundary(monkeypatch):
     Client.position_rows = []
     Client.wrong_ppmmr = False
     monkeypatch.setattr(api, "SsiTradingClient", Client)
-    monkeypatch.setattr(
-        api,
-        "get_settings",
-        lambda: SimpleNamespace(ssi_live_enabled=True, ssi_stream_url="wss://test.invalid"),
+    settings = SimpleNamespace(
+        ssi_live_enabled=True,
+        ssi_stream_url="wss://test.invalid",
+        account_auth_enabled=False,
     )
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(credentials, "get_settings", lambda: settings)
     monkeypatch.setenv("SSI_CAPTURE_ENABLED", "false")
 
     async def quotes(token, tickers, **kwargs):

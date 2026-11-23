@@ -13,7 +13,7 @@ import { MarkdownAnswer } from "../chat/ChatConversationPage";
 import { queryProgressLabel } from "../chat/queryProgress";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, sectionWarnings } from "../news/newsWarnings";
-import { hasSimulatedMarketClaims, nonSynthesisWarnings } from "../news/newsPresentation";
+import { compactLegacyNewsAnswer, hasSimulatedMarketClaims, nonSynthesisWarnings } from "../news/newsPresentation";
 
 export function EvidencePage() {
   const { traceId = "" } = useParams();
@@ -59,9 +59,10 @@ export function EvidencePage() {
   const result = trace.data;
   const containsSimulation = hasSimulatedMarketClaims(result.claims)
     || (result.sections ?? []).some((section) => section.service === "market" && hasSimulatedMarketClaims(section.claims));
+  const readableAnswer = compactLegacyNewsAnswer(result.answer);
   const answer = result.status !== "success" && result.claims.length === 0
-    ? queryProgressLabel(result.answer)
-    : result.answer;
+    ? queryProgressLabel(readableAnswer)
+    : readableAnswer;
   const visibleWarnings = nonSynthesisWarnings([...result.warnings, ...(result.sections ?? []).flatMap(sectionWarnings)]);
 
   return (
@@ -146,6 +147,7 @@ export function EvidencePage() {
         <dl>
           <div><dt>Trace ID</dt><dd><code>{result.trace_id}</code></dd></div>
           <div><dt>Dataset snapshot</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>
+          {result.warnings.length > 0 && <div><dt>Mã xử lý</dt><dd>{result.warnings.map((warning, index) => <code key={`${warning}-${index}`}>{warning}{index < result.warnings.length - 1 ? ", " : ""}</code>)}</dd></div>}
         </dl>
       </details>
 

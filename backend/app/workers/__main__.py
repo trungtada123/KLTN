@@ -13,6 +13,11 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--news", action="store_true", help="Refresh approved news RSS")
     group.add_argument(
+        "--market-full",
+        action="store_true",
+        help="Discover, backfill and stream every SSI cash-market symbol",
+    )
+    group.add_argument(
         "--market", action="store_true", help="Ingest SSI history and consume SSI realtime"
     )
     parser.add_argument("--once", action="store_true")
@@ -27,7 +32,19 @@ def main() -> None:
     if not 20 <= args.history_days <= 1000:
         parser.error("History days must be between 20 and 1000")
     logging.basicConfig(level=logging.INFO)
-    if args.news:
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    if args.market_full:
+        from app.workers.full_market import run_full_market
+
+        try:
+            result = asyncio.run(run_full_market(once=args.once))
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            return
+        if result:
+            print(json.dumps(result, ensure_ascii=False, default=str))
+            if args.once and result.get("phase") != "ready":
+                raise SystemExit(2)
+    elif args.news:
         asyncio.run(run_news_worker(interval, once=args.once))
     else:
         from app.workers.market import run_market_worker

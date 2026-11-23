@@ -1,0 +1,22 @@
+[
+  {"question": "Tóm tắt giúp tui tình hình danh mục đang xem.", "intents": ["overview"]},
+  {"question": "Tui đang dồn tiền cổ phiếu vào mã nào nhiều nhất vậy?", "intents": ["allocation"]},
+  {"question": "Cho mình xem tỷ trọng từng mã trong phần cổ phiếu.", "intents": ["allocation"]},
+  {"question": "Mức độ tập trung danh mục của tui thế nào?", "intents": ["allocation"]},
+  {"question": "Mã nào đang kéo khoản lỗ chưa chốt của tui xuống nhiều nhất?", "intents": ["unrealized_pnl"]},
+  {"question": "Các cổ phiếu đang giữ tổng cộng đang lời hay lỗ so với giá vốn?", "intents": ["unrealized_pnl"]},
+  {"question": "Mình muốn biết mã nào đóng góp lãi nhiều nhất lúc này.", "intents": ["unrealized_pnl"]},
+  {"question": "So giá hiện có với giá vốn, danh mục đang như thế nào?", "intents": ["unrealized_pnl"]},
+  {"question": "Nếu HPG tụt giảm 10% thì phần cổ phiếu tui bị ảnh hưởng bao nhiêu?", "intents": ["price_scenario"], "ticker": "HPG", "change_percent": "-10"},
+  {"question": "Giả sử FPT tăng 5% và các mã khác đứng yên thì sao?", "intents": ["price_scenario"], "ticker": "FPT", "change_percent": "5"},
+  {"question": "HPG rớt 2,5% thì phần cổ phiếu tui mất khoảng bao nhiêu?", "intents": ["price_scenario"], "ticker": "HPG", "change_percent": "-2.5"},
+  {"question": "Nếu FPT nhích tăng 1 phần trăm thì danh mục thay đổi ra sao?", "intents": ["price_scenario"], "ticker": "FPT", "change_percent": "1"},
+  {"question": "Tui muốn mô phỏng HPG giảm 20%, giữ nguyên mọi thứ còn lại.", "intents": ["price_scenario"], "ticker": "HPG", "change_percent": "-20"},
+  {"question": "Nếu FPT tăng 0,5% thì phần cổ phiếu tui tăng bao nhiêu?", "intents": ["price_scenario"], "ticker": "FPT", "change_percent": "0.5"},
+  {"question": "Các mã tui đang giữ gần đây có tin gì đáng đọc không?", "intents": ["news"]},
+  {"question": "Xem các công bố mới liên quan tới danh mục của mình.", "intents": ["news"]},
+  {"question": "Tìm tin có nguồn về những cổ phiếu trong tiểu khoản đang chọn giúp mình.", "intents": ["news"]},
+  {"question": "Tui đang tập trung tiền ở đâu và tổng lãi lỗ chưa chốt ra sao?", "intents": ["allocation", "unrealized_pnl"]},
+  {"question": "Cho mình cả tỷ trọng cổ phiếu lẫn tin mới của các mã đang có.", "intents": ["allocation", "news"]},
+  {"question": "Lời lỗ hiện tại thế nào, với có tin gì mới về những mã tui nắm không?", "intents": ["unrealized_pnl", "news"]}
+]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -11,7 +12,7 @@ from app.api.v1.market import provider as market_provider
 from app.contexts.backtesting.domain import BacktestConfig, run_equal_weight
 from app.contexts.market.infrastructure.sqlalchemy_provider import SqlAlchemyMarketDataProvider
 from app.core.config import get_settings
-from app.db.models import DatasetSnapshotRecord
+from app.db.models import DatasetSnapshotRecord, MarketQueryScopeRecord, MarketFullSnapshotRecord
 from app.db.session import _session_factory
 
 router = APIRouter(prefix="/backtests", tags=["backtests"])
@@ -28,7 +29,7 @@ class BacktestRequest(BaseModel):
     sell_tax_bps: Decimal = Field(default=Decimal("10"), ge=0, le=1000)
     slippage_bps: Decimal = Field(default=Decimal("5"), ge=0, le=1000)
     lot_size: int = Field(default=1, gt=0, le=100000)
-    dataset_snapshot_id: str = Field(default="fixture-core-v0", min_length=1, max_length=128)
+    dataset_snapshot_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _json_decimal(value: Decimal) -> float:
@@ -38,10 +39,19 @@ def _json_decimal(value: Decimal) -> float:
 def _resolve_provider(snapshot_id: str):
     """Resolve a provider whose rows are pinned to the requested snapshot."""
 
-    if market_provider.provider_name == "fixture":
-        if snapshot_id != "fixture-core-v0":
-            raise LookupError("fixture mode only supports fixture-core-v0")
-        return market_provider, None
+    if snapshot_id == "fixture-core-v0":
+        if (
+            get_settings().market_data_mode != "fixture"
+            or market_provider.provider_name != "fixture"
+        ):
+            raise ValueError(
+                "Dữ liệu mẫu không được dùng trong chế độ live/database. Hãy chọn snapshot SSI."
+            )
+        return market_provider, {
+            "data_kind": "fixture",
+            "provider": "fixture",
+            "label": "Dữ liệu mẫu",
+        }
     settings = get_settings()
     factory = _session_factory(settings.database_url)
     with factory() as session:
@@ -53,18 +63,47 @@ def _resolve_provider(snapshot_id: str):
         )
         if snapshot is None:
             raise LookupError("published dataset snapshot was not found")
-        metadata = {"as_of": snapshot.as_of, "content_hash": snapshot.content_hash}
+        if session.get(MarketQueryScopeRecord, snapshot_id) is not None:
+            raise ValueError(
+                "Chọn snapshot ETL lịch sử; snapshot phạm vi SQL không phải đầu vào backtest."
+            )
+        from app.contexts.market.application.snapshot_catalog import describe_snapshot
+
+        metadata = describe_snapshot(session, snapshot)
+        if not metadata["row_count"]:
+            raise ValueError("Snapshot không có lịch sử thị trường hợp lệ.")
+        if metadata["data_kind"] == "fixture" and settings.market_data_mode != "fixture":
+            raise ValueError("Dữ liệu mẫu không được dùng trong chế độ live/database.")
     return SqlAlchemyMarketDataProvider(factory, snapshot_id=snapshot_id), metadata
 
 
 @router.post("")
 def run_backtest(request: BacktestRequest) -> dict[str, object]:
     try:
-        resolved_provider, snapshot_metadata = _resolve_provider(request.dataset_snapshot_id)
+        snapshot_id = request.dataset_snapshot_id
+        if snapshot_id is None:
+            if get_settings().market_data_mode != "fixture":
+                raise ValueError(
+                    "Hãy chọn dataset_snapshot_id trước khi chạy backtest dữ liệu thật."
+                )
+            snapshot_id = "fixture-core-v0"
+        resolved_provider, snapshot_metadata = _resolve_provider(snapshot_id)
         requested_tickers = request.tickers or [
             item.ticker for item in resolved_provider.list_instruments()
         ]
+        if len(requested_tickers)>50:
+            raise ValueError("Snapshot toàn thị trường: hãy chọn rõ từ 1 đến 50 mã cho từng phép thử.")
         tickers = tuple(ticker.upper() for ticker in requested_tickers)
+        if snapshot_id != 'fixture-core-v0':
+            with _session_factory(get_settings().database_url)() as db:
+                full=db.get(MarketFullSnapshotRecord,snapshot_id)
+                if full:
+                    unsupported=[t for t in tickers if full.manifest['symbols'].get(t,{}).get('asset_type') not in
+                                 {'Stock'}]
+                    if unsupported:
+                        raise ValueError("Loại tài sản chưa được simulator hỗ trợ: "+', '.join(unsupported))
+        if len(set(tickers)) != len(tickers):
+            raise ValueError("backtest tickers must be unique")
         bars = {
             ticker: tuple(
                 bar
@@ -81,6 +120,7 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
         # SSI pilot cache contains only selected sessions).  The simulator
         # requires a common timeline, so retain the intersection instead of
         # failing with a misleading validation error.
+        input_sessions = {ticker: len(rows) for ticker, rows in bars.items()}
         if bars:
             common_timestamps = set.intersection(
                 *(set(bar.timestamp for bar in ticker_bars) for ticker_bars in bars.values())
@@ -91,21 +131,9 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
                     for ticker, ticker_bars in bars.items()
                 }
             else:
-                # Mixed SSI cache/synthetic datasets may use different
-                # intraday timestamps for the same trading dates. Align by
-                # ordinal session so the deterministic simulator can still
-                # operate on the requested window.
-                anchor = next(iter(bars.values()))
-                count = min(len(items) for items in bars.values())
-                timestamps = [bar.timestamp for bar in anchor[:count]]
-                bars = {
-                    ticker: tuple(bar.__class__(
-                        ticker=bar.ticker, timestamp=timestamps[index],
-                        open=bar.open, high=bar.high, low=bar.low, close=bar.close,
-                        volume=bar.volume, available_at=bar.available_at,
-                    ) for index, bar in enumerate(items[:count]))
-                    for ticker, items in bars.items()
-                }
+                raise ValueError(
+                    "Không có phiên giao dịch chung giữa các mã; không thể ghép dữ liệu khác ngày."
+                )
         config = BacktestConfig(
             universe=tickers,
             initial_cash=request.initial_cash,
@@ -115,7 +143,7 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
             slippage_bps=request.slippage_bps,
             lot_size=request.lot_size,
             strategy_id=request.strategy_id,  # type: ignore[arg-type]
-            dataset_snapshot_id=request.dataset_snapshot_id,
+            dataset_snapshot_id=snapshot_id,
         )
         result = run_equal_weight(bars, config)
         benchmark = None
@@ -129,7 +157,7 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
                 slippage_bps=request.slippage_bps,
                 lot_size=request.lot_size,
                 strategy_id="BKT-0",
-                dataset_snapshot_id=request.dataset_snapshot_id,
+                dataset_snapshot_id=snapshot_id,
             )
             benchmark = run_equal_weight(bars, benchmark_config)
     except (KeyError, LookupError, ValueError, IndexError) as exc:
@@ -137,10 +165,15 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
     return {
         "strategy_id": result.strategy_id,
         "config_hash": result.config_hash,
-        "dataset_snapshot_id": request.dataset_snapshot_id,
+        "dataset_snapshot_id": snapshot_id,
         "dataset_snapshot": snapshot_metadata,
-        "start_at": result.start_at,
-        "end_at": result.end_at,
+        "calendar_alignment": {
+            "policy": "exact_timestamp_intersection",
+            "input_sessions": input_sessions,
+            "common_sessions": len(next(iter(bars.values()), ())),
+        },
+        "start_at": result.start_at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")),
+        "end_at": result.end_at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")),
         "initial_cash": _json_decimal(result.initial_cash),
         "final_equity": _json_decimal(result.final_equity),
         "total_return": _json_decimal(result.total_return),
@@ -157,7 +190,7 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
         ),
         "trades": [
             {
-                "timestamp": trade.timestamp,
+                "timestamp": trade.timestamp.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")),
                 "ticker": trade.ticker,
                 "side": trade.side,
                 "quantity": _json_decimal(trade.quantity),
@@ -170,7 +203,7 @@ def run_backtest(request: BacktestRequest) -> dict[str, object]:
         ],
         "equity_curve": [
             {
-                "timestamp": point.timestamp,
+                "timestamp": point.timestamp.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")),
                 "cash": _json_decimal(point.cash),
                 "market_value": _json_decimal(point.market_value),
                 "equity": _json_decimal(point.equity),

@@ -8,6 +8,9 @@ export type FinancialReportDocument = {
   ticker: string | null;
   company_name?: string | null;
   period: string | null;
+  period_end?: string | null;
+  catalog_scope?: "separate" | "consolidated" | "combined" | null;
+  catalog_current?: boolean;
   provenance: "research_bundle" | "ssc" | "hnx" | "cafef";
   status: "ready" | "pending_parse";
 };
@@ -51,12 +54,14 @@ export type FinancialReportTurn = {
     pdf_passages?: number;
   };
   coverage?: { verified_parts: number; unverified_requested_parts: string[] };
+  request_context?: { answer_path?: string; summary_point_sources?: string[][] };
   clarification_kind?: "report_selection" | "ai_report_dialogue";
   revision: number;
   answer: string;
   options: FinancialReportOption[];
   citations: FinancialReportCitation[];
   verified_fact?: FinancialVerifiedFact;
+  publication_validation?: { valid: boolean; source_id?: string };
   candidate_sources?: FinancialReportCitation[];
   candidate_pdf_available?: boolean;
   retry_followup?: FinancialFollowup;
@@ -101,6 +106,7 @@ export class FinancialReportsError extends Error {
 async function request(path: string, signal?: AbortSignal, body?: object): Promise<Response> {
   const response = await fetch(`${apiBase}/financial-reports${path}`, {
     method: body === undefined ? "GET" : "POST",
+    credentials: "include",
     headers: { ...conversationKeyHeader(), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,

@@ -20,7 +20,7 @@ import {
 import { queryApi } from "../../api/queryApi";
 import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel } from "../news/newsWarnings";
-import { finalSynthesisMode, hasSimulatedMarketClaims, uniqueNewsCounts, warningsWithoutSynthesisMarkers } from "../news/newsPresentation";
+import { chatWarnings, finalSynthesisMode, hasSimulatedMarketClaims, newsAnswerText, newsAnswerWarnings, newsProcessingWarnings, processingWarnings, uniqueNewsCounts } from "../news/newsPresentation";
 import { Link } from "react-router";
 
 function MarkdownAnswer({ text }: { text: string }) {
@@ -86,6 +86,7 @@ export function ChatPage() {
   });
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState<string | null>(null);
+  const [answeredQuestion, setAnsweredQuestion] = useState("");
   const [result, setResult] = useState<Awaited<ReturnType<typeof queryApi.ask>> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -93,8 +94,11 @@ export function ChatPage() {
   const [snapshotId, setSnapshotId] = useState("");
   const [newsMode, setNewsMode] = useState<"auto" | "live" | "snapshot">("auto");
   const newsCounts = result ? uniqueNewsCounts(result.claims) : { articles: 0, sources: 0 };
+  const isNews = result ? newsCounts.articles > 0 || result.dataset_snapshot_id.startsWith("news-") : false;
   const synthesisMode = result ? finalSynthesisMode(result.warnings) : null;
-  const visibleWarnings = result ? warningsWithoutSynthesisMarkers(result.warnings) : [];
+  const readableAnswer = newsAnswerText(answer ?? "", answeredQuestion, result?.claims ?? [], result?.warnings ?? []);
+  const processingCodes = result ? isNews ? newsProcessingWarnings(result.warnings) : processingWarnings(result.warnings) : [];
+  const visibleWarnings = result ? isNews ? newsAnswerWarnings(result.warnings, readableAnswer) : chatWarnings(result.warnings) : [];
 
   async function handleAsk(queryText: string) {
     if (!queryText.trim()) return;
@@ -103,6 +107,7 @@ export function ChatPage() {
     try {
       const response = await queryApi.ask(queryText.trim(), { asOf: asOf ? new Date(asOf).toISOString() : undefined, snapshotId: snapshotId.trim() || undefined, newsMode: newsMode === "auto" ? undefined : newsMode });
       setAnswer(response.answer);
+      setAnsweredQuestion(queryText.trim());
       setResult(response);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Không thể gọi API query");
@@ -250,27 +255,34 @@ export function ChatPage() {
           {result && hasSimulatedMarketClaims(result.claims) && (
             <p className="chat-answer-warnings" role="note">Dữ liệu thị trường mô phỏng</p>
           )}
-          <MarkdownAnswer text={answer} />
-          {(newsCounts.articles > 0 || synthesisMode) && (
-            <div className="news-answer-meta" aria-label="Nguồn tin và cách tổng hợp">
-              {newsCounts.articles > 0 && (
+          <MarkdownAnswer text={readableAnswer} />
+          {isNews && visibleWarnings.length > 0 && <div className="news-answer-notes" role="note" aria-label="Lưu ý về kết quả">
+            {[...new Set(visibleWarnings.map(newsWarningLabel))].map((warning) => <p key={warning}>{warning}</p>)}
+          </div>}
+          {newsCounts.articles > 0 && (
+            <div className="news-answer-meta" aria-label="Nguồn tin">
                 <div className="news-answer-count">
                   <FileText size={16} aria-hidden="true" />
                   <span><strong>{newsCounts.articles} bài</strong> từ <strong>{newsCounts.sources} nguồn</strong></span>
                 </div>
-              )}
+            </div>
+          )}
+          {(synthesisMode || processingCodes.length > 0) && (
+            <details className="news-processing-details">
+              <summary>Chi tiết xử lý</summary>
               {synthesisMode && (
-                <div className={`news-synthesis-mode ${synthesisMode.tone === "warning" ? "warning" : ""}`} role={synthesisMode.tone === "warning" ? "status" : undefined}>
+                <div className={`news-synthesis-mode ${synthesisMode.tone === "warning" ? "warning" : ""}`}>
                   <span>Chế độ tổng hợp cuối</span>
                   <strong>{synthesisMode.label}</strong>
                   <small>{synthesisMode.description}</small>
                 </div>
               )}
-            </div>
+              {processingCodes.length > 0 && <ul>{processingCodes.map((code) => <li key={code}><code>{code}</code></li>)}</ul>}
+            </details>
           )}
           {result?.dataset_snapshot_id.startsWith("news-") && <small>Bộ dữ liệu đã chốt: <code>{result.dataset_snapshot_id}</code></small>}
           {result && <Link to={`/evidence/${encodeURIComponent(result.trace_id)}`}>Mở toàn bộ bằng chứng</Link>}
-          {result && visibleWarnings.length > 0 && <details className="notice warning">
+          {result && !isNews && visibleWarnings.length > 0 && <details className="notice warning">
             <summary>Giới hạn dữ liệu của câu trả lời</summary>
             <ul>{visibleWarnings.map((warning) => <li key={warning}>{newsWarningLabel(warning)}</li>)}</ul>
           </details>}

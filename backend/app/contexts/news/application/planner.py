@@ -5,16 +5,23 @@ from __future__ import annotations
 import calendar
 import re
 import unicodedata
+from dataclasses import asdict
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
+from app.contexts.news.application.disclosure_intent import (
+    corporate_disclosure_requested,
+    dividend_time_is_event_schedule,
+)
+from app.contexts.news.application.event_scope import has_only_dividend_fiscal_year, named_news_scope
 from app.contexts.news.application.research_intent import (
     news_research_intent,
     news_research_search_text,
 )
-from app.contexts.news.domain.models import NewsQuery
+from app.contexts.news.application.search_focus import bind_scoped_event
+from app.contexts.news.domain.models import NewsQuery, NewsQueryFocus, NewsWindowBasis
 
 VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _DEFAULT_WINDOW = timedelta(days=7)
@@ -34,6 +41,11 @@ def _slug(value: str) -> str:
 
 _UNIVERSE_ROWS = tuple(UNIVERSE)
 _TICKER_NAMES = {ticker.upper(): name for ticker, _exchange, name, _sector in _UNIVERSE_ROWS}
+_TICKER_NAMES.update({
+    "BSR": "Lọc hóa dầu Bình Sơn",
+    "ORS": "Chứng khoán Tiên Phong",
+    "TLG": "Tập đoàn Thiên Long",
+})
 _TICKER_SECTORS = {ticker.upper(): sector for ticker, _exchange, _name, sector in _UNIVERSE_ROWS}
 AMBIGUOUS_TICKER_WORDS = frozenset({"BID", "CEO", "DIG", "GAS", "HAG", "PAN", "POW"})
 
@@ -48,6 +60,8 @@ _COMPANY_ALIASES.update(
     {
         "fpt corp": "FPT",
         "fpt retail": "FRT",
+        "fpt shop": "FRT",
+        "nha thuoc long chau": "FRT",
         "hcm securities": "HCM",
         "vietcombank": "VCB",
         "ngoai thuong": "VCB",
@@ -69,8 +83,22 @@ _COMPANY_ALIASES.update(
         "mobile world": "MWG",
         "petrolimex": "PLX",
         "vinamilk": "VNM",
+        "thien long": "TLG",
+        "tien phong securities": "ORS",
         "ssi securities": "SSI",
     }
+)
+_COMPANY_ALIAS_PATTERNS = tuple(
+    (
+        ticker,
+        re.compile(
+            r"(?<![a-z0-9])"
+            + r"[\s\-–]+".join(re.escape(word) for word in alias.split())
+            + r"(?![a-z0-9])"
+        ),
+    )
+    for alias, ticker in sorted(_COMPANY_ALIASES.items(), key=lambda item: -len(item[0]))
+    if alias and alias.upper() != ticker
 )
 
 _SECTOR_ALIASES = {
@@ -255,6 +283,10 @@ def _known_ticker(value: str | None) -> str | None:
     return normalized if normalized in _TICKER_NAMES else None
 
 
+def is_catalog_ticker(value: str) -> bool:
+    return value.upper() in _TICKER_NAMES
+
+
 def _is_vnd_currency_occurrence(question: str, start: int, end: int) -> bool:
     before = _slug(question[max(0, start - 64) : start])
     after = _slug(question[end : end + 64])
@@ -287,11 +319,12 @@ def _extract_entities(
     *,
     user_query: bool = False,
 ) -> tuple[list[str], list[str]]:
-    folded = _slug(news_research_search_text(question))
+    search_text = news_research_search_text(question)
+    folded = _slug(search_text)
     telecom_mention = re.search(r"\bfpt telecom\b", folded) is not None
-    retail_mention = re.search(r"\bfpt (?:digital )?retail\b", folded) is not None
+    retail_mention = re.search(r"\bfpt (?:(?:digital )?retail|shop)\b", folded) is not None
     explicit_parent = re.search(r"\bfpt (?:corporation|corp)\b", folded) is not None
-    standalone_parent = re.search(r"\bfpt\b(?!\s+(?:telecom|(?:digital )?retail))", folded)
+    standalone_parent = re.search(r"\bfpt\b(?!\s+(?:telecom|(?:digital )?retail|shop)\b)", folded)
     suppress_parent_fpt = (telecom_mention or retail_mention) and not (
         explicit_parent or standalone_parent
     )
@@ -308,7 +341,12 @@ def _extract_entities(
     standalone_hcm = re.search(r"(?<!tp )(?<!thanh pho )\bhcm\b(?! city)", folded)
     suppress_hcm = hcm_city_mention and not (hcm_securities_mention or standalone_hcm)
     tickers: list[str] = []
-    preferred = _known_ticker(context_ticker)
+    supplied = (context_ticker or "").strip().upper()
+    preferred = _known_ticker(supplied)
+    if not preferred and re.fullmatch(r"[A-Z][A-Z0-9]{2,5}", supplied):
+        # A structured ticker field is a search constraint, even outside the
+        # fixture universe. Retrieval still requires the symbol in the source.
+        preferred = supplied
     if preferred and not (
         (preferred == "FPT" and suppress_parent_fpt) or (preferred == "HCM" and suppress_hcm)
     ):
@@ -362,19 +400,15 @@ def _extract_entities(
         if candidate:
             tickers.append(candidate)
 
-    for alias, ticker in sorted(
-        _COMPANY_ALIASES.items(), key=lambda pair: len(pair[0]), reverse=True
-    ):
-        # The universe includes ticker symbols as aliases. Symbol resolution
-        # above preserves offsets for currency disambiguation; do not add a
-        # plain symbol back through the broad company-name matcher.
-        if alias.upper() == ticker:
-            continue
+    # Keep clause punctuation when matching names. For instance, the words
+    # "nội địa hóa, phát triển" are not an issuer mention.
+    issuer_text = _fold(search_text)
+    for ticker, pattern in _COMPANY_ALIAS_PATTERNS:
         if ticker == "FPT" and suppress_parent_fpt:
             continue
         if ticker == "HCM" and suppress_hcm:
             continue
-        if alias and re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", folded):
+        if pattern.search(issuer_text):
             tickers.append(ticker)
 
     for match in re.finditer(r"(?<![A-Za-z0-9])vnd(?![A-Za-z0-9])", question, re.IGNORECASE):
@@ -403,7 +437,7 @@ def _extract_entities(
 def resolve_tickers(
     text: str, context_ticker: str | None = None, *, user_query: bool = False,
 ) -> list[str]:
-    """Resolve only supported ticker symbols and unambiguous company aliases."""
+    """Resolve ticker context and recognized symbols or aliases in prose."""
     return _extract_entities(text, context_ticker, user_query=user_query)[0]
 
 
@@ -505,6 +539,59 @@ def _historical_month_bounds(question: str, as_of: datetime) -> tuple[datetime, 
     return start, min(end, as_of)
 
 
+_NEWS_DATE = r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4})(?!\d)"
+
+
+def _parsed_news_dates(question: str) -> list[date]:
+    candidates = re.finditer(_NEWS_DATE, question)
+    return [parsed for match in candidates if (parsed := _parse_date(match.group(1)))]
+
+
+def news_knowledge_day(question: str) -> date | None:
+    """Read an explicit historical knowledge cutoff independently of the article date."""
+    matches = re.findall(r"\b(?:tinh (?:den|toi)|as of|as at) (?:ngay )?" + _NEWS_DATE,
+                         _fold(question))
+    if len(matches) != 1 or len(_parsed_news_dates(question)) != 1:
+        return None
+    return _parse_date(matches[0])
+
+
+def news_knowledge_boundary(day: date, clock: datetime) -> datetime:
+    next_day = datetime.combine(day + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ)
+    return min(clock, next_day.astimezone(UTC) - timedelta(microseconds=1))
+
+
+def news_requested_day(question: str) -> date | None:
+    if dividend_time_is_event_schedule(question) or news_knowledge_day(question):
+        return None
+    dates = _parsed_news_dates(question)
+    return dates[0] if len(dates) == 1 else None
+
+
+def news_relative_day(question: str, as_of: datetime) -> date | None:
+    folded = _slug(question)
+    today = bool(re.search(r"\b(?:today|hom nay|ngay nay|current day)\b", folded))
+    yesterday = bool(re.search(r"\b(?:yesterday|hom qua)\b", folded))
+    if today == yesterday:
+        return None
+    return as_of.astimezone(VIETNAM_TZ).date() - timedelta(days=int(yesterday))
+
+
+def news_publication_month(question: str) -> tuple[date, date] | None:
+    match = re.search(
+        r"\b(?:(?:tin|bai(?: bao| viet)?)(?: [a-z0-9]+){0,4} trong kho|"
+        r"(?:tin|bai(?: bao| viet)?) (?:dang|trong)|trong kho tin) "
+        r"(?:(dau|giua|cuoi) )?thang (\d{1,2})[/-](20\d{2})\b",
+        _fold(question),
+    )
+    if match is None or not 1 <= (month := int(match[2])) <= 12:
+        return None
+    year = int(match[3])
+    last = calendar.monthrange(year, month)[1]
+    first, last = {"dau": (1, 10), "giua": (11, 20), "cuoi": (21, last)}.get(match[1], (1, last))
+    return date(year, month, first), date(year, month, last)
+
+
 def _date_bounds(
     question: str, period: str | None, as_of: datetime
 ) -> tuple[datetime, datetime, bool]:
@@ -517,11 +604,10 @@ def _date_bounds(
     if historical_month:
         return historical_month[0], historical_month[1], True
 
-    date_patterns = re.finditer(
-        r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4})(?!\d)",
-        question,
+    parsed_dates = (
+        [] if dividend_time_is_event_schedule(question) or news_knowledge_day(question)
+        else _parsed_news_dates(question)
     )
-    parsed_dates = [parsed for match in date_patterns if (parsed := _parse_date(match.group(1)))]
     has_range_phrase = any(term in text for term in (" tu ", " den ", " to ", "between ", " from "))
     if len(parsed_dates) >= 2 and has_range_phrase:
         start_day, end_day = parsed_dates[0], parsed_dates[1]
@@ -529,24 +615,34 @@ def _date_bounds(
             raise ValueError("The requested news date range ends before it starts.")
         start_local = datetime.combine(start_day, time.min, tzinfo=VIETNAM_TZ)
         end_local = datetime.combine(end_day + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ)
-        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
+        return min(start_local.astimezone(UTC), as_of), min(end_local.astimezone(UTC), as_of), True
     if parsed_dates:
         start_local = datetime.combine(parsed_dates[0], time.min, tzinfo=VIETNAM_TZ)
         end_local = datetime.combine(
             parsed_dates[0] + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ
         )
-        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
+        return min(start_local.astimezone(UTC), as_of), min(end_local.astimezone(UTC), as_of), True
+    if month := news_publication_month(question):
+        start_day, last_day = month
+        start = datetime.combine(start_day, time.min, tzinfo=VIETNAM_TZ).astimezone(UTC)
+        end = datetime.combine(last_day + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ).astimezone(UTC)
+        return min(start, as_of), min(end, as_of), True
 
     temporal = f"{text} {period_text}"
-    if any(term in temporal for term in ("today", "hom nay", "ngay nay", "current day")):
-        start_local = datetime.combine(now_local.date(), time.min, tzinfo=VIETNAM_TZ)
-        return start_local.astimezone(UTC), as_of, True
+    if relative_day := news_relative_day(temporal, as_of):
+        start_local = datetime.combine(relative_day, time.min, tzinfo=VIETNAM_TZ)
+        end_local = datetime.combine(relative_day + timedelta(days=1), time.min, tzinfo=VIETNAM_TZ)
+        return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
     if any(term in temporal for term in ("this week", "tuan nay", "week to date")):
         monday = now_local.date() - timedelta(days=now_local.weekday())
         start_local = datetime.combine(monday, time.min, tzinfo=VIETNAM_TZ)
         return start_local.astimezone(UTC), as_of, True
 
-    days_match = re.search(r"(?:last|past|last\s+)?\s*(\d{1,2})\s*(?:days?|ngay)", temporal)
+    hours = news_rolling_hours(question) or news_rolling_hours(period or "")
+    if hours:
+        return as_of - timedelta(hours=hours), as_of, True
+
+    days_match = re.search(r"(?<![\d/-])(\d{1,3})\s*(?:days?|ngay)\b", temporal)
     if days_match:
         days = int(days_match.group(1))
         if not 1 <= days <= 366:
@@ -568,6 +664,40 @@ def _date_bounds(
     return as_of - _DEFAULT_WINDOW, as_of, False
 
 
+_ROLLING_NEWS_HOURS = re.compile(
+    r"\b(?:(\d{1,4}) (?:gio qua|gio gan day)|(?:last|past) (\d{1,4}) hours?)\b"
+)
+_NEWS_PUBLICATION_FRAMING = re.compile(
+    r"\b(?:dang (?:dung )?(?:ngay|hom nay|hom qua|trong)"
+    r"(?! (?:ky|nhap))|(?:published|posted) (?:on|between|today|yesterday))\b"
+)
+_NEWS_UPDATE_FRAMING = re.compile(
+    r"\b(?:bai (?:bao |viet )?(?:moi |vua )?(?:cap nhat|dinh chinh)"
+    r"|(?:duoc|vua) (?:cap nhat|dinh chinh)|(?:updated|revised) (?:on|today|yesterday))\b"
+)
+
+
+def news_rolling_hours(question: str) -> int | None:
+    match = _ROLLING_NEWS_HOURS.search(_slug(question))
+    if match is None:
+        return None
+    hours = int(match[1] or match[2])
+    if not 1 <= hours <= 366 * 24:
+        raise ValueError("News hour windows must be between 1 and 8784 hours.")
+    return hours
+
+
+def news_window_basis(question: str, *, explicit: bool) -> NewsWindowBasis:
+    if not explicit:
+        return "activity"
+    folded = _slug(question)
+    if _NEWS_PUBLICATION_FRAMING.search(folded) or news_publication_month(question):
+        return "publication"
+    if _NEWS_UPDATE_FRAMING.search(folded):
+        return "update"
+    return "publication" if news_rolling_hours(question) else "activity"
+
+
 _SAVED_NEWS_PHRASES = (
     r"\b(?:da luu|duoc luu|trong kho(?: tin)?|kho tin|thu vien(?: tin)?|"
     r"saved(?: only)?|stored(?: only)?)\b"
@@ -577,17 +707,20 @@ _NEWS_SOURCE_CONTEXT = re.compile(
     r"\b(?:tin|news|articles?|bai bao|bai viet|thu vien tin|"
     r"co (?:thong tin |cap nhat )?gi moi)\b"
 )
+_NEWS_SOURCE_BOUNDARY = re.compile(r"[.!?;…\r\n]+")
 _SAVED_NEWS_ONLY = re.compile(
     r"\b(?:chi (?:doc|tra|xem|dung|su dung|tim trong)(?: (?:tin|cac bai|nguon))?"
     r" (?:kho(?: tin)?|(?:da )?luu)"
+    r"|(?:doc|xem|dung|su dung|tra) (?:trong )?kho(?: tin)?(?: da luu)? thoi"
     r"|(?:khong(?: can)?|dung) (?:tim(?: kiem)?|tra(?: cuu)?|doc|dung|cap nhat|len)"
     r" (?:(?:them|tin(?: tuc)?(?: moi(?: nhat)?)?) )*(?:tren |tu )?(?:web|internet|online)"
     r"|(?:no|without) (?:a )?(?:web (?:search|lookup)|browsing))\b"
+    r"|(?:^|\| )(?:(?:tach rieng) )?chi trong kho tin(?: da luu)?\b"
 )
 _EXPLICIT_WEB_NEWS = re.compile(
-    r"\b(?:(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: (?:tin(?: tuc)?|bai bao))?"
+    r"\b(?:(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: them)?(?: (?:tin(?: tuc)?|bai bao))?"
     r" (?:tren |tu )?(?:web|internet|online)"
-    r"|(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat) (?:tin(?: tuc)?|bai bao)"
+    r"|(?:tim(?: kiem)?|tra(?: cuu)?|doc|cap nhat)(?: them)? (?:tin(?: tuc)?|bai bao)"
     r"(?: [a-z0-9]+){0,10} (?:tren|tu) (?:web|internet|online)"
     r"|(?:tin(?: tuc)?|bai bao) (?:tren |tu )(?:web|internet|online)"
     r"|search (?:the )?(?:web|internet)|(?:web|online) news)\b"
@@ -614,15 +747,21 @@ _NEWS_REQUEST_FRAMING = re.compile(
 )
 
 
+def _news_source_intent_text(question: str) -> str:
+    # A question-ending "không?" must stay separate from the next instruction.
+    return " | ".join(_slug(clause) for clause in _NEWS_SOURCE_BOUNDARY.split(question))
+
+
 def infer_news_mode(question: str, *, assume_news: bool = False) -> str | None:
     """Recognize explicit news-source intent when the UI selector is automatic."""
     folded = _slug(question)
     if not assume_news and not _NEWS_SOURCE_CONTEXT.search(folded):
         return None
-    if _SAVED_NEWS_ONLY.search(folded):
+    source_text = _news_source_intent_text(question)
+    if _SAVED_NEWS_ONLY.search(source_text):
         return "snapshot"
     # A reference to saved articles can be the comparison target of a live search.
-    if _EXPLICIT_WEB_NEWS.search(folded):
+    if _EXPLICIT_WEB_NEWS.search(source_text):
         return "live"
     # "Latest saved news" still asks to read the saved corpus.
     if re.search(_SAVED_NEWS_PHRASES, folded):
@@ -634,6 +773,11 @@ def infer_news_mode(question: str, *, assume_news: bool = False) -> str | None:
     return None
 
 
+def saved_only_news_requested(question: str) -> bool:
+    """An explicit restriction on external sources remains in force."""
+    return bool(_SAVED_NEWS_ONLY.search(_news_source_intent_text(question)))
+
+
 def resolve_news_mode(
     question: str,
     requested_mode: str | None = None,
@@ -642,7 +786,7 @@ def resolve_news_mode(
     historical: bool = False,
 ) -> str:
     """Keep historical pins authoritative, then honor selector and source intent."""
-    if historical:
+    if historical or saved_only_news_requested(question):
         return "snapshot"
     mode = requested_mode or infer_news_mode(question) or default_mode
     if mode not in {"live", "snapshot"}:
@@ -686,6 +830,8 @@ def _search_intent_text(question: str) -> str:
     )
     expanded = re.sub(_SAVED_NEWS_PHRASES, " ", expanded)
     expanded = re.sub(_LIVE_NEWS_PHRASES, " ", expanded)
+    expanded = _ROLLING_NEWS_HOURS.sub(" ", expanded)
+    expanded = _NEWS_PUBLICATION_FRAMING.sub(" ", expanded)
     return re.sub(
         r"\b(?:dang chu y|diem noi bat|dieu can luu y|can theo doi|can luu y)\b",
         " ",
@@ -736,12 +882,25 @@ def plan_news_query(
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("context_as_of must include a timezone.")
     as_of = as_of.astimezone(UTC)
+    knowledge_day = news_knowledge_day(question)
+    if knowledge_day:
+        as_of = news_knowledge_boundary(knowledge_day, as_of)
     tickers, topics = _extract_entities(question, context_ticker, user_query=True)
     window_start, window_end, explicit_window = _date_bounds(question, period, as_of)
     keywords = _keywords(question, tickers, topics)
-    normalized_mode = mode.casefold()
+    normalized_mode = "snapshot" if knowledge_day else mode.casefold()
     if normalized_mode not in {"live", "snapshot"}:
         raise ValueError("mode must be 'live' or 'snapshot'.")
+    focus = None
+    if normalized_mode == "live" and len(tickers) == 1 and not explicit_window:
+        scope = named_news_scope(question)
+        if scope and scope.fiscal_year and has_only_dividend_fiscal_year(question, scope.fiscal_year):
+            first_day = datetime(scope.fiscal_year, 1, 1, tzinfo=VIETNAM_TZ)
+            window_start = min(first_day.astimezone(UTC), as_of)
+            explicit_window = True
+            focus = bind_scoped_event(
+                news_search_focus(question, tickers), scope.label, fiscal_year=scope.fiscal_year,
+            )
     return NewsQuery(
         question=question.strip(),
         tickers=tickers,
@@ -751,6 +910,9 @@ def plan_news_query(
         window_start=window_start,
         window_end=window_end,
         explicit_window=explicit_window,
+        window_basis=news_window_basis(question, explicit=explicit_window),
+        requested_day=news_requested_day(question),
+        search_focus=NewsQueryFocus(**asdict(focus)) if focus else None,
         mode=normalized_mode,
         snapshot_id=snapshot_id,
         top_k=min(max(int(top_k), 1), max(8, 8 * (len(tickers) + len(topics))), 50),
@@ -769,6 +931,8 @@ def _has_price_lookup(question: str) -> bool:
 
 def requires_news(question: str) -> bool:
     """Return whether the question asks for news or an event-driven explanation."""
+    if corporate_disclosure_requested(question):
+        return True
     folded = _slug(question)
     focus = news_search_focus(question, resolve_tickers(question, user_query=True))
     if focus.verification and focus.subject_groups:
@@ -838,7 +1002,13 @@ def requires_news(question: str) -> bool:
 def requires_market(question: str) -> bool:
     """Return whether the question asks for a numerical market-data answer."""
     folded = _slug(question)
-    if _has_price_lookup(question):
+    if infer_news_mode(question, assume_news=True) == "snapshot":
+        folded = re.sub(
+            r"\b(?:dinh gia (?:gia tri )?thuong hieu|gia tri thuong hieu|"
+            r"thuong hieu (?:[a-z0-9]+ ){0,4}dinh gia)\b",
+            "thuong hieu", folded,
+        )
+    if _has_price_lookup(folded):
         return True
     explicit_news = any(
         phrase in folded
@@ -867,8 +1037,6 @@ def requires_market(question: str) -> bool:
         "fundamentals",
         "valuation",
         "dinh gia",
-        "p e",
-        "p b",
         "eps",
         "roe",
         "market cap",
@@ -882,8 +1050,10 @@ def requires_market(question: str) -> bool:
         "gia mo cua",
         "gia cao nhat",
     )
-    if any(phrase in folded for phrase in phrases):
+    if re.search(r"\bp [eb]\b", folded) or any(phrase in folded for phrase in phrases):
         return True
+    if corporate_disclosure_requested(question):
+        return False
     financial_metric = any(
         term in folded for term in ("revenue", "doanh thu", "profit", "loi nhuan")
     )

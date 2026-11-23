@@ -216,6 +216,104 @@ def test_evolution_document_budget_marks_truncation_without_losing_both_ends():
     assert response.research_context["groups"][0]["history_truncated"]
 
 
+def test_dividend_history_prioritizes_revision_ahead_of_other_event_endpoints():
+    plan = article(
+        "plan", "FPT đề xuất cổ tức năm 2025 dự kiến là 10% tiền mặt.",
+        45, event_id="main-dividend",
+    )
+    revision = article(
+        "revision",
+        "FPT thông qua nghị quyết thay đổi phương án cổ tức năm 2025 thành 20% bằng cổ phiếu.",
+        25, event_id="main-dividend",
+    )
+    notice = article(
+        "notice", "FPT thông báo ngày giao dịch cổ phiếu phát hành để trả cổ tức năm 2025.",
+        4, event_id="main-dividend",
+    )
+    reprint = article(
+        "reprint", revision.text, 3, event_id="main-dividend", origin_group="other-site",
+    )
+    other_round = article(
+        "other-round", "FPT thông báo cổ tức năm 2025 đợt 2.", 2, event_id="round-2",
+    )
+    other_year = article(
+        "other-year", "FPT đề xuất cổ tức năm 2024 để thay đổi phương án chi trả.",
+        1, event_id="main-dividend",
+    )
+    distractor = article("distractor", "FPT công bố kế hoạch thay đổi nhân sự năm 2025.", 1)
+    query = plan_news_query(
+        "Phương án cổ tức năm 2025 của FPT đã thay đổi thế nào?",
+        context_as_of=AS_OF,
+        top_k=3,
+    )
+    documents = [other_round, revision, reprint, plan, notice, distractor, other_year]
+    response = retrieve_news(query, documents)
+
+    assert [doc.id for doc in response.documents] == ["plan", "revision", "notice"]
+    first_group = response.research_context["groups"][0]
+    assert response.research_context["event_scope"] == "cổ tức năm 2025"
+    assert first_group["focus_match"] and not first_group["history_truncated"]
+    assert first_group["source_document_ids"] == ["plan", "revision", "notice"]
+
+    wider_response = retrieve_news(query.model_copy(update={"top_k": 8}), documents)
+    wider_groups = wider_response.research_context["groups"]
+    assert [group["source_document_ids"] for group in wider_groups] == [
+        ["plan", "revision", "notice"], ["other-round"],
+    ]
+
+
+def test_named_dividend_installment_and_cutoff_keep_only_the_known_program():
+    first = article(
+        "first", "FPT đề xuất cổ tức đợt 1 năm 2025 ở mức 10% tiền mặt.",
+        4, event_id="round-1",
+    )
+    later = article(
+        "later", "FPT thông qua nghị quyết điều chỉnh cổ tức đợt 1 năm 2025 thành 20% cổ phiếu.",
+        1, event_id="round-1", available_at=AS_OF + timedelta(seconds=1),
+    )
+    other_round = article(
+        "other", "FPT thông qua nghị quyết điều chỉnh cổ tức đợt 2 năm 2025 thành 20% cổ phiếu.",
+        1, event_id="round-2",
+    )
+    query = plan_news_query(
+        "Diễn biến cổ tức đợt 1 năm 2025 của FPT như thế nào?",
+        context_as_of=AS_OF,
+    )
+
+    response = retrieve_news(query, [first, later, other_round])
+
+    assert response.documents == [first]
+    assert response.research_context["missing_linked_history"]
+
+
+def test_history_of_one_project_code_prioritizes_reschedule_and_excludes_other_projects():
+    original = article("first", "FPT công bố dự án SAO-26 sẽ vận hành vào tháng 6.", 40)
+    revision = article("new-date", "FPT quyết định lùi lịch dự án SAO-26 sang tháng 9.", 20)
+    outcome = article("result", "Dự án SAO-26 của FPT đã đi vào vận hành.", 1)
+    other = article(
+        "not-the-target", "FPT dời lịch dự án MÂY-26. Đây không phải dự án SAO-26.", 1,
+        title="FPT dời lịch dự án MÂY-26",
+    )
+    other_code = article("prefix-collision", "FPT công bố dự án SAO-26/2.", 1)
+    query = plan_news_query(
+        "Dự án SAO-26 của FPT đổi lịch thế nào?",
+        context_as_of=AS_OF,
+        top_k=2,
+    )
+
+    response = retrieve_news(query, [original, outcome, other, revision, other_code])
+
+    assert [doc.id for doc in response.documents] == ["first", "new-date"]
+    assert response.research_context["event_scope"] == "SAO-26"
+    [group] = response.research_context["groups"]
+    assert group["history_truncated"] and group["focus_match"]
+
+    full = retrieve_news(
+        query.model_copy(update={"top_k": 8}), [original, outcome, other, revision, other_code],
+    )
+    assert [doc.id for doc in full.documents] == ["first", "new-date", "result"]
+
+
 def test_identical_reprints_from_one_origin_are_not_historical_stages():
     first = article("first", "FPT công bố chương trình COPY-26.", 2, event_id="copy")
     reprint = article("reprint", first.text, 1, event_id="copy")

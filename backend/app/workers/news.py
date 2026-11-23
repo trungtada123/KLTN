@@ -1,6 +1,7 @@
 """Bounded, RSS-only background ingestion with durable per-cycle receipts."""
 
 import asyncio
+import errno
 import json
 import os
 import sys
@@ -202,12 +203,29 @@ def append_cycle(directory: Path, record: dict) -> None:
 
 @contextmanager
 def worker_lock(directory: Path):
-    import fcntl
-
     path = directory / "worker.lock"
     if path.is_symlink():
         raise ValueError("Worker lock must not be a symlink")
-    with path.open("a") as handle:
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno != errno.EACCES:
+                    raise
+                raise RuntimeError("An RSS worker is already running") from None
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+
+        import fcntl
+
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

@@ -12,6 +12,7 @@ from app.contexts.news.application.search_focus import (
     _VIETNAM_IPO_ALIASES,
     SearchFocus,
     fold_text,
+    project_aliases,
 )
 
 _MONEY = re.compile(
@@ -78,7 +79,7 @@ def event_anchors_match(focus: SearchFocus, text: str, *, excerpt: bool = False)
     # A quote can describe the grounded project without repeating the place
     # or partner already witnessed in the article. Generic text cannot do so.
     anchors = focus.event_anchors[:1] if excerpt else focus.event_anchors
-    return all(phrase_in(folded, anchor) for anchor in anchors)
+    return all(any(phrase_in(folded, alias) for alias in project_aliases(anchor)) for anchor in anchors)
 
 
 def event_match(focus: SearchFocus, text: str) -> bool:

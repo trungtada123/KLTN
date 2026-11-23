@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
@@ -16,11 +16,19 @@ import {
 } from "lucide-react";
 
 import { marketApi } from "../../api/marketApi";
+import { ensurePrivateSession, endPrivateSession, privateSessionEvent, rememberedPrivateActor, type PrivateSession } from "../../api/privateSession";
+import { portfolioAnalysisApi, type PortfolioAnalysisSource, type SampleCase } from "../../api/portfolioAnalysisApi";
 import type { Holding, PortfolioSnapshot, PortfolioValue, SsiAccount } from "../../types/api";
-import { accountQueryKey, numericValue, portfolioSummary, quoteDateLabel, quoteSourceLabel, unitPricePresentation } from "./portfolioPresentation";
+import { numericValue, portfolioSummary, quoteDateLabel, quoteSourceLabel, unitPricePresentation } from "./portfolioPresentation";
+import { PortfolioAnalysisPanel } from "./PortfolioAnalysisPanel";
+import { restoreTradingSession } from "../../api/ssiSessionApi";
+import { useAuth } from "../auth/AuthSession";
 
 const money = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 6 });
 const quantity = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 });
+function PortfolioHeading() {
+  return <header className="concept-page-heading"><div><p className="concept-eyebrow">Tài sản của bạn</p><h1>Danh mục đầu tư</h1><p className="concept-page-subtitle">Xem vị thế và giá trị tài sản của đúng tiểu khoản SSI đã chọn.</p></div><span className="concept-source-state"><ShieldCheck size={15}/> SSI Trading · chỉ xem</span></header>;
+}
 const rawValueTitle = (value: PortfolioValue | undefined) =>
   value == null || value === "" ? undefined : String(value);
 const formattedMoney = (value: PortfolioValue | undefined) => {
@@ -91,6 +99,7 @@ function AccountSelector({
 }
 
 function formatProviderWarning(warning: string): string {
+  if (warning === "synthetic_sample_data") return "Dữ liệu giả lập dùng để thử chức năng Danh mục.";
   if (warning === "derivative_equity_valuation_not_applied") return "Tài khoản phái sinh được hiển thị theo dữ liệu gốc SSI; chưa quy đổi thành giá trị danh mục hoặc lãi/lỗ cổ phiếu.";
   if (warning.startsWith("source_conflict:")) {
     const field = warning.split(":")[1];
@@ -267,47 +276,114 @@ function DerivativePositions({
 }
 
 export function PortfolioPage() {
+  const auth = useAuth();
   const queryClient = useQueryClient();
+  const [sampleCase, setSampleCase] = useState<SampleCase | null>(null);
+  const [privateSessionError, setPrivateSessionError] = useState("");
+  const [browserActor, setBrowserActor] = useState(rememberedPrivateActor);
+  const identityQuery = useQuery({
+    queryKey: ["portfolio-private-session"],
+    queryFn: () => ensurePrivateSession(true),
+    staleTime: 0,
+    refetchOnWindowFocus: "always",
+    retry: false,
+  });
+  const actorId = identityQuery.data?.actor_id === browserActor ? browserActor : "";
   const [sessionId, setSessionId] = useState(() =>
     typeof window === "undefined" ? "" : sessionStorage.getItem("ssiTradingSessionId") ?? "",
   );
   const [accountNo, setAccountNo] = useState("");
+  const restored = useQuery({
+    queryKey: ["portfolio-trading-session", actorId],
+    queryFn: ({ signal }) => restoreTradingSession(signal),
+    enabled: auth.enabled === true && Boolean(actorId),
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const restoringSession = auth.enabled === true && restored.isPending;
+  useEffect(() => {
+    if (!auth.enabled || restored.isPending) return;
+    setSessionId(restored.data?.session_id ?? "");
+  }, [auth.enabled, restored.data, restored.isPending]);
+  useEffect(() => {
+    function syncPrivateSession() {
+      const nextActor = rememberedPrivateActor();
+      const cachedActor = queryClient.getQueryData<PrivateSession>(["portfolio-private-session"])?.actor_id;
+      setBrowserActor(nextActor);
+      setSessionId(sessionStorage.getItem("ssiTradingSessionId") ?? "");
+      setAccountNo("");
+      if (cachedActor && cachedActor !== nextActor) {
+        setSampleCase(null);
+        queryClient.removeQueries({ predicate: (item) => ["portfolio-overview", "portfolio-analysis", "ssi-accounts"].includes(String(item.queryKey[0])) });
+        void queryClient.invalidateQueries({ queryKey: ["portfolio-private-session"] });
+      }
+    }
+    window.addEventListener(privateSessionEvent, syncPrivateSession);
+    return () => window.removeEventListener(privateSessionEvent, syncPrivateSession);
+  }, [queryClient]);
   const accountsQuery = useQuery({
-    queryKey: ["ssi-accounts", sessionId.trim()],
+    queryKey: ["ssi-accounts", actorId, sessionId.trim()],
     queryFn: () => marketApi.ssiAccounts(sessionId.trim()),
-    enabled: sessionId.trim().length > 0,
+    enabled: Boolean(actorId) && sessionId.trim().length > 0 && !sampleCase,
     retry: false,
   });
 
-  const hasSsiSelection = sessionId.trim().length > 0;
+  const hasSsiSelection = !sampleCase && sessionId.trim().length > 0;
   const accountNoIsKnown = !accountsQuery.data?.length || accountsQuery.data.some(
     (item) => item.account_no === accountNo.trim(),
   );
-  const canReadSsi = hasSsiSelection && Boolean(accountNo.trim()) && accountNoIsKnown;
+  const canReadSsi = Boolean(actorId) && hasSsiSelection && Boolean(accountNo.trim()) && accountNoIsKnown;
   const importMutation = useMutation({
     mutationFn: () => marketApi.importSsiPortfolio(sessionId.trim(), accountNo.trim()),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["portfolio-overview"] });
     },
   });
-  const liveQuery = useQuery({
-    queryKey: accountQueryKey(sessionId, accountNo),
-    queryFn: ({ signal }) => marketApi.ssiOverview(sessionId.trim(), accountNo.trim(), signal),
-    enabled: canReadSsi,
+  const query = useQuery({
+    queryKey: ["portfolio-overview", actorId],
+    queryFn: marketApi.portfolio,
+    enabled: Boolean(actorId) && !hasSsiSelection && !sampleCase && !restoringSession && !restored.isError,
+    retry: false,
+  });
+  const hasSavedSelection = !sampleCase && !hasSsiSelection && Boolean(query.data && query.data.provider !== "fixture");
+  const analysisSource: PortfolioAnalysisSource = sampleCase
+    ? { source: "sample", sample_case: sampleCase }
+    : hasSsiSelection
+      ? { source: "live", session_id: sessionId.trim(), account_no: accountNo.trim() }
+      : { source: "saved", account_no: query.data?.account, as_of: query.data?.snapshot.as_of };
+  const analysisKey = ["portfolio-analysis", actorId, analysisSource];
+  const analysisQuery = useQuery({
+    queryKey: analysisKey,
+    queryFn: ({ signal }) => portfolioAnalysisApi.analyze(analysisSource, {}, signal),
+    enabled: Boolean(actorId) && (Boolean(sampleCase) || canReadSsi || hasSavedSelection),
+    structuralSharing: false,
     retry: false,
     staleTime: 0,
     gcTime: 0,
     refetchOnMount: "always",
   });
-  const query = useQuery({
-    queryKey: ["portfolio-overview"],
-    queryFn: marketApi.portfolio,
-    enabled: !hasSsiSelection,
-  });
+  const liveQuery = { ...analysisQuery, data: hasSsiSelection ? analysisQuery.data?.overview : undefined };
 
-  if (!hasSsiSelection && query.isLoading) {
+  async function closePrivateSession() {
+    await endPrivateSession();
+    setSessionId("");
+    setAccountNo("");
+    setSampleCase(null);
+    queryClient.removeQueries({ predicate: (item) => ["portfolio-overview", "portfolio-analysis", "ssi-accounts"].includes(String(item.queryKey[0])) });
+    await identityQuery.refetch();
+  }
+
+  if (identityQuery.isError) return <main className="page-shell portfolio-page"><section className="state-panel"><h1>Danh mục</h1><p role="alert">Chưa mở được phiên riêng cho Danh mục.</p><button type="button" onClick={() => void identityQuery.refetch()}>Thử lại</button></section></main>;
+  if (!sampleCase && auth.enabled && restored.isError) return <main className="page-shell portfolio-page"><section className="state-panel"><h1>Danh mục</h1><p role="alert">Chưa kiểm tra được kết nối SSI đã lưu. Vui lòng thử lại.</p><button type="button" onClick={() => void restored.refetch()}>Thử lại</button><Link to="/connections">Quản lý kết nối SSI</Link></section></main>;
+  if (!sampleCase && restoringSession) return <main className="page-shell portfolio-page"><p className="muted" role="status">Đang kiểm tra kết nối SSI đã lưu…</p></main>;
+  if (identityQuery.isPending || !actorId || sampleCase && analysisQuery.isPending) return <main className="page-shell portfolio-page"><p className="muted" role="status">Đang mở danh mục…</p></main>;
+  if (sampleCase && analysisQuery.isError) return <main className="page-shell portfolio-page"><section className="state-panel"><h1>Danh mục mẫu</h1><p role="alert">{analysisQuery.error.message}</p><button type="button" onClick={() => void analysisQuery.refetch()}>Thử lại</button><button type="button" className="secondary-button" onClick={() => setSampleCase(null)}>Quay lại</button></section></main>;
+
+  if (!sampleCase && !hasSsiSelection && query.isLoading) {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <p className="muted portfolio-loading-note" aria-live="polite">
           Đang tải danh mục đầu tư...
         </p>
@@ -315,18 +391,20 @@ export function PortfolioPage() {
     );
   }
 
-  if (!hasSsiSelection && query.data?.provider === "fixture") {
+  if (!sampleCase && !hasSsiSelection && query.data?.provider === "fixture") {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <section className="state-panel state-loading" aria-labelledby="portfolio-empty-title">
           <div className="state-mark"><ShieldCheck size={22} /></div>
           <div>
             <p className="state-label">Portfolio / chờ nguồn dữ liệu</p>
             <h2 id="portfolio-empty-title">Danh mục thật đang chờ phiên SSI</h2>
             <p className="muted">Xác thực OTP một lần để đọc số dư, vị thế và tỷ trọng từ SSI Trading ở chế độ chỉ xem.</p>
-            <Link className="secondary-button" to="/connections">
+            <div className="portfolio-entry-actions"><Link className="secondary-button" to="/connections">
               Mở Kết nối SSI <ArrowRight size={14} />
             </Link>
+            <button type="button" onClick={() => setSampleCase("complete")}>Thử với dữ liệu mẫu</button></div>
           </div>
         </section>
       </main>
@@ -402,9 +480,10 @@ export function PortfolioPage() {
     );
   }
 
-  if (!hasSsiSelection && query.isError) {
+  if (!sampleCase && !hasSsiSelection && query.isError) {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <section className="state-panel state-loading" aria-labelledby="portfolio-account-required-title">
           <div className="state-mark"><AlertCircle size={22} /></div>
           <div>
@@ -414,17 +493,19 @@ export function PortfolioPage() {
             <Link className="secondary-button" to="/connections">
               Mở Kết nối SSI <ArrowRight size={14} />
             </Link>
+            <button type="button" className="secondary-button" onClick={() => setSampleCase("complete")}>Thử với dữ liệu mẫu</button>
           </div>
         </section>
       </main>
     );
   }
 
-  const overview = hasSsiSelection ? liveQuery.data : query.data;
+  const overview = sampleCase ? analysisQuery.data?.overview : hasSsiSelection ? liveQuery.data : analysisQuery.data?.overview ?? query.data;
   const snapshot: PortfolioSnapshot | undefined = overview?.snapshot;
   if (!snapshot || !overview) {
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+        <PortfolioHeading />
         <p className="muted portfolio-loading-note" aria-live="polite">Đang tải dữ liệu danh mục…</p>
       </main>
     );
@@ -433,7 +514,7 @@ export function PortfolioPage() {
   const provider = overview.provider;
   const requestedAccount = (overview.requested_account ?? accountNo).trim();
   const resolvedAccount = (overview.resolved_account ?? account).trim();
-  const accountMismatch = Boolean(accountNo.trim() && (
+  const accountMismatch = !sampleCase && Boolean(accountNo.trim() && (
     requestedAccount !== accountNo.trim() || resolvedAccount !== accountNo.trim() || account.trim() !== accountNo.trim()
   ));
   const isDerivative = overview.data_state === "derivative_account"
@@ -569,9 +650,15 @@ export function PortfolioPage() {
 
   return (
     <main className="page-shell portfolio-page concept-page concept-portfolio-page">
+      {sampleCase && <div className="portfolio-mode-bar">
+        <label><strong>Dữ liệu mẫu</strong><select aria-label="Tình huống dữ liệu mẫu" value={sampleCase} onChange={(event) => setSampleCase(event.target.value as SampleCase)}>
+          <option value="complete">Đủ dữ liệu</option><option value="missing_price">Thiếu giá FPT</option><option value="missing_cost">Thiếu giá vốn FPT</option><option value="empty">Danh mục rỗng</option><option value="negative_cash">Số dư tiền âm</option>
+        </select></label>
+        <button type="button" className="secondary-button" onClick={() => setSampleCase(null)}>Quay lại danh mục SSI</button>
+      </div>}
       <header className="concept-page-heading portfolio-heading">
         <div>
-          <p className="concept-eyebrow">{overview.account_type || "Loại tiểu khoản chưa ghi nhận"} · SSI Trading</p>
+          <p className="concept-eyebrow">{sampleCase ? "Dữ liệu mẫu" : `${overview.account_type || "Loại tiểu khoản chưa ghi nhận"} · SSI Trading`}</p>
           <h1>Danh mục</h1>
           <p className="concept-page-subtitle">
             Tiểu khoản <strong>{account || accountNo}</strong> · dữ liệu đọc lúc {collectedAt ?? "SSI chưa ghi nhận"}
@@ -584,19 +671,32 @@ export function PortfolioPage() {
         </div>
         <span className="status-pill">
           <span className="status-dot" />
-          {provider === "fixture"
-            ? "Mô phỏng (Mock Dataset)"
+          {provider === "fixture" || provider === "sample"
+            ? "Dữ liệu mẫu"
             : "SSI Trading (Read-only)"}
         </span>
+        {auth.enabled ? <Link className="secondary-button" to="/connections">Quản lý kết nối SSI</Link>
+          : <button type="button" className="secondary-button" onClick={() => { setPrivateSessionError(""); void closePrivateSession().catch((error: unknown) => setPrivateSessionError(error instanceof Error ? error.message : "Chưa kết thúc được phiên.")); }}>Kết thúc phiên riêng</button>}
       </header>
 
+      {privateSessionError && <p className="error-banner" role="alert">{privateSessionError}</p>}
       <div className="read-only-strip"><ShieldCheck size={16} /> Dữ liệu snapshot, chỉ xem. Astro Fi không gửi lệnh giao dịch.</div>
-      {provider !== "fixture" && (
+      {provider !== "fixture" && provider !== "sample" && (
         <div className="notice warning portfolio-units-note" role="note">
           <AlertCircle size={16} />
           <span>Giữ nguyên đơn vị số SSI trả về, chưa quy đổi. Giá trị và lãi/lỗ ước tính giả định khối lượng là cổ phiếu và giá thị trường cùng đơn vị với giá vốn; chưa có xác nhận quy ước đơn vị cho các trường này.</span>
         </div>
       )}
+
+      {(sampleCase || hasSsiSelection || hasSavedSelection) && <PortfolioAnalysisPanel
+        key={JSON.stringify([actorId, analysisSource])}
+        source={analysisSource}
+        initialResult={analysisQuery.data}
+        onResult={(result) => queryClient.setQueryData(analysisKey, result)}
+        loading={analysisQuery.isFetching}
+        loadError={analysisQuery.error}
+        onRetry={() => void analysisQuery.refetch()}
+      />}
 
       <div className="market-overview portfolio-metrics">
         <div className="overview-card overview-primary">
@@ -609,7 +709,7 @@ export function PortfolioPage() {
 
         <div className="overview-card">
           <span>
-            <Banknote size={15} /> Số dư tiền SSI
+            <Banknote size={15} /> {sampleCase ? "Số dư tiền mẫu" : "Số dư tiền SSI"}
           </span>
           <strong title={rawValueTitle(snapshot.cash)}>{formattedProviderMoney(snapshot.cash)}</strong>
           <em>AccountBalance endpoint · {providerSource(snapshot, "cash")}; khác số được rút và sức mua</em>
@@ -714,7 +814,7 @@ export function PortfolioPage() {
       )}
 
       {/* Form đồng bộ SSI */}
-      <form className="panel import-form" onSubmit={submitImport}>
+      {!sampleCase && <form className="panel import-form" onSubmit={submitImport}>
         <div className="panel-heading">
           <h2>
             <RefreshCw size={18} color="var(--brand)" /> Đồng bộ dữ liệu từ SSI Trading
@@ -812,7 +912,7 @@ export function PortfolioPage() {
             <span>Tài khoản hiện không có cổ phiếu. Dữ liệu số dư vẫn được lấy trực tiếp từ SSI.</span>
           </div>
         )}
-      </form>
+      </form>}
 
       {/* Phân bổ danh mục */}
       <section className="allocation-plane" style={{ marginBottom: 32 }}>
@@ -851,7 +951,7 @@ export function PortfolioPage() {
         <div className="panel-heading">
           <h2><Layers size={18} color="var(--brand)" /> Vị thế đang nắm giữ</h2>
           <span className="muted">
-            {snapshot.holdings.length} mã · số liệu từ snapshot SSI
+            {snapshot.holdings.length} mã · {sampleCase ? "dữ liệu mẫu" : "số liệu từ snapshot SSI"}
           </span>
         </div>
         <div className="table-wrap compact">

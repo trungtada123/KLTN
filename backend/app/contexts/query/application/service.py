@@ -1091,11 +1091,12 @@ class QueryService:
             "dataset_snapshot_id": snapshot_id,
         }
 
-    def answer(self, request: object) -> dict[str, object]:
+    def answer(self, request: object, *, store_trace: bool = True) -> dict[str, object]:
         result = self._answer(request)
         # Fixture mode keeps a bounded in-process trace index. Production can
         # replace this with the SQL trace repository without changing the API.
-        self.register_result(result)
+        if store_trace:
+            self.register_result(result)
         if len(self._traces) > 1000:
             oldest = next(iter(self._traces))
             del self._traces[oldest]

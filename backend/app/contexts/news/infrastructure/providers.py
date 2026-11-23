@@ -48,6 +48,7 @@ from app.contexts.news.infrastructure.retrieval import (
     _matches_query,
     _window_anchor,
     _window_contains,
+    _window_timestamp,
 )
 from app.contexts.news.infrastructure.sources import (
     NEWS_SOURCES,
@@ -87,6 +88,7 @@ class DiscoveryResult:
     published_at: datetime | None = None
     updated_at: datetime | None = None
     subject_requires_article_check: bool = False
+    from_recent_publisher_index: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,7 +548,7 @@ def _needs_topic_body_check(focus: SearchFocus, item: DiscoveryResult) -> bool:
 
 
 def _matches_collection_window(query: NewsQuery, document: NewsDocument) -> bool:
-    anchor = _window_anchor(document)
+    anchor = _window_anchor(document, query)
     if anchor is None or not _window_contains(
         query, anchor, query.window_start, query.window_end,
     ):
@@ -1432,11 +1434,20 @@ class LiveNewsCollector:
         # configured foreign issuer feed must not be downloaded for every
         # unrelated Vietnamese company question.
         feeds = [(source, feed_url) for source in search_sources for feed_url in source.feed_urls]
-        archives = [
-            source for source in search_sources if source.id == "fpt"
-            and isinstance(query, NewsQuery) and query.explicit_window
-            and query.window_end.date() < query.as_of.date()
-        ]
+        recent_archive_days = None
+        archives = []
+        if isinstance(query, NewsQuery) and query.explicit_window:
+            today = query.as_of.astimezone(VN_TZ).date()
+            end_day = query.window_end.astimezone(VN_TZ).date()
+            start_day = query.window_start.astimezone(VN_TZ).date()
+            if (
+                query.mode == "live" and query.window_basis == "publication"
+                and query.request_operation in {None, "latest"}
+                and end_day == today and (end_day - start_day).days <= 7
+            ):
+                recent_archive_days = (start_day, end_day)
+            if recent_archive_days is not None or end_day < today:
+                archives = [source for source in search_sources if source.id == "fpt"]
         _collection_stat(
             "attempted_discovery_provider_count",
             len(feeds) + len(archives) + bool(self.searxng_url),
@@ -1456,7 +1467,9 @@ class LiveNewsCollector:
                     self._discover(query_variants, search_sources, focus)
                 )
                 archive_tasks = [
-                    asyncio.create_task(discover_archive(fetcher, source, query.question))
+                    asyncio.create_task(discover_archive(
+                        fetcher, source, query.question, recent_days=recent_archive_days,
+                    ))
                     for source in archives
                 ]
                 discovery_tasks: set[asyncio.Task[object]] = {
@@ -1500,10 +1513,10 @@ class LiveNewsCollector:
                         warnings.append("SearxNG discovery provider failed.")
                     else:
                         if self.searxng_url:
-                            _collection_stat(
-                                "discovery_failures" if search_warnings
-                                else "successful_discovery_provider_count"
-                            )
+                            if searched or not search_warnings:
+                                _collection_stat("successful_discovery_provider_count")
+                            if search_warnings:
+                                _collection_stat("discovery_failures")
                         discovered.extend(searched)
                         warnings.extend(search_warnings)
                 for source, task in zip(archives, archive_tasks, strict=True):
@@ -1518,7 +1531,10 @@ class LiveNewsCollector:
                     _collection_stat("successful_discovery_provider_count")
                     _collection_stat("archive_candidates", len(hits))
                     discovered.extend(
-                        DiscoveryResult(source_id=source.id, url=url, title=title)
+                        DiscoveryResult(
+                            source_id=source.id, url=url, title=title,
+                            from_recent_publisher_index=recent_archive_days is not None,
+                        )
                         for url, title in hits
                     )
 
@@ -1703,7 +1719,7 @@ class LiveNewsCollector:
         if scoped_query and scoped_query.explicit_window:
             ranked = [
                 item for item in ranked
-                if not (anchor := item.updated_at or item.published_at)
+                if not (anchor := _window_timestamp(item.published_at, item.updated_at, scoped_query))
                 or _window_contains(scoped_query, anchor, scoped_query.window_start,
                                     scoped_query.window_end)
             ]
@@ -2029,6 +2045,11 @@ class LiveNewsCollector:
         unique: dict[str, tuple[int, DiscoveryResult]] = {}
         for result in results:
             score = _relevance(result, query)
+            if result.from_recent_publisher_index and focus and subject_match(focus, result.title):
+                # Publisher sitemap slugs are lowercase, unlike symbols found
+                # in article titles. Prioritize this approved source and verify
+                # the article's date and subject after fetching the body.
+                score = max(score, 13) + 4
             if focus and _scoped_discovery(focus):
                 # A validated topic can match without the usual ticker or
                 # token length heuristic (for example the two-letter term AI).
@@ -2106,14 +2127,21 @@ class LiveNewsCollector:
         ):
             _collection_stat("reused_cached")
             return None
-        _collection_stat("article_requests")
-        fetched = await fetcher.get(
-            canonical_url,
-            source,
-            max_bytes=MAX_ARTICLE_BYTES,
-            if_none_match=record.etag if can_reuse_validator and record else None,
-            if_modified_since=record.last_modified if can_reuse_validator and record else None,
-        )
+        for attempt in range(2):
+            _collection_stat("article_requests")
+            try:
+                fetched = await fetcher.get(
+                    canonical_url,
+                    source,
+                    max_bytes=MAX_ARTICLE_BYTES,
+                    if_none_match=record.etag if can_reuse_validator and record else None,
+                    if_modified_since=record.last_modified if can_reuse_validator and record else None,
+                )
+            except httpx.RemoteProtocolError:
+                if attempt:
+                    raise
+            else:
+                break
         if fetched.status_code == 304:
             if not can_reuse_validator or latest is None or record is None:
                 raise NewsProviderError("publisher returned 304 without a saved article revision")

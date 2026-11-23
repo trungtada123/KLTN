@@ -31,7 +31,7 @@ def apply_plan_choice(plan: QueryPlan, index: int, context: dict, question: str)
             continue
         if field not in task["missing_fields"]:
             raise InvalidPlanChoice("Choice does not own this task's missing field")
-        if field == "profit_type":
+        if field in {"profit_type", "revenue_type"}:
             ids = {entity["entity_id"] for entity in task["entities"]}
             matches = [
                 candidate
@@ -110,7 +110,10 @@ def apply_plan_choice(plan: QueryPlan, index: int, context: dict, question: str)
             {"field": changed, "source": "confirmed_turn", "evidence": choice.label}
         )
     outstanding = sorted({item for task in data["tasks"] for item in task["missing_fields"]})
-    data["original_question"] = question
+    if field in {"revenue_type", "scope"}:
+        data["request_relation"] = "clarification_reply"
+    else:
+        data["original_question"] = question
     if outstanding:
         data["clarification"] = {
             "fields": outstanding,

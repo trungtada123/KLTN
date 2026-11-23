@@ -1143,63 +1143,6 @@ a:hover {
 }
 
 /* ==========================================================================
-   BACKTEST PAGE
-   ========================================================================== */
-.backtest-form {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  margin-bottom: 22px;
-}
-.backtest-form label {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 0.82rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-.backtest-form select, .backtest-form input {
-  padding: 9px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-main);
-  background: var(--bg-canvas);
-  color: var(--text-main);
-  font-size: 0.85rem;
-  outline: none;
-}
-.backtest-form select:focus, .backtest-form input:focus {
-  border-color: var(--brand-primary);
-}
-.capital-presets {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-}
-.capital-presets button {
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-main);
-  border-radius: var(--radius-xs);
-  padding: 4px 10px;
-  font-size: 0.76rem;
-  font-weight: 500;
-  color: var(--text-muted);
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-.capital-presets button:hover {
-  background: var(--bg-surface);
-  color: var(--text-main);
-}
-.capital-presets button.active {
-  background: var(--brand-primary-light);
-  border-color: var(--brand-primary);
-  color: var(--brand-primary);
-  font-weight: 600;
-}
-
-/* ==========================================================================
    CHAT RESEARCH DESK & COMPOSER
    ========================================================================== */
 .chat-workspace {

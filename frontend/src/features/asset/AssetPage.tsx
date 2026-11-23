@@ -1,6 +1,5 @@
 import { useQuery, useQueries } from "@tanstack/react-query";
-import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   ArrowLeft,
   TrendingUp,
@@ -15,6 +14,7 @@ import {
 
 import { marketApi } from "../../api/marketApi";
 import { MarketChart } from "../../components/MarketChart";
+import { CHART_RANGES, rangeBars, selectedChartRange, type ChartRange } from "./chartRange";
 
 const money = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 0 });
 const decimalFormatter = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -43,28 +43,16 @@ function formatTradingDate(value?: string | null): string {
     : new Intl.DateTimeFormat("vi-VN", { dateStyle: "medium", timeZone: "UTC" }).format(date);
 }
 
-type ChartRange = "1M" | "3M" | "1Y" | "ALL";
-const CHART_RANGES: Array<{ key: ChartRange; label: string; days?: number }> = [
-  { key: "1M", label: "1M", days: 31 },
-  { key: "3M", label: "3M", days: 93 },
-  { key: "1Y", label: "1Y", days: 366 },
-  { key: "ALL", label: "Tất cả" },
-];
-
-function rangeBars<T extends { timestamp: string }>(bars: T[], range: ChartRange): T[] {
-  const selected = CHART_RANGES.find((item) => item.key === range);
-  if (!selected?.days || bars.length === 0) return bars;
-  const last = bars.at(-1);
-  if (!last) return bars;
-  const latest = Date.parse(last.timestamp);
-  const cutoff = latest - selected.days * 24 * 60 * 60 * 1000;
-  return bars.filter((bar) => Date.parse(bar.timestamp) >= cutoff);
-}
-
 export function AssetPage() {
   const { ticker = "FPT" } = useParams();
   const navigate = useNavigate();
-  const [chartRange, setChartRange] = useState<ChartRange>("1Y");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const chartRange = selectedChartRange(searchParams.get("range"));
+  const setChartRange = (range: ChartRange) => {
+    const params = new URLSearchParams(searchParams);
+    params.set("range", range.toLowerCase());
+    setSearchParams(params, { replace: true, preventScrollReset: true });
+  };
   const askAboutTicker = () => navigate("/chat", {
     state: { question: `Phân tích ${ticker}: diễn biến giá, chỉ báo kỹ thuật và dữ liệu hiện có nói lên điều gì? Vui lòng nêu rõ nguồn và thời điểm dữ liệu.` },
   });

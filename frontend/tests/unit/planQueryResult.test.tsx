@@ -33,6 +33,29 @@ function renderResult(result: QueryResponse, current = true, retry = false) {
     onFinancialAlternative={() => undefined} /></MemoryRouter>);
 }
 
+const priceComparison: QuerySection = {
+  task_id: "market-compare", service: "market", status: "complete", answer: "Tìm thấy 2 dòng dữ liệu thị trường.",
+  claims: [], warnings: [], market_query: {
+    columns: [
+      { name: "ticker", description: "Mã chứng khoán của cổ phiếu", kind: "text", unit: "văn bản" },
+      { name: "start_date", description: "Ngày giao dịch đầu kỳ khoảng một tháng trước", kind: "date", unit: "ngày" },
+      { name: "close_start", description: "Giá đóng cửa tại phiên giao dịch đầu kỳ", kind: "number", unit: "đồng mỗi cổ phiếu" },
+      { name: "end_date", description: "Ngày giao dịch gần nhất cuối kỳ", kind: "date", unit: "ngày" },
+      { name: "close_end", description: "Giá đóng cửa tại phiên giao dịch gần nhất", kind: "number", unit: "đồng mỗi cổ phiếu" },
+      { name: "percent_return", description: "Tỷ suất sinh lợi trong khoảng một tháng", kind: "number", unit: "phần trăm" },
+    ],
+    rows: [
+      { ticker: "FPT", start_date: "2026-10-20T00:00:00+07:00", close_start: "57400.000000",
+        end_date: "2026-11-20T00:00:00+07:00", close_end: "45000.000000", percent_return: "-21.60278745644599303100" },
+      { ticker: "VCB", start_date: "2026-10-20T00:00:00+07:00", close_start: "55800.000000",
+        end_date: "2026-11-20T00:00:00+07:00", close_end: "50200.000000", percent_return: "-10.03584229390681003600" },
+    ],
+    row_count: 2, interpretation: "Hai mốc đóng cửa", assumptions: ["Giá chưa điều chỉnh"],
+    verification: "read_only_sql_execution", source_context: { history_snapshot_id: "snapshot-prices",
+      history_as_of: "2026-11-21T13:49:54+00:00", observation_as_of: "2026-11-21T15:23:20+00:00", observations_immutable: false },
+  },
+};
+
 describe("plan results", () => {
   it("labels simulated market data without marking cached SSI as simulated", () => {
     const market: QuerySection = {
@@ -48,6 +71,104 @@ describe("plan results", () => {
     expect(cached).not.toContain("mô phỏng");
   });
 
+  it("renders arbitrary Market SQL columns, source context and missing values", () => {
+    const html = renderResult({ ...base, status: "success", sections: [{
+      task_id: "market", service: "market", status: "complete", answer: "2 dòng kết quả", claims: [], warnings: [],
+      market_query: { columns: [
+        { name: "ticker", description: "Mã cổ phiếu", kind: "text", unit: "" },
+        { name: "custom_spread", description: "Biên độ tùy chọn", kind: "number", unit: "VND" },
+      ], rows: [{ ticker: "HPG", custom_spread: "300" }, { ticker: "FPT", custom_spread: null }],
+        row_count: 2, interpretation: "Biên độ từ SQL", assumptions: ["Giá chưa điều chỉnh"],
+        verification: "read_only_sql_execution" },
+    }] });
+    expect(html).toContain("Biên độ tùy chọn");
+    expect(html).toContain("<small>VND</small>");
+    expect(html).toContain(">300</td>");
+    expect(html).toContain(">—</td>");
+    expect(html).toContain("Giá chưa điều chỉnh");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+  });
+
+  it.each([true, false])("renders one compact comparison for current and saved turns (%s current)", (current) => {
+    const html = renderResult({ ...base, status: "success", sections: [priceComparison],
+      synthesis: { answer: "Tổng hợp lặp lại từng số và ngày", source_refs: ["E1"] } }, current);
+    expect(html).toContain("FPT giảm mạnh hơn VCB");
+    expect(html.match(/20\/10\/2026/g)).toHaveLength(1);
+    expect(html.match(/20\/11\/2026/g)).toHaveLength(1);
+    expect(html).toContain("57.400");
+    expect(html).toContain("-21,60%");
+    expect(html).toContain("-10,04%");
+    expect(html).toContain('title="-21.60278745644599303100"');
+    expect(html).not.toContain("Tổng hợp lặp lại từng số và ngày");
+    expect(html).not.toContain("Tìm thấy 2 dòng dữ liệu thị trường");
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
+    expect(html).toContain("snapshot-prices");
+    expect(html).toContain("trace-a");
+  });
+
+  it("renders a session range percentage without a price change sign", () => {
+    const html = renderResult({ ...base, status: "success", sections: [{
+      task_id: "market-range", service: "market", status: "complete", answer: "Biên độ bình quân",
+      claims: [], warnings: [], market_query: {
+        columns: [{ name: "average_percent", description: "Biên độ bình quân", kind: "number", unit: "%" }],
+        rows: [{ average_percent: "4.2875044754744" }], row_count: 1,
+        interpretation: "", assumptions: [], verification: "scoped_session_range",
+      },
+    }] });
+    expect(html).toContain(">4,29%</td>");
+  });
+
+  it("keeps unequal or missing trading periods visible without a comparison headline", () => {
+    const original = priceComparison.market_query!;
+    const rows = original.rows.map((row, index) => index === 1
+      ? { ...row, start_date: "2026-10-21", percent_return: null } : row);
+    const section = { ...priceComparison, market_query: { ...original, rows } };
+    const html = renderResult({ ...base, sections: [section], synthesis: {
+      answer: "Phần dữ liệu còn thiếu", source_refs: ["E1"],
+    } });
+    expect(html).not.toContain("giảm mạnh hơn");
+    expect(html).toContain("Phần dữ liệu còn thiếu");
+    expect(html).toContain("21/10/2026");
+    expect(html).toContain("Dấu — cho biết cột chưa có dữ liệu.");
+  });
+
+  it("compacts Vietnamese column aliases and a shared currency in saved SQL results", () => {
+    const original = priceComparison.market_query!;
+    const aliases: Record<string, string> = {
+      ticker: "ma_chung_khoan", start_date: "ngay_bat_dau", end_date: "ngay_ket_thuc",
+      close_start: "gia_dau_ky", close_end: "gia_cuoi_ky", percent_return: "ty_suat_sinh_loi",
+    };
+    const columns = original.columns.map(column => ({ ...column,
+      name: aliases[column.name] ?? column.name,
+      unit: column.unit === "đồng mỗi cổ phiếu" ? "đồng trên một cổ phiếu" : column.unit,
+    }));
+    const rows = original.rows.map(row => ({ ...Object.fromEntries(Object.entries(row).map(
+      ([key, value]) => [aliases[key] ?? key, value])), dong_tien: "VND" }));
+    const section: QuerySection = { ...priceComparison, market_query: { ...original, rows, columns: [
+      ...columns, { name: "dong_tien", description: "Đơn vị tiền tệ", kind: "text", unit: "không có" },
+    ] } };
+    const result = { ...base, sections: [section], synthesis: { answer: "Dữ liệu tổng hợp lặp", source_refs: [] } };
+    const html = renderResult(result);
+    expect(html).toContain("FPT giảm mạnh hơn VCB");
+    expect(html).toContain("đồng/cổ phiếu");
+    expect(html).not.toContain("Dữ liệu tổng hợp lặp");
+    const differentCurrencies = rows.map((row, index) => index ? { ...row, dong_tien: "USD" } : row);
+    const mixed = { ...section, market_query: { ...section.market_query!, rows: differentCurrencies } };
+    expect(renderResult({ ...result, sections: [mixed] })).toContain("Dữ liệu tổng hợp lặp");
+  });
+
+  it("keeps the concise comparison when SQL supplies prices and returns without exact dates", () => {
+    const query = priceComparison.market_query!;
+    const columns = query.columns.filter(column => column.kind !== "date");
+    const rows = query.rows.map(row => Object.fromEntries(columns.map(column => [column.name, row[column.name]])));
+    const section = { ...priceComparison, market_query: { ...query, columns, rows } };
+    const html = renderResult({ ...base, sections: [section] });
+    expect(html).toContain("So sánh giá đóng cửa");
+    expect(html).toContain("-21,60%");
+    expect(html).not.toContain("20/10/2026");
+    expect(html).not.toContain("20/11/2026");
+  });
+
   it("keeps market, news and original PDF sources visible in one answer", () => {
     const html = renderResult({ ...base, sections: [
       { task_id: "market-a", service: "market", status: "complete", answer: "Giá thị trường: 40 đồng.", claims: [], warnings: [] },
@@ -60,7 +181,8 @@ describe("plan results", () => {
     expect(html).toContain(worker.answer);
     expect(html).toContain("Trang 12");
     expect(html).toContain("Mở nguồn PDF");
-    expect(html).toContain("Bản nháp · Cần người kiểm tra");
+    expect(html).toContain("Cần kiểm tra lại");
+    expect(html).not.toContain("Bản nháp");
     expect(html).not.toContain('aria-label="Tổng hợp"');
   });
 
@@ -133,6 +255,36 @@ describe("plan results", () => {
     expect(html).toContain("Giá thị trường: 40 đồng.");
   });
 
+  it("shows a single concise planner error when no source was queried", () => {
+    const answer = "Chưa xác định được cách xử lý câu hỏi. Lượt này chưa truy vấn nguồn.";
+    const html = renderResult({ ...base, answer, dataset_snapshot_id: "not_queried", warnings: ["ai_query_plan_invalid"] });
+    expect(html.match(/Chưa xác định được cách xử lý câu hỏi\./g)).toHaveLength(1);
+    expect(html).toContain("Bước phân tích chưa hợp lệ");
+    expect(html).toContain('href="/evidence/trace-a"');
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+    expect(html).not.toContain("Kết quả nghiên cứu");
+  });
+
+  it("keeps checked financial rows once when a separate calculation lacks its inputs", () => {
+    const source = { ...worker, answer: "Lãi sau thuế riêng quý III là 7.546.104.911 đồng." };
+    const reason = "Bước lập phép tính chưa xác định được thứ tự các toán hạng.";
+    const problem: QuerySection = {
+      task_id: "calculation", service: "financial", status: "review_required", answer: reason,
+      claims: [], warnings: ["financial_calculation_plan_incomplete"],
+    };
+    const html = renderResult({ ...base, synthesis: { answer: "7.546.104.911 đồng thuộc quý III.", source_refs: ["s"] }, sections: [
+      problem,
+      { ...problem, task_id: "dependency", status: "source_limited", reason: "dependency_not_complete", answer: "Thiếu kết quả từ bước trước." },
+      { ...problem, task_id: "lookup", status: "partial", answer: source.answer, warnings: [], source_turns: [source] },
+    ] });
+    expect(html.match(/7\.546\.104\.911 đồng/g)).toHaveLength(1);
+    expect(html.match(new RegExp(reason, "g"))).toHaveLength(1);
+    expect(html).not.toContain('aria-label="Tổng hợp"');
+    expect(html).not.toContain("Thiếu kết quả từ bước trước");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+    expect(html).toContain("Mở nguồn PDF");
+  });
+
   it("shows the known outage before a generic source limitation", () => {
     const html = renderResult({ ...base, sections: [{
       task_id: "news-a", service: "news", status: "unavailable", answer: "Chưa tải được tin mới.", claims: [],
@@ -200,6 +352,8 @@ describe("plan results", () => {
   it.each([
     { formula: "mean", count: 3, factor: undefined, verified: true },
     { formula: "add", count: 4, factor: undefined, verified: true },
+    { formula: "sum_minus", count: 3, factor: undefined, verified: true },
+    { formula: "sum_minus", count: 2, factor: undefined, verified: false },
     { formula: "mean", count: 5, factor: undefined, verified: false },
     { formula: "multiply", count: 1, factor: "1.5", verified: true },
     { formula: "multiply", count: 1, factor: undefined, verified: false },
@@ -243,6 +397,174 @@ describe("plan results", () => {
     expect(html).toContain("Chênh lệch là 20 đồng.");
   });
 
+  it.each(["ai", "fallback"] as const)("leads with the %s conclusion and shows two distinct FPT PDF inputs once", (mode) => {
+    const consolidated: FinancialReportTurn = {
+      ...worker, document_id: "fpt-consolidated", turn_id: "consolidated-worker", report_title: "FPT hợp nhất quý III/2026",
+      answer: "Tiền và tương đương tiền hợp nhất là 7.377.342.139.505 đồng.",
+      citations: [{ source_id: "consolidated-cash", page: 3, quote: "7.377.342.139.505", row: 9, col: 4 }],
+    };
+    const separate: FinancialReportTurn = {
+      ...worker, document_id: "fpt-separate", turn_id: "separate-worker", report_title: "FPT riêng quý III/2026",
+      answer: "Tiền và tương đương tiền của công ty mẹ là 2.361.827.774.100 đồng.",
+      citations: [{ source_id: "separate-cash", page: 3, quote: "2.361.827.774.100", row: 9, col: 4 }],
+    };
+    const sourceIds = ["consolidated-cash", "separate-cash"];
+    const proofs = sourceIds.map((source_id) => ({ kind: "pinned_exact_cell", source_id }));
+    const lookup: QuerySection = {
+      task_id: "cash-consolidated", service: "financial", status: "complete", answer: consolidated.answer,
+      claims: [], warnings: [], source_turns: [consolidated],
+    };
+    const calculation: QuerySection = {
+      ...lookup, task_id: "cash-ratio", answer: ["Kết quả tính 3,1236 lần.", consolidated.answer, separate.answer].join("\n\n"),
+      source_turns: [consolidated, separate], verified_numerics: proofs,
+      publication_validation: { valid: true, source_ids: sourceIds },
+      calculation: { formula: "expression", value: "3.1236", operand_proofs: proofs },
+    };
+    const result: QueryResponse = { ...base,
+      financial_summary: { answer: "Tiền và tương đương tiền hợp nhất **gấp 3,1236 lần** công ty mẹ.", mode, elapsed_ms: 654 },
+      sections: [
+        lookup,
+        { ...lookup, task_id: "cash-separate", answer: separate.answer, source_turns: [separate] },
+        calculation,
+        { task_id: "news-a", service: "news", status: "source_limited", answer: "Tin tức mới chưa đủ nguồn.", claims: [], warnings: [] },
+      ],
+    };
+    const html = renderResult(result, mode === "ai");
+    expect(html).toContain("<strong>gấp 3,1236 lần</strong>");
+    expect(html).not.toContain('aria-label="Kết luận báo cáo tài chính"');
+    expect(html.indexOf('aria-label="Kết quả báo cáo tài chính"')).toBeLessThan(html.indexOf("3,1236 lần"));
+    expect(html.indexOf("3,1236 lần")).toBeLessThan(html.indexOf("7.377.342.139.505 đồng"));
+    expect(html.match(/3,1236 lần/g)).toHaveLength(1);
+    expect(html.match(/7\.377\.342\.139\.505 đồng/g)).toHaveLength(1);
+    expect(html.match(/2\.361\.827\.774\.100 đồng/g)).toHaveLength(1);
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(2);
+    expect(html.match(/Đã đối chiếu nguồn PDF/g)).toHaveLength(1);
+    expect(html).toContain("FPT hợp nhất quý III/2026");
+    expect(html).toContain("FPT riêng quý III/2026");
+    expect(html).toContain("Tin tức mới chưa đủ nguồn.");
+
+    const legacy = renderResult({ ...result, financial_summary: undefined });
+    expect(legacy).toContain("Kết quả tính 3,1236 lần.");
+    expect(legacy.match(/Mở nguồn PDF/g)).toHaveLength(2);
+
+    const targetedSummary = renderResult({ ...result,
+      financial_summary: { ...result.financial_summary!, task_ids: ["cash-ratio"] },
+      sections: [...result.sections!, { ...calculation, task_id: "cash-difference", answer: "Hai số chênh 5.015.514.365.405 đồng." }],
+    });
+    expect(targetedSummary).toContain("<strong>gấp 3,1236 lần</strong>");
+    expect(targetedSummary).not.toContain("Kết quả tính 3,1236 lần.");
+    expect(targetedSummary).toContain("Hai số chênh 5.015.514.365.405 đồng.");
+
+    const unverified = renderResult({ ...result, sections: [lookup, {
+      ...calculation, publication_validation: { valid: true, source_ids: [sourceIds[0]!, "wrong-cash"] },
+    }] });
+    expect(unverified).not.toContain("<strong>gấp 3,1236 lần</strong>");
+    expect(unverified).toContain("Chưa xác nhận kết quả tính");
+    expect(unverified.match(/Mở nguồn PDF/g)).toHaveLength(2);
+  });
+
+  it("does not repeat verified operands already printed in the conclusion and keeps their PDF controls", () => {
+    const inputs = [
+      { label: "Doanh thu thuần", source_id: "revenue", value: "177661419641", amount: "177.661.419.641 đồng" },
+      { label: "Giá vốn", source_id: "cost", value: "126525372761", amount: "126.525.372.761 đồng" },
+    ];
+    const sources = inputs.map(({ label, source_id, amount }, index) => ({
+      ...worker, turn_id: source_id, answer: `${label} là ${amount}.`,
+      citations: [{ source_id, page: 9, row: index + 4, col: 4, quote: amount }],
+      publication_validation: { valid: true, source_id },
+    }));
+    const proofs = inputs.map(({ amount: _amount, ...input }) => ({ ...input, unit: "vnd", document_id: "report-a", kind: "pinned_exact_cell" }));
+    const paragraph = "Biên lãi gộp là 28,78%.";
+    const html = renderResult({ ...base, status: "success", financial_summary: {
+      answer: `${paragraph}\n\nDoanh thu thuần ${inputs[0]!.amount}, giá vốn ${inputs[1]!.amount}.`,
+      mode: "fallback", elapsed_ms: 1, task_ids: ["calculation"],
+    }, sections: [{
+      task_id: "calculation", service: "financial", status: "complete", answer: paragraph,
+      claims: [], warnings: [], source_turns: sources, verified_numerics: proofs,
+      publication_validation: { valid: true, source_ids: inputs.map((input) => input.source_id) },
+      calculation: { formula: "expression", value: "28.78", operand_proofs: proofs },
+    }] });
+    expect(html.match(/177\.661\.419\.641 đồng/g)).toHaveLength(1);
+    expect(html.match(/126\.525\.372\.761 đồng/g)).toHaveLength(1);
+    expect(html).toContain("Mở nguồn PDF · Doanh thu thuần · Trang 9 · Cột 4");
+    expect(html).toContain("Mở nguồn PDF · Giá vốn · Trang 9 · Cột 4");
+  });
+
+  it.each([true, false])("shows a same-period comparison once with both source links (%s verified)", (verified) => {
+    const current = { ...worker, answer: "Sáu tháng đầu 2025 là 12.511.958 triệu đồng.\nĐối chiếu ở cột 3." };
+    const prior = { ...worker, turn_id: "prior-turn", answer: "Cùng kỳ 2024 là 13.422.487 triệu đồng.\nĐối chiếu ở cột 4.",
+      citations: [{ source_id: "prior-cell", quote: "13.422.487", page: 12, col: 4 }] };
+    const conclusion = "Giảm 910.529 triệu đồng so với cùng kỳ. Tỷ lệ thay đổi: -6,78%.";
+    const html = renderResult({ ...base, sections: [{
+      task_id: "comparison", service: "financial", status: "complete", claims: [], warnings: [],
+      answer: [conclusion, current.answer, prior.answer].join("\n"), source_turns: [current, prior],
+      verified_numerics: [
+        { kind: "pinned_exact_cell", source_id: "original-source" },
+        { kind: "registered_source_cell", source_id: "prior-cell" },
+      ],
+      publication_validation: { valid: true, source_ids: ["original-source", verified ? "prior-cell" : "other-cell"] },
+    }] });
+    expect(html.match(/12\.511\.958 triệu đồng/g)).toHaveLength(1);
+    expect(html.match(/13\.422\.487 triệu đồng/g)).toHaveLength(1);
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(2);
+    expect(html).toContain(conclusion);
+    expect(html.includes("Đã đối chiếu nguồn PDF")).toBe(verified);
+    expect(html.includes("Cần kiểm tra lại")).toBe(!verified);
+  });
+
+  it("keeps independent calculations with their own sources when the summary spans reports", () => {
+    const reports = [worker, { ...worker, document_id: "report-b", turn_id: "worker-b", report_title: "Báo cáo B" }];
+    const sections: QuerySection[] = reports.map((report, index) => ({
+      task_id: `calculation-${index}`, service: "financial", status: "complete", claims: [], warnings: [],
+      answer: `Kết quả phép tính ${index + 1}.`, financial: report,
+      calculation: { formula: "multiply", factor: "2", operand_proofs: [{ kind: "pinned_exact_cell" }] },
+    }));
+    const html = renderResult({ ...base, sections, financial_summary: {
+      answer: "Tổng hợp chung hai báo cáo.", mode: "ai", elapsed_ms: 200,
+      task_ids: sections.map((section) => section.task_id),
+    } });
+    const cards = html.split('aria-label="Kết quả báo cáo tài chính"').slice(1);
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toMatch(/Kết quả phép tính 1\..*Mở nguồn PDF/s);
+    expect(cards[1]).toMatch(/Kết quả phép tính 2\..*Mở nguồn PDF/s);
+    expect(html).not.toContain("Tổng hợp chung hai báo cáo.");
+  });
+
+  it("uses the visible certified cells for a side-by-side list of figures", () => {
+    const other = { ...worker, turn_id: "other-turn", answer: "Số còn lại 90 đồng.",
+      citations: [{ source_id: "second-cell", page: 12, quote: "90", col: 4 }] };
+    const html = renderResult({ ...base, query_plan: { tasks: [{
+      task_id: "compare", operation: "compare", parameters: { comparison: "side_by_side" },
+    }] }, sections: [{
+      task_id: "compare", service: "financial", status: "complete", claims: [], warnings: [],
+      answer: "Số thứ nhất: 120 vnd. Số thứ hai: 90 vnd.", source_turns: [worker, other],
+      verified_numerics: [
+        { kind: "pinned_exact_cell", source_id: "original-source" },
+        { kind: "registered_source_cell", source_id: "second-cell" },
+      ],
+      publication_validation: { valid: true, source_ids: ["original-source", "second-cell"] },
+    }] });
+    expect(html).toContain(other.answer);
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(2);
+    expect(html).not.toContain("120 vnd");
+  });
+
+  it.each([true, false])("labels a single PDF lookup by its certified cell (%s verified)", (verified) => {
+    const financial: FinancialReportTurn = {
+      ...worker, answer: "Số cuối kỳ là 120 đồng.",
+      publication_validation: { valid: true, source_id: verified ? "original-source" : "different-source" },
+    };
+    const html = renderResult({ ...base, sections: [{
+      task_id: "lookup", service: "financial", status: "complete", claims: [], warnings: [],
+      answer: financial.answer, financial,
+      verified_numeric: { kind: "pinned_exact_cell", source_id: "original-source" },
+    }] });
+    expect(html.match(/120 đồng/g)).toHaveLength(1);
+    expect(html).toContain("Mở nguồn PDF");
+    expect(html.includes("Đã đối chiếu nguồn PDF")).toBe(verified);
+    expect(html.includes("Cần kiểm tra lại")).toBe(!verified);
+  });
+
   it("keeps a missing calculation and deduplicates identical source candidates within one report", () => {
     const shared = { source_id: "same-snippet", quote: "Đoạn giống nhau.", page: 33 };
     const first: FinancialReportTurn = {
@@ -279,7 +601,6 @@ describe("plan results", () => {
     ["report_missing", "Thiếu báo cáo được yêu cầu"],
     ["report_unresolved", "Chưa xác định được báo cáo phù hợp"],
     ["pdf_unavailable", "Chưa đọc được báo cáo"],
-    ["insufficient_evidence", "Chưa đủ căn cứ trong báo cáo"],
     ["analysis_unavailable", "Phân tích báo cáo bị gián đoạn"],
     ["draft_unverified", "Chưa hoàn tất phần diễn đạt"],
   ] as const)("gives a financial-specific status for %s even without citations", (stop, title) => {
@@ -293,6 +614,33 @@ describe("plan results", () => {
     expect(html).not.toContain("Đoạn tham khảo");
   });
 
+  it("keeps a specific missing-evidence reason as the only explanation without sources", () => {
+    const html = renderResult({ ...base, sections: [{
+      task_id: "missing-cell", service: "financial", status: "source_limited",
+      answer: "Chưa xác minh được đơn vị của ô nguồn ngày 30/06/2025.",
+      claims: [], warnings: [], financial_stop: "insufficient_evidence",
+    }] });
+    expect(html).toContain("Chưa xác minh được đơn vị của ô nguồn ngày 30/06/2025.");
+    expect(html).not.toContain("Chưa đủ căn cứ trong báo cáo");
+    expect(html).not.toContain("Kết quả nghiên cứu");
+  });
+
+  it("keeps a failed calculation's specific reason with its two verified PDF inputs", () => {
+    const second = { ...worker, turn_id: "denominator", answer: "Tổng nợ là 200 đồng." };
+    const reason = "Chưa xác minh được công thức của phép tính.";
+    const html = renderResult({ ...base, query_plan: { tasks: [
+      { task_id: "ratio", operation: "calculate", depends_on: ["part", "whole"] },
+    ] }, sections: [
+      { task_id: "part", service: "financial", status: "complete", answer: worker.answer, claims: [], warnings: [], financial: worker },
+      { task_id: "whole", service: "financial", status: "complete", answer: second.answer, claims: [], warnings: [], financial: second },
+      { task_id: "ratio", service: "financial", status: "review_required", answer: reason, claims: [], warnings: [] },
+    ] });
+    expect(html.match(/Kết quả báo cáo tài chính/g)).toHaveLength(1);
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(2);
+    expect(html.indexOf(reason)).toBeLessThan(html.indexOf("Mở nguồn PDF"));
+    expect(html).not.toContain("Kết quả nghiên cứu");
+  });
+
   it("shows an available edition only as an explicitly dated follow-up choice", () => {
     const missing: QuerySection = {
       task_id: "financial-missing", service: "financial", status: "source_limited",
@@ -303,9 +651,9 @@ describe("plan results", () => {
         question: "Cho mình xem tổng tài sản theo BCTC hợp nhất TCB năm 2025.",
       },
     };
-    const html = renderResult({ ...base, sections: [missing] });
-    expect(html).toContain("Kho chưa có BCTC hợp nhất TCB năm 2035.");
-    expect(html).toContain("Xem BCTC hợp nhất TCB năm 2025 (31/12/2025)");
+    const html = renderResult({ ...base, sections: [missing, { ...missing, task_id: "same-report-missing" }] });
+    expect(html.match(/Kho chưa có BCTC hợp nhất TCB năm 2035\./g)).toHaveLength(1);
+    expect(html.match(/Xem BCTC hợp nhất TCB năm 2025 \(31\/12\/2025\)/g)).toHaveLength(1);
     expect(html).not.toContain("Mở nguồn PDF");
     expect(html).not.toContain("Đoạn tham khảo");
   });
@@ -340,7 +688,8 @@ describe("plan results", () => {
       answer: second.answer, financial: second, financial_stop: "analysis_unavailable",
     }];
     const html = renderResult({ ...base, sections }, false);
-    expect(html).toContain("Chưa đủ căn cứ trong báo cáo");
+    expect(html).toContain("Chưa xác nhận nguyên nhân tăng.");
+    expect(html).not.toContain("Chưa đủ căn cứ trong báo cáo");
     expect(html).toContain("Phân tích báo cáo bị gián đoạn");
     expect(html).toContain("BCTC Công ty A · Năm 2025 · Trang 47");
     expect(html.match(/Xem đoạn và PDF/g)).toHaveLength(3);
@@ -377,6 +726,32 @@ describe("plan results", () => {
     const html = renderResult({ ...base, sections: [section] });
     expect(html).toContain("Cần đối chiếu các ô số hoặc đơn vị");
     expect(html).toContain("Mở nguồn PDF");
+  });
+
+  it("shows all narrative paragraphs above their numbered PDF sources, even across tasks", () => {
+    const first: FinancialReportTurn = {
+      ...worker, answer: "Tài sản dùng tỷ giá cuối kỳ.\n\nDoanh thu dùng tỷ giá ngày giao dịch.",
+      citations: [
+        { source_id: "assets", page: 15, quote: "Tài sản quy đổi theo tỷ giá cuối kỳ." },
+        { source_id: "revenue", page: 16, quote: "Tỷ giá ngày giao dịch áp dụng cho doanh thu." },
+      ],
+      request_context: { answer_path: "verified_passage_synthesis", summary_point_sources: [["assets"], ["revenue"]] },
+    };
+    const second: FinancialReportTurn = {
+      ...worker, turn_id: "fx-equity", answer: "Chênh lệch tỷ giá ghi trong vốn chủ sở hữu.",
+      citations: [{ source_id: "equity", page: 16, quote: "Ghi trong vốn chủ sở hữu." }],
+    };
+    const html = renderResult({ ...base, sections: [first, second].map((financial) => ({
+      service: "financial", task_id: financial.turn_id, status: "complete", answer: financial.answer,
+      financial, warnings: [], claims: [],
+    })) });
+    expect(html).toMatch(/Tài sản dùng tỷ giá cuối kỳ\.<sup[^>]*> \[1\]/);
+    expect(html).toMatch(/Doanh thu dùng tỷ giá ngày giao dịch\.<sup[^>]*> \[2\]/);
+    expect(html).toMatch(/Chênh lệch tỷ giá ghi trong vốn chủ sở hữu\.<sup[^>]*> \[3\]/);
+    expect(html.indexOf(second.answer)).toBeLessThan(html.indexOf("Nguồn đối chiếu từ PDF"));
+    expect(html.indexOf(second.answer)).toBeLessThan(html.indexOf("Mở nguồn PDF"));
+    expect(html).toContain("Trang 16 · 2 đoạn trích");
+    expect(html.match(/Mở nguồn PDF/g)).toHaveLength(3);
   });
 
   it("shows plan clarification even when there are no executable sections", () => {
@@ -452,5 +827,29 @@ describe("evidence access notice", () => {
       { task_id: "market-a", service: "market", status: "unavailable", reason: "request_deadline", answer: "", claims: [], warnings: [] },
     ] });
     expect(html).toContain("chưa xử lý xong trong thời gian chờ");
+  });
+});
+
+
+describe("conceptual branch rendering", () => {
+  it("describes a failed Market task without news publication evidence", () => {
+    const html = renderResult({ ...base, status: "partial", sections: [
+      { task_id: "market", service: "market", status: "review_required",
+        answer: "Chưa xác minh được truy vấn.", claims: [], warnings: [] },
+    ] });
+    expect(html).toContain("Chưa có kết quả thị trường đã xác minh");
+    expect(html).not.toContain("Bằng chứng giữ ngày công bố");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+  });
+  it("does not describe a general explanation as missing news evidence", () => {
+    const html = renderResult({ ...base, status: "success",
+      synthesis: { answer: "Giải thích chung: SMA là trung bình giá.", source_refs: ["E1"] },
+      sections: [{ task_id: "concept", service: "general", status: "complete",
+        answer: "SMA là trung bình giá đóng cửa trong số phiên đã chọn.", claims: [], warnings: [] }],
+    });
+    expect(html).toContain("Nội dung từ tác nhân giải thích");
+    expect(html).toContain("không phải số liệu thị trường đã truy vấn");
+    expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+    expect(html).not.toContain("Bằng chứng giữ ngày công bố");
   });
 });

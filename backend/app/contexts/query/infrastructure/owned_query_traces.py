@@ -6,14 +6,14 @@ Capabilities are validated and hashed before lookup; the raw key is not stored.
 
 from copy import deepcopy
 
-from app.contexts.query.application.conversation_history import owner_hash
+from app.contexts.query.application.conversation_history import ConversationOwner
 from app.db.models import ConversationRecord, ConversationTurnRecord
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 OWNED_TRACE_PREFIX = "aq_"
-OWNED_TRACE_HEADERS = {"Cache-Control": "private, no-store", "Vary": "X-Conversation-Key"}
+OWNED_TRACE_HEADERS = {"Cache-Control": "private, no-store", "Vary": "Cookie, X-Conversation-Key"}
 _RESOLVED_STATUSES = ("success", "partial", "error")
 
 
@@ -22,19 +22,21 @@ def _not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="trace not found", headers=OWNED_TRACE_HEADERS)
 
 
-def owned_query_trace(db: Session, trace_id: str, key: str | None) -> dict[str, object]:
+def owned_query_trace(
+    db: Session, trace_id: str, key: str | None, account_id: str | None = None
+) -> dict[str, object]:
     """Load a resolved aq_ envelope by owner-scoped conversation join or raise 404."""
     if not trace_id.startswith(OWNED_TRACE_PREFIX):
         raise _not_found()
     try:
-        capability_hash = owner_hash(key)
+        owner = ConversationOwner.from_credentials(key, account_id)
     except ValueError:
         raise _not_found() from None
     turns = db.scalars(
         select(ConversationTurnRecord)
         .join(ConversationRecord, ConversationRecord.id == ConversationTurnRecord.conversation_id)
         .where(
-            ConversationRecord.owner_hash == capability_hash,
+            *owner.conditions(),
             ConversationTurnRecord.status.in_(_RESOLVED_STATUSES),
             ConversationTurnRecord.response["trace_id"].as_string() == trace_id,
         )

@@ -12,22 +12,34 @@ const PAGE_SIZE = 10;
 export function NewsLibraryPage() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [ticker, setTicker] = useState("");
+  const [debouncedTicker, setDebouncedTicker] = useState("");
   const [page, setPage] = useState(1);
   const hasShownNewsArticles = useRef(false);
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    const timeout = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setDebouncedTicker(ticker);
+    }, 300);
     return () => window.clearTimeout(timeout);
-  }, [search]);
+  }, [search, ticker]);
+
+  const coverage = useQuery({
+    queryKey: ["news-library-tickers"],
+    queryFn: () => queryApi.newsLibrary(1, "", "", true),
+    staleTime: 60_000,
+  });
 
   const library = useQuery({
-    queryKey: ["news-library", LIBRARY_LIMIT, debouncedSearch],
-    queryFn: () => queryApi.newsLibrary(LIBRARY_LIMIT, debouncedSearch),
+    queryKey: ["news-library", LIBRARY_LIMIT, debouncedSearch, debouncedTicker],
+    queryFn: () => queryApi.newsLibrary(LIBRARY_LIMIT, debouncedSearch, debouncedTicker),
     placeholderData: (previousData) => previousData,
     staleTime: 30_000,
   });
 
-  const searching = search.trim() !== debouncedSearch || library.isPlaceholderData;
+  const searching = search.trim() !== debouncedSearch || ticker !== debouncedTicker
+    || library.isPlaceholderData;
   const loadedItems = library.data?.items ?? [];
   const items = searching ? [] : loadedItems;
   const sources = new Set(items.map((item) => item.source.trim().toLocaleLowerCase("vi-VN")).filter(Boolean));
@@ -38,10 +50,12 @@ export function NewsLibraryPage() {
   const visibleEnd = Math.min(visiblePage * PAGE_SIZE, items.length);
   const pageItems = items.slice((visiblePage - 1) * PAGE_SIZE, visiblePage * PAGE_SIZE);
   const showNewsIntro = items.length > 0 && !hasShownNewsArticles.current;
+  const latestPublishedAt = library.data?.latest_published_at;
+  const savedQuestion = ticker ? `Trong kho đã lưu, ${ticker} có tin gì đáng chú ý?` : undefined;
 
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearch, library.data?.items]);
+  }, [debouncedSearch, debouncedTicker, library.data?.items]);
 
   useEffect(() => {
     if (items.length > 0) hasShownNewsArticles.current = true;
@@ -55,7 +69,7 @@ export function NewsLibraryPage() {
           <h1>Thư viện tin</h1>
           <p className="concept-page-subtitle">Tin đã lưu để đọc lại, đối chiếu nguồn và theo dõi mốc thời gian.</p>
         </div>
-        <Link to="/chat" state={{ newsMode: "snapshot", newConversation: true }} className="secondary-button news-library-ask concept-secondary-action">
+        <Link to="/chat" state={{ newsMode: "snapshot", newConversation: true, question: savedQuestion }} className="secondary-button news-library-ask concept-secondary-action">
           Hỏi Astro Fi về tin đã lưu
         </Link>
       </header>
@@ -108,7 +122,7 @@ export function NewsLibraryPage() {
                 <p className="muted" aria-live="polite">
                   {searching
                     ? "Đang tìm trong toàn bộ thư viện…"
-                    : debouncedSearch
+                    : debouncedSearch || debouncedTicker
                       ? `Thư viện có ${filteredArticles.toLocaleString("vi-VN")} kết quả phù hợp; API đã tải ${loadedItems.length.toLocaleString("vi-VN")} bài gần nhất.`
                       : `Thư viện có ${filteredArticles.toLocaleString("vi-VN")} bài; API đã tải ${loadedItems.length.toLocaleString("vi-VN")} bài gần nhất (tối đa ${LIBRARY_LIMIT}).`}
                 </p>
@@ -117,7 +131,10 @@ export function NewsLibraryPage() {
                 className="secondary-button news-library-refresh"
                 type="button"
                 disabled={library.isFetching}
-                onClick={() => void library.refetch()}
+                onClick={() => {
+                  void library.refetch();
+                  void coverage.refetch();
+                }}
                 aria-label="Làm mới thư viện"
               >
                 <RefreshCw size={15} className={library.isFetching ? "news-library-spinning" : undefined} />
@@ -125,16 +142,40 @@ export function NewsLibraryPage() {
               </button>
             </div>
 
-            <label className="news-library-search" htmlFor="news-library-search">
-              <Search size={16} aria-hidden="true" />
-              <input
-                id="news-library-search"
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Tìm tiêu đề, nguồn hoặc mã cổ phiếu"
-              />
-            </label>
+            <div className="news-library-filters">
+              <label className="news-library-search" htmlFor="news-library-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  id="news-library-search"
+                  type="search"
+                  aria-label="Tìm tiêu đề hoặc nguồn"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Tìm tiêu đề hoặc nguồn"
+                />
+              </label>
+              <label className="news-library-ticker-filter" htmlFor="news-library-ticker">
+                <span>Mã cổ phiếu</span>
+                <select id="news-library-ticker" aria-label="Mã cổ phiếu" value={ticker} onChange={(event) => setTicker(event.target.value)}>
+                  <option value="">Tất cả mã</option>
+                  {(coverage.data?.available_tickers ?? []).map((symbol) => (
+                    <option key={symbol} value={symbol}>{symbol}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {coverage.isError && (
+              <p className="muted news-library-latest">
+                Chưa tải được danh sách mã.{" "}
+                <button type="button" className="secondary-button" onClick={() => void coverage.refetch()}>Thử lại</button>
+              </p>
+            )}
+            {!searching && latestPublishedAt && (
+              <p className="muted news-library-latest">
+                {debouncedTicker ? `Bài ${debouncedTicker} mới nhất trong kho` : "Ngày đăng mới nhất trong kho"}
+                {debouncedSearch ? " theo bộ lọc" : ""} · {evidenceTime(latestPublishedAt)}
+              </p>
+            )}
 
             {items.length === 0 ? (
               <div className={`news-library-empty ${searching ? "is-searching" : ""}`} aria-live={searching ? "polite" : undefined}>
@@ -143,15 +184,23 @@ export function NewsLibraryPage() {
                     <h3>Đang tìm bài phù hợp</h3>
                     <p className="muted">Kết quả sẽ xuất hiện sau khi tra cứu toàn bộ thư viện.</p>
                   </>
-                ) : !debouncedSearch ? (
+                ) : !debouncedSearch && !debouncedTicker ? (
                   <>
                     <h3>Chưa có bài báo trong kho</h3>
                     <p className="muted">Khi nguồn tin được thu thập, các bài sẽ xuất hiện ở đây để bạn mở lại và đối chiếu.</p>
                   </>
                 ) : (
                   <>
-                    <h3>Không tìm thấy bài phù hợp</h3>
-                    <p className="muted">Thử một tiêu đề, tên nguồn hoặc mã cổ phiếu khác.</p>
+                    <h3>Không tìm thấy bài phù hợp{debouncedTicker ? ` cho ${debouncedTicker}` : ""}</h3>
+                    <p className="muted">Thử đổi mã hoặc bỏ bớt từ khóa.</p>
+                    {debouncedTicker && (
+                      <Link to="/chat" className="secondary-button" state={{
+                        newsMode: "live", newConversation: true,
+                        question: `Tìm trên web giúp mình tin mới về ${debouncedTicker}.`,
+                      }}>
+                        Tìm {debouncedTicker} trên web
+                      </Link>
+                    )}
                   </>
                 )}
               </div>

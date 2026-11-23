@@ -28,7 +28,7 @@ def _body(payload: object) -> object:
     return payload.get("data", payload)
 
 
-def _rows(payload: object, *keys: str) -> list[dict[str, Any]]:
+def _rows(payload: object, *keys: str, strict: bool = False) -> list[dict[str, Any]]:
     value = _body(payload)
     if isinstance(value, dict):
         for key in keys:
@@ -37,6 +37,8 @@ def _rows(payload: object, *keys: str) -> list[dict[str, Any]]:
                 break
     if not isinstance(value, list):
         raise SsiPayloadError("SSI response did not contain a row list")
+    if strict and any(not isinstance(row, dict) for row in value):
+        raise SsiPayloadError("SSI history contains a malformed row")
     return [row for row in value if isinstance(row, dict)]
 
 
@@ -278,7 +280,7 @@ def normalize_ohlc(
     payload: object, *, ticker: str, available_at: datetime | None = None
 ) -> list[PriceBar]:
     """Normalize daily/intraday OHLC rows from the v3 ohlc endpoint."""
-    rows = _rows(payload, "ohlc", "OHLC", "items", "Items", "bars", "Bars")
+    rows = _rows(payload, "ohlc", "OHLC", "items", "Items", "bars", "Bars", strict=True)
     result: list[PriceBar] = []
     for row in rows:
         timestamp = _timestamp(
@@ -330,7 +332,6 @@ def normalize_ohlc(
                         "TotalVolume",
                         "totalMatch",
                         "TotalMatch",
-                        default=0,
                     ),
                     "volume",
                 ),

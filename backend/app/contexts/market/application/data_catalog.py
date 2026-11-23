@@ -25,6 +25,7 @@ from app.db.models import (
     MarketDataRevisionRecord,
     MarketFeatureBuildRecord,
     MarketFeatureRecord,
+    MarketFullSnapshotRecord,
     MarketFundamentalRecord,
     PriceBarRecord,
     QuoteEventRecord,
@@ -302,7 +303,8 @@ def build_data_catalog(
         "version": CATALOG_VERSION,
         "dialect": bind.dialect.name if bind is not None else "orm_metadata",
         "canonical_timeframe": DAILY_TIMEFRAME,
-        "default_ssi_universe": SSI_UNIVERSE_SLUG,
+        "default_ssi_universe": "ssi-market-all",
+        "legacy_ssi_universe": SSI_UNIVERSE_SLUG,
         "tables": physical,
         "metrics": {key: asdict(value) for key, value in sorted(selected.items())},
         "rules": [
@@ -475,7 +477,7 @@ def resolve_market_scope(
     providers: Sequence[str],
     as_of: datetime | None = None,
     snapshot_id: str | None = None,
-    universe_slug: str = SSI_UNIVERSE_SLUG,
+    universe_slug: str | None = None,
     universe_version: int | None = None,
     adjustment_type: str = "unadjusted",
 ) -> MarketDataScope:
@@ -497,12 +499,29 @@ def resolve_market_scope(
         cutoff = pinned_cutoff
         snapshot_revisions = snapshot_revision_ids(session, snapshot_id)
         snapshot_builds = snapshot_feature_build_ids(session, snapshot_id)
+    pinned_universe = session.get(MarketFullSnapshotRecord, snapshot_id) if snapshot_id else None
+    if universe_slug is None:
+        full_available = session.scalar(
+            select(UniverseVersionRecord.id)
+            .where(
+                UniverseVersionRecord.slug == "ssi-market-all",
+                UniverseVersionRecord.status == "published",
+                UniverseVersionRecord.effective_at <= cutoff,
+            )
+            .limit(1)
+        )
+        universe_slug = "ssi-market-all" if full_available else SSI_UNIVERSE_SLUG
     universe_query = select(UniverseVersionRecord).where(
-        UniverseVersionRecord.slug == universe_slug,
         UniverseVersionRecord.status == "published",
         UniverseVersionRecord.effective_at <= cutoff,
     )
-    if universe_version is not None:
+    if pinned_universe:
+        universe_query = universe_query.where(
+            UniverseVersionRecord.id == pinned_universe.universe_id
+        )
+    else:
+        universe_query = universe_query.where(UniverseVersionRecord.slug == universe_slug)
+    if universe_version is not None and not pinned_universe:
         universe_query = universe_query.where(UniverseVersionRecord.version == universe_version)
     universe = session.scalar(
         universe_query.order_by(UniverseVersionRecord.version.desc()).limit(1)
@@ -597,8 +616,9 @@ def market_coverage(
     )
     revision_hashes = dict(
         session.execute(
-            select(MarketDataRevisionRecord.id, MarketDataRevisionRecord.content_hash)
-            .where(MarketDataRevisionRecord.id.in_(scope.revision_ids))
+            select(MarketDataRevisionRecord.id, MarketDataRevisionRecord.content_hash).where(
+                MarketDataRevisionRecord.id.in_(scope.revision_ids)
+            )
         ).all()
     )
     items = []

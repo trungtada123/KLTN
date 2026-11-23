@@ -71,7 +71,8 @@ def runtime(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_ai_request_finishes_durable_turn_and_does_not_retry(runtime):
+@pytest.mark.parametrize("channel", ["web", "telegram"])
+async def test_cancelled_ai_request_finishes_durable_turn_and_does_not_retry(runtime, channel):
     app, engine, entered, calls = runtime
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
@@ -81,6 +82,7 @@ async def test_cancelled_ai_request_finishes_durable_turn_and_does_not_retry(run
         ).json()["id"]
         identity = str(uuid4())
         payload = {
+            "channel": channel,
             "question": "giá đóng cửa Alpha",
             "conversation_id": conversation,
             "client_turn_id": identity,

@@ -23,6 +23,8 @@ DEFAULTS = {
     "gemini_env": None,
     "explicit_fast_path": True,
     "prewarm": False,
+    "frontend_port": 5173,
+    "backend_port": 8000,
 }
 HOST_PATHS = ("host_python", "home")
 WORKER_PATHS = ("worker_python", "assets_release", "embedding_cache", "tokenizer_cache")
@@ -48,6 +50,11 @@ def config(runtime: Path) -> dict:
     for key in ("explicit_fast_path", "prewarm"):
         if type(result[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
+    for key in ("frontend_port", "backend_port"):
+        if type(result[key]) is not int or not 1024 <= result[key] <= 65535:
+            raise ValueError(f"{key} must be an integer between 1024 and 65535")
+    if result["frontend_port"] == result["backend_port"]:
+        raise ValueError("frontend_port and backend_port must be different")
     for key in (*HOST_PATHS, *WORKER_PATHS, "gemini_env"):
         value = result.get(key)
         if value is None and key not in HOST_PATHS:

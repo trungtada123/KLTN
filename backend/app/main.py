@@ -2,8 +2,10 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.router import api_router
@@ -18,6 +20,11 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    market_task = None
+    if settings.market_auto_enabled and settings.market_data_mode in {"live", "database"}:
+        from app.workers.market_supervisor import supervise_market
+
+        market_task = asyncio.create_task(supervise_market())
     reports = FinancialReports(settings)
     _app.state.financial_reports = reports
     report_warmup = (
@@ -37,6 +44,12 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        if market_task is not None:
+            market_task.cancel()
+            try:
+                await market_task
+            except asyncio.CancelledError:
+                pass
         if bot_task is not None:
             bot_task.cancel()
             try:
@@ -65,6 +78,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(api_router, prefix="/api/v1")
+
+
+@app.middleware("http")
+async def public_service_boundary(request: Request, call_next):
+    if (
+        request.url.path == "/api/v1/market/etl-runs"
+        or request.url.path == "/api/v1/admin"
+        or request.url.path.startswith("/api/v1/admin/")
+    ):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return await call_next(request)
+
+
+@app.exception_handler(OperationalError)
+async def database_unavailable(request: Request, exc: OperationalError) -> JSONResponse:
+    logger.warning("Database unavailable for %s (%s)", request.url.path, type(exc.orig).__name__)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "Không kết nối được cơ sở dữ liệu. Hãy kiểm tra PostgreSQL rồi thử lại."
+        },
+    )
 
 
 @app.get("/", tags=["meta"])

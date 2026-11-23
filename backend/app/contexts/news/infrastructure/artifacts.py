@@ -363,7 +363,11 @@ class NewsArtifactStore:
                 temporary.flush()
                 os.fsync(temporary.fileno())
             try:
-                os.link(temporary_name, target)
+                if os.name == "nt":
+                    # Windows rename is atomic and fails if the target exists.
+                    os.rename(temporary_name, target)
+                else:
+                    os.link(temporary_name, target)
             except FileExistsError:
                 if target.read_bytes() != encoded:
                     raise ValueError(

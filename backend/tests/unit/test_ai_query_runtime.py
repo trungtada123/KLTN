@@ -1,12 +1,13 @@
 """Actual HTTP/SQLite state and ACL tests; planner/Market are simulated here."""
 
 import json
-from datetime import UTC, datetime, timedelta
+from contextlib import closing
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from app.api.v1 import conversations, query, traces
+from app.api.v1 import conversations, news_query, query, traces
 from app.api.v1.credentials import request_vault
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan
@@ -160,7 +161,7 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     response = ask(browser, conversation, "Giá Alpha", client_id=identity)
     assert response.status_code == 200, response.text
     assert "private" in response.headers["cache-control"]
-    assert response.headers["vary"] == "X-Conversation-Key"
+    assert response.headers["vary"] == "Cookie, X-Conversation-Key"
     body = response.json()
     assert body["owner_scoped"] is True
     assert body["trace_id"].startswith("aq_")
@@ -175,6 +176,103 @@ def test_http_runs_typed_market_once_and_preserves_private_history(client):
     ).json()
     assert history["turns"][0]["response"]["query_plan"] == body["query_plan"]
     assert query.service.trace(body["trace_id"]) is None
+
+
+@pytest.mark.parametrize("channel", ["web", "telegram"])
+@pytest.mark.parametrize("force_refresh", [False, True])
+def test_channel_refresh_option_reaches_executed_market_task(client, channel, force_refresh):
+    browser, market, _ = client
+    response = browser.post(
+        "/api/v1/query", headers={"X-Conversation-Key": OWNER}, json={
+            "question": "Giá đóng cửa Alpha", "channel": channel,
+            "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+            "options": {"force_refresh": force_refresh},
+        },
+    )
+    assert response.status_code == 200
+    executed = market.calls[0]
+    assert executed.constraints.refresh is force_refresh
+    assert executed.metrics == ["price_bars.close"] and executed.quote_kind == "daily_close"
+    recorded = response.json()["query_plan"]["tasks"][0]
+    assert recorded["constraints"]["refresh"] is force_refresh
+
+
+@pytest.mark.parametrize("restriction", ["as_of", "snapshot", "pinned", "saved", "task_snapshot"])
+def test_channel_refresh_cannot_override_fixed_or_saved_source(client, monkeypatch, restriction):
+    browser, market, _ = client
+    data = {
+        "question": "Giá đóng cửa Alpha", "channel": "telegram",
+        "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+        "options": {"force_refresh": True},
+    }
+    if restriction == "as_of":
+        data["context"] = {"as_of": "2026-11-06T10:00:00+00:00"}
+    elif restriction == "snapshot":
+        data["dataset_snapshot_id"] = "market-sql-fixed-source"
+    elif restriction == "pinned":
+        market.pinned_scope = object()
+    else:
+        async def interpret(question, context, user_id, gateway):
+            result = plan(question)
+            result.tasks[0].constraints.source_mode = (
+                "saved" if restriction == "saved" else "snapshot"
+            )
+            return result
+
+        monkeypatch.setattr(runtime, "interpret_question", interpret)
+    response = browser.post("/api/v1/query", headers={"X-Conversation-Key": OWNER}, json=data)
+    assert response.status_code == 200
+    assert market.calls[0].constraints.refresh is False
+    assert response.json()["query_plan"]["tasks"][0]["constraints"]["refresh"] is False
+
+
+def test_main_market_dispatch_keeps_original_question_and_coalesces_metric_tasks():
+    original = "So sánh giá, biên độ và khối lượng AAA trong 5 phiên"
+    first = market_task()
+    second = {**market_task(), "task_id": "volume", "metrics": ["price_bars.volume"]}
+    source = QueryPlan.model_validate({"original_question": original, "action": "execute",
+                                      "tasks": [first, second]})
+    result = runtime.question_led_market_plan(source)
+    assert len(result.tasks) == 1
+    assert result.tasks[0].operation == "query"
+    assert original in result.tasks[0].interpreted_question
+
+
+def test_mixed_plan_does_not_send_private_financial_question_to_market_sql():
+    source = QueryPlan.model_validate({"original_question": "Giá AAA và đọc PRIVATE_PDF_SENTINEL",
+        "action": "execute", "tasks": [market_task(), {
+            "task_id": "financial", "service": "financial", "operation": "lookup",
+            "interpreted_question": "Đọc PRIVATE_PDF_SENTINEL", "metrics": ["revenue"],
+        }]})
+    result = runtime.question_led_market_plan(source)
+    assert result.tasks[0].operation == "query"
+    assert "PRIVATE_PDF_SENTINEL" not in result.tasks[0].interpreted_question
+
+
+def test_telegram_refresh_keeps_question_led_sql_and_resolves_named_source_target(client, monkeypatch):
+    browser, market, _ = client
+    question = "Cập nhật giá đóng cửa phiên gần nhất của AAA"
+
+    async def interpret(text, context, user_id, gateway):
+        return QueryPlan.model_validate({
+            "original_question": text,
+            "action": "execute",
+            "tasks": [{**market_task(), "operation": "query", "interpreted_question": text}],
+        })
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    response = browser.post(
+        "/api/v1/query", headers={"X-Conversation-Key": OWNER}, json={
+            "question": question, "channel": "telegram",
+            "conversation_id": new_conversation(browser), "client_turn_id": str(uuid4()),
+            "options": {"force_refresh": True},
+        },
+    )
+    assert response.json()["status"] == "success", json.dumps(response.json())
+    [execution] = market.calls
+    assert execution.interpreted_question == question and execution.operation == "query"
+    assert execution.constraints.refresh and execution.metrics == ["price_bars.close"]
+    assert [entity.ticker for entity in execution.entities] == ["AAA"]
 
 
 def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one_card(
@@ -247,7 +345,7 @@ def test_latest_financial_answer_sends_top5_with_verified_amount_and_renders_one
     assert "0,001234 triệu đồng" in body["answer"] and "Kỳ mới nhất" in body["answer"]
 
 
-@pytest.mark.parametrize("failure", [None, "invalid_answer", "no_passages"])
+@pytest.mark.parametrize("failure", [None, "invalid_answer", "no_passages", "verified_answer"])
 def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -288,12 +386,16 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         assert defer_scalar_composition
 
         async def execute(task, _dependencies):
+            answer = ("Tổng tài sản AAA tại ngày 30/06/2025 là 1.234 đồng."
+                      if failure == "verified_answer" else "Mẫu chưa được diễn đạt.")
             return {
-                "status": "complete", "answer": "Mẫu chưa được diễn đạt.",
+                "status": "complete", "answer": answer,
                 "task": task.model_dump(mode="json"),
                 "financial": {
-                    "answer": "Mẫu chưa được diễn đạt.",
+                    "answer": answer,
                     "citations": [{"source_id": "cell-a", "claim_text": "Mẫu cũ", "page": 9}],
+                    **({"publication_validation": {"valid": True, "source_id": "cell-a"}}
+                       if failure == "verified_answer" else {}),
                 },
                 "verified_numeric": {
                     "document_id": "report-a", "source_id": "cell-a", "ticker": "AAA",
@@ -305,7 +407,7 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         return execute
 
     def write(provider_settings, dialogue, facts, sources, *, timeout):
-        assert failure != "no_passages"
+        assert failure not in {"no_passages", "verified_answer"}
         assert provider_settings is settings
         assert dialogue == [{"role": "user", "text": question}]
         assert facts["amount"] == "1.234" and facts["date"] == "30/06/2025"
@@ -325,7 +427,11 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
     financial = section["financial"]
     assert financial["citations"][0]["source_id"] == "cell-a"
     assert financial["answer"] == body["answer"]
-    if failure:
+    if failure == "verified_answer":
+        assert body["status"] == "success" and "1.234 đồng" in body["answer"]
+        assert body["dataset_snapshot_id"] == "financial_report"
+        assert "financial_stop" not in section
+    elif failure:
         assert body["status"] == "partial" and "mở ô số đã xác minh" in body["answer"]
         assert section["financial_stop"] == "draft_unverified"
         assert financial["citations"][0]["claim_text"] == ""
@@ -340,7 +446,59 @@ def test_ai_mode_writes_exact_financial_lookup_or_shows_evidence(client, monkeyp
         }
 
 
-def test_complete_calculation_reuses_verified_operand_answers_without_composition(
+def test_ambiguous_financial_scope_is_clarified_before_opening_a_pdf(client, monkeypatch):
+    from types import SimpleNamespace
+
+    browser, _market, _calls = client
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=False, _exact=None,
+        catalog=lambda: {"documents": [
+            {"document_id": scope, "ticker": "AAA", "title": title, "status": "ready",
+             "report_scope": scope, "period_end": "2026-09-30"}
+            for scope, title in (("separate", "AAA riêng"), ("consolidated", "AAA hợp nhất"))
+        ]},
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    question = "AAA còn bao nhiêu tiền vào cuối tháng 9/2026?"
+    interpreted = []
+
+    async def interpret(text, *_args):
+        interpreted.append(text)
+        return QueryPlan.model_validate({"original_question": text, "action": "execute", "tasks": [{
+            "task_id": "lookup", "service": "financial", "operation": "lookup",
+            "interpreted_question": "Tra báo cáo riêng AAA",
+            "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+            "metrics": ["Tiền và các khoản tương đương tiền"],
+            "time_scope": {"kind": "date", "date": "2026-09-30"},
+            "constraints": {"document_id": "separate", "scope": "separate"},
+        }]})
+
+    executed = []
+
+    def financial_executor(*_args, original_question, **_kwargs):
+        async def execute(task, dependencies):
+            executed.append((task.constraints.scope, task.time_scope.date.isoformat(), original_question))
+            return {"status": "complete", "answer": "Kết quả đã xác minh."}
+
+        return execute
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
+    conversation = new_conversation(browser)
+    started = ask(browser, conversation, question).json()
+    assert started["status"] == "partial"
+    assert started["clarification"]["supported_option_indices"] == [0, 1]
+    assert executed == []
+
+    selected = ask(browser, conversation, "Báo cáo hợp nhất", options={
+        "plan_followup": {"turn_id": started["turn_id"], "option_index": 1},
+    }).json()
+    assert selected["status"] == "success"
+    assert interpreted == [question]
+    assert executed == [("consolidated", "2026-09-30", question)]
+
+
+def test_complete_calculation_composes_once_without_rewriting_its_operand_answers(
     client, monkeypatch,
 ):
     from types import SimpleNamespace
@@ -414,14 +572,23 @@ def test_complete_calculation_reuses_verified_operand_answers_without_compositio
     async def unexpected_composition(*_args, **_kwargs):
         pytest.fail("The completed calculation already uses these verified operands")
 
+    calls = []
+
+    async def generate(prompt, **_kwargs):
+        calls.append(prompt)
+        return json.dumps({"answer": "Tổng tài sản của AAA {result1} so với đầu năm."})
+
     monkeypatch.setattr(runtime, "interpret_question", interpret)
     monkeypatch.setattr(runtime, "FinancialTaskExecutor", financial_executor)
     monkeypatch.setattr(runtime, "_write_financial_lookup", unexpected_composition)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
     response = ask(browser, new_conversation(browser), question)
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "success"
-    assert "Chênh lệch là -60 đồng." in body["answer"]
+    assert body["financial_summary"]["mode"] == "ai"
+    assert body["answer"] == "Tổng tài sản của AAA giảm 60 đồng so với đầu năm."
+    assert len(calls) == 1
     *lookups, calculated = body["sections"]
     assert all(section["status"] == "complete" for section in body["sections"])
     assert [section["verified_numeric"]["value"] for section in lookups] == ["40", "100"]
@@ -488,7 +655,7 @@ def test_synthesis_failure_keeps_the_verified_sections_and_pending_choice(client
     assert first["clarification"]["question"] == "Bạn muốn xem công ty nào?"
     assert not calls and not market.calls
     body = ask(browser, conversation, "Giá Alpha").json()
-    assert body["status"] == "success"
+    assert body["status"] == "partial"
     assert body["sections"][0]["market"]["entities"]["AAA"]["value"] == "12345.67"
     assert "synthesis" not in body
     assert "query_synthesis_timeout" in body["warnings"]
@@ -543,6 +710,568 @@ def test_mixed_question_timeout_does_not_guess_a_price_task(
     assert not result.get("sections") and not result["claims"]
     assert result["warnings"] == ["ai_query_planner_timeout"]
     assert not market.calls
+
+
+@pytest.mark.parametrize(
+    "question, ticker, source, unit",
+    [
+        (
+            "Chỉ xem kho. Sau khi mua xong, Kokuyo nắm gián tiếp bao nhiêu phần trăm ở Thiên Long?",
+            "TLG", "snapshot", None,
+        ),
+        (
+            "Đợt Vinamilk hẹn trả cổ tức cuối tháng 11/2026, mỗi cổ được mấy đồng?",
+            "VNM", "snapshot", None,
+        ),
+        ("Tìm trên web xem tin FPT trong 48 giờ qua", "FPT", "live", "hours"),
+        (
+            "FPT có tin kinh doanh gì đáng chú ý trong 48 giờ qua? Tìm thêm trên web, "
+            "ghi ngày đăng và dẫn link từng bài. Nếu không cập nhật được, nói rõ phần nào đã kiểm được.",
+            "FPT", "live", "hours",
+        ),
+    ],
+)
+def test_planner_outage_dispatches_only_literal_news_scope(
+    client, monkeypatch, question, ticker, source, unit,
+):
+    browser, market, _ = client
+    seen = []
+
+    async def unavailable(*args, **kwargs):
+        raise runtime.GeminiUnavailable
+
+    async def answer(request, db, user_id, *, planned_query):
+        seen.append(planned_query)
+        return {
+            "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
+            "dataset_snapshot_id": "checked-news",
+        }
+
+    monkeypatch.setattr(runtime, "interpret_question", unavailable)
+    monkeypatch.setattr(news_query, "answer_news_request", answer)
+    body = ask(
+        browser, new_conversation(browser), question,
+        options={"news_mode": source} if ticker == "VNM" else {},
+    ).json()
+    assert body["query_plan"]["tasks"][0]["time_scope"]["unit"] == unit
+    assert body["dataset_snapshot_id"] == "checked-news"
+    assert "news_planner_fallback" in body["warnings"]
+    assert len(seen) == 1 and seen[0].tickers == [ticker] and seen[0].mode == source
+    if unit == "hours":
+        assert seen[0].window_end - seen[0].window_start == timedelta(hours=48)
+    assert not market.calls
+
+
+@pytest.mark.parametrize("scenario", [
+    "complete", "planner_503", "planner_invalid", "wrong_period", "wrong_metric", "wrong_scope",
+    "missing_cell", "flag_disabled",
+])
+def test_independent_financial_expression_and_saved_news_use_separate_source_contexts(
+    client, monkeypatch, scenario,
+):
+    from types import SimpleNamespace
+
+    from test_query_recovery import INDEPENDENT_FINANCIAL_NEWS_QUESTION
+
+    browser, market, calls = client
+    settings = query.get_settings().model_copy(update={
+        "query_mixed_financial_enabled": scenario != "flag_disabled",
+    })
+    monkeypatch.setattr(query, "get_settings", lambda: settings)
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=True, _exact=None,
+        catalog=lambda: {"documents": [{
+            "document_id": "report-a", "ticker": "AAA", "period_end": "2025-06-30",
+            "title": "AAA · Báo cáo riêng 6 tháng 2025", "report_scope": "separate", "status": "ready",
+        }]},
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    question = INDEPENDENT_FINANCIAL_NEWS_QUESTION.replace("HPG", "AAA")
+    finance_questions, archived, planning_calls = [], [], []
+
+    async def generate(prompt, **_kwargs):
+        if "INPUT_DATA_JSON" not in prompt:
+            return json.dumps({"answer": "Biên lợi nhuận gộp là {result1}."})
+        payload = json.loads(prompt.split("\nINPUT_DATA_JSON:\n", 1)[1])
+        assert "tính biên lợi nhuận gộp" in payload["question"] and "08/04/2025" not in payload["question"]
+        planning_calls.append(payload)
+        if scenario == "planner_503":
+            raise runtime.GeminiUnavailable("Gemini unavailable", status_code=503)
+        if scenario == "planner_invalid":
+            return json.dumps({"version": "finagent-query-plan-v1", "action": "execute", "tasks": [None] * 5})
+        period = "2024-01-01/2024-06-30" if scenario == "wrong_period" else "2025-01-01/2025-06-30"
+        sales = "Doanh thu thuần bán hàng và cung cấp dịch vụ" if scenario == "wrong_metric" else "Doanh thu thuần về cung cấp dịch vụ"
+        scope = "consolidated" if scenario == "wrong_scope" else "separate"
+        return json.dumps({"scope": scope, "expression": {
+            "inputs": [{"id": key, "metric": metric, "period": period}
+                       for key, metric in (("sales", sales), ("cost", "Giá vốn"))],
+            "steps": [{"id": "gross", "op": "subtract", "args": ["sales", "cost"]},
+                      {"id": "margin", "op": "percent_of_total", "args": ["gross", "sales"]}],
+            "result": "margin", "result_unit": "percent",
+        }})
+
+    def executor(*_args, original_question, **_kwargs):
+        async def run(task, _dependencies):
+            finance_questions.append(original_question)
+            assert "08/04/2025" not in original_question
+            assert task.constraints.scope == "separate" and task.constraints.document_id == "report-a"
+            if scenario == "missing_cell":
+                return {"status": "source_limited", "answer": "Chưa xác minh được ô giá vốn."}
+            proofs = [
+                {"input_id": key, "label": label, "document_id": "report-a", "source_id": f"cell-{key}",
+                 "unit": "vnd", "value": value, "page": 9}
+                for key, label, value in (("sales", "Doanh thu", "177661419641"), ("cost", "Giá vốn", "126525372761"))
+            ]
+            return {"status": "complete", "answer": "28,78%", "calculation": {
+                "formula": "expression", "value": "28.78286517", "unit": "percent", "result": "margin",
+                "steps": [step.model_dump() for step in task.expression.steps], "operand_proofs": proofs,
+            }}
+        return run
+
+    async def answer_news(request, _db, _user_id, *, planned_query):
+        archived.append(planned_query)
+        assert "6 tháng" not in request.question
+        return {"status": "success", "answer": "Bài cổ tức đã lưu.", "warnings": [], "claims": []}
+
+    async def keep_news(_query, result, *_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", executor)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_allow", lambda *args, **kwargs: None)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
+    monkeypatch.setattr(news_query, "answer_news_request", answer_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", keep_news)
+    body = ask(browser, new_conversation(browser), question, options={"news_mode": "live"}).json()
+    if scenario == "flag_disabled":
+        assert calls and calls[0][0] == question
+        assert not archived and not finance_questions
+        return
+    assert not calls and not market.calls
+    assert body["query_plan"]["original_question"] == question
+    assert [task["service"] for task in body["query_plan"]["tasks"]] == ["financial", "news"]
+    assert len(archived) == 1 and archived[0].mode == "snapshot" and archived[0].requested_day == date(2025, 4, 8)
+    assert archived[0].tickers == ["AAA"] and "Bài cổ tức đã lưu." in body["answer"]
+    if scenario == "complete":
+        assert body["status"] == "success"
+        assert all(text in body["answer"] for text in ("28,78%", "177.661.419.641", "126.525.372.761"))
+    else:
+        assert body["status"] == "partial"
+        if scenario in {"planner_503", "planner_invalid", "wrong_period", "wrong_metric", "wrong_scope"}:
+            assert "phần báo cáo tài chính chưa được truy vấn" in body["answer"].lower()
+            assert not finance_questions
+            if scenario != "planner_503":
+                assert len(planning_calls) == 2 and "plan_correction" in planning_calls[1]
+                assert "ai_query_plan_invalid" in body["warnings"]
+        else:
+            assert finance_questions and "Chưa xác minh được ô giá vốn." in body["answer"]
+
+
+@pytest.mark.parametrize("scenario", ["verified", "missing_news", "unverified_pdf", "linked", "dropped_metric"])
+@pytest.mark.parametrize("client", [True], indirect=True)
+def test_optional_editor_keeps_verified_independent_financial_and_news_answers(client, monkeypatch, scenario):
+    from types import SimpleNamespace
+
+    browser, market, _ = client
+    settings = query.get_settings().model_copy(update={"query_mixed_financial_enabled": True})
+    monkeypatch.setattr(query, "get_settings", lambda: settings)
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=True, _exact=None,
+        catalog=lambda: {"documents": [{
+            "document_id": "report-a", "ticker": "AAA", "period_end": "2025-06-30",
+            "title": "AAA · Báo cáo riêng 6 tháng 2025", "report_scope": "separate", "status": "ready",
+        }]},
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    finance = "Theo BCTC riêng AAA 6 tháng đầu 2025, tiền và các khoản tương đương tiền tại 30/06/2025 là bao nhiêu?"
+    if scenario == "dropped_metric":
+        finance = finance.replace("tại 30/06/2025 là", "và nợ vay tại 30/06/2025 lần lượt là")
+    archive = "Chỉ xem kho tin đã lưu, tìm bài về cổ tức AAA đăng ngày 08/04/2025 và dẫn link gốc."
+    question = f"{finance} {archive}"
+    if scenario == "linked":
+        question += " Từ hai thông tin, rút ra nhận xét chung."
+    source_url = "https://example.test/dividend"
+    calls = []
+
+    async def interpret(text, *_args):
+        assert text == question
+        return QueryPlan(original_question=text, action="execute", tasks=[{
+            "task_id": "financial", "service": "financial", "operation": "lookup", "interpreted_question": finance,
+            "entities": [{"mention": "AAA", "ticker": "AAA"}], "metrics": ["Tiền và các khoản tương đương tiền"],
+            "time_scope": {"kind": "date", "date": "2025-06-30"},
+            "constraints": {"scope": "separate", "document_id": "report-a"},
+        }, {
+            "task_id": "news", "service": "news", "operation": "latest", "interpreted_question": archive,
+            "entities": [{"mention": "AAA", "ticker": "AAA"}], "time_scope": {"kind": "date", "date": "2025-04-08"},
+            "constraints": {"source_mode": "saved"},
+        }])
+
+    def executor(*_args, **_kwargs):
+        async def run(task, _dependencies):
+            if scenario == "unverified_pdf":
+                return {"status": "complete", "answer": "Có đoạn tham chiếu PDF."}
+            answer = "Tiền và các khoản tương đương tiền là 1.234 đồng."
+            return {"status": "complete", "answer": answer,
+                    "verified_numeric": {"value": "1234", "unit": "vnd", "scope": "separate", "source_id": "cash"},
+                    "financial": {"answer": answer, "citations": [{"source_id": "cash", "page": 7}],
+                                  "publication_validation": {"valid": True, "source_id": "cash"}}}
+        return run
+
+    async def answer_news(_request, _db, _user_id, *, planned_query):
+        assert planned_query.mode == "snapshot" and planned_query.requested_day == date(2025, 4, 8)
+        if scenario == "missing_news":
+            return {"status": "insufficient_evidence", "answer": "Chưa tìm được bài.", "claims": [], "warnings": []}
+        return {"status": "success", "answer": f"Bài cổ tức đã lưu. [Nguồn]({source_url})", "warnings": [],
+                "claims": [{"evidence": [{"source_url": source_url}]}]}
+
+    async def keep_news(_question, result, *_args, **_kwargs):
+        return result
+
+    async def interrupted_editor(*args, **kwargs):
+        calls.append("editor")
+        return None, "query_synthesis_unavailable"
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", executor)
+    monkeypatch.setattr(news_query, "answer_news_request", answer_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", keep_news)
+    monkeypatch.setattr(runtime, "synthesize_answer", interrupted_editor)
+    body = ask(browser, new_conversation(browser), question).json()
+    assert calls == ["editor"] and "query_synthesis_unavailable" in body["warnings"]
+    assert body["status"] == ("success" if scenario == "verified" else "partial")
+    assert (source_url in body["answer"]) == (scenario != "missing_news")
+    if scenario == "verified":
+        assert "1.234 đồng" in body["answer"]
+        assert body["sections"][0]["financial"]["citations"][0]["source_id"] == "cash"
+    assert not market.calls
+
+
+@pytest.mark.parametrize(
+    "scenario", ["normal", "planner_503", "planner_503_complex", "sql_503", "no_session"],
+)
+@pytest.mark.parametrize("client", [True], indirect=True)
+def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_outage(
+    client, monkeypatch, scenario,
+):
+    browser, market, _ = client
+    with closing(browser.app.dependency_overrides[get_db]()) as sessions:
+        db = next(sessions)
+        db.add(InstrumentRecord(id="instrument-tin", ticker="TIN", exchange="UPCOM",
+                                company_name="VietCredit", currency="VND", sector="Finance"))
+        db.commit()
+    market_execute = market.execute
+    question = (
+        "Giá đóng cửa AAA ngày 06/11/2026 là bao nhiêu? Và chỉ xem kho tin đã lưu, "
+        "tìm bài về phương án cổ tức của AAA đăng đúng ngày 08/04/2025, kèm link bài gốc."
+    )
+    if scenario == "planner_503_complex":
+        question = question.replace(
+            "Giá đóng cửa AAA ngày 06/11/2026 là bao nhiêu",
+            "So sánh giá đóng cửa AAA ngày 05/11/2026 và 06/11/2026",
+        )
+    news_lookups, market_lookups = [], []
+
+    async def interpret(question, context, user_id, gateway):
+        if scenario.startswith("planner_503"):
+            raise runtime.GeminiUnavailable("Gemini provider unavailable", status_code=503)
+        [price, news] = question.split("? ")
+        return QueryPlan(original_question=question, action="execute", tasks=[
+            {**market_task(), "interpreted_question": price},
+            {"task_id": "event", "service": "news", "operation": "latest",
+             "interpreted_question": news, "entities": [{"mention": "AAA", "ticker": "AAA"}],
+             "time_scope": {"kind": "date", "date": "2025-04-08"}},
+        ])
+
+    async def execute_market(task, **kwargs):
+        market_lookups.append((task, kwargs.copy()))
+        if scenario == "planner_503":
+            assert task.operation == "quote" and kwargs["prefer_scoped_sql"] is True
+            assert task.time_scope.date == date(2026, 11, 6)
+        else:
+            assert task.operation == "query"
+            typed = kwargs["fallback_close"]
+            assert typed.time_scope.date == date(2026, 11, 6)
+            if scenario in {"sql_503", "no_session"}:
+                kwargs["audit_sink"]["fallback_reason"] = "model_close_unavailable"
+                task = typed
+        if scenario == "no_session":
+            return {"status": "source_limited", "market": {"entities": {
+                "AAA": {"status": "NO_SESSION", "value": None, "inputs": []},
+            }}}
+        return await market_execute(task, **kwargs)
+
+    async def answer_news(request, db, user_id, *, planned_query):
+        news_lookups.append(planned_query)
+        return {"status": "success", "answer": "Tin cổ tức có nguồn.", "warnings": [], "claims": []}
+
+    async def keep_news(question, result, *args, **kwargs):
+        return result
+
+    async def unavailable_editor(*args, **kwargs):
+        return None, "query_synthesis_unavailable"
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute_market)
+    monkeypatch.setattr(news_query, "answer_news_request", answer_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", keep_news)
+    monkeypatch.setattr(runtime, "synthesize_answer", unavailable_editor)
+    response = ask(browser, new_conversation(browser), question, options={"news_mode": "live"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+
+    assert len(news_lookups) == 1, result
+    assert len(market_lookups) == (0 if scenario == "planner_503_complex" else 1), result
+    assert news_lookups[0].mode == "snapshot"
+    assert news_lookups[0].requested_day == date(2025, 4, 8)
+    assert {part["service"] for part in result["sections"]} == {"market", "news"}
+    assert "Tin cổ tức có nguồn." in result["answer"]
+    partial = scenario in {"no_session", "planner_503_complex"}
+    assert ("12.345,67" in result["answer"]) == (not partial)
+    assert result["status"] == ("partial" if partial else "success")
+    recovered = "market_news_planner_fallback" in result["warnings"]
+    assert recovered == scenario.startswith("planner_503")
+    if not recovered:
+        assert "query_synthesis_unavailable" in result["warnings"]
+    if scenario == "planner_503_complex":
+        assert "Phần Thị trường chưa được truy vấn" in result["answer"]
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("available", [True, False])
+def test_exact_past_close_uses_verified_source_without_a_model_call(client, monkeypatch, available):
+    browser, market, _ = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 22, 5, tzinfo=UTC)
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError("An exact dated close is answerable from the pinned history")
+
+    async def close(task, **kwargs):
+        assert kwargs["prefer_scoped_sql"] and task.operation == "quote"
+        assert task.time_scope.date == date(2026, 11, 20) and task.entities[0].ticker == "AAA"
+        inputs = [{"date": "2026-11-20", "value": Decimal(45000)}] if available else []
+        value = dict(status="ANSWERABLE" if inputs else "NO_DATA", inputs=inputs,
+                     value=Decimal(45000) if inputs else None, sample_count=len(inputs))
+        return {"status": "complete" if inputs else "source_limited", "market": {"entities": {"AAA": value}}}
+
+    monkeypatch.setattr(runtime, "interpret_question", no_model)
+    monkeypatch.setattr(runtime, "synthesize_answer", no_model)
+    monkeypatch.setattr(market, "execute", close)
+    body = ask(browser, new_conversation(browser), "Giá đóng cửa AAA ngày 20/11/2026 là bao nhiêu?").json()
+    assert body["status"] == ("success" if available else "partial"), body
+    assert ("45.000" in body["answer"]) is available
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
+def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):
+    browser, market, _ = client
+    question = (
+        "So sánh giá đóng cửa AAA ngày 05/11/2026 và 06/11/2026, "
+        "chênh bao nhiêu đồng và bao nhiêu phần trăm?"
+    )
+
+    async def interpret(question, context, user_id, gateway):
+        if failure == "planner":
+            raise runtime.GeminiUnavailable("Gemini provider unavailable", status_code=503)
+        return plan(question)
+
+    async def close_comparison(task, **kwargs):
+        if failure == "planner":
+            assert task.operation == "return" and kwargs["prefer_scoped_sql"]
+        else:
+            assert task.operation == "query"
+            task = kwargs["fallback_close"]
+        dates = [item.date for item in task.time_scope.intervals]
+        assert dates == [date(2026, 11, 5), date(2026, 11, 6)]
+        kwargs["audit_sink"].update(sql_generation="NOT_REQUIRED_TYPED_CLOSE_COMPARISON",
+                                    fallback_reason="model_close_unavailable", sql_origin="scoped")
+        if failure == "missing_session":
+            output = dict(status="NO_DATA", inputs=[], value=None)
+        else:
+            output = dict(status="ANSWERABLE", sample_count=2, value=Decimal("-1.5317"), inputs=[
+                {"date": "2026-11-05", "value": Decimal(45700)},
+                {"date": "2026-11-06", "value": Decimal(45000)},
+            ])
+        return {"status": "source_limited" if failure == "missing_session" else "complete",
+                "market": {"entities": {"AAA": output}}, "sql_trace": kwargs["audit_sink"]}
+
+    async def unused_synthesis(*args, **kwargs):
+        raise AssertionError("The verified comparison is already complete")
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", close_comparison)
+    monkeypatch.setattr(runtime, "synthesize_answer", unused_synthesis)
+    response = ask(browser, new_conversation(browser), question)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["sections"]) == 1, body
+    if failure == "missing_session":
+        assert body["status"] == "partial"
+        assert "Chưa có đủ dữ liệu" in body["answer"] and "1,53%" not in body["answer"]
+    else:
+        assert body["status"] == "success", body
+        assert all(value in body["answer"] for value in ("giảm 700", "1,53%", "45.700", "45.000"))
+    assert "05/11/2026" in body["answer"] and "06/11/2026" in body["answer"]
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("provider_failure", ["unavailable", "rate_limited"])
+@pytest.mark.parametrize("used_sessions", [7, 3])
+def test_explicit_session_range_http_does_not_require_planner_or_final_model(
+    client, monkeypatch, provider_failure, used_sessions,
+):
+    browser, market, fixture_planner_calls = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 22, 5, tzinfo=UTC)
+    with closing(browser.app.dependency_overrides[get_db]()) as sessions:
+        db = next(sessions)
+        db.add(InstrumentRecord(id="instrument-aav", ticker="AAV", exchange="HNX",
+                                company_name="AAV", currency="VND", sector="General"))
+        db.commit()
+    question = (
+        "Tính trung bình của (giá cao nhất − giá thấp nhất) ÷ giá mở cửa × 100 "
+        "trong 7 phiên gần nhất của AAV, tính đến hết 20/11/2026. "
+        "Cho biết đã tính đủ bao nhiêu phiên."
+    )
+    planner_calls, synthesis_calls, executions = [], [], []
+
+    async def unavailable_planner(*args, **kwargs):
+        planner_calls.append((args, kwargs))
+        if provider_failure == "rate_limited":
+            raise runtime.GeminiRateLimitError("controlled rate limit")
+        raise runtime.GeminiUnavailable("controlled provider unavailable", status_code=503)
+
+    async def forbidden_synthesis(*args, **kwargs):
+        synthesis_calls.append((args, kwargs))
+        raise AssertionError("An exact verified session-range answer needs no model editor")
+
+    async def session_range(task, **kwargs):
+        executions.append((task, kwargs))
+        assert kwargs["session_range"] is True
+        assert task.operation == "aggregate" and task.aggregation == "mean"
+        assert task.metrics == ["session_range_percent"]
+        assert [entity.ticker for entity in task.entities] == ["AAV"]
+        assert task.time_scope.kind == "rolling" and task.time_scope.unit == "trading_sessions"
+        assert task.time_scope.count == 7 and task.time_scope.end == date(2026, 11, 20)
+        audit = kwargs["audit_sink"]
+        audit.update(sql_origin="scoped", sql_generation="NOT_REQUIRED_SESSION_RANGE")
+        return {
+            "status": "complete" if used_sessions == 7 else "source_limited",
+            "market_query": {
+                "columns": [
+                    {"name": "ticker", "description": "Mã", "unit": "none", "kind": "text"},
+                    {"name": "average_percent", "description": "Biên độ bình quân",
+                     "unit": "%", "kind": "number"},
+                    {"name": "used_sessions", "description": "Số phiên đã tính",
+                     "unit": "phiên", "kind": "number"},
+                ],
+                "rows": [{"ticker": "AAV", "average_percent": "4.2875",
+                          "requested_sessions": 7, "used_sessions": used_sessions,
+                          "start_date": "2026-11-12" if used_sessions == 7 else "2026-11-18",
+                          "end_date": "2026-11-20"}],
+                "row_count": 1, "verification": "scoped_session_range",
+                "interpretation": "Trung bình của từng tỷ lệ (high-low)/open*100, gồm phiên 0%.",
+                "assumptions": [],
+            },
+            "claims": [], "sql_trace": audit,
+            "source_update": {"mode": "fixed_source_replay", "attempted": False},
+            "dataset_snapshot_id": "market-session-range-controlled",
+        }
+
+    monkeypatch.setattr(runtime, "interpret_question", unavailable_planner)
+    monkeypatch.setattr(runtime, "synthesize_answer", forbidden_synthesis)
+    monkeypatch.setattr(market, "execute", session_range)
+    conversation = new_conversation(browser)
+    response = ask(browser, conversation, question)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("success" if used_sessions == 7 else "partial"), body
+    assert len(executions) == 1
+    assert not planner_calls and not fixture_planner_calls and not synthesis_calls
+    assert "synthesis" not in body
+    assert body["dataset_snapshot_id"] == "market-session-range-controlled"
+    assert "AAV" in body["answer"] and "4,29%" in body["answer"]
+    assert "20/11/2026" in body["answer"] and f"({used_sessions} phiên)" in body["answer"]
+    assert ("3/7" in body["answer"]) == (used_sessions == 3)
+    [section] = body["sections"]
+    assert section["status"] == ("complete" if used_sessions == 7 else "source_limited")
+    assert section["market_query"]["verification"] == "scoped_session_range"
+    assert section["market_query"]["rows"][0]["average_percent"] == "4.2875"
+    assert section["market_query"]["rows"][0]["used_sessions"] == used_sessions
+    [task] = body["query_plan"]["tasks"]
+    assert task["operation"] == "aggregate" and task["metrics"] == ["session_range_percent"]
+    assert task["time_scope"]["count"] == 7 and task["time_scope"]["end"] == "2026-11-20"
+    history = browser.get(
+        f"/api/v1/conversations/{conversation}", headers={"X-Conversation-Key": OWNER},
+    ).json()
+    saved = history["turns"][0]["response"]
+    assert saved["query_plan"] == body["query_plan"]
+    assert saved["sections"][0]["market_query"] == section["market_query"]
+
+
+def test_disclosure_misroute_does_not_execute_market(client, monkeypatch):
+    browser, market, _ = client
+    seen = []
+
+    async def answer(request, db, user_id, *, planned_query):
+        seen.append(planned_query)
+        return {
+            "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
+            "dataset_snapshot_id": "checked-news",
+        }
+
+    monkeypatch.setattr(news_query, "answer_news_request", answer)
+    question = "Thiên Long và Kokuyo giao dịch xong rồi, Kokuyo nắm gián tiếp bao nhiêu phần trăm?"
+    result = ask(
+        browser, new_conversation(browser), question, options={"news_mode": "snapshot"},
+    ).json()
+    assert result["query_plan"]["tasks"][0]["service"] == "news"
+    assert "news_route_corrected_from_literal" in result["warnings"]
+    assert not market.calls
+    assert len(seen) == 1 and seen[0].tickers == ["TLG"] and seen[0].mode == "snapshot"
+
+
+def test_pinned_news_fallback_resolves_rolling_cutoff_from_snapshot(client, monkeypatch):
+    browser, _, _ = client
+    seen = []
+    pinned = datetime(2026, 11, 5, 13, tzinfo=UTC)
+    session_factory = browser.app.dependency_overrides[get_db]
+    sessions = session_factory()
+    try:
+        db = next(sessions)
+        db.add(DatasetSnapshotRecord(
+            id="news-pin", slug="news", version=1, status="published",
+            as_of=pinned, content_hash="4" * 64, created_at=pinned,
+        ))
+        db.commit()
+    finally:
+        sessions.close()
+
+    async def unavailable(*args, **kwargs):
+        raise runtime.GeminiUnavailable
+
+    async def answer(request, db, user_id, *, planned_query):
+        seen.append(planned_query)
+        return {
+            "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
+            "dataset_snapshot_id": planned_query.snapshot_id,
+        }
+
+    monkeypatch.setattr(runtime, "interpret_question", unavailable)
+    monkeypatch.setattr(news_query, "answer_news_request", answer)
+    response = browser.post(
+        "/api/v1/query",
+        headers={"X-Conversation-Key": OWNER},
+        json={
+            "question": "Tìm trên web xem tin FPT trong 48 giờ qua",
+            "conversation_id": new_conversation(browser),
+            "dataset_snapshot_id": "news-pin",
+        },
+    )
+    assert response.status_code == 200
+    [planned] = seen
+    assert planned.snapshot_id == "news-pin"
+    assert planned.mode == "snapshot" and planned.as_of == planned.window_end == pinned
+    assert planned.window_end - planned.window_start == timedelta(hours=48)
 
 
 def test_plain_price_still_goes_through_planning(client):
@@ -661,6 +1390,38 @@ def test_no_session_cannot_create_a_public_ai_trace(client):
     assert calls == market.calls == []
 
 
+def test_market_renderer_labels_collector_backfill_as_published_history():
+    task = QueryPlan.model_validate({
+        "original_question": "giá đóng cửa", "action": "execute", "tasks": [market_task()],
+    }).tasks[0]
+    result = runtime.render_market_section(task, {
+        "status": "complete",
+        "market": {"entities": {}},
+        "source_update": {"mode": "collector_cache", "collector_phase": "backfilling"},
+    })
+    assert "đang cập nhật" in result["answer"]
+    assert "snapshot đã công bố" in result["answer"]
+    assert "market_collector_update_pending" in result["warnings"]
+
+
+def test_return_renderer_shows_both_close_prices_and_one_percent_sign():
+    task = QueryPlan.model_validate({
+        "original_question": "biến động", "action": "execute",
+        "tasks": [{**market_task(), "operation": "return"}],
+    }).tasks[0]
+    result = runtime.render_market_section(task, {
+        "status": "complete", "market": {"entities": {"AAA": {
+            "status": "ANSWERABLE", "value": Decimal("2.9411764705882353"),
+            "inputs": [{"date": "2026-11-02", "value": Decimal(20400)},
+                       {"date": "2026-11-17", "value": Decimal(21000)}],
+        }}},
+    }, {"AAA": "VND"}, {"AAA": "Stock"})
+    assert "+2,94%" in result["answer"]
+    assert "%%" not in result["answer"]
+    assert "20.400 VND/cổ phiếu" in result["answer"]
+    assert "21.000 VND/cổ phiếu" in result["answer"]
+
+
 def test_market_renderer_keeps_history_rows_and_missing_scope_separate():
     task = QueryPlan.model_validate(
         {
@@ -775,7 +1536,7 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
 
     async def interpret(question, context, user_id, gateway):
         calls.append(question)
-        assert question in {first_topic, recent_topic, followup}
+        assert question in {first_topic, recent_topic}
         return QueryPlan.model_validate({
             "original_question": question,
             "action": "execute",
@@ -832,10 +1593,174 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
         response = ask(browser, conversation, question)
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "success", response.json()
-    assert calls == [first_topic, recent_topic, followup]
+    assert calls == [first_topic, recent_topic]
     task = response.json()["query_plan"]["tasks"][0]
     assert response.json()["query_plan"]["original_question"] == followup
     assert task["constraints"]["event"] == recent_topic
     assert queries[-1].question == recent_topic
     assert queries[-1].request_operation == "compare_previous_read"
     assert queries[-1].mode == "snapshot"
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("stream", [False, True])
+def test_general_question_runs_assigned_agent_then_final_ai_without_market_access(
+    client, monkeypatch, stream
+):
+    browser, market, _calls = client
+    answer = "SMA là trung bình cộng của giá đóng cửa trong số phiên được chọn."
+
+    async def interpret(question, context, user_id, gateway):
+        return QueryPlan.model_validate(dict(
+            action="general", original_question=question,
+            tasks=[dict(task_id="concept", service="general", operation="explain",
+                        interpreted_question=question)],
+        ))
+
+    prompts = []
+
+    async def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if "requires_data" in kwargs["response_schema"]["properties"]:
+            return json.dumps({"answer": answer, "requires_data": False})
+        return json.dumps({"paragraphs": [{"kind": "explanation", "refs": ["E1"],
+                                           "excerpt": answer}]})
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_allow", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
+    cid = new_conversation(browser)
+    response = browser.post("/api/v1/query/stream" if stream else "/api/v1/query",
+                            headers={"X-Conversation-Key": OWNER},
+                            json={"question": "SMA là gì?", "conversation_id": cid})
+    assert response.status_code == 200
+    if stream:
+        packets = [packet for packet in response.text.split("\n\n") if "data: " in packet]
+        body = next(json.loads(packet.split("data: ", 1)[1])
+                    for packet in packets if "event: result" in packet)
+        progress = [json.loads(packet.split("data: ", 1)[1])
+                    for packet in packets if "event: progress" in packet]
+        assert [(event["stage"], event["state"]) for event in progress
+                if event["stage"] in {"general", "synthesis"}] == [
+            ("general", "running"), ("general", "completed"),
+            ("synthesis", "running"), ("synthesis", "completed"),
+        ]
+    else:
+        body = response.json()
+    assert body["status"] == "success"
+    assert body["synthesis"]["answer"] == "Giải thích chung: "+answer
+    assert body["claims"] == [] and not market.calls
+    assert len(prompts) == 2 and all(OWNER not in prompt for prompt in prompts)
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+def test_slow_branch_leaves_final_ai_time_to_summarize_verified_market_result(
+    client, monkeypatch
+):
+    import asyncio
+
+    browser, _market, _calls = client
+    query.get_settings().gemini_pool_turn_timeout_seconds = 1
+
+    async def interpret(question, context, user_id, gateway):
+        parsed = plan(question)
+        data = parsed.model_dump()
+        data["tasks"].append(dict(task_id="concept", service="general", operation="explain",
+                                  interpreted_question="Giải thích SMA"))
+        return QueryPlan.model_validate(data)
+
+    async def slow_general(*args, **kwargs):
+        await asyncio.sleep(2)
+        raise AssertionError("unrelated slow branch was not cancelled")
+
+    async def generate(prompt, **kwargs):
+        return json.dumps({"paragraphs": [{"kind": "number", "refs": ["E1"]}]})
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(runtime, "execute_general_task", slow_general)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_allow", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(query.gemini_text_to_sql, "_generate", generate)
+    response = browser.post("/api/v1/query", headers={"X-Conversation-Key": OWNER},
+                            json={"question": "Giá Alpha và giải thích SMA",
+                                  "conversation_id": new_conversation(browser)})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "partial"
+    assert body.get("synthesis"), "source execution consumed the whole final-AI budget"
+    assert "12.345,67" in body["synthesis"]["answer"]
+
+
+def test_market_timeout_keeps_public_sql_phase_in_owned_response(client, monkeypatch):
+    import asyncio
+
+    browser, market, _calls = client
+    query.get_settings().gemini_pool_turn_timeout_seconds = 1
+
+    async def blocked(task, **kwargs):
+        kwargs["audit_sink"].update(phase="reviewing_sql", sql_origin="model",
+                                    initial_sql="SELECT close FROM price_bars")
+        await asyncio.sleep(3)
+
+    monkeypatch.setattr(market, "execute", blocked)
+    response = ask(browser, new_conversation(browser), "Giá Alpha")
+    assert response.status_code == 200
+    section = response.json()["sections"][0]
+    assert section["reason"] == "request_deadline"
+    assert section["sql_trace"]["phase"] == "reviewing_sql"
+    assert section["sql_trace"]["status"] == "INTERRUPTED"
+
+
+def test_market_sql_single_row_has_a_data_answer_for_channels_without_a_table():
+    result = runtime.render_market_section(plan("Giá Alpha").tasks[0], {
+        "market_query": {
+            "row_count": 1,
+            "columns": [
+                {"name": "date", "description": "Phiên", "kind": "date", "unit": ""},
+                {"name": "close", "description": "Giá đóng cửa", "kind": "number", "unit": "đồng"},
+                {"name": "pe", "description": "P/E", "kind": "number", "unit": "lần"},
+            ],
+            "rows": [{"date": "2026-11-17", "close": "21000.000000", "pe": None}],
+        },
+    })
+    assert result["answer"] == "Phiên: 2026-11-17\nGiá đóng cửa: 21.000 đồng\nP/E: chưa có dữ liệu"
+    assert result["claims"] == []
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+def test_mixed_news_editor_uses_the_domain_deadline_to_keep_sourced_answer(client, monkeypatch):
+    from app.api.v1 import news_query
+
+    browser, market, _calls = client
+    market_execute = market.execute
+    deadlines = {}
+
+    async def interpret(question, context, user_id, gateway):
+        data = plan(question).model_dump()
+        data["tasks"].append(dict(task_id="event", service="news", operation="latest",
+                                  interpreted_question="Tin AAA", constraints={"source_mode": "saved"}))
+        return QueryPlan.model_validate(data)
+
+    async def execute_market(task, **kwargs):
+        deadlines["market"] = kwargs["deadline"]
+        return await market_execute(task, **kwargs)
+
+    async def answer_news(*args, **kwargs):
+        return {"status": "success", "answer": "Tin đã xác minh", "warnings": [], "claims": []}
+
+    async def edit_news(question, result, gateway, *, deadline, **kwargs):
+        deadlines["news_editor"] = deadline
+        return result
+
+    async def synthesize(question, sections, gateway, *, deadline, **kwargs):
+        deadlines["final"] = deadline
+        return None, None
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute_market)
+    monkeypatch.setattr(news_query, "answer_news_request", answer_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", edit_news)
+    monkeypatch.setattr(runtime, "synthesize_answer", synthesize)
+    response = ask(browser, new_conversation(browser), "Giá Alpha và tin của Alpha")
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+    assert deadlines["market"] == deadlines["news_editor"] < deadlines["final"]

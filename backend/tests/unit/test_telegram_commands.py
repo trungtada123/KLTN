@@ -6,8 +6,11 @@ def test_price_accepts_lowercase_and_spaced_tickers() -> None:
     spaced = parse_command("/price F P T")
 
     assert lower.kind == spaced.kind == "query"
-    assert lower.query == spaced.query == "Giá gần nhất của FPT"
-    assert not lower.force_refresh
+    assert lower.query == spaced.query == "Cập nhật giá đóng cửa phiên gần nhất của FPT"
+    assert lower.force_refresh
+    cached = parse_command("/quote fpt")
+    assert cached.query == "Giá gần nhất của FPT"
+    assert not cached.force_refresh
 
 
 def test_ordinary_prose_stays_a_natural_language_query() -> None:
@@ -32,30 +35,31 @@ def test_history_and_technical_map_to_shared_query_prompts() -> None:
     spaced_history = parse_command("/history F P T 1y")
     technical = parse_command("/technical F P T")
 
-    assert history.query == "Lịch sử giá của HPG trong 1y"
-    assert spaced_history.query == "Lịch sử giá của FPT trong 1y"
+    assert history.query == "Lịch sử giá đóng cửa của HPG trong 1y"
+    assert spaced_history.query == "Lịch sử giá đóng cửa của FPT trong 1y"
     assert technical.query == "Phân tích kỹ thuật của FPT"
     assert history.force_refresh is technical.force_refresh is False
 
 
-def test_refresh_is_the_only_explicit_forced_query_and_news_uses_pipeline() -> None:
+def test_refresh_and_price_request_an_update_while_news_uses_pipeline() -> None:
     refresh = parse_command("/refresh vcb")
     news = parse_command("/news FPT")
     filings = parse_command("/filings FPT")
 
-    assert refresh.query == "Giá gần nhất của VCB"
+    assert refresh.query == "Cập nhật giá đóng cửa phiên gần nhất của VCB"
     assert refresh.force_refresh is True
     assert news.kind == filings.kind == "query"
     assert news.query == "Tin tức mới nhất về FPT"
     assert filings.query == "Tìm công bố chính thức gần đây về FPT"
 
 
-def test_news_without_a_ticker_has_no_implied_ssi_source() -> None:
+def test_news_without_a_ticker_waits_for_the_users_subject() -> None:
     result = parse_command("/news")
 
-    assert result.kind == "query"
-    assert result.query == "Tin tức thị trường chứng khoán Việt Nam mới nhất"
-    assert "SSI" not in result.query
+    assert result.kind == "prompt"
+    assert result.pending_command == "/news"
+    assert result.query is None
+    assert "SSI" not in result.reply
 
 
 def test_market_and_top_queries_describe_available_data_without_promising_an_index() -> None:
@@ -89,8 +93,8 @@ def test_cancel_new_reset_and_portfolio_do_not_become_query_text() -> None:
     assert new.kind == "new"
     assert reset.kind == "reset"
     assert parse_command("/new FPT").kind == "error"
-    assert portfolio.kind == "portfolio"
-    assert portfolio.route == "/portfolio"
+    assert portfolio.kind == "menu"
+    assert portfolio.menu_section == "portfolio"
 
 
 def test_unknown_commands_and_bad_arguments_return_clear_replies() -> None:

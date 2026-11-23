@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .commands import parse_command
+from .report_catalog import DOCUMENT_ID
 
 _SCHEMA_VERSION = 3
 _DEFAULT_CONTEXT_TTL_SECONDS = 30 * 60
@@ -35,6 +36,7 @@ _DEFAULT_UPDATE_RETENTION_SECONDS = 30 * 24 * 60 * 60
 _UPDATE_ID_RESET_GRACE_SECONDS = 6 * 24 * 60 * 60
 _MAX_UPDATE_BYTES = 2 * 1024 * 1024
 _CONTROL_RESERVED_SLOTS = 2
+_PENDING_COMMAND_TTL_SECONDS = 10 * 60
 _FAILURE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CONVERSATION_CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
@@ -207,6 +209,18 @@ class SQLiteTelegramState:
                         conversation_id TEXT,
                         capability TEXT NOT NULL,
                         updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS telegram_pdf_sources (
+                        user_key TEXT NOT NULL,
+                        source_key TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (user_key, source_key)
+                    );
+                    CREATE TABLE IF NOT EXISTS telegram_pending_actions (
+                        user_key TEXT PRIMARY KEY,
+                        command TEXT NOT NULL,
+                        expires_at REAL NOT NULL
                     );
                     INSERT OR IGNORE INTO telegram_meta(key, value) VALUES ('last_update_id', '');
                     INSERT OR IGNORE INTO telegram_meta(key, value) VALUES ('last_update_at', '');
@@ -806,6 +820,94 @@ class SQLiteTelegramState:
             )
         return cursor.rowcount > 0
 
+    def save_pdf_source(self, user_id: int | str, source_key: str, payload: dict) -> None:
+        """Keep source buttons chat-scoped and readable after a worker restart."""
+        with self._connection() as db, db:
+            db.execute(
+                "DELETE FROM telegram_pdf_sources WHERE created_at < ?",
+                (time.time() - self.update_retention_seconds,),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO telegram_pdf_sources VALUES (?, ?, ?, ?)",
+                (str(user_id), source_key, json.dumps(payload), time.time()),
+            )
+            db.execute(
+                "DELETE FROM telegram_pdf_sources WHERE user_key = ? AND source_key NOT IN "
+                "(SELECT source_key FROM telegram_pdf_sources WHERE user_key = ? "
+                "ORDER BY created_at DESC LIMIT 30)",
+                (str(user_id), str(user_id)),
+            )
+
+    def pdf_source(self, user_id: int | str, source_key: str) -> dict | None:
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT payload FROM telegram_pdf_sources WHERE user_key = ? "
+                "AND source_key = ? AND created_at >= ?",
+                (str(user_id), source_key, time.time() - self.update_retention_seconds),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_pending_command(
+        self, user_id: int | str, command: str, *, now: float | None = None,
+    ) -> None:
+        """Remember only the selected action, never its future user-supplied input."""
+        if parse_command(command).kind != "prompt":
+            raise ValueError("Pending command must be an argument-free guided action")
+        self._set_pending_action(user_id, command, now=now)
+
+    def set_pending_report(
+        self, user_id: int | str, document_id: str, *, now: float | None = None,
+    ) -> None:
+        """Apply the selected report to the next free question only."""
+        if DOCUMENT_ID.fullmatch(document_id) is None:
+            raise ValueError("Invalid selected report identifier")
+        self._set_pending_action(user_id, f"report:{document_id}", now=now)
+
+    def _set_pending_action(
+        self, user_id: int | str, command: str, *, now: float | None = None,
+    ) -> None:
+        user_key = self._owner_key(user_id)
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT INTO telegram_pending_actions VALUES (?, ?, ?) "
+                "ON CONFLICT(user_key) DO UPDATE SET command=excluded.command, "
+                "expires_at=excluded.expires_at",
+                (user_key, command, self._timestamp(now) + _PENDING_COMMAND_TTL_SECONDS),
+            )
+
+    def take_pending_command(
+        self, user_id: int | str, *, now: float | None = None,
+    ) -> str | None:
+        """Consume at most one unexpired action for this chat, across worker restarts."""
+        user_key = self._owner_key(user_id)
+        timestamp = self._timestamp(now)
+        with self._connection() as connection:
+            self._transaction(connection)
+            try:
+                row = connection.execute(
+                    "SELECT command, expires_at FROM telegram_pending_actions WHERE user_key=?",
+                    (user_key,),
+                ).fetchone()
+                connection.execute(
+                    "DELETE FROM telegram_pending_actions WHERE user_key=?", (user_key,),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        if row is None or float(row["expires_at"]) <= timestamp:
+            return None
+        return str(row["command"])
+
+    def clear_pending_command(self, user_id: int | str) -> bool:
+        with self._connection() as connection:
+            result = connection.execute(
+                "DELETE FROM telegram_pending_actions WHERE user_key=?",
+                (self._owner_key(user_id),),
+            )
+        return result.rowcount > 0
+
     def list_watchlist(self, user_id: int | str) -> tuple[str, ...]:
         user_key = self._owner_key(user_id)
         with self._connection() as connection:
@@ -910,6 +1012,9 @@ class SQLiteTelegramState:
                 old_contexts = connection.execute(
                     "DELETE FROM telegram_context WHERE updated_at < ?", (context_cutoff,)
                 ).rowcount
+                connection.execute(
+                    "DELETE FROM telegram_pending_actions WHERE expires_at <= ?", (timestamp,)
+                )
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:

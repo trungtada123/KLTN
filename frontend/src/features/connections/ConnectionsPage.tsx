@@ -10,7 +10,12 @@ import {
 } from "lucide-react";
 
 import { apiBase } from "../../api/apiBase";
+import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath, privateSessionEvent, rememberedPrivateActor } from "../../api/privateSession";
 import { AccessibleDialog } from "../../components/AccessibleDialog";
+import { TradingCredentialsForm, type TradingCredentials } from "./TradingCredentialsForm";
+import { restoreTradingSession } from "../../api/ssiSessionApi";
+import { useAuth } from "../auth/AuthSession";
+import { loginPath } from "../auth/authNavigation";
 
 type Service = "fcdata" | "trading";
 type ConnectionStatus = {
@@ -25,6 +30,7 @@ type LiveStatus = {
   mapping_error: string | null;
   fcdata_configured: boolean;
   trading_configured: boolean;
+  trading_configured_from_env?: boolean;
   ready_for_fcdata: boolean;
   ready_for_trading: boolean;
 };
@@ -82,14 +88,31 @@ function cancelRequest(ref: { current: PendingRequest | null }) {
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set("Content-Type", "application/json");
-  headers.set("X-User-ID", "demo-user");
-  const response = await fetch(`${apiBase}${path}`, { ...init, headers });
+  const privateRequest = isPrivatePath(path);
+  const privateSession = privateRequest ? await ensurePrivateSession() : null;
+  if (!privateRequest) headers.set("X-User-ID", "demo-user");
+  const response = await fetch(`${apiBase}${path}`, {
+    ...init,
+    headers,
+    credentials: privateRequest ? "include" : "same-origin",
+  });
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
     const detail = typeof body?.detail === "string" ? body.detail : `Request failed (${response.status})`;
     throw new ApiRequestError(detail, response.status);
   }
-  return (response.status === 204 ? undefined : await response.json()) as T;
+  const data = (response.status === 204 ? undefined : await response.json()) as T;
+  if (privateSession) assertPrivateSessionCurrent(privateSession);
+  return data;
+}
+
+export function saveTradingCredentials(credentials: TradingCredentials, signal?: AbortSignal): Promise<ConnectionStatus> {
+  return jsonRequest<ConnectionStatus>("/connections/ssi/credentials/trading", {
+    method: "PUT",
+    body: JSON.stringify(credentials),
+    signal,
+  });
 }
 
 function formatDateTime(value: string): string {
@@ -127,6 +150,8 @@ function sessionPresentation(session: Session, verifyState: VerifyState) {
 }
 
 export function ConnectionsPage() {
+  const auth = useAuth();
+  const accountUserId = auth.user?.id;
   const [statuses, setStatuses] = useState<Partial<Record<Service, ConnectionStatus>>>({});
   const [liveStatus, setLiveStatus] = useState<LiveStatus | null>(null);
   const [requestLoadState, setRequestLoadState] = useState<RequestLoadState>("loading");
@@ -134,6 +159,8 @@ export function ConnectionsPage() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [sessionStarting, setSessionStarting] = useState(false);
+  const [credentialsSaving, setCredentialsSaving] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [otpDialogOpen, setOtpDialogOpen] = useState(false);
   const [otp, setOtp] = useState("");
   const [verifyState, setVerifyState] = useState<VerifyState>("idle");
@@ -148,6 +175,7 @@ export function ConnectionsPage() {
   const refreshGenerationRef = useRef(0);
   const sessionGenerationRef = useRef(0);
   const verifyGenerationRef = useRef(0);
+  const privateActorRef = useRef(rememberedPrivateActor());
 
   const refresh = useCallback(async () => {
     if (refreshRequestRef.current) return;
@@ -157,14 +185,25 @@ export function ConnectionsPage() {
     setRequestLoadState("loading");
     setRequestLoadMessage("");
     try {
+      if (auth.enabled !== false && !accountUserId) {
+        const fcdata = await jsonRequest<ConnectionStatus>("/connections/ssi/credentials/fcdata", { signal: pending.controller.signal });
+        if (pending.controller.signal.aborted || generation !== refreshGenerationRef.current) return;
+        setStatuses({ fcdata });
+        setLiveStatus(null);
+        setSession(null);
+        setRequestLoadState("loaded");
+        return;
+      }
       const [fcdata, trading, live] = await Promise.all([
         jsonRequest<ConnectionStatus>("/connections/ssi/credentials/fcdata", { signal: pending.controller.signal }),
         jsonRequest<ConnectionStatus>("/connections/ssi/credentials/trading", { signal: pending.controller.signal }),
         jsonRequest<LiveStatus>("/connections/ssi/live-status", { signal: pending.controller.signal }),
       ]);
+      const saved = auth.enabled ? await restoreTradingSession(pending.controller.signal) : null;
       if (pending.controller.signal.aborted || generation !== refreshGenerationRef.current) return;
       setStatuses({ fcdata, trading });
       setLiveStatus(live);
+      if (auth.enabled) setSession(saved);
       setRequestLoadState("loaded");
     } catch {
       if (generation !== refreshGenerationRef.current) return;
@@ -178,7 +217,7 @@ export function ConnectionsPage() {
     } finally {
       finishRequest(refreshRequestRef, pending);
     }
-  }, []);
+  }, [auth.enabled, accountUserId]);
 
   useEffect(() => {
     void refresh();
@@ -190,6 +229,34 @@ export function ConnectionsPage() {
       cancelRequest(sessionRequestRef);
       cancelRequest(verifyRequestRef);
     };
+  }, [refresh]);
+
+  useEffect(() => {
+    function resetPrivateConnection() {
+      const nextActor = rememberedPrivateActor();
+      const previousActor = privateActorRef.current;
+      privateActorRef.current = nextActor;
+      if (!previousActor || previousActor === nextActor) return;
+      refreshGenerationRef.current += 1;
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(refreshRequestRef);
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+      setStatuses((current) => ({ fcdata: current.fcdata }));
+      setLiveStatus(null);
+      setSession(null);
+      setSessionStarting(false);
+      setCredentialsSaving(false);
+      setOtpDialogOpen(false);
+      setOtp("");
+      setVerifyState("idle");
+      setVerifyMessage("");
+      setNotice({ tone: "info", text: "Phiên riêng đã thay đổi. Kết nối SSI sẽ được kiểm tra lại cho phiên hiện tại." });
+      void refresh();
+    }
+    window.addEventListener(privateSessionEvent, resetPrivateConnection);
+    return () => window.removeEventListener(privateSessionEvent, resetPrivateConnection);
   }, [refresh]);
 
   const pendingSessionId = session?.status === "otp_required" ? session.session_id : null;
@@ -391,12 +458,64 @@ export function ConnectionsPage() {
     }
   }
 
+  async function savePrivateTradingCredentials(credentials: TradingCredentials, signal: AbortSignal) {
+    setCredentialsSaving(true);
+    try {
+      const configured = await saveTradingCredentials(credentials, signal);
+      if (signal.aborted) return;
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+      setSession(null);
+      setSessionStarting(false);
+      setOtp("");
+      setOtpDialogOpen(false);
+      setVerifyState("idle");
+      setVerifyMessage("");
+      sessionStorage.removeItem("ssiTradingSessionId");
+      setStatuses((current) => ({ ...current, trading: configured }));
+      setNotice({ tone: "success", text: auth.enabled ? "Đã lưu khóa SSI cho tài khoản của bạn. Bạn có thể bắt đầu xác thực OTP." : "Đã lưu khóa Trading cho phiên riêng. Bạn có thể bắt đầu xác thực OTP." });
+      await refresh();
+    } finally {
+      if (!signal.aborted) setCredentialsSaving(false);
+    }
+  }
+
+  async function disconnectTrading() {
+    if (disconnecting) return;
+    setDisconnecting(true);
+    try {
+      await jsonRequest<void>("/connections/ssi/credentials/trading", { method: "DELETE" });
+      sessionGenerationRef.current += 1;
+      verifyGenerationRef.current += 1;
+      cancelRequest(sessionRequestRef);
+      cancelRequest(verifyRequestRef);
+      setSession(null);
+      setSessionStarting(false);
+      setOtp("");
+      setOtpDialogOpen(false);
+      setVerifyState("idle");
+      setVerifyMessage("");
+      sessionStorage.removeItem("ssiTradingSessionId");
+      window.dispatchEvent(new Event(privateSessionEvent));
+      setNotice({ tone: "success", text: "Đã ngắt kết nối SSI và thu hồi các phiên SSI đã lưu trong Astro Fi." });
+      await refresh();
+    } catch (error) {
+      setNotice({ tone: "error", text: error instanceof Error ? error.message : "Chưa ngắt được SSI. Vui lòng thử lại." });
+    } finally {
+      setDisconnecting(false);
+    }
+  }
+
   const fcdataCredential = credentialPresentation(requestLoadState, statuses.fcdata);
   const tradingCredential = credentialPresentation(requestLoadState, statuses.trading);
   const sessionStatus = session ? sessionPresentation(session, verifyState) : null;
   const canStartSession = statuses.trading?.configured === true
     && requestLoadState !== "loading"
     && !sessionStarting
+    && !credentialsSaving
+    && !disconnecting
     && !sessionRequestRef.current
     && session?.status !== "otp_required";
 
@@ -407,7 +526,7 @@ export function ConnectionsPage() {
           <p className="section-kicker">Tài khoản &amp; dữ liệu</p>
           <h1 id="connections-page-title">Kết nối SSI</h1>
           <p className="connections-lede">
-            Dữ liệu giá FCData và quyền đọc tài khoản Trading có trạng thái riêng. Thông tin xác thực được cấu hình phía máy chủ; trang này không nhận khóa SSI.
+            Dữ liệu giá FCData dùng cấu hình chung của hệ thống. Xác thực SSI Trading để đọc tiểu khoản và danh mục.
           </p>
         </div>
         <button
@@ -503,9 +622,15 @@ export function ConnectionsPage() {
             )}
           </div>
 
+          {auth.enabled !== false && !auth.user ? (
+            <div className="connections-session-empty">
+              <p>Đăng nhập Astro Fi để lưu kết nối SSI và xem danh mục của bạn.</p>
+              <Link className="connections-portfolio-link" to={loginPath("/connections")}>Đăng nhập <ArrowRight size={15} aria-hidden="true" /></Link>
+            </div>
+          ) : <>
           <dl className="connections-facts">
             <div>
-              <dt>Cấu hình Trading phía máy chủ</dt>
+              <dt>Khóa SSI Trading</dt>
               <dd>{tradingCredential.label}</dd>
             </div>
             <div>
@@ -521,6 +646,19 @@ export function ConnectionsPage() {
               </dd>
             </div>
           </dl>
+
+          {liveStatus?.trading_configured_from_env ? (
+            <p className="connections-section-note">
+              Đã nạp khóa SSI Trading từ cấu hình máy. Bấm bắt đầu xác thực để nhập OTP.
+            </p>
+          ) : (
+            <TradingCredentialsForm
+              accountMode={auth.enabled === true}
+              configured={statuses.trading?.configured === true}
+              encryptionConfigured={statuses.trading?.encryption_configured === true}
+              onSave={savePrivateTradingCredentials}
+            />
+          )}
 
           {session && (
             <div className={`connections-session-state connections-session-${sessionStatus?.tone ?? "neutral"}`} role="status">
@@ -566,7 +704,7 @@ export function ConnectionsPage() {
             </button>
             <p>
               {statuses.trading?.configured === false
-                ? "Trading chưa được cấu hình phía máy chủ. Trang này không có trường nhập khóa."
+                ? "Lưu API Key và API Secret Trading của bạn ở trên, rồi bắt đầu bước OTP."
                 : session?.status === "otp_required"
                   ? verifyState === "unknown"
                     ? "Đang giữ phiên này đến khi hết hạn vì SSI có thể vẫn xử lý yêu cầu trước đó."
@@ -580,6 +718,12 @@ export function ConnectionsPage() {
               Mở Danh mục <ArrowRight size={15} aria-hidden="true" />
             </Link>
           )}
+          {statuses.trading?.configured && (
+            <button type="button" className="connections-inline-button" disabled={disconnecting || credentialsSaving || sessionStarting || verifyState === "verifying"} onClick={() => void disconnectTrading()}>
+              {disconnecting ? "Đang ngắt SSI…" : "Ngắt kết nối SSI"}
+            </button>
+          )}
+          </>}
         </section>
       </div>
 

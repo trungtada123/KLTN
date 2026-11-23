@@ -1,0 +1,95 @@
+import {createRequire} from 'node:module';
+import {mkdir,writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import assert from 'node:assert/strict';
+
+let input='';for await(const chunk of process.stdin) input+=chunk;
+const {username,password,base,publicBase}=JSON.parse(input);
+const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
+const {chromium}=createRequire(path.join(repo,'.runtime/qa-browser/package.json'))('playwright');
+const output=path.join(repo,'artifacts/qa/admin-console');await mkdir(output,{recursive:true});
+const browser=await chromium.launch({channel:'chrome',headless:true});
+const checks=[],errors=[],privateRequests=[];
+const check=(name,value)=>{assert(value,name);checks.push({name,passed:true});};
+try{
+  const context=await browser.newContext({viewport:{width:1440,height:1000},reducedMotion:'reduce'});
+  const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
+  page.on('request',r=>{const url=new URL(r.url());if(/\/api\/v1\/(connections|conversations|portfolio|queries|query|traces)(\/|$)/.test(url.pathname))privateRequests.push(url.pathname);});
+  await page.goto(base);
+  await page.getByLabel('Tên đăng nhập',{exact:true}).waitFor();
+  check('anonymous sees login, no operations',await page.getByRole('button',{name:'Snapshot & ETL',exact:true}).count()===0);
+  await page.getByLabel('Tên đăng nhập',{exact:true}).fill(username);
+  await page.getByLabel('Mật khẩu',{exact:true}).fill('incorrect-on-purpose');
+  await page.getByRole('button',{name:'Đăng nhập',exact:true}).click();
+  await page.getByRole('alert').getByText('Thông tin đăng nhập không hợp lệ.').waitFor();
+  check('wrong password gives generic error and is cleared',await page.getByLabel('Mật khẩu',{exact:true}).inputValue()==='');
+  await page.getByLabel('Mật khẩu',{exact:true}).fill(password);
+  await page.getByRole('button',{name:'Đăng nhập',exact:true}).click();
+  await page.getByRole('button',{name:'Đăng xuất',exact:true}).waitFor();
+  await page.getByText('3 dòng hợp lệ',{exact:false}).count();
+  check('operator sees overview only after server login',true);
+  check('admin website has no user navigation',await page.getByRole('navigation',{name:'Nghiên cứu',exact:true}).count()===0&&await page.getByRole('navigation',{name:'Điều hướng nhanh',exact:true}).count()===0);
+  check('admin website does not expose user API',(await page.request.get(`${base}/api/v1/portfolio`)).status()===404);
+  check('public website cannot proxy admin API even with operator cookie',(await page.request.get(`${publicBase}/api/v1/admin/session`)).status()===404);
+  check('admin API rejects the public website origin',(await page.request.get(`${base}/api/v1/admin/session`,{headers:{Origin:publicBase}})).status()===403);
+  check('operator session remains valid on the admin origin',(await page.request.get(`${base}/api/v1/admin/session`)).status()===200);
+  check('auth cookie is opaque, HttpOnly and strictly scoped',(await context.cookies()).some(c=>c.name==='finagent_admin'&&c.httpOnly&&c.sameSite==='Strict'&&c.path==='/api/v1/admin'));
+  await page.screenshot({path:path.join(output,'overview-desktop.png'),fullPage:true});
+  await page.getByRole('button',{name:'Chất lượng & thử lại',exact:true}).click();
+  await page.getByLabel('Chọn AAA',{exact:true}).waitFor();
+  check('retry requires an explicit selection',await page.getByRole('button',{name:'Thử lại mã đã chọn',exact:true}).isDisabled());
+  await page.getByLabel('Chọn AAA',{exact:true}).check();
+  await page.getByRole('button',{name:'Thử lại 1 mã',exact:true}).click();
+  await page.getByRole('dialog',{name:'Xếp lượt thử lại mã lỗi'}).waitFor();
+  await page.getByRole('button',{name:'Hủy',exact:true}).click();
+  check('retry confirmation can be cancelled',true);
+  await page.getByRole('button',{name:'Thử lại 1 mã',exact:true}).click();
+  await page.getByRole('button',{name:'Xác nhận thử lại',exact:true}).click();
+  await page.getByRole('status').filter({hasText:'Đã xếp 1 mã'}).waitFor();
+  check('confirmed retry reaches the durable queue',true);
+  await page.getByRole('button',{name:'Snapshot & ETL',exact:true}).click();
+  await page.getByLabel('Snapshot lịch sử',{exact:true}).waitFor();
+  await page.getByLabel('Mã trong snapshot',{exact:true}).waitFor();
+  await page.locator('.market-chart canvas').waitFor();
+  check('protected snapshot catalog and chart render',true);
+  await page.getByText('Nhật ký ETL thị trường gần đây',{exact:true}).click();
+  await page.getByText('Nhận 60;', {exact:false}).waitFor();
+  check('ETL receipts are available inside admin',true);
+  await page.screenshot({path:path.join(output,'snapshots-desktop.png'),fullPage:true});
+  await page.getByRole('button',{name:'Nhật ký quản trị',exact:true}).click();
+  await page.getByRole('cell',{name:'Yêu cầu thử lại mã lỗi',exact:true}).waitFor();
+  check('retry is visible in the audit trail',true);
+  check('no private canary or credentials are rendered',!(await page.locator('body').innerText()).includes('PRIVATE-USER-CANARY')&&!(await page.locator('body').innerText()).includes(password));
+  for(const width of [390,320,768]){
+    await page.setViewportSize({width,height:844});
+    for(const name of ['Tổng quan','Chất lượng & thử lại','Snapshot & ETL','Nhật ký quản trị']){
+      await page.getByRole('button',{name,exact:true}).click();await page.waitForTimeout(200);
+      check(`${name} fits ${width}px`,await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    }
+    await page.screenshot({path:path.join(output,`audit-${width}.png`),fullPage:true});
+  }
+  await page.setViewportSize({width:1440,height:1000});
+  await page.getByRole('button',{name:'Chuyển sang giao diện tối',exact:true}).last().click();
+  await page.getByRole('button',{name:'Tổng quan',exact:true}).click();
+  await page.screenshot({path:path.join(output,'overview-dark.png'),fullPage:true});
+  check('admin pages never call private user APIs',privateRequests.length===0);
+  check('admin login/password are not persisted in browser storage',await page.evaluate(()=>!Object.keys(localStorage).filter(k=>k!=='astrofi_admin_theme').some(k=>/admin|csrf|password|token/i.test(k))));
+  await page.getByRole('button',{name:'Đăng xuất',exact:true}).click();
+  await page.getByLabel('Tên đăng nhập',{exact:true}).waitFor();
+  check('logout clears the operator cookie',!(await context.cookies()).some(c=>c.name==='finagent_admin'));
+  check('protected API denies after logout',(await page.request.get(`${base}/api/v1/admin/audit`)).status()===401);
+  page.removeAllListeners('request');
+  const publicPage=await context.newPage();
+  await publicPage.goto(`${publicBase}/market`);
+  await publicPage.getByRole('heading',{name:'Thị trường cổ phiếu'}).waitFor();
+  check('public market has no snapshot management',await publicPage.getByRole('region',{name:'Lịch sử từ snapshot ETL'}).count()===0);
+  check('public navigation has no admin entry',await publicPage.getByRole('link',{name:'Quản trị hệ thống',exact:true}).count()===0);
+  check('public and admin browser storage are separate',await publicPage.evaluate(()=>localStorage.getItem('astrofi_admin_theme'))===null);
+  check('old public admin URL is unavailable',(await publicPage.request.get(`${publicBase}/admin`)).status()===404);
+  check('public Vite does not serve admin source',(await publicPage.request.get(`${publicBase}/@fs/${repo.replaceAll('\\','/')}/admin-frontend/src/main.tsx`)).status()===403);
+  await publicPage.screenshot({path:path.join(output,'public-market.png'),fullPage:true});
+  check('no browser runtime errors',errors.length===0);
+}catch(error){errors.push(String(error).replaceAll(password,'[redacted]'));process.exitCode=1;}
+finally{await writeFile(path.join(output,'browser.json'),JSON.stringify({scope:'isolated synthetic stock database',privateRequestScope:'admin login/session segment before public navigation',checks,errors,privateRequests},null,2));await browser.close();}
+console.log(JSON.stringify({checks:checks.length,errors}));

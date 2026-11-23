@@ -6,6 +6,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+from app.contexts.news.application.planner import plan_news_query
+from app.contexts.news.application.service import NewsService
 from app.contexts.news.domain.models import NewsDocument
 from app.contexts.news.infrastructure import providers as news_providers
 from app.contexts.news.infrastructure.artifacts import NewsArtifactStore
@@ -227,6 +229,35 @@ async def test_fetcher_obeys_robots_and_does_not_follow_unapproved_redirects() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("publisher_recovers", [True, False])
+async def test_article_retries_one_transient_protocol_error(publisher_recovers):
+    url = "https://vnexpress.net/fpt-business-update.html"
+    requests = 0
+
+    def response(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404, request=request)
+        requests += 1
+        if requests == 1 or not publisher_recovers:
+            raise httpx.RemoteProtocolError("server disconnected", request=request)
+        return httpx.Response(200, content=_article(), request=request)
+
+    collector = LiveNewsCollector(
+        searxng_url="", transport=httpx.MockTransport(response), dns_resolver=_public_dns,
+        now_factory=lambda: AS_OF,
+    )
+    result = await collector.collect_urls([url])
+    documents, warnings = result
+    assert requests == result.stats["article_requests"] == 2
+    if publisher_recovers:
+        assert [doc.canonical_url for doc in documents] == [url]
+    else:
+        assert not documents and result.stats["article_failures"] == 1
+        assert any("RemoteProtocolError" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
 async def test_rss_snippet_never_becomes_a_fact_when_article_text_is_unavailable() -> None:
     calls: list[str] = []
 
@@ -281,6 +312,50 @@ async def test_live_collector_keeps_unknown_publication_time_unknown_and_caps_me
     assert len(document.text) <= 2000
     assert document.content_hash == hashlib.sha256(document.text.encode()).hexdigest()
     assert document.source_content_hash != document.content_hash
+
+
+@pytest.mark.asyncio
+async def test_rolling_digest_discovers_issuer_site_and_verifies_article_publication() -> None:
+    now = datetime(2026, 11, 19, 4, tzinfo=UTC)
+    current = "fpt-results-current"
+    revised = "fpt-results-edited"
+    sitemap = "<urlset>" + "".join(
+        f"<url><loc>https://fpt.com/vi/tin-tuc/{slug}</loc><lastmod>2026-11-18</lastmod></url>"
+        for slug in (current, revised)
+    ) + "</urlset>"
+    calls = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, request.url.path))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if request.url.path == "/sitemap.xml":
+            return httpx.Response(200, text=sitemap, headers={"content-type": "application/xml"})
+        for slug, day in ((current, "18"), (revised, "10")):
+            if request.url.path == f"/vi/tin-tuc/{slug}":
+                content = _article().replace(
+                    b"</head>",
+                    f'<meta property="article:published_time" content="2026-11-{day}T08:15:00+07:00">'
+                    '<meta property="article:modified_time" content="2026-11-18T08:15:00+07:00"></head>'.encode(),
+                )
+                return httpx.Response(200, content=content, headers={"content-type": "text/html"})
+        return httpx.Response(503)
+
+    collector = LiveNewsCollector(
+        searxng_url="", transport=httpx.MockTransport(respond),
+        dns_resolver=_public_dns, now_factory=lambda: now,
+    )
+    query = plan_news_query(
+        "FPT có tin gì trong 48 giờ qua? Tìm trên web.", context_as_of=now, mode="live",
+    ).model_copy(update={"keywords": ["fpt"], "request_operation": "latest"})
+
+    documents, warnings = await collector.collect(query)
+    result = NewsService().answer(query, documents, warnings=warnings)
+    urls = {evidence["source_url"] for claim in result["claims"] for evidence in claim["evidence"]}
+
+    assert ("fpt.com", "/sitemap.xml") in calls
+    assert ("fpt.com", f"/vi/tin-tuc/{revised}") in calls
+    assert urls == {f"https://fpt.com/vi/tin-tuc/{current}"}
 
 
 @pytest.mark.asyncio

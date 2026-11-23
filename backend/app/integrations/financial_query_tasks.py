@@ -18,13 +18,39 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from app.contexts.query.application.domain_requests import financial_question_from_task
+from app.contexts.query.application.financial_accounting_intent import (
+    INTEREST_COST,
+    INTEREST_PAID,
+    interest_cost_gap_requested,
+)
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
-from app.contexts.query.application.query_plan import QueryTask, TaskParameters, TimeScope
+from app.contexts.query.application.financial_multi_point import breakdown_constraint, evaluate_multi_point
+from app.contexts.query.application.inventory_collateral_intent import (
+    inventory_collateral_intent,
+    inventory_operand_kind,
+)
+from app.contexts.query.application.query_plan import (
+    FINANCIAL_MULTI_POINT_FORMULAS,
+    FINANCIAL_TWO_PERIOD_FORMULAS,
+    QueryTask,
+    TaskParameters,
+    TimeScope,
+)
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
     GeminiUnavailable,
 )
 from app.integrations import financial_ai_dialogue
+from app.integrations.financial_expression import (
+    FinancialExpressionError,
+    evaluate_financial_expression,
+)
+from app.integrations.financial_growth_windows import evaluate_growth_windows
+from app.integrations.financial_inventory_collateral import publish_inventory_operand
+from app.integrations.financial_profit_attribution import (
+    ATTRIBUTION_INPUTS,
+    reconcile_profit_attribution,
+)
 from app.integrations.financial_publication_validator import (
     balance_column_role,
     citation_matches,
@@ -35,6 +61,7 @@ from app.integrations.financial_publication_validator import (
     preferred_candidates,
     printed_metric_names,
     qualified_asset_metric,
+    qualified_gross_customer_loans,
     registered_source_rows,
     table_matches,
 )
@@ -49,12 +76,14 @@ from app.integrations.financial_publication_validator import (
 )
 from app.integrations.financial_report_selection import (
     EDITION_NOT_AVAILABLE,
+    catalog_report_scope,
     current_report_documents,
     describe_requested_report_edition,
     filter_requested_report_editions,
     has_requested_scope,
     select_report,
 )
+from app.integrations.financial_reported_comparison import answer_reported_comparison_bases
 from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
 
 _LOCKS: WeakKeyDictionary = WeakKeyDictionary()
@@ -93,6 +122,31 @@ _STATEMENT_HEADING = re.compile(
     r"\bBáo cáo (?:kết quả hoạt động(?: kinh doanh)?|lưu chuyển tiền tệ|"
     r"tình hình tài chính)(?: riêng| hợp nhất)?(?: giữa niên độ)?", re.IGNORECASE,
 )
+
+
+def _interest_outflow_difference(task, proofs, question, unit):
+    """Compare interest expense with magnitude of the same-period payment."""
+    if (
+        task.parameters.formula != "subtract" or task.parameters.comparison == "equals"
+        or len(proofs) != 2 or unit not in _UNIT_SCALE or not interest_cost_gap_requested(question)
+        or not all(table_matches("cash_flow", proof) and proof.get("period_start") for proof in proofs)
+        or any(proofs[0].get(key) != proofs[1].get(key) for key in (
+            "document_id", "document_sha256", "scope", "period_start", "day",
+        ))
+    ):
+        return None
+    amounts = {label: next((proof for proof in proofs if metric_names(label) & metric_names(proof["label"])), None)
+               for label in (INTEREST_COST, INTEREST_PAID)}
+    expense, payment = amounts.values()
+    if expense is None or payment is None or expense["source_id"] == payment["source_id"]:
+        return None
+    with localcontext() as arithmetic:
+        arithmetic.prec = 100
+        cost = Decimal(expense["value"]) * _UNIT_SCALE[expense["unit"]]
+        paid = abs(Decimal(payment["value"])) * _UNIT_SCALE[payment["unit"]]
+        if cost < 0:
+            return None
+        return (cost - paid) / _UNIT_SCALE[unit]
 
 
 def _day(value: object) -> date | None:
@@ -148,6 +202,12 @@ def _registered_entry(reports: FinancialReports, document: Mapping) -> Mapping |
     return None
 
 
+def _edition_end(reports, document: Mapping) -> date | None:
+    entry = _registered_entry(reports, document) or {}
+    cover = (entry.get("report_period") or {}).get("value") or {}
+    return _day(cover.get("end") or document.get("period_end"))
+
+
 def _document_supports(task: QueryTask, entry: Mapping, *, for_search: bool = False,
                        document: Mapping | None = None) -> bool:
     rows = _rows(entry)
@@ -185,7 +245,10 @@ def _document_supports(task: QueryTask, entry: Mapping, *, for_search: bool = Fa
                 periods.append((end, end))
     if not periods:
         return for_search
-    return any(a <= max(end for _, end in periods) for a, _ in requested)
+    latest = max(end for _, end in periods)
+    if task.operation in {"compare", "calculate"} and task.time_scope.intervals:
+        return all(end <= latest for _, end in requested)
+    return any(start <= latest for start, _ in requested)
 
 
 def _issuer_documents(reports, ticker, *, pinned_id=None) -> list[dict]:
@@ -199,6 +262,23 @@ def _issuer_documents(reports, ticker, *, pinned_id=None) -> list[dict]:
     ], pinned_id=pinned_id)
 
 
+def _annual_operand_edition(task: QueryTask, original_question: str | None) -> str | None:
+    if task.operation != "lookup" or not original_question:
+        return None
+    words = _fold(original_question)
+    if not re.search(r"\b(?:hai|2|cac) (?:bctc|bao cao tai chinh) nam\b", words):
+        return None
+    scope = task.time_scope
+    if (
+        scope.kind not in {"date_range", "calendar_period"} or not scope.start or not scope.end
+        or scope.start != date(scope.end.year, 1, 1) or scope.end != date(scope.end.year, 12, 31)
+        or not re.search(rf"\b{scope.end.year}\b", words)
+    ):
+        return None
+    label = _REPORT_SCOPE_LABEL.get(task.constraints.scope, "")
+    return f"BCTC {label} năm {scope.end.year}".replace("  ", " ")
+
+
 def _documents_for_task(reports, task, original_question=None) -> tuple[list[dict], str | None]:
     if len(task.entities) != 1 or not (ticker := task.entities[0].ticker):
         return [], "financial_entity_unresolved"
@@ -209,6 +289,8 @@ def _documents_for_task(reports, task, original_question=None) -> tuple[list[dic
         documents = [doc for doc in documents
                      if (doc.get("report_scope") == "combined") == (scope == "combined")]
     edition = filter_requested_report_editions(documents, original_question or "")
+    if edition is None and (annual := _annual_operand_edition(task, original_question)):
+        edition = filter_requested_report_editions(documents, annual) or []
     if edition is None:
         edition = filter_requested_report_editions(documents, task.interpreted_question)
     if edition is not None:
@@ -249,6 +331,15 @@ def _bind_document(
         if (entry := _registered_entry(reports, document)) is not None
         and _document_supports(task, entry, document=document)
     ]
+    ranges = _requested_ranges(task)
+    if len(eligible) > 1 and ranges:
+        newest_requested_end = max(end for _, end in ranges)
+        same_edition = [
+            doc for doc in eligible
+            if _edition_end(reports, doc) == newest_requested_end
+        ]
+        if same_edition:
+            eligible = same_edition
     if len(eligible) == 1:
         return eligible[0], ""
     if not eligible and (task.operation == "narrative" or task.constraints.section_ref):
@@ -283,6 +374,7 @@ def _candidate_rows(reports, task, document, entry, cited=()) -> list[Mapping]:
     needs_context = (
         task.constraints.column or task.constraints.section_ref
         or any(qualified_asset_metric(metric) for metric in task.metrics)
+        or any(qualified_gross_customer_loans(metric) for metric in task.metrics)
     )
     if not needs_context and all(
         identity in identities for identity in cited
@@ -308,6 +400,10 @@ def _candidate_rows(reports, task, document, entry, cited=()) -> list[Mapping]:
                 row.update({key: canonical[key] for key in ("parent_label", "parent_source_id")})
             if canonical.get("day") == row.get("day") and canonical.get("period_role"):
                 row["period_role"] = canonical["period_role"]
+            if canonical.get("day") == row.get("day") and canonical.get("loan_balance_basis"):
+                row.update({key: canonical[key] for key in (
+                    "loan_balance_basis", "loan_balance_source_ids",
+                ) if key in canonical})
         enriched.append(row)
     return [*enriched, *(row for row in source_rows if row["source_id"] not in identities)]
 
@@ -334,6 +430,23 @@ def _reconcile_printed_metric(task: QueryTask, question: str | None, rows) -> Qu
         return f" {label} " in f" {text} "
 
     planned = printed_metric_names(task.metrics[0])
+    qualified = {}
+    for row in rows:
+        label = row.get("label") or ""
+        match = re.search(r"\(([A-ZĐ]{2,12})\)", label)
+        if not match:
+            continue
+        acronym = _fold(match[1])
+        if (
+            not contains(original, acronym) or not contains(interpretation, acronym)
+            or not any(contains(_fold(label), name) for name in planned)
+        ):
+            continue
+        bound = task.model_copy(update={"metrics": [label]})
+        if _row_matches(bound, row, printed_names=True):
+            qualified[row["source_id"]] = bound
+    if len(qualified) == 1:
+        return next(iter(qualified.values()))
     if not aliases and any(contains(original, name) for name in planned):
         return task
     concept_prefixes = tuple(f"{_fold(alias)} " for alias in aliases or ())
@@ -593,7 +706,7 @@ def _certified_numeric(
             "row_source_id", "code_source_id", "unit_page", "unit_quote", "unit_box", "period_role",
             "merged_value_source_id", "period_source_ids", "section_ref", "section_source_id",
             "comparison_scale", "note_period_header_id", "unit_reason",
-            "parent_label", "parent_source_id",
+            "parent_label", "parent_source_id", "loan_balance_basis", "loan_balance_source_ids",
         ) if key in row},
         "source_id": row["source_id"],
         "quote": row["quote"],
@@ -629,6 +742,8 @@ def _display_metric(label: str) -> str:
 
 def _proof_metric(proof: Mapping) -> str:
     label = _display_metric(proof["label"] or "Chỉ tiêu")
+    if proof.get("loan_balance_basis") == "gross" and not qualified_gross_customer_loans(label):
+        return f"{label} trước dự phòng"
     if parent := proof.get("parent_label"):
         return f"{label} của {_display_metric(parent)}"
     return label
@@ -720,7 +835,19 @@ def _publish_verified(task: QueryTask, public: dict, proof: Mapping, *, detail=F
 
 def _numeric_targets(task: QueryTask) -> list[QueryTask]:
     """Expand the confirmed contract without inferring a period from a report."""
-    if (
+    if task.operation == "compare" and task.parameters.comparison in {
+        "difference", "percent_change", "ratio",
+    }:
+        comparison = task.parameters.comparison
+        formula = "subtract" if comparison == "difference" else comparison
+        if task.aggregation != "none" or task.parameters.formula not in {None, formula}:
+            return []
+        if task.parameters.operands:
+            parameters = task.parameters.model_copy(update={"formula": formula})
+            return _calculation_targets(task.model_copy(update={"parameters": parameters}))
+        if len(task.time_scope.intervals) != 2 or len(task.metrics) != 1:
+            return []
+    elif (
         task.operation in {"calculate", "aggregate", "return", "indicator"}
         or task.aggregation != "none" or task.parameters.formula
     ):
@@ -745,14 +872,24 @@ def _numeric_targets(task: QueryTask) -> list[QueryTask]:
         for metric in task.metrics or [None]:
             value = task.model_dump(mode="json")
             value.update(operation="lookup", metrics=[metric] if metric else [], time_scope=window)
+            if task.operation == "compare":
+                value["parameters"] = {}
+                if task.parameters.comparison in {"percent_change", "ratio"}:
+                    value["constraints"]["unit"] = None
             targets.append(QueryTask.model_validate(value))
     return targets
+
+
+def has_comparison_targets(task: QueryTask) -> bool:
+    return task.operation == "compare" and bool(_numeric_targets(task))
 
 
 def _valid_calculation_arity(task: QueryTask, count: int) -> bool:
     formula = task.parameters.formula
     if task.parameters.comparison == "equals":
         return formula == "subtract" and count == 3
+    if formula == "sum_minus":
+        return count == 3
     if formula in {"add", "mean"}:
         return 2 <= count <= 4
     return bool(formula) and count == (1 if formula == "multiply" else 2)
@@ -776,7 +913,7 @@ def _explicit_factor(task: QueryTask, question: str) -> Decimal | None:
 
 
 def _calculation_targets(task: QueryTask) -> list[QueryTask]:
-    """Bind explicitly ordered labels or period ends to single-cell lookups."""
+    """Bind explicitly ordered labels or periods to single-cell lookups."""
     scope = task.time_scope
     metrics, order = task.metrics, task.parameters.operands
     equals = task.parameters.comparison == "equals"
@@ -784,25 +921,46 @@ def _calculation_targets(task: QueryTask) -> list[QueryTask]:
     if not _valid_calculation_arity(task, expected):
         return []
 
+    if scope.kind == "calendar_period" and scope.start and scope.end and not scope.intervals:
+        scope = TimeScope(kind="date_range", start=scope.start, end=scope.end)
     if scope.kind in {"date", "date_range"} and not scope.intervals:
         by_label = {_fold(metric): metric for metric in metrics}
         labels = [_fold(item) for item in order]
-        if len(metrics) != expected or len(set(labels)) != expected or set(labels) != set(by_label):
+        if len(metrics) != expected or len(set(labels)) != expected or len(by_label) != expected:
             return []
-        requested = [(by_label[label], scope) for label in labels]
+        matched_metrics = []
+        for operand, label in zip(order, labels, strict=True):
+            exact = by_label.get(label)
+            matches = [exact] if exact else [metric for metric in metrics if metric_names(operand) & metric_names(metric)]
+            if len(matches) != 1:
+                return []
+            matched_metrics.append(matches[0])
+        if len(set(matched_metrics)) != expected:
+            return []
+        requested = [(metric, scope) for metric in matched_metrics]
     elif not equals and scope.kind == "comparison" and len(scope.intervals) == expected:
         if len(metrics) != 1 or scope.date or scope.start or scope.end:
             return []
-        intervals = {
-            (period.date or period.end).isoformat(): TimeScope(
+        by_operand = {}
+        for index, period in enumerate(scope.intervals):
+            end = (period.date or period.end).isoformat()
+            by_operand.setdefault(end, []).append(index)
+            if period.start:
+                interval = f"{period.start.isoformat()}..{end}"
+                by_operand.setdefault(interval, []).append(index)
+        matches = [by_operand.get(item, []) for item in order]
+        if any(len(indices) != 1 for indices in matches):
+            return []
+        indexes = [indices[0] for indices in matches]
+        if len(set(indexes)) != expected:
+            return []
+        requested = []
+        for index in indexes:
+            period = scope.intervals[index]
+            requested.append((metrics[0], TimeScope(
                 kind="date" if period.date else "date_range",
                 date=period.date, start=period.start, end=period.end,
-            )
-            for period in scope.intervals
-        }
-        if len(intervals) != expected or set(order) != set(intervals):
-            return []
-        requested = [(metrics[0], intervals[item]) for item in order]
+            )))
     else:
         return []
 
@@ -819,6 +977,68 @@ def _calculation_targets(task: QueryTask) -> list[QueryTask]:
     ]
 
 
+def _grouped_targets(task: QueryTask) -> list[QueryTask]:
+    """Generate the four leaves of a two-metric, two-period calculation."""
+    unit = task.constraints.unit if task.parameters.formula == "compare_absolute_changes" else None
+    constraints = task.constraints.model_copy(update={"unit": unit})
+    return [
+        task.model_copy(update={
+            "operation": "lookup", "metrics": [metric], "parameters": TaskParameters(),
+            "interpreted_question": f"Tra số liệu chỉ tiêu {metric}",
+            "financial_search_query": metric, "constraints": constraints,
+            "time_scope": TimeScope(kind="date" if span.date else "date_range",
+                                    date=span.date, start=span.start, end=span.end),
+        })
+        for metric in task.metrics for span in task.time_scope.intervals
+    ]
+
+
+def _grouped_calculation(task: QueryTask, proofs: list[Mapping]) -> tuple[list[str], dict] | None:
+    cell_ids = {proof["source_id"] for proof in proofs}
+    if len(cell_ids) != 4 or any(proof["unit"] not in _UNIT_SCALE for proof in proofs):
+        return None
+    for current, prior in ((proofs[0], proofs[1]), (proofs[2], proofs[3])):
+        if _fold(current["label"]) != _fold(prior["label"]):
+            return None
+    formula = task.parameters.formula
+    with localcontext() as decimal_context:
+        decimal_context.prec = 100
+        a, a_prior, b, b_prior = [Decimal(p["value"]) * _UNIT_SCALE[p["unit"]] for p in proofs]
+        if formula == "compare_absolute_changes":
+            unit = _unit(task.constraints.unit) if task.constraints.unit else proofs[0]["unit"]
+            if not unit:
+                return None
+            amounts = [(a - a_prior) / _UNIT_SCALE[unit], (b - b_prior) / _UNIT_SCALE[unit]]
+            left, right = (_proof_metric(proofs[index]) for index in (0, 2))
+            lines = []
+            for metric, value in zip((left, right), amounts, strict=True):
+                direction = "tăng" if value > 0 else "giảm" if value < 0 else "giữ nguyên"
+                number = format(abs(value), ",f").translate(_VI_NUMBER_SEPARATORS)
+                change = f"{direction} {number} {_UNIT_LABEL[unit]}" if value else direction
+                lines.append(f"{metric} {change}.")
+            magnitudes = list(map(abs, amounts))
+            winner = None if magnitudes[0] == magnitudes[1] else magnitudes.index(max(magnitudes))
+            lines.append("Hai khoản biến động bằng nhau về độ lớn." if winner is None else
+                         f"{(left, right)[winner]} biến động nhiều hơn về số tiền.")
+            return lines, {"formula": formula, "unit": unit,
+                           "changes": [str(value) for value in amounts], "larger_metric": winner}
+        if b <= 0 or b_prior <= 0:
+            return None
+        if formula == "magnitude_share_change":
+            a, a_prior = abs(a), abs(a_prior)
+        current, prior = a * 100 / b, a_prior * 100 / b_prior
+        change = current - prior
+        shown = [format(value, ".4f").replace(".", ",") for value in (current, prior, abs(change))]
+        current_day, prior_day = (date.fromisoformat(proofs[index]["day"]) for index in (0, 1))
+        lines = [f"Tỷ lệ kỳ kết thúc {current_day:%d/%m/%Y}: {shown[0]}%.",
+                 f"Tỷ lệ kỳ kết thúc {prior_day:%d/%m/%Y}: {shown[1]}%."]
+        direction = "Tăng" if change > 0 else "Giảm"
+        lines.append(f"{direction} {shown[2]} điểm phần trăm." if change else "Tỷ lệ giữ nguyên.")
+        return lines, {"formula": formula, "unit": "percentage_point",
+                       "current_percent": str(current), "prior_percent": str(prior),
+                       "value": str(change)}
+
+
 def _publish_verified_set(task, public, targets, proofs, arithmetic):
     """Publish every requested cell and only contract-defined arithmetic."""
     preserved = []
@@ -828,8 +1048,13 @@ def _publish_verified_set(task, public, targets, proofs, arithmetic):
             if text.strip() and not has_numeric_claim(public, text)
         ]
     answers, citations = [], []
+    show_change = (
+        task.operation == "compare" and task.parameters.comparison == "percent_change"
+        and task.parameters.baseline == "comparison_interval"
+    )
     detail = (task.operation == "lookup" and len(proofs) == 1
-              or task.operation == "compare" and task.parameters.comparison == "side_by_side")
+              or task.operation == "compare" and task.parameters.comparison == "side_by_side"
+              or show_change)
     for target, proof in zip(targets, proofs, strict=True):
         part = {"citations": public.get("citations", [])}
         _publish_verified(target, part, proof, detail=detail)
@@ -844,14 +1069,40 @@ def _publish_verified_set(task, public, targets, proofs, arithmetic):
             **value["parameters"],
             "formula": "subtract" if comparison == "difference" else comparison,
         })
+        formula = value["parameters"]["formula"]
         calculated = arithmetic(QueryTask.model_validate(value), proofs)
-        if calculated is None:
+        if show_change:
+            value["parameters"]["formula"] = "subtract"
+            change = arithmetic(QueryTask.model_validate(value), proofs)
+            if change is None or change[1] is None:
+                return False
+            delta, unit = Decimal(change[0]), _UNIT_LABEL[change[1]]
+            shown = format(abs(delta), ",f").translate(_VI_NUMBER_SEPARATORS)
+            direction = "Tăng" if delta > 0 else "Giảm" if delta < 0 else "Không thay đổi"
+            conclusion = f"{direction} {shown} {unit}" if delta else direction
+            if calculated:
+                rate = format(Decimal(calculated[0]), "+.2f").replace(".", ",")
+                answers.insert(0, f"{conclusion} so với cùng kỳ. Tỷ lệ thay đổi: {rate}%.")
+            elif Decimal(proofs[1]["value"]) == 0:
+                answers.insert(0, f"{conclusion} so với cùng kỳ. Số gốc bằng 0 nên chưa tính được tỷ lệ.")
+            else:
+                return False
+        elif calculated is None:
             return False
-        number, unit = calculated
-        if unit is None:
-            answers.append(f"Chênh lệch theo số in trong bảng là {number}. Chưa xác minh đơn vị của bảng.")
         else:
-            answers.append(f"Kết quả so sánh theo thứ tự đã yêu cầu: {number} {unit}.")
+            number, unit = calculated
+            if unit is None:
+                answers.append(f"Chênh lệch theo số in trong bảng là {number}. Chưa xác minh đơn vị của bảng.")
+            else:
+                answers.append(f"Kết quả so sánh theo thứ tự đã yêu cầu: {number} {unit}.")
+        if calculated and calculated[1] is not None:
+            calculation = {
+                "value": calculated[0], "unit": calculated[1], "formula": formula,
+                "operand_proofs": proofs, "operand_order": [proof["source_id"] for proof in proofs],
+            }
+            if show_change:
+                calculation["absolute_change"] = {"value": change[0], "unit": change[1]}
+            public["calculation"] = calculation
     public.update(
         answer="\n".join([*preserved, *answers]), status="draft", citations=citations,
         publication_validation={
@@ -1045,10 +1296,18 @@ class FinancialTaskExecutor:
                     task, "review_required", "Cần một hệ số nhân ghi rõ trong câu hỏi.",
                     warnings=["financial_calculation_factor_unverified"],
                 )
+            if task.operation == "calculate" and task.expression is not None:
+                return self._calculate_expression(task, limit, stopped, inputs)
             if task.operation == "calculate" and task.depends_on:
                 return self._calculate(task, dependencies)
             if task.operation == "calculate":
+                if task.parameters.formula in FINANCIAL_MULTI_POINT_FORMULAS:
+                    return self._calculate_multi_point(task, limit, stopped, inputs)
+                if task.parameters.formula in FINANCIAL_TWO_PERIOD_FORMULAS | {"compare_growth_windows"}:
+                    return self._calculate_grouped(task, limit, stopped, inputs)
                 return self._calculate_bound(task, limit, stopped, inputs)
+            if task.operation == "reported_attribution":
+                return self._reported_profit_attribution(task, limit, stopped, inputs)
             if (
                 task.operation == "lookup" and task.time_scope.kind == "latest_available"
                 and task.aggregation == "none" and not task.parameters.formula
@@ -1070,6 +1329,21 @@ class FinancialTaskExecutor:
                 ):
                     return recovered
                 return self._binding_failure(task, reason)
+            if task.operation == "reported_comparison":
+                public = answer_reported_comparison_bases(
+                    self.reports, self.owner, document, task,
+                )
+                if public is None:
+                    return _result(
+                        task, "source_limited",
+                        "Chưa đối chiếu được đầy đủ các bảng và phần giải thích cho hai cơ sở so sánh.",
+                        warnings=["financial_comparison_bases_unverified"],
+                    )
+                return _result(
+                    task, "complete", public["answer"], financial=public,
+                    comparison_proof=public["comparison_proof"],
+                    dataset_snapshot_id="financial_report",
+                )
             if task.operation == "compare" and (targets := _numeric_targets(task)):
                 self._lookup_operands(targets, document, limit, stopped, inputs)
                 return self._compare(task, targets, inputs)
@@ -1084,6 +1358,61 @@ class FinancialTaskExecutor:
             return self._ask(task, document, financial_question_from_task(task))
         finally:
             self._lock.release()
+
+    def _reported_profit_attribution(self, task, limit, stopped, inputs):
+        ticker = task.entities[0].ticker
+        requested = (ATTRIBUTION_INPUTS if task.parameters.comparison == "side_by_side"
+                     else ATTRIBUTION_INPUTS[:3])
+        documents = _issuer_documents(self.reports, ticker, pinned_id=task.constraints.document_id)
+        selected = {}
+        for scope in dict.fromkeys(scope for scope, _, _ in requested):
+            matches = [doc for doc in documents
+                       if doc.get("catalog_scope", doc.get("report_scope")) == scope
+                       and _edition_end(self.reports, doc) == task.time_scope.end
+                       and (scope != "consolidated" or task.constraints.document_id in {None, doc["document_id"]})]
+            if len(matches) != 1:
+                message = f"Chưa xác định được đúng một BCTC {_REPORT_SCOPE_LABEL[scope]} cùng kỳ của {ticker}."
+                inputs.append(_result(task, "source_limited", message,
+                                      warnings=["financial_attribution_edition_unavailable"]))
+                continue
+            doc = matches[0]
+            selected[scope] = doc, registered_source_rows(self.reports, doc)
+        proofs, turns = [], []
+        for scope, code, metric in requested:
+            if scope not in selected:
+                continue
+            if stopped.is_set() or monotonic() >= limit:
+                raise ReportError(504, "FINANCIAL_REPORT_WORKER_TIMEOUT")
+            document, rows = selected[scope]
+            target = task.model_copy(update={
+                "operation": "lookup", "metrics": [metric], "parameters": TaskParameters(),
+                "constraints": task.constraints.model_copy(update={
+                    "scope": scope, "row_code": code, "document_id": document["document_id"],
+                }),
+            })
+            candidates = preferred_candidates(target, rows, printed_names=True)
+            if len(candidates) != 1:
+                continue
+            result = self._publish_lookup(
+                target, document, candidates[0]["source_id"], catalog=True, printed_names=True,
+            )
+            if result and result.get("verified_numeric"):
+                inputs.append(result)
+                proofs.append(result["verified_numeric"])
+                turns.append(result["financial"])
+        if len(proofs) != len(requested) or not (reconciled := reconcile_profit_attribution(proofs)):
+            reasons = " ".join(item["answer"] for item in inputs if item["status"] == "source_limited")
+            explanation = (
+                reasons or "Chưa đối chiếu được đầy đủ phần lãi sau thuế phân bổ trong đúng kỳ báo cáo."
+            )
+            return _partial_numeric(task, inputs, explanation, "financial_attribution_unverified")
+        answer, calculation = reconciled
+        return _result(
+            task, "complete", answer, financial=turns[0], source_turns=turns,
+            verified_numerics=proofs, calculation=calculation,
+            publication_validation={"valid": True, "source_ids": [proof["source_id"] for proof in proofs]},
+            dataset_snapshot_id="financial_report",
+        )
 
     def _binding_failure(self, task, reason):
         if reason == "financial_report_ambiguous":
@@ -1103,6 +1432,9 @@ class FinancialTaskExecutor:
             description for question in (self.original_question, task.interpreted_question)
             if question and (description := describe_requested_report_edition(documents, question))
         ), None)
+        if edition is None and (annual := _annual_operand_edition(task, self.original_question)):
+            edition = annual.rsplit("năm ", 1)[-1]
+            edition = f"năm {edition}"
         scope = _REPORT_SCOPE_LABEL.get(task.constraints.scope)
         name = next((doc["company_name"] for doc in documents if doc.get("company_name")), None)
         issuer = f"{name} ({ticker})" if name and name != ticker else ticker
@@ -1299,16 +1631,45 @@ class FinancialTaskExecutor:
                 report_wait.reset(token)
         return verified
 
-    def _lookup(self, task, document):
+    def _lookup(self, task, document, *, exact_operand=False):
+        original = self.original_question or task.interpreted_question
+        if (
+            task.time_scope.kind == "date" and task.time_scope.date and len(task.metrics) == 1
+            and inventory_collateral_intent(original)
+            and (kind := inventory_operand_kind(task.metrics[0]))
+        ):
+            words = _fold(original)
+            if evidence := publish_inventory_operand(
+                self.reports, self.owner, document, kind=kind, day=task.time_scope.date,
+                scope=task.constraints.scope, section_ref=task.constraints.section_ref,
+                allow_opening_label=(
+                    bool(re.search(r"\bdau nam\b", words))
+                    and not re.search(r"\b(?:cuoi nam|31 0?12)\b", words)
+                ),
+            ):
+                public, proof = evidence
+                return _result(
+                    task, "complete", public["answer"], financial=public, verified_numeric=proof,
+                )
+            return _result(
+                task, "source_limited",
+                "Chưa xác minh được giá trị tại đúng kỳ trong thuyết minh hàng tồn kho.",
+                financial_stop="insufficient_evidence", warnings=["inventory_collateral_source_unverified"],
+            )
         if task.time_scope.date or task.time_scope.start:
             entry = _registered_entry(self.reports, document)
             rows = _candidate_rows(self.reports, task, document, entry or {})
-            resolved = _reconcile_printed_metric(task, self.original_question, rows)
-            use_printed_names = bool(resolved.constraints.section_ref) or resolved is not task
+            resolved = task if exact_operand else _reconcile_printed_metric(
+                task, self.original_question, rows,
+            )
+            use_printed_names = exact_operand or resolved is not task or bool(
+                resolved.constraints.section_ref,
+            )
             task = resolved
             candidates = preferred_candidates(task, rows, printed_names=use_printed_names)
             if (
-                not candidates and len(task.metrics) == 1 and "vay ngan han" in metric_names(task.metrics[0])
+                not exact_operand and not candidates and len(task.metrics) == 1
+                and "vay ngan han" in metric_names(task.metrics[0])
                 and not (task.constraints.section_ref or task.constraints.row_code or task.constraints.exclude)
                 and not re.search(r"\b(?:chi tinh|ngoai tru|khong gom|khong tinh|loai tru)\b",
                                   _fold(self.original_question or task.interpreted_question))
@@ -1596,10 +1957,18 @@ class FinancialTaskExecutor:
         if len(proofs) == len(targets) and all(proofs) and _publish_verified_set(
             task, aggregate, targets, proofs, self._arithmetic,
         ):
+            if any(item.field == "time_scope" and item.source == "verified_catalog" and item.evidence
+                   for item in task.field_provenance):
+                notice = "Theo kỳ phù hợp gần nhất có trong kho."
+                aggregate["answer"] = notice + " " + aggregate["answer"]
+                if aggregate.get("calculation"):
+                    aggregate["calculation"]["period_notice"] = notice
+            calculation = aggregate.get("calculation")
             return _result(
                 task, "complete", aggregate["answer"], financial=sources[0], source_turns=sources,
                 verified_numerics=proofs,
                 publication_validation=aggregate["publication_validation"],
+                **({"calculation": calculation} if calculation else {}),
             )
         explanation = "Chưa xác minh được đầy đủ các ô nguồn để đối chiếu."
         warning = "financial_numeric_source_constraints_unverified"
@@ -1690,6 +2059,9 @@ class FinancialTaskExecutor:
                 result["verified_numeric"] = proofs[0]
             else:
                 result["verified_numerics"] = proofs
+                result["publication_validation"] = public["publication_validation"]
+                if calculation := public.get("calculation"):
+                    result["calculation"] = calculation
         if reason:
             result["warnings"].append(reason)
         return result
@@ -1718,16 +2090,226 @@ class FinancialTaskExecutor:
                 if metric in {"tien gui khach hang", "tong tien gui khach hang"}:
                     metric = "Tiền gửi của khách hàng"
                 target = task.model_copy(update={"metrics": [metric]})
-        note = bool(target.constraints.section_ref)
-        candidates = preferred_candidates(target, rows, printed_names=note)
+        candidates = preferred_candidates(target, rows, printed_names=True)
         if len(candidates) == 1 and (result := self._publish_lookup(
-            target, document, candidates[0]["source_id"], catalog=True, printed_names=note,
+            target, document, candidates[0]["source_id"], catalog=True, printed_names=True,
         )):
             proof = result["verified_numeric"]
             result["task"] = task.model_dump(mode="json")
             result["source_recovery"] = {"status": "recovered", "source_id": proof["source_id"]}
             return result
         return {"source_recovery": {"status": "no_verified_cell"}}
+
+    def _calculate_grouped(self, task, limit, stopped, inputs):
+        document, reason = _bind_document(self.reports, task, self.original_question)
+        if document is None:
+            return self._binding_failure(task, reason)
+        targets = _grouped_targets(task)
+        rate_windows = task.parameters.formula == "compare_growth_windows"
+        self._lookup_operands(targets, document, limit, stopped, inputs)
+        proofs = [item.get("verified_numeric") for item in inputs]
+        if len(proofs) != 4 or not all(proofs):
+            return _partial_numeric(
+                task, inputs,
+                "Chưa xác minh được đủ bốn ô nguồn cho riêng quý và lũy kế của hai năm."
+                if rate_windows else "Chưa xác minh được đủ bốn ô nguồn cho hai chỉ tiêu ở hai kỳ.",
+                "financial_grouped_inputs_unverified",
+            )
+        calculation = evaluate_growth_windows(task, proofs) if rate_windows else _grouped_calculation(task, proofs)
+        if calculation:
+            lines, payload = calculation
+            sources = [item["financial"] for item in inputs]
+            return _result(
+                task, "complete", "\n\n".join([*lines, *(item["answer"] for item in inputs)]),
+                financial=sources[0], source_turns=sources, verified_numerics=proofs,
+                calculation={**payload, "operand_proofs": proofs},
+                publication_validation={"valid": True, "source_ids": [p["source_id"] for p in proofs]},
+                dataset_snapshot_id="financial_report",
+            )
+        return _partial_numeric(
+            task, inputs, "Đã đối chiếu các ô nguồn, nhưng chưa tính được với các số gốc này.",
+            "financial_grouped_operands_incompatible",
+        )
+
+    def _calculate_multi_point(self, task, limit, stopped, inputs):
+        formula = task.parameters.formula
+        [entity] = task.entities
+        documents = _issuer_documents(self.reports, entity.ticker, pinned_id=task.constraints.document_id)
+        periods = task.time_scope.intervals
+        current = periods[0].date or periods[0].end
+        sources_by_period = {}
+        for period in periods:
+            end = period.date or period.end
+            edition = end if formula == "combined_asset_share" else current
+            matches = [doc for doc in documents if _edition_end(self.reports, doc) == edition
+                       and (task.constraints.document_id is None or doc["document_id"] == task.constraints.document_id)
+                       and (task.constraints.scope == "unspecified" or task.constraints.scope == (
+                           doc.get("catalog_scope") or doc.get("report_scope")
+                           or catalog_report_scope(doc.get("title") or doc.get("period") or "")
+                       ))]
+            if len(matches) != 1:
+                return self._binding_failure(task, "financial_report_edition_unavailable" if not matches
+                                             else "financial_report_ambiguous")
+            sources_by_period[end] = matches[0]
+        missing = []
+        proofs = []
+        for metric in task.metrics:
+            table, row_code = breakdown_constraint(formula, metric)
+            for period in periods:
+                end = period.date or period.end
+                document = sources_by_period[end]
+                constraints = task.constraints.model_copy(update={
+                    "document_id": document["document_id"], "table": table, "row_code": row_code, "unit": None,
+                })
+                scope = (TimeScope(kind="date", date=end) if period.date else
+                         TimeScope(kind="date_range", start=period.start, end=end))
+                target = task.model_copy(update={
+                    "operation": "lookup", "metrics": [metric], "time_scope": scope, "constraints": constraints,
+                    "parameters": TaskParameters(), "interpreted_question": f"{metric} tại kỳ kết thúc {end:%d/%m/%Y}",
+                })
+                previous_count = len(inputs)
+                self._lookup_operands([target], document, limit, stopped, inputs)
+                if len(inputs) == previous_count:
+                    return _partial_numeric(task, inputs, "Chưa xác minh được đủ các ô nguồn cho phép tính.",
+                                            "financial_breakdown_inputs_unverified")
+                if proof := inputs[-1].get("verified_numeric"):
+                    proofs.append(proof)
+                else:
+                    missing.append(f"{metric} ({end:%d/%m/%Y})")
+        calculation = evaluate_multi_point(formula, proofs) if not missing else None
+        if not calculation:
+            message = ("Chưa xác minh được ô nguồn cho " + "; ".join(missing) + "." if missing else
+                       "Các ô đã đọc chưa đủ điều kiện để tính các chỉ tiêu này.")
+            return _partial_numeric(task, inputs, message, "financial_breakdown_inputs_unverified")
+        lines, payload = calculation
+        sources = [item["financial"] for item in inputs]
+        return _result(
+            task, "complete", "\n\n".join(lines), financial=sources[0], source_turns=sources,
+            verified_numerics=proofs, calculation={**payload, "operand_proofs": proofs},
+            publication_validation={"valid": True, "source_ids": [proof["source_id"] for proof in proofs]},
+            dataset_snapshot_id="financial_report",
+        )
+
+    def _calculate_expression(self, task, limit, stopped, inputs):
+        expression = task.expression
+        targets = []
+        for leaf in expression.inputs:
+            end = leaf.time_scope.date or leaf.time_scope.end
+            start = leaf.time_scope.start
+            period = f"ngày {end:%d/%m/%Y}"
+            if start:
+                period = f"từ {start:%d/%m/%Y} đến {end:%d/%m/%Y}"
+            question = f"{leaf.metric} của {task.entities[0].ticker} {period}"
+            targets.append(task.model_copy(update={
+                "operation": "lookup", "expression": None, "metrics": [leaf.metric],
+                "interpreted_question": question, "financial_search_query": question,
+                "time_scope": leaf.time_scope, "parameters": TaskParameters(),
+                "constraints": task.constraints.model_copy(update={
+                    "table": leaf.table or task.constraints.table,
+                    "row_code": leaf.row_code,
+                    "column": None, "unit": None,
+                }),
+            }))
+        documents, reason = _documents_for_task(self.reports, task, self.original_question)
+        if reason:
+            return self._binding_failure(task, reason)
+        newest_end = max(_requested_ranges(target)[0][1] for target in targets)
+        candidates = [
+            document for document in documents
+            if (entry := _registered_entry(self.reports, document)) is not None
+            and all(_document_supports(target, entry, document=document) for target in targets)
+            and (end := _edition_end(self.reports, document)) is not None and end >= newest_end
+        ]
+        if len(candidates) > 1:
+            matching = [doc for doc in candidates if _edition_end(self.reports, doc) == newest_end]
+            candidates = matching or candidates
+        if len(candidates) != 1:
+            ends = [_edition_end(self.reports, doc) for doc in documents]
+            reason = "financial_source_constraints_unavailable"
+            if candidates:
+                reason = "financial_report_ambiguous"
+            elif not ends or all(end is not None and end < newest_end for end in ends):
+                reason = "financial_report_edition_unavailable"
+            return self._binding_failure(task, reason)
+        document = candidates[0]
+        proofs = {}
+        for leaf, target in zip(expression.inputs, targets, strict=True):
+            if stopped.is_set() or monotonic() >= limit:
+                inputs.append(_report_failure(
+                    target, ReportError(504, "FINANCIAL_REPORT_WORKER_TIMEOUT"),
+                ))
+                break
+            try:
+                if leaf.source_id:
+                    result = self._publish_lookup(
+                        target, document, leaf.source_id, catalog=True, printed_names=True,
+                    )
+                    if result is None or result["verified_numeric"]["source_id"] != leaf.source_id:
+                        result = _result(
+                            target, "source_limited", "Chưa kiểm chứng được ô được chỉ định.",
+                        )
+                else:
+                    result = self._lookup(target, document, exact_operand=True)
+            except ReportError as error:
+                result = _report_failure(target, error)
+            except _SOURCE_ERRORS:
+                result = _result(
+                    target, "source_limited", "Chưa kiểm chứng được ô trong báo cáo đã chọn.",
+                )
+            inputs.append(result)
+            if proof := result.get("verified_numeric"):
+                proofs[leaf.id] = {**proof, "input_id": leaf.id}
+        if len(proofs) != len(targets):
+            missing = [
+                target.interpreted_question
+                for leaf, target in zip(expression.inputs, targets, strict=True)
+                if leaf.id not in proofs
+            ]
+            return _partial_numeric(
+                task, inputs, "Chưa xác minh được ô nguồn cho: " + "; ".join(missing) + ".",
+                "financial_expression_inputs_unverified",
+            )
+        try:
+            number, steps = evaluate_financial_expression(expression, proofs)
+        except FinancialExpressionError as error:
+            explanation = (
+                "Mẫu số bằng 0 nên tỷ lệ không xác định."
+                if str(error) == "zero_denominator"
+                else "Chưa tính được vì các ô nguồn chưa phù hợp với kỳ hoặc đơn vị của phép tính."
+            )
+            return _partial_numeric(task, inputs, explanation, f"financial_expression_{error}")
+        unit = expression.result_unit
+        labels = {
+            **_UNIT_LABEL, "ratio": "lần", "percent": "%", "percentage_point": "điểm phần trăm",
+        }
+        value = Decimal(number)
+        if unit in {"percent", "ratio", "percentage_point"}:
+            with localcontext() as arithmetic:
+                arithmetic.prec = 100
+                scale = Decimal("0.0001" if unit == "ratio" else "0.01")
+                rounded = value.quantize(scale)
+                value = rounded if rounded or not value else value.quantize(
+                    Decimal(1).scaleb(value.adjusted() - 1),
+                )
+        shown = format(value, ",f").translate(_VI_NUMBER_SEPARATORS)
+        if "," in shown:
+            shown = shown.rstrip("0").rstrip(",")
+        answer = f"Kết quả {'xấp xỉ' if value != Decimal(number) else 'là'} {shown} {labels[unit]}."
+        sources = [item["financial"] for item in inputs]
+        operand_proofs = list(proofs.values())
+        return _result(
+            task, "complete", answer, financial=sources[0], source_turns=sources,
+            verified_numerics=operand_proofs,
+            calculation={
+                "formula": "expression", "value": number, "unit": unit,
+                "operand_proofs": operand_proofs, "operand_order": list(proofs),
+                "steps": steps, "result": expression.result,
+            },
+            publication_validation={
+                "valid": True, "source_ids": [proof["source_id"] for proof in operand_proofs],
+            },
+            dataset_snapshot_id="financial_report",
+        )
 
     def _calculate_bound(self, task, limit, stopped, inputs):
         targets = _calculation_targets(task)
@@ -1738,12 +2320,31 @@ class FinancialTaskExecutor:
                 "Lượt này chưa tìm trong báo cáo.",
                 warnings=["financial_calculation_plan_incomplete"],
             )
-        document, reason = _bind_document(self.reports, task, self.original_question)
-        if document is None:
-            return self._binding_failure(task, reason)
-        if task.parameters.comparison == "equals":
-            self._bind_balance_equity(targets, document)
-        self._lookup_operands(targets, document, limit, stopped, inputs)
+        question = self.original_question or task.interpreted_question
+        separate_editions = (
+            len(targets) == 2 and len(task.metrics) == 1 and task.constraints.document_id is None
+            and task.constraints.scope != "unspecified"
+            and task.parameters.formula in {"subtract", "percent_change"}
+            and all(target.time_scope.kind == "date" for target in targets)
+            and re.search(r"\b(?:doi chieu|dung|tu) (?:ca )?(?:hai|2) (?:bctc|bao cao)\b", _fold(question))
+        )
+        if separate_editions:
+            for target in targets:
+                document, reason = _bind_document(self.reports, target, question)
+                if document is None or _edition_end(self.reports, document) != target.time_scope.date:
+                    reason = reason or "financial_report_edition_unavailable"
+                    inputs.append(self._binding_failure(target, reason))
+                    continue
+                self._lookup_operands([target], document, limit, stopped, inputs)
+                if stopped.is_set() or monotonic() >= limit:
+                    break
+        else:
+            document, reason = _bind_document(self.reports, task, self.original_question)
+            if document is None:
+                return self._binding_failure(task, reason)
+            if task.parameters.comparison == "equals":
+                self._bind_balance_equity(targets, document)
+            self._lookup_operands(targets, document, limit, stopped, inputs)
         proofs = [item.get("verified_numeric") for item in inputs]
         if len(proofs) == len(targets) and all(proofs):
             if result := self._calculation_result(task, inputs, proofs, task.parameters.operands):
@@ -1989,12 +2590,34 @@ class FinancialTaskExecutor:
 
     def _calculation_result(self, task, inputs, proofs, order):
         formula = task.parameters.formula
+        question = self.original_question or task.interpreted_question
+        amount_change = None
+        if (
+            formula == "percent_change" and len(proofs) == 2
+            and re.search(
+                r"\b(?:so tien|bang tien|bao nhieu (?:tien|(?:trieu |ty )?dong)|tuyet doi)\b",
+                _fold(question),
+            )
+        ):
+            output_unit = task.constraints.unit if _unit(task.constraints.unit) in _UNIT_SCALE else None
+            subtraction = task.model_copy(update={
+                "parameters": task.parameters.model_copy(update={"formula": "subtract"}),
+                "constraints": task.constraints.model_copy(update={"unit": output_unit}),
+            })
+            amount_change = self._arithmetic(subtraction, proofs)
+            if amount_change is not None and amount_change[1] is None:
+                amount_change = None
         if formula in _RATE_FORMULAS and (
             proofs[1]["unit"] in _UNIT_SCALE and Decimal(proofs[1]["value"]) == 0
         ):
             sources = [item["financial"] for item in inputs]
+            answer = "Số gốc dùng làm mẫu số bằng 0, nên tỷ lệ không xác định."
+            if amount_change:
+                delta, currency = amount_change
+                shown = format(Decimal(delta), ",f").translate(_VI_NUMBER_SEPARATORS)
+                answer = f"Chênh lệch là {shown} {_UNIT_LABEL[currency]}. " + answer
             return _result(
-                task, "complete", "Số gốc dùng làm mẫu số bằng 0, nên tỷ lệ không xác định.",
+                task, "complete", answer,
                 financial=sources[0], source_turns=sources, verified_numerics=proofs,
             )
         if formula == "loss_margin" and (
@@ -2013,6 +2636,17 @@ class FinancialTaskExecutor:
             "value": number, "unit": unit, "formula": task.parameters.formula,
             "operand_proofs": proofs, "operand_order": order,
         }
+        interest_gap = _interest_outflow_difference(task, proofs, question, unit)
+        if interest_gap is not None:
+            calculation["value"] = format(abs(interest_gap), "f")
+            calculation["comparison_basis"] = "interest_cash_outflow_magnitude"
+            calculation["interest_cost_direction"] = "higher" if interest_gap > 0 else "lower" if interest_gap < 0 else "equal"
+            if re.search(r"\b(?:vi sao|tai sao|ly do)\b", _fold(question)):
+                calculation["verified_explanation"] = (
+                    "Chi phí lãi vay ở phần điều chỉnh là chi phí ghi nhận trong kỳ. "
+                    "Tiền lãi vay đã trả là dòng tiền thực chi. "
+                    "Hai số có thể khác nhau vì thời điểm ghi nhận chi phí và thời điểm thanh toán khác nhau."
+                )
         if formula == "multiply":
             calculation["factor"] = task.parameters.factor
         if task.parameters.comparison == "equals":
@@ -2047,6 +2681,15 @@ class FinancialTaskExecutor:
                 f"Kết quả phép trừ là {shown} {_UNIT_LABEL[unit]}, {relation} với "
                 f"{reference['label']} ({shown_reference} {_UNIT_LABEL[unit]})."
             )
+        elif interest_gap is not None:
+            displayed_gap = format(abs(interest_gap), ",f").translate(_VI_NUMBER_SEPARATORS)
+            if interest_gap:
+                direction = "cao hơn" if interest_gap > 0 else "thấp hơn"
+                answer = f"Chi phí lãi vay {direction} số tiền lãi thực trả {displayed_gap} {_UNIT_LABEL[unit]}."
+            else:
+                answer = "Chi phí lãi vay bằng số tiền lãi thực trả."
+            if explanation := calculation.get("verified_explanation"):
+                answer += f" {explanation}"
         else:
             displayed = Decimal(number)
             rounded = displayed
@@ -2060,11 +2703,11 @@ class FinancialTaskExecutor:
             shown = format(rounded, ",f").translate(_VI_NUMBER_SEPARATORS)
             if "," in shown:
                 shown = shown.rstrip("0").rstrip(",")
-            question = self.original_question or task.interpreted_question
             if displayed > 0 and re.search(r"\bcó dấu\b", question, re.I):
                 shown = "+" + shown
             operation = {
                 "subtract": "Chênh lệch", "add": "Tổng", "mean": "Trung bình cộng",
+                "sum_minus": "Kết quả sau khi cộng rồi trừ",
                 "multiply": "Kết quả nhân", "ratio": "Tỷ số", "percent_change": "Tỷ lệ thay đổi",
                 "percent_of_total": "Tỷ trọng", "loss_margin": "Tỷ lệ lỗ",
             }[formula]
@@ -2074,6 +2717,29 @@ class FinancialTaskExecutor:
                 label = {**_UNIT_LABEL, "percent": "%", "ratio": "lần"}[unit]
                 verb = "xấp xỉ" if rounded != displayed else "là"
                 answer = f"{operation} {verb} {shown} {label}."
+                if amount_change:
+                    delta, currency = amount_change
+                    calculation["absolute_change"] = {"value": delta, "unit": currency}
+                    shown_delta = format(Decimal(delta), ",f").translate(_VI_NUMBER_SEPARATORS)
+                    answer = (
+                        f"Chênh lệch là {shown_delta} {_UNIT_LABEL[currency]}, "
+                        f"tỷ lệ thay đổi {verb} {shown}%."
+                    )
+                if formula == "sum_minus":
+                    with localcontext() as arithmetic:
+                        arithmetic.prec = 100
+                        subtotal = sum(
+                            Decimal(proof["value"]) * _UNIT_SCALE[proof["unit"]] for proof in proofs[:2]
+                        ) / _UNIT_SCALE[unit]
+                    shown_subtotal = format(subtotal, ",f").translate(_VI_NUMBER_SEPARATORS)
+                    magnitude = format(abs(displayed), ",f").translate(_VI_NUMBER_SEPARATORS)
+                    remainder = (
+                        f"còn dư {magnitude} {label}" if displayed > 0
+                        else f"còn thiếu {magnitude} {label}" if displayed < 0 else "vừa đủ"
+                    )
+                    condition = "Theo giả định đã nêu, " if re.search(r"\b(?:gia su|neu)\b", _fold(question)) else ""
+                    answer = f"{condition}tổng hai khoản đầu là {shown_subtotal} {label}.".capitalize()
+                    answer += f" Sau khi trừ khoản thứ ba, {remainder}."
                 if formula == "multiply":
                     factor = task.parameters.factor.replace(".", ",")
                     answer += f" Hệ số nhân theo câu hỏi là {factor}."
@@ -2111,7 +2777,7 @@ class FinancialTaskExecutor:
                         movement = f"{direction} {magnitude} {label}" if displayed else "giữ nguyên"
                         answer = f"{subject} {movement} so với mốc đối chiếu. {answer}"
         sources = [dict(item["financial"]) for item in inputs]
-        if not task.depends_on or task.parameters.comparison == "equals":
+        if interest_gap is None and (not task.depends_on or task.parameters.comparison == "equals"):
             answer = "\n\n".join([*(item["answer"] for item in inputs), answer])
         return _result(
             task, "complete", answer, financial=sources[0], source_turns=sources,
@@ -2140,16 +2806,26 @@ class FinancialTaskExecutor:
             return None
         if any(unit not in _UNIT_SCALE for unit in units):
             return None
+        formula = task.parameters.formula
+        if formula == "sum_minus":
+            identity = ("ticker", "document_id", "document_sha256", "scope", "period_start", "day")
+            if (
+                len(proofs) != 3 or len({proof["source_id"] for proof in proofs}) != 3
+                or not proofs[0]["day"]
+                or any(proof[field] != proofs[0][field] for proof in proofs[1:] for field in identity)
+            ):
+                return None
         with localcontext() as arithmetic:
             arithmetic.prec = 100
             amounts = [Decimal(proof["value"]) * _UNIT_SCALE[proof["unit"]] for proof in proofs]
-            formula = task.parameters.formula
-            if formula in {"subtract", "add", "mean", "multiply"}:
+            if formula in {"subtract", "add", "sum_minus", "mean", "multiply"}:
                 unit = _unit(task.constraints.unit) if task.constraints.unit else units[0]
                 if unit is None:
                     return None
                 if formula == "subtract":
                     value = amounts[0] - amounts[1]
+                elif formula == "sum_minus":
+                    value = amounts[0] + amounts[1] - amounts[2]
                 elif formula == "multiply" and task.parameters.factor is not None:
                     value = amounts[0] * Decimal(task.parameters.factor)
                 elif formula == "multiply":

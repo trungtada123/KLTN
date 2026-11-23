@@ -1,12 +1,16 @@
-import os
 import logging
+import os
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
-from pydantic import BaseModel, Field, SecretStr
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, SecretStr
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.contexts.identity.application.credential_vault import (
     CredentialCipher,
@@ -25,9 +29,33 @@ from app.contexts.market.infrastructure.ssi_client import (
     extract_token_response,
 )
 from app.core.config import Settings, get_settings
+from app.core.session_identity import get_private_user, private_response_headers, read_identity
 from app.db.session import get_db
 
-router = APIRouter(prefix="/connections/ssi", tags=["ssi-connections"])
+
+class _ConnectionRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request: Request):
+            try:
+                response = await handler(request)
+            except RequestValidationError:
+                # The default validation envelope can echo a malformed key or OTP.
+                response = JSONResponse({"detail": "Thông tin kết nối chưa hợp lệ."}, 422)
+            except HTTPException as exc:
+                response = JSONResponse({"detail": exc.detail}, exc.status_code, exc.headers)
+            except SQLAlchemyError:
+                response = JSONResponse({"detail": "Kho lưu kết nối SSI chưa sẵn sàng."}, 503)
+            private_response_headers(response)
+            return response
+
+        return guarded
+
+
+router = APIRouter(
+    prefix="/connections/ssi", tags=["ssi-connections"], route_class=_ConnectionRoute
+)
 logger = logging.getLogger(__name__)
 
 _SSI_AUTH_HINTS = {
@@ -50,19 +78,19 @@ def _ssi_error_code(response: httpx.Response) -> str | None:
         return None
     for key in ("code", "errorCode", "error_code", "statusCode"):
         value = body.get(key)
-        if isinstance(value, (int, str)) and str(value):
+        if isinstance(value, (int, str)) and str(value).isascii() and str(value).isdecimal():
             return str(value)
     nested = body.get("data")
     if isinstance(nested, dict):
         for key in ("code", "errorCode", "error_code", "statusCode"):
             value = nested.get(key)
-            if isinstance(value, (int, str)) and str(value):
+            if isinstance(value, (int, str)) and str(value).isascii() and str(value).isdecimal():
                 return str(value)
     return None
 
 
 def _ssi_auth_error(exc: Exception, fallback: str) -> HTTPException:
-    """Expose only SSI status/code/message; never echo request credentials."""
+    """Expose approved SSI hints or HTTP status, never raw provider text."""
     # Read the response attribute defensively: HTTP client wrappers and test
     # doubles may expose the same contract without sharing the exact class.
     response = getattr(exc, "response", None)
@@ -77,29 +105,18 @@ def _ssi_auth_error(exc: Exception, fallback: str) -> HTTPException:
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout)):
             return HTTPException(
                 status_code=503,
-                detail=f"{fallback}: không kết nối được máy chủ SSI. Kiểm tra Internet/DNS hoặc thử lại sau.",
+                detail=(
+                    f"{fallback}: không kết nối được máy chủ SSI. "
+                    "Kiểm tra Internet/DNS hoặc thử lại sau."
+                ),
             )
         return HTTPException(status_code=503, detail=f"{fallback} ({kind})")
     code = _ssi_error_code(response)
-    message = None
-    try:
-        body = response.json()
-        if isinstance(body, dict):
-            message = body.get("msg") or body.get("message")
-            if message is None and isinstance(body.get("data"), dict):
-                message = body["data"].get("msg") or body["data"].get("message")
-    except ValueError:
-        pass
     if code:
         logger.warning("SSI authentication rejected: code=%s status=%s", code, response.status_code)
         hint = _SSI_AUTH_HINTS.get(code)
         if hint:
             return HTTPException(status_code=502, detail=f"SSI từ chối xác thực ({code}): {hint}")
-    if isinstance(code, (int, str)) and isinstance(message, str) and message:
-        return HTTPException(
-            status_code=502,
-            detail=f"SSI từ chối xác thực ({code}): {message[:180]}",
-        )
     return HTTPException(
         status_code=502,
         detail=f"SSI từ chối xác thực (HTTP {response.status_code})",
@@ -119,6 +136,11 @@ def _ssi_mapping() -> SsiApiCredentialMapping:
 
 
 Vault = InMemoryCredentialVault | SqlAlchemyCredentialVault
+
+
+def require_trading_vault(vault: Vault) -> None:
+    if get_settings().account_auth_enabled and not isinstance(vault, SqlAlchemyCredentialVault):
+        raise HTTPException(status_code=503, detail="Kho lưu kết nối SSI chưa được cấu hình.")
 
 
 def _global_fcdata_credentials() -> SsiCredentials | None:
@@ -184,14 +206,19 @@ def _system_trading_credentials() -> SsiCredentials | None:
     enabled later without changing the token flow.
     """
     if os.getenv("SSI_TRADING_USE_SYSTEM_CREDENTIALS", "true").lower() not in {
-        "1", "true", "yes", "on"
+        "1",
+        "true",
+        "yes",
+        "on",
     }:
         return None
     settings = Settings()
     api_key = os.getenv("SSI_FCDATA_API_KEY", settings.ssi_fcdata_api_key).strip()
     api_secret = os.getenv("SSI_FCDATA_API_SECRET", settings.ssi_fcdata_api_secret).strip()
     consumer_id = os.getenv("SSI_FCDATA_CONSUMER_ID", settings.ssi_fcdata_consumer_id).strip()
-    consumer_secret = os.getenv("SSI_FCDATA_CONSUMER_SECRET", settings.ssi_fcdata_consumer_secret).strip()
+    consumer_secret = os.getenv(
+        "SSI_FCDATA_CONSUMER_SECRET", settings.ssi_fcdata_consumer_secret
+    ).strip()
     # API-pair authentication (including OTP) does not require ConsumerID.
     # Keep any separately provisioned client identifier distinct from apiKey.
     if api_key or api_secret:
@@ -216,6 +243,9 @@ def _system_trading_credentials() -> SsiCredentials | None:
 def _ensure_system_trading_credentials(vault: Vault, user_id: str) -> bool:
     """Seed the development vault with system credentials when Trading is empty."""
     stored = vault.status(user_id, ProviderService.TRADING)
+    settings = get_settings()
+    if settings.account_auth_enabled or settings.portfolio_private_auth_enabled:
+        return stored is not None
     credentials = _system_trading_credentials()
     if credentials is None:
         return stored is not None
@@ -240,7 +270,10 @@ def request_vault() -> Iterator[Vault]:
     key = get_settings().credential_encryption_key or os.getenv("CREDENTIAL_ENCRYPTION_KEY")
     # Storage mode is explicit: a local DATABASE_URL must not unexpectedly
     # switch fixture/demo requests to a database that is not migrated yet.
-    database_mode = os.getenv("CREDENTIAL_STORAGE_MODE", get_settings().credential_storage_mode).lower() == "database"
+    database_mode = (
+        os.getenv("CREDENTIAL_STORAGE_MODE", get_settings().credential_storage_mode).lower()
+        == "database"
+    )
     if key and get_settings().database_url and database_mode:
         db_iterator = get_db()
         db = next(db_iterator)
@@ -306,7 +339,7 @@ class TradingSessionResponse(BaseModel):
 
 
 class OtpRequest(BaseModel):
-    otp: SecretStr = Field(min_length=4, max_length=8)
+    otp: SecretStr
 
 
 def _user_id(value: str | None) -> str:
@@ -315,15 +348,24 @@ def _user_id(value: str | None) -> str:
 
 @router.put("/credentials/{service}", response_model=CredentialStatus)
 def save_credentials(
+    http_request: Request,
+    response: Response,
     vault: Annotated[Vault, Depends(request_vault)],
     service: ProviderService,
     request: CredentialRequest,
     x_user_id: str | None = Header(default=None),
 ) -> CredentialStatus:
+    private_response_headers(response)
     if service is ProviderService.FCDATA:
         raise HTTPException(status_code=403, detail="FCData credentials are managed by the system")
+    user_id = get_private_user(http_request)
+    require_trading_vault(vault)
     try:
-        stored = vault.save(_user_id(x_user_id), service, request.to_credentials())
+        configured = request.to_credentials()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Nhập đủ cặp khóa SSI.") from exc
+    try:
+        stored = vault.save(user_id, service, configured)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -340,17 +382,20 @@ def save_credentials(
 
 @router.get("/credentials/{service}", response_model=CredentialStatus)
 def credential_status(
+    http_request: Request,
+    response: Response,
     vault: Annotated[Vault, Depends(request_vault)],
     service: ProviderService,
     x_user_id: str | None = Header(default=None),
 ) -> CredentialStatus:
+    private_response_headers(response)
     if service is ProviderService.FCDATA:
         try:
             configured = _global_fcdata_credentials() is not None
         except SsiContractError:
             configured = False
         return CredentialStatus(service=service, configured=configured, encryption_configured=True)
-    user_id = _user_id(x_user_id)
+    user_id = get_private_user(http_request)
     if service is ProviderService.TRADING:
         _ensure_system_trading_credentials(vault, user_id)
     stored = vault.status(user_id, service)
@@ -367,23 +412,35 @@ def credential_status(
 
 @router.delete("/credentials/{service}", status_code=204)
 def revoke_credentials(
+    http_request: Request,
     vault: Annotated[Vault, Depends(request_vault)],
     service: ProviderService,
     x_user_id: str | None = Header(default=None),
 ) -> Response:
     if service is ProviderService.FCDATA:
         raise HTTPException(status_code=403, detail="FCData credentials are managed by the system")
-    vault.revoke(_user_id(x_user_id), service)
-    return Response(status_code=204)
+    user_id = get_private_user(http_request)
+    require_trading_vault(vault)
+    vault.revoke(user_id, service)
+    response = Response(status_code=204)
+    private_response_headers(response)
+    return response
 
 
 @router.get("/live-status")
 def live_status(
+    http_request: Request,
+    response: Response,
     vault: Annotated[Vault, Depends(request_vault)],
     x_user_id: str | None = Header(default=None),
 ) -> dict[str, object]:
     """Explain live readiness without exposing credentials or tokens."""
-    user_id = _user_id(x_user_id)
+    private_response_headers(response)
+    settings = get_settings()
+    identity = read_identity(http_request)
+    user_id = identity.actor_id if identity is not None else None
+    if not settings.account_auth_enabled and not settings.portfolio_private_auth_enabled:
+        user_id = get_private_user(http_request)
     mapping_configured = True
     mapping_error: str | None = None
     try:
@@ -391,22 +448,32 @@ def live_status(
     except SsiContractError as exc:
         mapping_configured = False
         mapping_error = str(exc)
-    live_enabled = get_settings().ssi_live_enabled
+    live_enabled = settings.ssi_live_enabled
     try:
         fcdata_configured = _global_fcdata_credentials() is not None
     except SsiContractError as exc:
         fcdata_configured = False
         mapping_error = str(exc)
-    trading_configured = _ensure_system_trading_credentials(vault, user_id)
+    trading_configured = (
+        _ensure_system_trading_credentials(vault, user_id) if user_id is not None else False
+    )
+    trading_configured_from_env = (
+        trading_configured
+        and not settings.account_auth_enabled
+        and not settings.portfolio_private_auth_enabled
+        and _system_trading_credentials() is not None
+    )
     return {
         "live_enabled": live_enabled,
-        "protocol": get_settings().ssi_fcdata_protocol,
+        "protocol": settings.ssi_fcdata_protocol,
         "market_data_requires_otp": False,
-        "stream_requires_otp": get_settings().ssi_fcdata_protocol == "v3",
+        "stream_requires_otp": settings.ssi_fcdata_protocol == "v3",
         "mapping_configured": mapping_configured,
         "mapping_error": mapping_error,
         "fcdata_configured": fcdata_configured,
         "trading_configured": trading_configured,
+        "trading_configured_from_env": trading_configured_from_env,
+        "private_session_required": user_id is None,
         "ready_for_fcdata": live_enabled and mapping_configured and fcdata_configured,
         "ready_for_trading": live_enabled and mapping_configured and trading_configured,
     }
@@ -414,10 +481,14 @@ def live_status(
 
 @router.post("/trading/sessions", response_model=TradingSessionResponse)
 async def start_trading_session(
+    http_request: Request,
+    response: Response,
     vault: Annotated[Vault, Depends(request_vault)],
     x_user_id: str | None = Header(default=None),
 ) -> TradingSessionResponse:
-    user_id = _user_id(x_user_id)
+    private_response_headers(response)
+    user_id = get_private_user(http_request)
+    require_trading_vault(vault)
     try:
         _ensure_system_trading_credentials(vault, user_id)
         session = vault.start_trading_session(user_id)
@@ -444,13 +515,16 @@ async def start_trading_session(
                 # unavailable optional endpoint; preserve real auth errors.
                 if exc.response.status_code not in {404, 405}:
                     raise
-                logger.warning("SSI requestOtp returned %s; continuing with direct OTP token flow", exc.response.status_code)
-    except (LookupError, RuntimeError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+                logger.warning(
+                    "SSI requestOtp returned %s; continuing with direct OTP token flow",
+                    exc.response.status_code,
+                )
     except SsiContractError as exc:
         # Keep contract/configuration errors actionable while never exposing
         # credentials or the raw SSI response.
         raise HTTPException(status_code=502, detail=f"SSI OTP challenge failed: {exc}") from exc
+    except (LookupError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"SSI OTP challenge failed: {exc}") from exc
     except Exception as exc:
@@ -460,6 +534,28 @@ async def start_trading_session(
         status=session.status,
         expires_at=session.expires_at,
         attempts_remaining=5,
+    )
+
+
+@router.get("/trading/session", response_model=TradingSessionResponse)
+def restore_trading_session(
+    http_request: Request,
+    response: Response,
+    vault: Annotated[Vault, Depends(request_vault)],
+) -> TradingSessionResponse:
+    """Find a usable, owner-scoped Trading session without issuing a challenge."""
+    private_response_headers(response)
+    user_id = get_private_user(http_request)
+    require_trading_vault(vault)
+    session_id = vault.latest_authenticated_session_id(user_id, ProviderService.TRADING)
+    session = vault.session(session_id, user_id) if session_id else None
+    if session is None or session.status != "authenticated":
+        raise HTTPException(status_code=404, detail="Không có phiên SSI đang hoạt động.")
+    return TradingSessionResponse(
+        session_id=session.id,
+        status=session.status,
+        expires_at=session.expires_at,
+        attempts_remaining=max(0, 5 - session.otp_attempts),
     )
 
 
@@ -483,7 +579,8 @@ async def start_fcdata_session(
             from app.contexts.market.infrastructure.ssi_v2_client import SsiV2FcDataClient
 
             payload = await SsiV2FcDataClient.issue_token(
-                configured.consumer_id, configured.consumer_secret,
+                configured.consumer_id,
+                configured.consumer_secret,
                 base_url=get_settings().ssi_fcdata_base_url,
             )
         else:
@@ -511,13 +608,19 @@ async def start_fcdata_session(
 
 @router.post("/trading/sessions/{session_id}/otp", response_model=TradingSessionResponse)
 async def verify_otp(
+    http_request: Request,
+    response: Response,
     vault: Annotated[Vault, Depends(request_vault)],
     session_id: str,
     request: OtpRequest,
     x_user_id: str | None = Header(default=None),
 ) -> TradingSessionResponse:
-    user_id = _user_id(x_user_id)
+    private_response_headers(response)
+    user_id = get_private_user(http_request)
+    require_trading_vault(vault)
     clean_otp = request.otp.get_secret_value()
+    if not (4 <= len(clean_otp) <= 8 and clean_otp.isascii() and clean_otp.isdecimal()):
+        raise HTTPException(status_code=422, detail="Mã OTP phải có từ 4 đến 8 chữ số.")
     try:
         session = vault.verify_otp(
             session_id,
@@ -552,7 +655,9 @@ async def verify_otp(
                 expires_at=expires_at,
             )
         except (SsiContractError, LookupError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"SSI authentication failed: {exc}") from exc
+            raise HTTPException(
+                status_code=502, detail=f"SSI authentication failed: {exc}"
+            ) from exc
         except Exception as exc:
             raise _ssi_auth_error(exc, "SSI authentication failed") from exc
     return TradingSessionResponse(
@@ -565,14 +670,18 @@ async def verify_otp(
 
 @router.post("/trading/sessions/{session_id}/refresh", response_model=TradingSessionResponse)
 async def refresh_trading_session(
+    http_request: Request,
+    response: Response,
     vault: Annotated[Vault, Depends(request_vault)],
     session_id: str,
     x_user_id: str | None = Header(default=None),
 ) -> TradingSessionResponse:
     """Refresh an authenticated SSI session without exposing either token."""
+    private_response_headers(response)
     if not get_settings().ssi_live_enabled:
         raise HTTPException(status_code=503, detail="SSI live mode is disabled")
-    user_id = _user_id(x_user_id)
+    user_id = get_private_user(http_request)
+    require_trading_vault(vault)
     refresh_token = vault.refresh_token(session_id, user_id, ProviderService.TRADING)
     if refresh_token is None:
         raise HTTPException(status_code=401, detail="authenticated Trading session is required")

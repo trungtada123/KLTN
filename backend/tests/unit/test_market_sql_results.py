@@ -147,6 +147,29 @@ def test_calendar_date_without_session_is_not_replaced_by_last_session():
         )
 
 
+def test_return_accepts_two_exact_comparison_dates():
+    requested = make_task(operation="return", time_scope={"kind": "comparison", "intervals": [
+        {"date": "2024-02-07"}, {"date": "2024-02-09"},
+    ]})
+    ref = reference_inputs(requested, rows(), ASOF)
+    output = [{"ticker": "AAA", "date": row["date"], "value": row["value"]}
+              for row in ref["AAA"]["inputs"]]
+    result = validate_market_rows(requested, output, ref, aggregate=False)
+    assert result["entities"]["AAA"]["value"] == Decimal(-20)
+
+
+@pytest.mark.parametrize("end,expected", [("2024-02-09", "ANSWERABLE"),
+                                         ("2024-02-10", "NO_DATA")])
+def test_calendar_period_return_uses_first_session_but_keeps_exact_target(end, expected):
+    requested = make_task(operation="return", parameters={"baseline": "interval_start"},
+                     time_scope={"kind": "calendar_period", "start": "2024-02-01", "end": end,
+                                 "expression": "từ đầu tháng đến ngày yêu cầu"})
+    ref = reference_inputs(requested, rows(), ASOF)["AAA"]
+    assert ref["status"] == expected
+    if expected == "ANSWERABLE":
+        assert [row["date"] for row in ref["inputs"]] == [date(2024, 2, 7), date(2024, 2, 9)]
+
+
 @pytest.mark.parametrize("n,expected", [(2, Decimal(10)), (3, Decimal(10))])
 def test_session_mean_uses_exact_window_and_lineage(n, expected):
     t = make_task(
@@ -255,6 +278,23 @@ def test_market_absolute_delta_does_not_substitute_missing_or_duplicate_dates(so
     assert output["status"] == "SOURCE_LIMITED"
     assert output["entities"]["AAA"]["status"] == status
     assert output["entities"]["AAA"]["value"] is None
+
+
+@pytest.mark.parametrize(("source", "status"), [
+    (rows()[1:], "NO_DATA"),
+    (rows()[:-1], "NO_DATA"),
+    (rows(values=(10, 12, None)), "MISSING_METRIC"),
+    (rows(values=(0, 12, 8)), "INVALID_PRICE"),
+    ([*rows(), {**rows()[0], "id": "duplicate"}], "AMBIGUOUS_SESSION"),
+])
+def test_exact_close_comparison_keeps_invalid_or_missing_sessions_unavailable(source, status):
+    task = make_task(operation="return", quote_kind="daily_close", time_scope={
+        "kind": "comparison", "intervals": [{"date": "2024-02-07"}, {"date": "2024-02-09"}],
+    })
+    results = validate_market_rows(task, [], reference_inputs(task, source, ASOF), aggregate=False)
+    assert results["status"] == "SOURCE_LIMITED"
+    assert results["entities"]["AAA"]["status"] == status
+    assert results["entities"]["AAA"]["value"] is None
 
 
 @pytest.mark.parametrize(("formula", "metric", "scope"), [

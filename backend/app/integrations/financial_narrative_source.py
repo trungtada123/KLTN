@@ -5,6 +5,7 @@ import json
 import re
 from datetime import date
 from fractions import Fraction
+from html import unescape
 from pathlib import Path
 
 from app.integrations.financial_report_selection import fold
@@ -40,6 +41,10 @@ _RECORD_DATE = re.compile(
     r"(20\d{2}),?\s+(?:cong\s+ty\s+)?(?:da\s+)?chot\s+danh\s+sach\s+"
     r"co\s+dong\s+de\s+tra\s+co\s+tuc\s+bang\s+viec\s+phat\s+hanh\s+co\s+phieu\b"
 )
+_CONDITIONAL_LEAD_IN = re.compile(r"(?:[-*]\s*)?(?:khi|neu|truong hop)\b[^.!?:]{10,450}\bthi\s*:")
+_FOOTNOTE_MARKER = re.compile(r"\((?:[ivx]{1,5}|\*{1,3})\)(?=\s)", re.I)
+_NOTE_TITLE = re.compile(r"\d{1,3}(?:\.\d{1,3})*[.)]?\s+[^\W\d_][^\n]{2,120}")
+_NOTE_SUBTITLE = re.compile(r"[a-z][.)]\s+[^\W\d_][^\n]{2,120}", re.I)
 
 
 def _heading(line):
@@ -94,7 +99,10 @@ def _passage_box(unit, start, end):
 
 
 def _registry(exact, document):
-    raw = exact.manifest.read_bytes()
+    manifest = getattr(exact, "manifest", None)
+    if manifest is None:
+        return None
+    raw = manifest.read_bytes()
     if hashlib.sha256(raw).hexdigest() != exact.manifest_hash:
         return None
     entry = json.loads(raw)["documents"].get(document["document_id"])
@@ -102,7 +110,7 @@ def _registry(exact, document):
         return None
     registry = entry["registry_path"]
     relative = Path(registry)
-    workspace = exact.manifest.parents[1].resolve()
+    workspace = manifest.parents[1].resolve()
     if relative.is_absolute() or relative.suffix != ".jsonl":
         return None
     base = workspace.parent if relative.parts[0] == workspace.name else workspace
@@ -117,12 +125,11 @@ def _registry(exact, document):
     return entry["source_document_id"], source.splitlines()
 
 
-def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
-    """Locate a quote across adjacent registered text units on the same page."""
+def _registered_quote_span(registered, page: int, quote: str):
+    """Locate one quote across adjacent registered text units on the same page."""
     quote = quote.strip()
     if not 24 <= len(quote) <= 4096:
         return None
-    registered = _registry(exact, document)
     if registered is None:
         return None
     document_id, rows = registered
@@ -160,22 +167,109 @@ def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
             return None
         first, first_offset, _ = positions[start]
         last, last_offset, _ = positions[start + len(wanted) - 1]
-        boxes = []
-        for index in range(first, last + 1):
-            unit = segment[index]
-            left = first_offset if index == first else 0
-            right = last_offset + 1 if index == last else len(unit["text"])
-            box = _passage_box(unit, left, right)
-            if box is None:
-                return None
-            boxes.append(box)
-        matches = boxes
-    if not matches:
-        return None
+        matches = segment, first, first_offset, last, last_offset
+    return matches
+
+
+def _quote_box(segment, first, first_offset, last, last_offset):
+    boxes = []
+    for index in range(first, last + 1):
+        unit = segment[index]
+        left = first_offset if index == first else 0
+        right = last_offset + 1 if index == last else len(unit["text"])
+        box = _passage_box(unit, left, right)
+        if box is None:
+            return None
+        boxes.append(box)
     return {
-        name: aggregate(box[name] for box in matches)
+        name: aggregate(box[name] for box in boxes)
         for name, aggregate in (("xmin", min), ("ymin", min), ("xmax", max), ("ymax", max))
     }
+
+
+def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
+    """Find the box of an unambiguous registered PDF quote."""
+    if span := _registered_quote_span(_registry(exact, document), page, quote):
+        return _quote_box(*span)
+    return None
+
+
+def _conditional_lead_in(segment, first, first_offset):
+    unit = segment[first]
+    prior = unit["text"][:first_offset]
+    if prior.rsplit("\n", 1)[-1].strip():
+        return None
+    if not prior.strip():
+        if first == 0:
+            return None
+        previous = segment[first - 1]
+        before = ((previous.get("grounding") or {}).get("range") or {}).get("end")
+        after = ((unit.get("grounding") or {}).get("range") or {}).get("start")
+        if type(before) is not int or type(after) is not int or not 0 <= after - before <= 8:
+            return None
+        unit, prior = previous, previous["text"]
+    prior = prior.rstrip()
+    left = right = len(prior)
+    for line in reversed(prior.splitlines(keepends=True)[-4:]):
+        left -= len(line)
+        excerpt = prior[left:right]
+        if _CONDITIONAL_LEAD_IN.fullmatch(" ".join(fold(excerpt).split())):
+            box = _passage_box(unit, left, right)
+            if box is not None:
+                return {"quote": excerpt.strip(), "box": box, "source_id": unit["source_unit_id"]}
+    return None
+
+
+def _adjacent_units(before, after) -> bool:
+    end = ((before.get("grounding") or {}).get("range") or {}).get("end")
+    start = ((after.get("grounding") or {}).get("range") or {}).get("start")
+    return type(end) is int and type(start) is int and 0 <= start - end <= 8
+
+
+def _table_note_heading(registered, page, footnote, offset):
+    marker = _FOOTNOTE_MARKER.match(footnote["text"])
+    if not marker or offset > marker.end():
+        return None
+    document_id, rows = registered
+    units = [unit for raw in rows if (
+        (unit := json.loads(raw)).get("source_document_id") == document_id
+        and unit.get("page") == page and isinstance(unit.get("text"), str)
+    )]
+    tables = [unit for unit in units if unit.get("source_type") == "table" and _adjacent_units(unit, footnote)]
+    if len(tables) != 1:
+        return None
+    table, = tables
+    labels = [unescape(re.sub(r"<[^>]*>", "", cell)).strip().casefold()
+              for cell in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", table["text"], re.I | re.S)]
+    reference = marker[0].casefold()
+    if sum(label.endswith(reference) and re.search(r"[^\W\d_]", label[:-len(reference)]) is not None
+           for label in labels) != 1:
+        return None
+    headings = [unit for unit in units if unit.get("source_type") == "text" and _adjacent_units(unit, table)]
+    if len(headings) != 1:
+        return None
+    heading, = headings
+    quote = heading["text"].strip()
+    lines = [line.strip() for line in quote.splitlines() if line.strip()]
+    if not (1 <= len(lines) <= 2 and _NOTE_TITLE.fullmatch(lines[0])
+            and (len(lines) == 1 or _NOTE_SUBTITLE.fullmatch(lines[1]))):
+        return None
+    if box := _passage_box(heading, 0, len(heading["text"])):
+        return {"quote": quote, "box": box, "source_id": heading["source_unit_id"]}
+    return None
+
+
+def registered_quote_with_context(exact, document, page: int, quote: str):
+    """Keep a pinned same-page condition or the verified heading of a table note."""
+    registered = _registry(exact, document)
+    span = _registered_quote_span(registered, page, quote)
+    if not span or (box := _quote_box(*span)) is None:
+        return None, None
+    segment, first, first_offset, last, _ = span
+    context = _conditional_lead_in(segment, first, first_offset)
+    if context is None and first == last:
+        context = _table_note_heading(registered, page, segment[first], first_offset)
+    return box, context
 
 
 def _share_integer(value):

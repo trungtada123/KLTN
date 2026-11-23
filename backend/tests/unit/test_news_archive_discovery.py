@@ -1,3 +1,4 @@
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -44,12 +45,31 @@ async def test_archive_does_not_fetch_for_an_unknown_index_or_generic_query():
     assert fetcher.calls == []
 
 
+@pytest.mark.asyncio
+async def test_recent_digest_uses_index_dates_to_shortlist_even_without_specific_topic():
+    old = "https://fpt.com/vi/tin-tuc/fpt-old-report"
+    current = "https://fpt.com/vi/tin-tuc/fpt-current-report"
+    future = "https://fpt.com/vi/tin-tuc/fpt-future-report"
+    external = "https://elsewhere.example/vi/tin-tuc/fpt-current-report"
+    entries = [(old, "2026-11-16"), (current, "2026-11-18"),
+               (future, "2026-11-20"), (external, "2026-11-18")]
+    members = "".join(f"<url><loc>{url}</loc><lastmod>{day}</lastmod></url>" for url, day in entries)
+    fetcher = ArchiveFetcher(f"<urlset>{members}</urlset>".encode())
+
+    results = await discover_archive(
+        fetcher, SOURCE_BY_ID["fpt"], "FPT có tin gì mới?",
+        recent_days=(date(2026, 11, 17), date(2026, 11, 19)),
+    )
+
+    assert results == [(current, "fpt current report")]
+
+
 @pytest.mark.parametrize("payload", [
     b"<!DOCTYPE urlset [<!ENTITY boom 'not an article'>]><urlset>&boom;</urlset>",
     b"<urlset>",
     b"<sitemapindex/>",
     b"x" * (2 * 1024 * 1024 + 1),
-])
+], ids=["doctype", "truncated-xml", "empty-index", "oversized-index"])
 @pytest.mark.asyncio
 async def test_archive_rejects_unusable_or_oversized_indexes(payload):
     with pytest.raises(ValueError):

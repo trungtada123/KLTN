@@ -11,6 +11,8 @@ from app.contexts.news.application.planner import (
     plan_news_query,
     requires_news,
     resolve_news_mode,
+    resolve_tickers,
+    saved_only_news_requested,
 )
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.domain.models import NewsDocument
@@ -38,7 +40,7 @@ def test_historical_midnight_never_displays_an_inverted_range(instant):
     )
     assert planned.window_start <= planned.window_end <= planned.as_of
     result = NewsService().answer(planned, [])
-    assert "01/01/1990–01/01/1990" in result["answer"]
+    assert "ngày đăng đúng 01/01/1990" in result["answer"]
     assert "31/12/1989" not in result["answer"]
 
 
@@ -79,6 +81,24 @@ def test_mode_selector_overrides_intent_but_historical_boundary_always_wins():
     assert resolve_news_mode("Tin mới nhất HPG", "snapshot") == "snapshot"
     assert resolve_news_mode("Tin mới nhất HPG", "live", historical=True) == "snapshot"
     assert resolve_news_mode("Tin HPG", "live", default_mode="snapshot") == "live"
+
+
+@pytest.mark.parametrize("boundary", ["? ", ". ", "! ", "; ", "\n"])
+def test_web_request_does_not_inherit_negation_from_the_preceding_sentence(boundary):
+    question = f"TCB có tin kinh doanh trong 72 giờ qua không{boundary}Tìm thêm trên web."
+
+    assert not saved_only_news_requested(question)
+    assert infer_news_mode(question) == "live"
+    assert resolve_news_mode(question, default_mode="snapshot") == "live"
+
+
+@pytest.mark.parametrize("restriction", ["Không tìm thêm trên web.", "Đừng tìm trên web."])
+def test_explicit_web_restriction_still_overrides_live_selection(restriction):
+    question = f"TCB có tin kinh doanh trong 72 giờ qua không? {restriction}"
+
+    assert saved_only_news_requested(question)
+    assert infer_news_mode(question) == "snapshot"
+    assert resolve_news_mode(question, requested_mode="live") == "snapshot"
 
 
 def test_explicit_web_source_on_an_already_classified_news_followup():
@@ -123,6 +143,7 @@ def test_saved_framing_does_not_hide_a_relevant_article_or_remove_specific_topic
         ("Techcombank TCB", "Techcombank công bố kết quả kinh doanh", True),
         ("VCB", "Vietcombank công bố điều chỉnh vốn", True),
         ("HPG", "Hòa Phát thông báo cổ tức", True),
+        ("HPG", "Hãng xe Chery nâng tỷ lệ nội địa hóa, phát triển nhà cung ứng", False),
         ("TCB", "Vietcombank công bố kết quả kinh doanh", False),
         ("FPT", "FPT Telecom mở rộng mạng cáp quang", False),
         ("VND stock", "Tỷ giá USD/VND và dòng tiền 100 tỷ VND", False),
@@ -134,6 +155,13 @@ def test_discovery_uses_canonical_issuer_aliases_and_keeps_ambiguity_guards(
 ):
     result = DiscoveryResult(source_id="cafef", url="https://cafef.vn/test.chn", title=title)
     assert (_relevance(result, f"Tin tức {requested}") > 0) is matches
+
+
+def test_company_alias_respects_punctuation_between_clauses():
+    out_of_scope = "Chery xây dựng lộ trình nội địa hóa, phát triển mạng lưới nhà cung ứng."
+    assert "HPG" not in resolve_tickers(out_of_scope)
+    assert resolve_tickers("Thép Hòa Phát công bố kết quả kinh doanh.") == ["HPG"]
+    assert resolve_tickers("Thép Hoà-Phát công bố kết quả kinh doanh.") == ["HPG"]
 
 
 @pytest.mark.parametrize(

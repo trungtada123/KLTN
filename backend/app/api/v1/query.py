@@ -11,14 +11,20 @@ from pathlib import Path
 from threading import Event, get_ident
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.v1.conversation_access import (
+    ConditionalPrivateConversationRoute,
+    ensure_account_session,
+    request_conversation_owner,
+)
 from app.api.v1.credentials import Vault, request_vault, start_fcdata_session
 from app.api.v1.financial_reports import Identity, conversation_report_owner
 from app.api.v1.market import provider as market_provider
@@ -51,18 +57,19 @@ from app.contexts.query.application.conversation_history import (
     TURN_CONTEXT_AVAILABLE,
     ConversationConflict,
     ConversationNotFound,
+    ConversationOwner,
     FollowupResolution,
     TurnInProgress,
     begin_turn,
     ensure_owned_conversation,
     finish_turn,
     history_status,
-    owner_hash,
     resolve_followup,
     response_for_duplicate,
 )
 from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.application.progress import progress_sink, report_progress
+from app.contexts.query.application.query_plan import QueryPlan, TimeInterval
 from app.contexts.query.application.service import QueryService
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     QUERY_SCHEMA,
@@ -81,15 +88,25 @@ from app.contexts.query.infrastructure.trace_repository import (
     load_result,
     persist_result,
 )
+from app.core.account_identity import account_user_id
 from app.core.config import get_settings
 from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.db.session import get_db
 from app.integrations.financial_exact_lookup import exact_date_option
 from app.integrations.financial_intent import classify_financial_intent, is_new_ordinary_request
-from app.integrations.financial_report_selection import ANY_EDITION, FOLLOWUP, fold
+from app.integrations.financial_publication_validator import has_numeric_claim, hold_publication
+from app.integrations.financial_query_tasks import FinancialTaskExecutor, has_comparison_targets
+from app.integrations.financial_report_selection import (
+    ANY_EDITION,
+    FOLLOWUP,
+    fold,
+    report_period_label_dates,
+)
 from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
 
-router = APIRouter(prefix="/query", tags=["query"])
+router = APIRouter(
+    prefix="/query", tags=["query"], route_class=ConditionalPrivateConversationRoute,
+)
 logger = logging.getLogger(__name__)
 service = QueryService(MarketService(market_provider))
 _chat_sessions: dict[str, str] = {}
@@ -267,6 +284,8 @@ def gemini_status() -> dict[str, object]:
 def news_library(
     limit: int = Query(default=50, ge=1, le=100),
     search: str = Query(default="", max_length=100),
+    ticker: str | None = Query(default=None, pattern=r"^[A-Za-z0-9]{1,16}$"),
+    include_tickers: bool = Query(default=False),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> dict[str, object]:
     """Browse canonical public-news metadata; full publisher text is not exposed."""
@@ -281,6 +300,7 @@ def news_library(
         .label("ordinal"),
         func.count().over(partition_by=partition).label("version_count"),
     ).subquery()
+    available_tickers: set[str] = set()
     try:
         total_versions = db.scalar(select(func.count()).select_from(SourceDocumentRecord)) or 0
         total_articles = (
@@ -302,6 +322,19 @@ def news_library(
             .where(versions.c.ordinal == 1)
             .order_by(SourceDocumentRecord.published_at.desc().nulls_last())
         )
+        if include_tickers or ticker is not None:
+            from app.contexts.news.infrastructure.retrieval import article_matches_ticker
+
+        if include_tickers:
+            for article, annotated, _, _ in db.execute(statement.execution_options(yield_per=100)):
+                symbols = annotated.annotation_payload.get("tickers", [])
+                for symbol in symbols if isinstance(symbols, list) else []:
+                    if (
+                        isinstance(symbol, str) and re.fullmatch(r"[A-Z0-9]{1,16}", symbol)
+                        and symbol not in available_tickers
+                        and article_matches_ticker(article.title, article.text, symbol)
+                    ):
+                        available_tickers.add(symbol)
         if search.strip():
             escaped = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"
@@ -312,15 +345,36 @@ def news_library(
                     cast(NewsDocumentRecord.annotation_payload, String).ilike(pattern, escape="\\"),
                 )
             )
-        filtered_articles = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
-        rows = db.execute(statement.limit(limit)).all()
+        if ticker is None:
+            filtered_articles = (
+                db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+            )
+            rows = db.execute(statement.limit(limit)).all()
+        else:
+            rows, filtered_articles = [], 0
+            for row in db.execute(statement.execution_options(yield_per=100)):
+                if (
+                    ticker.upper() in row[1].annotation_payload.get("tickers", [])
+                    and article_matches_ticker(row[0].title, row[0].text, ticker)
+                ):
+                    filtered_articles += 1
+                    if len(rows) < limit:
+                        rows.append(row)
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="news storage unavailable") from exc
+    def library_time(value: datetime | None) -> datetime | None:
+        # SQLite fixtures store the UTC values without an offset.
+        return (
+            value.replace(tzinfo=UTC) if value is not None and value.utcoffset() is None else value
+        )
+
     return {
         "total_articles": total_articles,
         "total_versions": total_versions,
         "filtered_articles": filtered_articles,
+        "latest_published_at": library_time(rows[0][0].published_at) if rows else None,
+        **({"available_tickers": sorted(available_tickers)} if include_tickers else {}),
         "storage": "database",
         "content_policy": "excerpts_and_links",
         "items": [
@@ -329,9 +383,9 @@ def news_library(
                 "title": article.title,
                 "source": source,
                 "url": article.canonical_url,
-                "published_at": article.published_at,
-                "updated_at": article.updated_at,
-                "available_at": article.available_at,
+                "published_at": library_time(article.published_at),
+                "updated_at": library_time(article.updated_at),
+                "available_at": library_time(article.available_at),
                 "version_count": count,
                 "tickers": annotated.annotation_payload.get("tickers", []),
             }
@@ -412,6 +466,13 @@ class QuerySynthesis(BaseModel):
     source_refs: list[str]
 
 
+class FinancialCalculationSummary(BaseModel):
+    answer: str
+    mode: Literal["ai", "fallback"]
+    elapsed_ms: int
+    task_ids: list[str]
+
+
 class QueryResponse(BaseModel):
     trace_id: str
     status: str
@@ -427,6 +488,7 @@ class QueryResponse(BaseModel):
     sections: list[dict] | None = None
     clarification: dict | None = None
     synthesis: QuerySynthesis | None = None
+    financial_summary: FinancialCalculationSummary | None = None
 
 
 async def _query_market(
@@ -436,6 +498,7 @@ async def _query_market(
     x_user_id: str | None = Header(default=None),
     *,
     finalize: bool = True,
+    private_trace: bool = False,
 ) -> QueryResponse:
     report_progress(
         "market",
@@ -478,7 +541,10 @@ async def _query_market(
             rows = execute_readonly_sql(
                 db, plan["sql"], max_rows=min(request.options.top_k * 10, 100)
             )
-            result = service.answer(request)
+            result = (
+                service.answer(request, store_trace=False)
+                if private_trace else service.answer(request)
+            )
             result["answer"] = (
                 await gemini_text_to_sql.answer(
                     request.question, plan["sql"], rows, user_id=user_id
@@ -509,7 +575,10 @@ async def _query_market(
             SQLAlchemyError,
         ) as exc:
             category = "rate_limit" if isinstance(exc, GeminiRateLimitError) else "unavailable"
-            result = service.answer(request)
+            result = (
+                service.answer(request, store_trace=False)
+                if private_trace else service.answer(request)
+            )
             result["status"] = "insufficient_evidence"
             result["answer"] = (
                 "Không thể hoàn tất truy vấn dữ liệu đã lưu. Hãy thử diễn đạt lại "
@@ -613,7 +682,10 @@ async def _query_market(
                 # deterministic answer when the LLM is unavailable.
                 pass
     else:
-        result = service.answer(request)
+        result = (
+            service.answer(request, store_trace=False)
+            if private_trace else service.answer(request)
+        )
     # Live/fixture answers are already deterministic and evidence-backed. Do
     # not ask Gemini to rewrite them: that can introduce a second, unsupported
     # answer when the provider returned no matching ticker/data.
@@ -623,7 +695,7 @@ async def _query_market(
         "Đã nhận dữ liệu thị trường" if result.get("claims") else "Dữ liệu thị trường chưa đủ",
         counts={"claims": len(result.get("claims", []))},
     )
-    if finalize and (
+    if finalize and not private_trace and (
         __import__("os").getenv("QUERY_TRACE_MODE", get_settings().query_trace_mode).lower()
         == "database"
     ):
@@ -691,6 +763,7 @@ async def _execute_query(
     x_user_id: str | None = Header(default=None),
     *,
     news_comparison_baseline: dict | None = None,
+    private_trace: bool = False,
 ) -> QueryResponse:
     report_progress("routing", "running", "Đang xác định nhu cầu và chọn agent")
     market_intent = requires_market(request.question)
@@ -726,14 +799,17 @@ async def _execute_query(
         agents=agents,
     )
     if not use_news:
-        response = await _query_market(request, vault, db, x_user_id, finalize=False)
+        market_options = {"private_trace": True} if private_trace else {}
+        response = await _query_market(
+            request, vault, db, x_user_id, finalize=False, **market_options
+        )
         result = await _compose_final_answer(
             request,
             response.model_dump(exclude_none=True),
             x_user_id,
             market_answer=response.answer,
         )
-        if get_settings().query_trace_mode == "database":
+        if not private_trace and get_settings().query_trace_mode == "database":
             persist_result(
                 db,
                 result=result,
@@ -743,7 +819,8 @@ async def _execute_query(
             )
             result = load_result(db, str(result["trace_id"])) or result
             report_progress("trace", "completed", "Đã lưu phiên bằng chứng")
-        service.register_result(result)
+        if not private_trace:
+            service.register_result(result)
         report_progress(
             "synthesis",
             "completed",
@@ -792,7 +869,8 @@ async def _execute_query(
             }
         else:
             market_response = await _query_market(
-                market_request, vault, db, x_user_id, finalize=False
+                market_request, vault, db, x_user_id, finalize=False,
+                **({"private_trace": True} if private_trace else {}),
             )
             market_result = market_response.model_dump()
         market_claims = market_result["claims"]
@@ -822,6 +900,8 @@ async def _execute_query(
         if result["status"] != "success" or market_result["status"] != "success":
             result["status"] = "partial" if result["claims"] else "insufficient_evidence"
     result = await _compose_final_answer(request, result, x_user_id, market_answer=market_answer)
+    if private_trace:
+        return QueryResponse.model_validate(result)
     report_progress("trace", "running", "Đang lưu câu trả lời và bằng chứng")
     try:
         persist_result(
@@ -856,6 +936,7 @@ class _FinancialRoute:
     revision: int | None = None
     option_id: str | None = None
     document_bound: bool = False
+    document_id: str | None = None
 
 
 _NEW_REPORT_QUESTION = re.compile(
@@ -874,6 +955,7 @@ def _financial_route(
 ) -> _FinancialRoute | None:
     intent = classify_financial_intent(request.question)
     choice = request.options.financial_followup
+    selected_report = request.context.document_id
     if choice is None:
         if intent == "mixed":
             return _FinancialRoute("mixed")
@@ -904,6 +986,10 @@ def _financial_route(
             choice.option_id,
             document_bound=bool(previous.get("document_id")),
         )
+    if selected_report and (
+        not isinstance(previous, dict) or previous.get("document_id") != selected_report
+    ):
+        return _FinancialRoute("ask", document_id=selected_report)
     text = " ".join(fold(request.question).split())
     if isinstance(previous, dict):
         previous_id, revision = previous.get("turn_id"), previous.get("revision")
@@ -938,8 +1024,10 @@ def _financial_route(
             }
             and FOLLOWUP.fullmatch(text)
         ):
-            return _FinancialRoute("followup", previous_id)
-    return _FinancialRoute("ask") if intent == "financial" else None
+            return _FinancialRoute("followup", previous_id, document_id=selected_report)
+    return _FinancialRoute("ask", document_id=selected_report) if (
+        selected_report or intent == "financial"
+    ) else None
 
 
 _REPORT_ERRORS = {
@@ -1027,7 +1115,7 @@ async def _execute_financial(
                 financial = await asyncio.to_thread(
                     ask,
                     owner,
-                    None,
+                    route.document_id,
                     question,
                     route.previous_id,
                 )
@@ -1112,12 +1200,12 @@ def _owned_news_comparison_baseline(
     db: Session,
     request: QueryRequest,
     conversation_id: str,
-    capability_hash: str,
+    owner: ConversationOwner,
 ) -> dict | None:
     """Only prior news evidence from this already-owned conversation is a baseline."""
     if not news_research_intent(request.question).compare_previous:
         return None
-    ensure_owned_conversation(db, capability_hash, conversation_id)
+    ensure_owned_conversation(db, owner, conversation_id)
     requested = plan_news_query(request.question, context_ticker=request.context.ticker)
     previous = db.scalars(
         select(ConversationTurnRecord)
@@ -1164,6 +1252,214 @@ def _owned_news_comparison_baseline(
     return None
 
 
+def _financial_clarification_source(
+    saved: dict, followup: FinancialFollowup,
+) -> tuple[dict | None, dict | None]:
+    sections = saved.get("sections") or []
+    sources = [(None, saved.get("financial"))]
+    for section in sections:
+        sources.extend(
+            (section, source) for source in (
+                section.get("financial"), *(section.get("source_turns") or []),
+            )
+        )
+    return next((
+        (section, source) for section, source in sources
+        if isinstance(source, dict)
+        and source.get("status") == "clarify"
+        and source.get("turn_id") == followup.turn_id
+        and source.get("revision") == followup.revision
+    ), (None, None))
+
+
+def _financial_option_label(source: dict, followup: FinancialFollowup, text: str) -> str | None:
+    options = source.get("options") or []
+    if followup.option_id is not None:
+        # Read the displayed value from the saved capability. Request prose is
+        # never authoritative when an explicit option ID was sent.
+        return next((
+            option["label"] for option in options if option.get("id") == followup.option_id
+        ), None)
+    reply = " ".join(fold(text).strip(" .?!").split())
+    return next((
+        option["label"] for option in options
+        if " ".join(fold(option["label"]).strip(" .?!").split()) == reply
+    ), None)
+
+
+def _financial_clarification_field(source: dict) -> str | None:
+    field = source.get("clarification_field")
+    if field in {"metric", "primary_period"}:
+        return field
+    # Older saved worker results do not record a semantic field.
+    prompt = fold(source.get("answer", ""))
+    if prompt.startswith("ban muon xem chi tieu nao?"):
+        return "metric"
+    if prompt.startswith("ban muon xem ky hoac ngay nao?"):
+        return "primary_period"
+    if prompt.startswith("minh dang hoi lai mot phan da duoc ban chon."):
+        return "already_chosen"
+    return None
+
+
+def _same_period_option(first: str, second: str) -> bool:
+    if dates := report_period_label_dates(first):
+        return dates == report_period_label_dates(second)
+    if day := exact_date_option(first):
+        return day == exact_date_option(second)
+    return fold(first).strip(" .?!") == fold(second).strip(" .?!")
+
+
+def _guard_worker_clarification(
+    response: QueryResponse, saved: dict, section: dict | None,
+    source: dict, followup: FinancialFollowup, question: str,
+) -> None:
+    result = response.financial
+    if result is None:
+        return
+    if (
+        section and saved.get("query_plan")
+        and any(task.get("task_id") == section.get("task_id") and task.get("operation") == "compare"
+                for task in saved["query_plan"].get("tasks", []))
+        and result.get("status") in {"draft", "partial"} and has_numeric_claim(result)
+    ):
+        result = deepcopy(result)
+        hold_publication(result, "financial_comparison_continuation_unverified")
+    elif (
+        result.get("status") == "clarify"
+        and _financial_clarification_field(result) == "primary_period"
+        and _financial_clarification_field(source) == "primary_period"
+        and (label := _financial_option_label(source, followup, question))
+        and (options := result.get("options"))
+        and all(_same_period_option(label, option["label"]) for option in options)
+    ):
+        result = {
+            **result,
+            "status": "review_required",
+            "answer": (
+                f"Đã ghi nhận kỳ {label}. Mình chưa xác định được cách đối chiếu số liệu "
+                "cho yêu cầu này."
+            ),
+            "options": [],
+        }
+    else:
+        return
+    response.financial = result
+    response.answer = result["answer"]
+    response.status = "partial"
+
+
+def _confirmed_financial_slots(
+    db: Session, conversation_id: str, followup: FinancialFollowup,
+) -> dict[str, str]:
+    """Recover archived options only from the same owned worker exchange."""
+    turns = db.scalars(
+        select(ConversationTurnRecord)
+        .where(
+            ConversationTurnRecord.conversation_id == conversation_id,
+            ConversationTurnRecord.status.in_(("success", "partial")),
+        )
+        .order_by(ConversationTurnRecord.started_at.desc(), ConversationTurnRecord.id.desc())
+        .limit(12)
+    ).all()
+    replies = {}
+    confirmed = {}
+    for previous in turns:
+        options = (previous.request_context or {}).get("resolved_options", {})
+        if raw := options.get("financial_followup"):
+            try:
+                choice = FinancialFollowup.model_validate(raw)
+            except ValidationError:
+                continue
+            if choice.turn_id == followup.turn_id and choice.revision < followup.revision:
+                replies[choice.revision] = (choice, previous.question)
+        for choice, answer in replies.values():
+            _, source = _financial_clarification_source(previous.response or {}, choice)
+            field = _financial_clarification_field(source) if source else None
+            if field in {"metric", "primary_period"} and field not in confirmed:
+                if label := _financial_option_label(source, choice, answer):
+                    confirmed[field] = label
+    return confirmed
+
+
+def _matches_confirmed_period(label: str, interval: TimeInterval) -> bool:
+    if dates := report_period_label_dates(label):
+        return dates == (interval.start, interval.end)
+    if day := exact_date_option(label):
+        picked = datetime.strptime(day, "%d/%m/%Y").date()
+        return picked in {interval.date, interval.end}
+    return False
+
+
+async def _resume_verified_financial_comparison(
+    request: QueryRequest, db: Session, reports: FinancialReports, owner: str,
+    saved: dict, section: dict | None, source: dict, followup: FinancialFollowup,
+    *, now: datetime,
+) -> QueryResponse | None:
+    if not section or not saved.get("query_plan"):
+        return None
+    field = _financial_clarification_field(source)
+    if field is None:
+        return None
+    try:
+        plan = QueryPlan.model_validate(saved["query_plan"])
+    except ValidationError:
+        return None
+    task = next((task for task in plan.tasks if task.task_id == section.get("task_id")), None)
+    if (
+        task is None or task.service != "financial" or task.operation != "compare"
+        or task.depends_on or task.missing_fields or len(task.metrics) != 1
+        or len(task.time_scope.intervals) != 2 or not task.constraints.document_id
+        or task.constraints.document_id != source.get("document_id")
+        or request.context.document_id not in {None, task.constraints.document_id}
+    ):
+        return None
+    label = _financial_option_label(source, followup, request.question)
+    if field in {"primary_period", "already_chosen"}:
+        confirmed = _confirmed_financial_slots(db, str(request.conversation_id), followup)
+        options = source.get("options") or []
+        if not label and not followup.option_id and ANY_EDITION.fullmatch(
+            fold(request.question).strip(" .?!"),
+        ):
+            label = (options[0]["label"] if len(options) == 1 else
+                     confirmed.get("primary_period") if field == "already_chosen" else None)
+        primary, *_ = task.time_scope.intervals
+        if not label or not _matches_confirmed_period(label, primary):
+            return None
+        metric = confirmed.get("metric")
+    elif label:
+        metric = label
+    else:
+        return None
+    if metric:
+        task = task.model_copy(update={"metrics": [metric], "financial_search_query": None})
+    if not has_comparison_targets(task):
+        return None
+    as_of = min(now, request.context.as_of or now).astimezone(ZoneInfo("Asia/Ho_Chi_Minh"))
+    executor = FinancialTaskExecutor(
+        reports, owner, time.monotonic() + reports.settings.financial_reports_answer_wait_seconds,
+        as_of=as_of.date(),
+        original_question=plan.original_question,
+    )
+    result = await executor(task, {})
+    sections = [result if item["task_id"] == task.task_id else item for item in saved["sections"]]
+    updated = plan.model_copy(update={
+        "request_relation": "clarification_reply",
+        "tasks": [task if item.task_id == task.task_id else item for item in plan.tasks],
+    })
+    return QueryResponse(
+        trace_id=f"aq_{uuid4().hex}", owner_scoped=True,
+        status="success" if all(item["status"] == "complete" for item in sections) else "partial",
+        answer="\n\n".join(item.get("answer", "") for item in sections),
+        claims=[claim for item in sections for claim in item.get("claims", [])],
+        warnings=list(dict.fromkeys(
+            warning for item in sections for warning in item.get("warnings", [])
+        )),
+        dataset_snapshot_id=saved.get("dataset_snapshot_id") or "owned-multi-source",
+        query_plan=updated.model_dump(mode="json"), sections=sections,
+    )
+
+
 async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_id, http_request):
     from app.contexts.query.infrastructure.ai_query_runtime import execute_owned_ai_query
     from app.contexts.query.infrastructure.market_task_service import (
@@ -1190,17 +1486,18 @@ async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_
             .limit(1)
         )
         saved = latest.response if latest and isinstance(latest.response, dict) else {}
-        sources = [saved.get("financial")]
-        for section in saved.get("sections", []):
-            sources.extend([section.get("financial"), *section.get("source_turns", [])])
-        if not any(
-            isinstance(source, dict)
-            and source.get("status") == "clarify"
-            and source.get("turn_id") == followup.turn_id
-            and source.get("revision") == followup.revision
-            for source in sources
-        ):
+        section, source = _financial_clarification_source(saved, followup)
+        if source is None:
             raise HTTPException(status_code=409, detail="Lượt làm rõ báo cáo đã thay đổi.")
+        if followup.option_id and not _financial_option_label(source, followup, request.question):
+            raise _FinancialQueryError(422, _REPORT_ERRORS[422])
+        state = http_request.app.state if http_request is not None else None
+        clock = getattr(state, "ai_calendar_clock", None) if state else None
+        if verified := await _resume_verified_financial_comparison(
+            request, db, reports, owner, saved, section, source, followup,
+            now=clock() if callable(clock) else datetime.now(UTC),
+        ):
+            return verified
         response = await _execute_financial(
             reports,
             _FinancialRoute(
@@ -1213,6 +1510,7 @@ async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_
             request.question,
             owner,
         )
+        _guard_worker_clarification(response, saved, section, source, followup, request.question)
         response.trace_id, response.owner_scoped = f"aq_{uuid4().hex}", True
         response.query_plan = saved.get("query_plan")
         if saved.get("sections") and response.financial is not None:
@@ -1311,32 +1609,44 @@ async def query(
     """Run the ordinary query path and optionally persist its conversation turn."""
     financial_enabled = reports is not None and reports.unified_chat_enabled
     settings = get_settings()
-    ai_enabled = request.channel == "web" and settings.query_router_mode == "ai"
-    if http_response is not None and (ai_enabled or financial_enabled):
+    ai_enabled = settings.query_router_mode == "ai"
+    account_id = account_user_id(http_request, db) if http_request is not None else None
+    if http_response is not None and (
+        request.conversation_id is not None
+        or ai_enabled or financial_enabled or account_id is not None
+    ):
         http_response.headers.update(OWNED_TRACE_HEADERS)
     if ai_enabled and settings.market_query_engine != "text_to_sql":
         raise HTTPException(
-            status_code=503, detail="Chưa cấu hình bộ truy vấn thị trường Text-to-SQL."
+            status_code=503, detail="Chưa cấu hình bộ truy vấn thị trường Text-to-SQL.",
+            headers=OWNED_TRACE_HEADERS,
         )
     if request.conversation_id is None:
         if request.client_turn_id is not None:
-            raise HTTPException(status_code=422, detail="client_turn_id cần có conversation_id.")
-        if ai_enabled:
             raise HTTPException(
-                status_code=422, detail="Hãy mở cuộc trò chuyện để sử dụng AI query."
+                status_code=422, detail="client_turn_id cần có conversation_id.",
+                headers=OWNED_TRACE_HEADERS,
+            )
+        if ai_enabled or account_id is not None:
+            raise HTTPException(
+                status_code=422, detail="Hãy mở cuộc trò chuyện để sử dụng AI query.",
+                headers=OWNED_TRACE_HEADERS,
             )
         if financial_enabled and classify_financial_intent(request.question) != "ordinary":
             raise HTTPException(
                 status_code=422,
                 detail="Hãy mở cuộc trò chuyện để hỏi báo cáo tài chính.",
+                headers=OWNED_TRACE_HEADERS,
             )
         return await _execute_query(request, vault, db, x_user_id)
-    if x_conversation_key is None:
-        raise HTTPException(status_code=400, detail="Thiếu X-Conversation-Key.")
+    if x_conversation_key is None and account_id is None:
+        raise HTTPException(
+            status_code=400, detail="Thiếu X-Conversation-Key.", headers=OWNED_TRACE_HEADERS
+        )
     try:
-        capability_hash = owner_hash(x_conversation_key)
+        owner = request_conversation_owner(http_request, x_conversation_key, db)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc), headers=OWNED_TRACE_HEADERS) from exc
 
     conversation_id = str(request.conversation_id)
     client_turn_id = str(request.client_turn_id or uuid4())
@@ -1349,7 +1659,7 @@ async def query(
     if request.options.plan_followup is None:
         request_options.pop("plan_followup", None)
     try:
-        ensure_owned_conversation(db, capability_hash, conversation_id)
+        ensure_owned_conversation(db, owner, conversation_id)
         financial_route = None
         if financial_enabled and not ai_enabled:
             financial_route = _financial_route(
@@ -1375,7 +1685,7 @@ async def query(
             )
         turn, is_new = begin_turn(
             db,
-            capability_hash=capability_hash,
+            owner=owner,
             conversation_id=conversation_id,
             client_turn_id=client_turn_id,
             question=request.question,
@@ -1385,19 +1695,24 @@ async def query(
             resolution=resolution,
         )
     except ConversationNotFound as exc:
-        raise HTTPException(status_code=404, detail="conversation not found") from exc
+        raise HTTPException(
+            status_code=404, detail="conversation not found", headers=OWNED_TRACE_HEADERS
+        ) from exc
     except TurnInProgress as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail=str(exc), headers=OWNED_TRACE_HEADERS) from exc
     except ConversationConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail=str(exc), headers=OWNED_TRACE_HEADERS) from exc
 
     if not is_new:
         try:
             duplicate_response = response_for_duplicate(turn)
         except ConversationConflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=409, detail=str(exc), headers=OWNED_TRACE_HEADERS
+            ) from exc
         if "financial" not in duplicate_response and not duplicate_response.get("owner_scoped"):
             service.register_result(duplicate_response)
+        ensure_account_session(http_request, db, owner.user_id)
         return QueryResponse.model_validate(duplicate_response)
 
     if resolution.clarification:
@@ -1410,7 +1725,8 @@ async def query(
             "dataset_snapshot_id": resolution.dataset_snapshot_id or "not_queried",
         }
         response = QueryResponse.model_validate(result)
-        service.register_result(response.model_dump(exclude_none=True))
+        if owner.user_id is None:
+            service.register_result(response.model_dump(exclude_none=True))
     else:
         resolved_context = resolution.context.get("context", raw_context)
         effective_request = request.model_copy(
@@ -1431,7 +1747,7 @@ async def query(
                     db,
                     x_user_id,
                     reports,
-                    conversation_report_owner(capability_hash, conversation_id),
+                    conversation_report_owner(owner.scope, conversation_id),
                     str(turn.id),
                     http_request,
                 )
@@ -1441,16 +1757,25 @@ async def query(
                     reports,
                     financial_route,
                     request.question,
-                    conversation_report_owner(capability_hash, conversation_id),
+                    conversation_report_owner(owner.scope, conversation_id),
                 )
             else:
                 baseline = _owned_news_comparison_baseline(
                     db,
                     effective_request,
                     conversation_id,
-                    capability_hash,
+                    owner,
                 )
-                if baseline is None:
+                if owner.user_id is not None:
+                    response = await _execute_query(
+                        effective_request,
+                        vault,
+                        db,
+                        x_user_id,
+                        news_comparison_baseline=baseline,
+                        private_trace=True,
+                    )
+                elif baseline is None:
                     response = await _execute_query(effective_request, vault, db, x_user_id)
                 else:
                     response = await _execute_query(
@@ -1464,7 +1789,7 @@ async def query(
             try:
                 finish_turn(
                     db,
-                    capability_hash=capability_hash,
+                    owner=owner,
                     conversation_id=conversation_id,
                     turn_id=turn.id,
                     status="cancelled",
@@ -1482,7 +1807,7 @@ async def query(
             try:
                 finish_turn(
                     db,
-                    capability_hash=capability_hash,
+                    owner=owner,
                     conversation_id=conversation_id,
                     turn_id=turn.id,
                     status="error",
@@ -1492,10 +1817,18 @@ async def query(
             except SQLAlchemyError:
                 db.rollback()
                 logger.warning("Could not persist failure of a conversation turn")
+            if isinstance(exc, HTTPException):
+                exc.headers = {**OWNED_TRACE_HEADERS, **(exc.headers or {})}
             raise
 
     response.conversation_id = request.conversation_id
     response.turn_id = UUID(turn.id)
+    if owner.user_id is not None:
+        # Account answers are retrieved through the account-owned turn, never
+        # through the public legacy trace cache or trace repository.
+        if not response.trace_id.startswith(OWNED_TRACE_PREFIX):
+            response.trace_id = f"{OWNED_TRACE_PREFIX}{uuid4().hex}"
+        response.owner_scoped = True
     response_payload = response.model_dump(mode="json", exclude_none=True)
     if response.financial is None and not response.owner_scoped:
         service.register_result(response_payload)
@@ -1516,7 +1849,7 @@ async def query(
     try:
         finish_turn(
             db,
-            capability_hash=capability_hash,
+            owner=owner,
             conversation_id=conversation_id,
             turn_id=turn.id,
             status=history_status(response.status),
@@ -1531,6 +1864,7 @@ async def query(
         if response.financial is None and not response.owner_scoped:
             service.register_result(response_payload)
         logger.warning("Conversation response could not be saved")
+    ensure_account_session(http_request, db, owner.user_id)
     return response
 
 
@@ -1545,6 +1879,7 @@ async def query_stream(
     http_request: Request = None,
 ) -> StreamingResponse:
     """Stream real operation events, followed by the unchanged validated result."""
+    initial_account = account_user_id(http_request, db) if http_request is not None else None
 
     async def events():
         queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue(maxsize=128)
@@ -1605,8 +1940,18 @@ async def query_stream(
                 try:
                     event_type, payload = await asyncio.wait_for(queue.get(), timeout=10)
                 except TimeoutError:
+                    try:
+                        ensure_account_session(http_request, db, initial_account)
+                    except HTTPException as exc:
+                        message = json.dumps({"message": str(exc.detail)}, ensure_ascii=False)
+                        yield f"event: error\ndata: {message}\n\n"
+                        break
                     yield ": keep-alive\n\n"
                     continue
+                try:
+                    ensure_account_session(http_request, db, initial_account)
+                except HTTPException as exc:
+                    event_type, payload = "error", {"message": str(exc.detail)}
                 yield f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 if event_type in {"result", "error"}:
                     break
@@ -1617,11 +1962,8 @@ async def query_stream(
             await asyncio.gather(task, return_exceptions=True)
 
     cache_control = "no-cache, no-transform"
-    if request.conversation_id is not None and (
-        reports is not None
-        and reports.unified_chat_enabled
-        or request.channel == "web"
-        and get_settings().query_router_mode == "ai"
+    if request.conversation_id is not None or (
+        initial_account is not None
     ):
         cache_control = "private, no-store, no-transform"
     return StreamingResponse(
@@ -1630,7 +1972,7 @@ async def query_stream(
         headers={
             "Cache-Control": cache_control,
             "X-Accel-Buffering": "no",
-            "Vary": "X-Conversation-Key",
+            "Vary": OWNED_TRACE_HEADERS["Vary"],
         },
     )
 
@@ -1638,6 +1980,7 @@ async def query_stream(
 @router.get("/traces/{trace_id}", response_model=QueryResponse, response_model_exclude_none=True)
 def get_trace(
     trace_id: str,
+    request: Request,
     response: Response,
     x_conversation_key: str | None = Header(default=None),
     db: Session = Depends(get_db),  # noqa: B008
@@ -1645,7 +1988,9 @@ def get_trace(
     if trace_id.startswith(OWNED_TRACE_PREFIX):
         response.headers.update(OWNED_TRACE_HEADERS)
         try:
-            return QueryResponse.model_validate(owned_query_trace(db, trace_id, x_conversation_key))
+            return QueryResponse.model_validate(
+                owned_query_trace(db, trace_id, x_conversation_key, account_user_id(request, db))
+            )
         except SQLAlchemyError as exc:
             db.rollback()
             raise HTTPException(
@@ -1670,6 +2015,7 @@ def get_trace(
 @router.get("/evidence/{trace_id}")
 def get_evidence(
     trace_id: str,
+    request: Request,
     response: Response,
     x_conversation_key: str | None = Header(default=None),
     db: Session = Depends(get_db),  # noqa: B008
@@ -1677,7 +2023,9 @@ def get_evidence(
     if trace_id.startswith(OWNED_TRACE_PREFIX):
         response.headers.update(OWNED_TRACE_HEADERS)
         try:
-            result = owned_query_trace(db, trace_id, x_conversation_key)
+            result = owned_query_trace(
+                db, trace_id, x_conversation_key, account_user_id(request, db)
+            )
         except SQLAlchemyError as exc:
             db.rollback()
             raise HTTPException(

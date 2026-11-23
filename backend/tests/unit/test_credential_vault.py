@@ -11,7 +11,7 @@ from app.contexts.identity.application.credential_vault import (
     SsiCredentials,
 )
 from app.contexts.market.infrastructure.ssi_client import SsiContractError
-from app.db.models import Base, ProviderAuthSessionRecord, ProviderCredentialRecord
+from app.db.models import Base, ProviderAuthSessionRecord, ProviderCredentialRecord, UserRecord
 from cryptography.fernet import Fernet
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
@@ -189,6 +189,30 @@ def test_fcdata_system_session_does_not_require_user_credential() -> None:
     assert session.credential_fingerprint == "system-fp"
 
 
+def test_durable_system_fcdata_session_creates_its_owner_without_personal_credentials() -> None:
+    engine = create_engine("sqlite://")
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    cipher = CredentialCipher(Fernet.generate_key().decode())
+    try:
+        with session_factory() as db:
+            vault = SqlAlchemyCredentialVault(db, cipher)
+            first = vault.start_fcdata_session("telegram:42", system_fingerprint="system-fp")
+            second = vault.start_fcdata_session("telegram:42", system_fingerprint="system-fp")
+            assert first.id != second.id
+            assert db.get(UserRecord, "telegram:42") is not None
+            assert db.get(ProviderAuthSessionRecord, first.id).credential_id is None
+            assert db.scalar(select(func.count()).select_from(ProviderCredentialRecord)) == 0
+            assert vault.session(first.id, "telegram:99") is None
+            assert vault.session(first.id, "telegram:42").service is ProviderService.FCDATA
+            with pytest.raises(LookupError, match="trading credentials"):
+                vault.start_trading_session("telegram:42")
+    finally:
+        engine.dispose()
+
+
 def test_sqlalchemy_vault_persists_encrypted_credentials_and_otp_session() -> None:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -243,6 +267,8 @@ def test_sqlalchemy_live_session_encrypts_both_tokens() -> None:
 
 def test_sqlalchemy_fcdata_system_session_has_no_user_credential_dependency() -> None:
     engine = create_engine("sqlite://")
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     cipher = CredentialCipher(Fernet.generate_key().decode())

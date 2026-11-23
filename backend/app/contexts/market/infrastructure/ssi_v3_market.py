@@ -94,6 +94,7 @@ class SsiV3MarketDataAdapter:
         self.token = token
         self.page_size = page_size
         self.max_pages = max_pages
+        self.history_received_counts: dict[str, int] = {}
         self.client = client or SsiFcDataClient(
             token,
             endpoints=SsiEndpointMap(api_base_url=base_url.rstrip("/")),
@@ -129,6 +130,7 @@ class SsiV3MarketDataAdapter:
         if timeframe.lower() not in {"1d", "1day", "day_1"}:
             raise ValueError("SSI v3 ingestion adapter supports daily OHLC only")
         symbol = ticker.strip().upper()
+        self.history_received_counts[symbol] = 0
         if not symbol:
             raise ValueError("SSI v3 OHLC symbol is required")
         if end < start:
@@ -153,9 +155,14 @@ class SsiV3MarketDataAdapter:
             )
             if not isinstance(payload, dict):
                 raise SsiV3MarketContractError("SSI v3 OHLC response is not an object.")
+            if str(payload.get('code')) == '204' and payload.get('data') is None:
+                if reported_pages is not None and page <= reported_pages:
+                    raise SsiV3MarketContractError('SSI v3 OHLC empty content before declared pagination completed.')
+                return {'data':rows}
             page_rows = payload.get("data")
             if not isinstance(page_rows, list):
                 raise SsiV3MarketContractError("SSI v3 OHLC response has no data row list.")
+            self.history_received_counts[symbol] += len(page_rows)
             pages = _page_count(payload)
             if reported_pages is not None and pages is not None and pages != reported_pages:
                 raise SsiV3MarketContractError(

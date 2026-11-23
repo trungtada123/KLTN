@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+import re
 
 import sqlglot
 from app.contexts.market.application.data_catalog import PUBLIC_MODELS
@@ -19,7 +20,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.lineage import lineage
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify import qualify
-from sqlglot.optimizer.scope import build_scope
+from sqlglot.optimizer.scope import Scope, build_scope, find_all_in_scope
 
 MAX_SQL_BYTES = 32768
 MAX_AST_NODES = 2000
@@ -35,7 +36,11 @@ SAFE_FUNCTIONS = frozenset(
         "CAST",
         "CEIL",
         "COALESCE",
+        "CONCAT",
         "COUNT",
+        "CORR",
+        "COVAR_POP",
+        "COVAR_SAMP",
         "DATE",
         "DATE_ADD",
         "DATE_DIFF",
@@ -46,12 +51,16 @@ SAFE_FUNCTIONS = frozenset(
         "FIRST_VALUE",
         "FLOOR",
         "GREATEST",
+        "GROUP_CONCAT",
         "LAG",
         "LAST_VALUE",
         "LEAD",
         "LEAST",
+        "LENGTH",
         "LN",
         "LOG",
+        "LOGICAL_AND",
+        "LOGICAL_OR",
         "LOWER",
         "MAX",
         "MIN",
@@ -59,7 +68,13 @@ SAFE_FUNCTIONS = frozenset(
         "NTILE",
         "NULLIF",
         "POWER",
+        "PERCENTILE_CONT",
+        "PERCENTILE_DISC",
         "RANK",
+        "REGR_SLOPE",
+        "REGR_INTERCEPT",
+        "REGR_R2",
+        "REGR_COUNT",
         "ROUND",
         "ROW_NUMBER",
         "SQRT",
@@ -67,6 +82,8 @@ SAFE_FUNCTIONS = frozenset(
         "STDDEV_POP",
         "STDDEV_SAMP",
         "SUM",
+        "SUBSTRING",
+        "TIME_TO_STR",
         "TIMESTAMP_TRUNC",
         "TRIM",
         "TS_OR_DS_TO_DATE",
@@ -108,7 +125,7 @@ def _parse_one(sql: str) -> exp.Expr:
     return statements[0]
 
 
-def _validate_tree(query: exp.Expr) -> None:
+def _validate_tree(query: exp.Expr, *, allow_cross_join: bool = False, allow_lateral: bool = False) -> None:
     counts = {"nodes": 0, "joins": 0, "ctes": 0, "subqueries": 0}
     stack = [(query, 0)]
     forbidden = tuple(
@@ -176,7 +193,7 @@ def _validate_tree(query: exp.Expr) -> None:
             raise ValueError("Market SQL exceeds its AST budget")
         if node.comments:
             raise ValueError("Model SQL comments are not allowed")
-        if isinstance(node, forbidden):
+        if isinstance(node, forbidden) and not (allow_lateral and isinstance(node, exp.Lateral)):
             raise ValueError("Market SQL contains a forbidden operation")
         if isinstance(node, exp.Identifier) and node.name.casefold().startswith("_scope_"):
             raise ValueError("Model SQL cannot reference the reserved scope namespace")
@@ -190,9 +207,10 @@ def _validate_tree(query: exp.Expr) -> None:
             counts["subqueries"] += 1
         if isinstance(node, exp.Join):
             counts["joins"] += 1
-            if node.args.get("method") == "NATURAL" or node.args.get("kind") == "CROSS":
+            cross = node.args.get("kind") == "CROSS"
+            if node.args.get("method") == "NATURAL" or (cross and not allow_cross_join):
                 raise ValueError("Natural and Cartesian joins are not supported")
-            if not node.args.get("on") and not node.args.get("using"):
+            if not cross and not node.args.get("on") and not node.args.get("using"):
                 raise ValueError("Model joins need an explicit join condition")
         if isinstance(node, exp.Select) and any(
             node.args.get(key) for key in unsupported_select_args
@@ -241,31 +259,106 @@ def _relations(query: exp.Expr, allowed: set[str]) -> set[str]:
     return referenced
 
 
+def _lateral_lineage_scope(query: exp.Expr) -> tuple[exp.Expr, Scope]:
+    """Give lineage the selected value of a LATERAL subquery, not its filters."""
+    query = query.copy()
+    for lateral in query.find_all(exp.Lateral):
+        subquery = lateral.this
+        if not isinstance(subquery, exp.Subquery) or not isinstance(subquery.this, exp.Query):
+            raise ValueError("Market SQL LATERAL requires a readable SELECT subquery")
+        alias = lateral.args.get("alias")
+        if alias is None or not alias.columns:
+            continue
+        selected = list(subquery.this.selects)
+        if len(alias.columns) > len(selected):
+            raise ValueError("Market SQL LATERAL aliases must match selected columns")
+        for item, name in zip(selected, alias.columns):
+            item.replace(exp.Alias(this=item.unalias().copy(), alias=name.copy()))
+        names = subquery.this.named_selects
+        if len(names) != len(set(names)):
+            raise ValueError("Market SQL LATERAL needs unique selected column names")
+
+    root = build_scope(query)
+    if root is None:
+        raise ValueError("Market SQL needs a readable query scope")
+    scopes = list(root.traverse())
+    lateral_inputs = {}
+    for scope in scopes:
+        if isinstance(scope.expression, exp.Lateral):
+            if len(scope.subquery_scopes) != 1:
+                raise ValueError("Market SQL could not trace its LATERAL subquery")
+            child = scope.subquery_scopes[0]
+            if child.expression is not scope.expression.this.this:
+                raise ValueError("Market SQL could not trace its LATERAL subquery")
+            lateral_inputs[scope] = child
+    # SQLGlot models LATERAL as a UDTF. Its wrapper has no SELECT project
+    # list, so tracing through it can substitute an outer join key for a value.
+    for scope in scopes:
+        for name, source in scope.sources.items():
+            if isinstance(source, Scope) and source in lateral_inputs:
+                scope.sources[name] = lateral_inputs[source]
+    for lateral, child in lateral_inputs.items():
+        for scope in child.traverse():
+            for table in {column.table for column in scope.external_columns if column.table}:
+                ancestor = scope.parent
+                while ancestor is not None and ancestor is not lateral:
+                    if table in ancestor.selected_sources:
+                        scope.sources[table] = ancestor.sources[table]
+                        break
+                    ancestor = ancestor.parent
+                else:
+                    # The wrapper sees only aliases preceding this lateral join.
+                    if table in lateral.sources:
+                        scope.sources[table] = lateral.sources[table]
+    return query, root
+
+
 def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[str]):
-    scope = build_scope(query)
     outputs = [selected.alias_or_name for selected in query.selects]
     if not outputs or any(not name for name in outputs) or len(outputs) != len(set(outputs)):
         raise ValueError("Market SQL needs unique named output columns")
+    has_lateral = query.find(exp.Lateral) is not None
+    query, scope = _lateral_lineage_scope(query) if has_lateral else (query, build_scope(query))
     graph = lineage(None, query, schema=dict(schema), dialect="postgres", scope=scope)
     columns: dict[str, tuple[str, ...]] = {}
     for output, root in graph.items():
         sources = set()
         row_count = False
         for node in root.walk():
+            if has_lateral and isinstance(node.expression, exp.Placeholder):
+                raise ValueError(f"Market SQL could not trace a source for output {output[:64]!r}")
             if isinstance(node.expression, exp.Table):
                 column = node.name.rsplit(".", 1)[-1].strip('"')
                 sources.add(f"{node.expression.name}.{column}")
-            row_count |= any(
+            counts = (
+                find_all_in_scope(node.expression, exp.Count)
+                if has_lateral else node.expression.find_all(exp.Count)
+            )
+            counts_rows = any(
                 isinstance(count.this, exp.Star)
                 or (isinstance(count.this, exp.Literal) and count.this.this == "1")
-                for count in node.expression.find_all(exp.Count)
+                for count in counts
             )
+            if counts_rows and has_lateral:
+                source = node.source
+                from_clause = source.args.get("from_") if isinstance(source, exp.Select) else None
+                relation = from_clause.this if from_clause is not None else None
+                if not isinstance(relation, exp.Table) or relation.name not in referenced or source.args.get("joins"):
+                    raise ValueError(
+                        f"Market SQL could not trace counted rows for output {output[:64]!r} with LATERAL. "
+                        "Use COUNT on a public source column."
+                    )
+                sources.add(f"{relation.name}.*")
+            row_count |= counts_rows
         if not sources and row_count:
             sources.update(f"{table}.*" for table in referenced)
         if not sources:
             expression = root.expression.unalias()
             if not isinstance(expression, exp.Literal) or not expression.is_string:
-                raise ValueError("Selected numeric outputs need source-column lineage")
+                raise ValueError(
+                    f"Output {output[:64]!r} must derive its value from a public source column. "
+                    "Use requested dates as filters and select the actual trading date from the matching row."
+                )
         columns[output] = tuple(sorted(sources))
     if not any(columns.values()):
         raise ValueError("Selected outputs need source-column lineage")
@@ -278,6 +371,8 @@ def prepare_market_sql(
     *,
     max_rows: int = 100,
     schema: Mapping[str, Any] | None = None,
+    allow_cross_join: bool = False,
+    allow_lateral: bool = False,
 ) -> PreparedMarketSql:
     """Validate actual model SQL and substitute trusted scoped relation queries.
 
@@ -294,7 +389,7 @@ def prepare_market_sql(
     if not allowed or not allowed <= PUBLIC_TABLES:
         raise ValueError("Only public Market projection names are allowed")
     query = normalize_identifiers(_parse_one(sql), dialect="postgres")
-    _validate_tree(query)
+    _validate_tree(query, allow_cross_join=allow_cross_join, allow_lateral=allow_lateral)
     referenced = _relations(query, allowed)
     physical_schema = dict(schema) if schema is not None else _default_schema()
     try:
@@ -309,7 +404,18 @@ def prepare_market_sql(
         )
         output_columns, column_lineage = _output_lineage(qualified, physical_schema, referenced)
     except (SqlglotError, RecursionError) as exc:
-        raise ValueError("Market SQL has invalid or ambiguous columns") from exc
+        message = "Market SQL has invalid or ambiguous columns"
+        # Qualification runs on the model tree and public dictionary BEFORE
+        # trusted physical projections are inserted. Give repair the relevant
+        # public/model identifier, never database driver text or expanded SQL.
+        diagnostic = str(exc)
+        if re.fullmatch(r"(?:Unknown|Ambiguous) column: [\w.\"]{1,128}", diagnostic):
+            message += ": " + diagnostic
+        elif missing := re.fullmatch(
+            r"Column '([\w.\"]{1,128})' could not be resolved(?:\. Line: \d+, Col: \d+)?", diagnostic
+        ):
+            message += ": Unknown column: " + missing.group(1)
+        raise ValueError(message) from exc
     qualified_sql = qualified.sql(dialect="postgres")
     trusted = {}
     for name in referenced:

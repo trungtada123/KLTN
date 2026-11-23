@@ -15,6 +15,7 @@ from app.contexts.market.infrastructure.sql_projections import build_market_proj
 from app.contexts.query.application.market_sql_results import (
     VN,
     MarketSqlResultError,
+    is_exact_close_comparison,
     is_opening_gap,
     market_subtraction_dates,
     opening_gap_results,
@@ -61,6 +62,12 @@ def _requested_date_bounds(
     elif requested_time.kind in {"date_range", "calendar_period"}:
         lower = datetime.combine(requested_time.start, day_time.min, VN)
         upper = datetime.combine(requested_time.end, day_time.max, VN)
+    elif requested_time.kind == "comparison" and task.operation == "return":
+        days = [interval.date for interval in requested_time.intervals]
+        if len(days) != 2 or any(day is None for day in days) or days[0] >= days[1]:
+            raise MarketSqlResultError("Return comparison needs two chronological exact dates")
+        lower = datetime.combine(days[0], day_time.min, VN)
+        upper = datetime.combine(days[1], day_time.max, VN)
     elif requested_time.kind == "rolling":
         anchor = requested_time.end or requested_time.date
         if requested_time.unit == "calendar_days":
@@ -121,7 +128,7 @@ def _scoped_market_result(task, source, source_sql, references, audit, reason):
     audit.update(
         source_sql=source_sql, executed_sql=source_sql, sql_sha256=_hash(source_sql),
         sql_generation=reason, input_rows=references, rows=source, rows_sha256=_hash(source),
-        status="COMPLETED", result=result,
+        status="COMPLETED", sql_origin="scoped", result=result,
     )
     return result
 
@@ -157,6 +164,7 @@ async def execute_market_sql_task(
     table, metric = requested_metric(task)
     opening_gap = is_opening_gap(task)
     subtraction_days = market_subtraction_dates(task)
+    close_comparison = is_exact_close_comparison(task)
     matched_trade = task.quote_kind == "matched_trade"
     daily_close = (
         task.operation == "quote" and task.quote_kind == "daily_close"
@@ -208,8 +216,12 @@ async def execute_market_sql_task(
                     scope, schema=schema, tickers=tickers, start=lower, end=upper,
                     matched_trades_only=matched_trade,
                 )
-                if subtraction_days:
-                    dates_sql = ", ".join(f"DATE '{day.isoformat()}'" for day in subtraction_days)
+                exact_days = subtraction_days or (
+                    tuple(interval.date for interval in task.time_scope.intervals)
+                    if close_comparison else ()
+                )
+                if exact_days:
+                    dates_sql = ", ".join(f"DATE '{day.isoformat()}'" for day in exact_days)
                     projections[table] = (
                         f"SELECT p.* FROM ({projections[table]}) AS p "
                         f"WHERE p.ts::date IN ({dates_sql})"
@@ -306,9 +318,15 @@ async def execute_market_sql_task(
                     for ticker, reference in references.items():
                         if counts.get(ticker, 0) > 1:
                             reference.update(status="AMBIGUOUS_SESSION", inputs=[])
+                    if prefer_scoped_sql:
+                        return _scoped_market_result(
+                            task, source, source_sql, references, audit,
+                            "NOT_REQUIRED_TYPED_DAILY_CLOSE",
+                        )
+                if close_comparison and prefer_scoped_sql:
                     return _scoped_market_result(
                         task, source, source_sql, references, audit,
-                        "NOT_REQUIRED_TYPED_DAILY_CLOSE",
+                        "NOT_REQUIRED_TYPED_CLOSE_COMPARISON",
                     )
                 audit["input_rows"] = references
                 if all(reference["status"] != "ANSWERABLE" for reference in references.values()):

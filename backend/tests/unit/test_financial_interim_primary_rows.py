@@ -1,3 +1,4 @@
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -148,3 +149,91 @@ def test_does_not_recover_balance_rows_when_source_proof_is_missing(filing, miss
     elif missing_part == "conflict":
         index["contexts"]["continued"] = {"scope": "separate"}
     assert "continued:0:3" not in recover(filing)
+
+
+@pytest.mark.parametrize("note_year,verified", [(2025, True), (2024, False)])
+def test_named_interim_columns_require_the_comparative_note(filing, note_year, verified):
+    registry = filing.index["registry"]
+    registry["income-title"]["text"] = (
+        "Báo cáo kết quả hoạt động kinh doanh riêng giữa niên độ\n"
+        "_Cho kỳ hoạt động 6 tháng kết thúc ngày 30 tháng 6 năm 2026_"
+    )
+    registry["comparative-note"] = {
+        **deepcopy(registry["period-note"]), "source_unit_id": "comparative-note",
+        "text": (
+            "Số liệu so sánh trên Báo cáo kết quả hoạt động kinh doanh riêng giữa niên độ và "
+            "Báo cáo lưu chuyển tiền tệ riêng giữa niên độ là số liệu của báo cáo tài chính riêng "
+            f"cho kỳ hoạt động 6 tháng kết thúc ngày 30 tháng 6 năm {note_year}."
+        ),
+    }
+    table = filing.index["tables"]["income"]
+    table["cells"] = [cell for cell in table["cells"] if cell["row"] != 0 and cell["col"] < 5]
+    for column, label in ((3, "Kỳ này"), (4, "Kỳ trước")):
+        header = next(cell for cell in table["cells"] if (cell["row"], cell["col"]) == (1, column))
+        header["markdown"] = registry[header["id"]]["text"] = label
+        source = f"income:2:{column}"
+        filing.rows.append({
+            "source_id": source, "table_id": "income", "col": column,
+            "scope": "separate", "unit": "vnd", "column_labels": [label],
+            "period_status": "UNRESOLVED", "period_reason": "MISSING_SOURCE_PERIOD",
+        })
+    rows = recover(filing)
+    for column, year in ((3, 2026), (4, 2025)):
+        source = f"income:2:{column}"
+        assert (source in rows) == verified
+        if verified:
+            assert (rows[source]["period_start"], rows[source]["day"]) == (
+                f"{year}-01-01", f"{year}-06-30",
+            )
+            assert rows[source]["period_source_ids"] == [
+                "income-title", f"income:1:{column}", "comparative-note",
+            ]
+
+
+@pytest.mark.parametrize("conflicting_scope", [False, True])
+def test_scoped_income_table_keeps_signed_attribution_and_year_to_date(filing, conflicting_scope):
+    registry = filing.index["registry"]
+    registry["income-title"]["text"] = "Báo cáo kết quả hoạt động kinh doanh hợp nhất"
+    registry["cover"] = {
+        **deepcopy(registry["income-title"]), "source_unit_id": "cover",
+        "text": (
+            "Báo cáo tài chính hợp nhất\n"
+            "Cho kỳ hoạt động từ ngày 01 tháng 01 năm 2026 đến ngày 30 tháng 09 năm 2026"
+        ),
+    }
+    registry["unit"] = {
+        **deepcopy(registry["income-title"]), "source_unit_id": "unit", "text": "Đơn vị: VND",
+    }
+    table = filing.index["tables"]["income"]
+    for position, label in {
+        (0, 3): "Quý III", (0, 5): "Lũy kế", (1, 3): "Năm 2026", (1, 4): "Năm 2025",
+        (1, 5): "Năm 2026", (1, 6): "Năm 2025",
+        (2, 0): "- Lợi nhuận/(lỗ) sau thuế của Cổ đông không kiểm soát 62",
+        (2, 5): "(2,000,000)",
+    }.items():
+        cell = next(cell for cell in table["cells"] if (cell["row"], cell["col"]) == position)
+        cell["markdown"] = registry[cell["id"]]["text"] = label
+    merged = next(cell for cell in table["cells"] if (cell["row"], cell["col"]) == (2, 0))
+    merged["colspan"] = registry[merged["id"]]["table"]["colspan"] = 2
+    table["cells"] = [cell for cell in table["cells"] if cell["id"] != "income:2:1"]
+    for column in (3, 4, 5, 6):
+        source = f"income:2:{column}"
+        filing.rows.append({
+            "source_id": source, "table_id": "income", "page": 4, "row": 2, "col": column,
+            "scope": "consolidated", "unit": "vnd", "code": None,
+            "label": merged["markdown"], "quote": registry[source]["text"],
+            "box": registry[source]["grounding"]["box"], "table_box": table["grounding"]["box"],
+            "period_status": "UNRESOLVED", "period_reason": "MISSING_SOURCE_PERIOD",
+        })
+    if conflicting_scope:
+        filing.index["contexts"]["income"] = {"scope": "separate"}
+    result = recover(filing)
+    if conflicting_scope:
+        assert not any(key.startswith("income:") for key in result)
+        return
+    quarter, accumulated = result["income:2:3"], result["income:2:5"]
+    assert (quarter["period_start"], accumulated["period_start"]) == ("2026-07-01", "2026-01-01")
+    assert accumulated["day"] == "2026-09-30"
+    assert accumulated["code"] == "62" and accumulated["code_source_id"] == "income:2:0"
+    assert _amount(accumulated["quote"]) == -2000000
+    assert accumulated["period_source_ids"] == ["income-title", "cover", "income:0:5", "income:1:5"]

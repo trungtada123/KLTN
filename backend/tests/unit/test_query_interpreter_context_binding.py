@@ -1,11 +1,18 @@
 """Context evidence and identity guards; simulated transport, not AI accuracy."""
 
 import json
+from copy import deepcopy
 
 import pytest
-from app.contexts.query.application.query_plan import QueryTask, TimeScope
+from app.contexts.query.application.query_plan import QueryPlan, QueryTask, TimeScope
 from app.contexts.query.infrastructure.query_interpreter import (
+    FinancialPlanCorrection,
     InterpretationError,
+    _bind_per_hundred_financial_share,
+    _coalesce_financial_narratives,
+    _ground_plan,
+    _ground_opening_report_dates,
+    _interpreted_plan,
     _schema_error_summary,
     interpret_question,
     interpreter_context,
@@ -17,6 +24,275 @@ CATALOG = {
         {"id": "BBB", "ticker": "BBB", "name": "Beta", "services": ["financial", "news"]},
     ]
 }
+
+
+@pytest.mark.parametrize(("question", "metrics", "related_lookups", "corrected"), [
+    (
+        "Cuối tháng 6/2025, cứ 100 đồng nợ phải trả của riêng ACB thì có khoảng bao nhiêu đồng "
+        "là tiền khách hàng gửi vào?",
+        ["Tiền gửi của khách hàng", "TỔNG NỢ PHẢI TRẢ"], True, True,
+    ),
+    (
+        "Trong mỗi một trăm đồng tổng tài sản, có bao nhiêu đồng là hàng tồn kho?",
+        ["Hàng tồn kho", "Tổng tài sản"], False, True,
+    ),
+    (
+        "Cứ 100 đồng nợ phải trả dài hạn thì bao nhiêu đồng là tiền gửi khách hàng?",
+        ["Tiền gửi của khách hàng", "TỔNG NỢ PHẢI TRẢ"], True, False,
+    ),
+    (
+        "Lấy tiền gửi của khách hàng nhân 100 thì bao nhiêu đồng?",
+        ["Tiền gửi của khách hàng"], False, False,
+    ),
+])
+def test_explicit_per_hundred_share_grounds_numerator_and_denominator(
+    question, metrics, related_lookups, corrected,
+):
+    common = {"service": "financial", "time_scope": {"kind": "date", "date": "2025-06-30"}}
+    lookups = [
+        {**common, "task_id": key, "operation": "lookup", "interpreted_question": metric,
+         "metrics": [metric]}
+        for key, metric in zip(["part", "base"], metrics)
+    ] if related_lookups else []
+    operands = [source["task_id"] for source in lookups] or metrics
+    params = {"formula": "multiply", "factor": "100", "operands": operands[::-1]}
+    calculation = {**common, "task_id": "share", "operation": "calculate",
+                   "interpreted_question": question, "metrics": [] if lookups else metrics,
+                   "parameters": params, "depends_on": [source["task_id"] for source in lookups]}
+    plan = QueryPlan(action="execute", original_question=question, tasks=[*lookups, calculation])
+
+    plan = _bind_per_hundred_financial_share(plan)
+
+    bound = plan.tasks[-1].parameters
+    assert bound.formula == ("percent_of_total" if corrected else "multiply")
+    assert bound.factor == (None if corrected else "100")
+    assert bound.operands == (operands if corrected else operands[::-1])
+
+
+@pytest.mark.parametrize("shape", ["grouped", "lookup_only", "different_scope", "shared"])
+def test_per_hundred_share_repairs_only_unambiguous_grouped_sources(shape):
+    question = "Cứ 100 đồng tổng tài sản của AAA thì hàng tồn kho chiếm bao nhiêu đồng?"
+    pinned = {"scope": "separate", "document_id": "aaa-report"}
+    lookup = {"task_id": "read_both", "service": "financial", "operation": "lookup",
+              "entities": [{"mention": "AAA", "ticker": "AAA"}],
+              "interpreted_question": "Tổng tài sản và hàng tồn kho của AAA",
+              "metrics": ["Tổng tài sản", "Hàng tồn kho"], "constraints": pinned,
+              "time_scope": {"kind": "date", "date": "2025-06-30"}}
+    calculation = {**lookup, "task_id": "share", "operation": "calculate", "metrics": [],
+                   "time_scope": {"kind": "unspecified"}, "depends_on": ["read_both"],
+                   "constraints": {**pinned, "unit": "percent"},
+                   "parameters": {"formula": "percent_of_total", "operands": ["read_both"] * 2}}
+    tasks = [lookup]
+    if shape != "lookup_only":
+        tasks.append(calculation)
+    if shape == "different_scope":
+        calculation["constraints"] = {"scope": "consolidated"}
+    elif shape == "shared":
+        tasks.append({**calculation, "task_id": "other_share"})
+    plan = QueryPlan(action="execute", original_question=question, tasks=tasks)
+
+    normalized = _bind_per_hundred_financial_share(plan)
+
+    if shape not in {"grouped", "lookup_only"}:
+        assert normalized == plan
+        return
+    [bound] = normalized.tasks
+    assert bound.operation == "calculate" and not bound.depends_on
+    assert bound.parameters.formula == "percent_of_total"
+    assert bound.parameters.operands == ["Hàng tồn kho", "Tổng tài sản"]
+    assert bound.time_scope == plan.tasks[0].time_scope
+    assert bound.constraints.document_id == "aaa-report" and bound.constraints.scope == "separate"
+
+
+def test_grounded_disclosures_read_one_report_once_but_keep_distinct_note_constraints():
+    from app.contexts.query.application.query_plan import QueryPlan
+
+    topic = "Tài sản và doanh thu dùng tỷ giá nào? Chênh lệch khi chuyển đổi ghi ở đâu?"
+    task = {
+        "task_id": "rates", "service": "financial", "operation": "narrative",
+        "interpreted_question": "Tài sản và doanh thu dùng tỷ giá nào?",
+        "constraints": {"document_id": "aaa-report", "scope": "consolidated"},
+    }
+    plan = QueryPlan.model_validate({"action": "execute", "original_question": topic, "tasks": [
+        task,
+        {**task, "task_id": "difference", "interpreted_question": "Chênh lệch ghi ở đâu?"},
+    ]})
+    merged = _coalesce_financial_narratives(plan)
+    assert len(merged.tasks) == 1
+    assert merged.tasks[0].interpreted_question == topic
+    plan.tasks[1].constraints.section_ref = "5.16"
+    assert len(_coalesce_financial_narratives(plan).tasks) == 2
+
+
+def test_grounded_borrowing_and_depreciation_use_one_search_with_all_requested_aspects():
+    from app.contexts.query.application.query_plan import QueryPlan
+
+    question = "Chi phí đi vay có vốn hóa không và khi nào bắt đầu khấu hao tài sản cố định?"
+    task = {
+        "task_id": "interest", "service": "financial", "operation": "narrative",
+        "interpreted_question": "Chi phí đi vay có vốn hóa không?",
+        "constraints": {"document_id": "aaa-report", "scope": "separate"},
+    }
+    plan = QueryPlan(action="execute", original_question=question, tasks=[task, {
+        **task, "task_id": "depreciation", "interpreted_question": "Khi nào bắt đầu khấu hao?",
+    }])
+    merged = _coalesce_financial_narratives(plan)
+    assert [item.interpreted_question for item in merged.tasks] == [question]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_proposed_document_needs_a_unique_catalog_scope_and_closing_date(duplicate):
+    from app.contexts.query.application.query_plan import QueryPlan
+
+    plan = QueryPlan(action="execute", original_question="Tiền mặt của AAA ngày 30/06/2025 bản riêng.",
+                     tasks=[{
+                         "task_id": "cash", "service": "financial", "operation": "lookup",
+                         "interpreted_question": "Tiền mặt của AAA tại 30/06/2025",
+                         "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+                         "metrics": ["Tiền và các khoản tương đương tiền"],
+                         "constraints": {"document_id": "report", "scope": "separate"},
+                         "time_scope": {"kind": "date", "date": "2025-06-30"},
+                         "field_provenance": [{"field": "constraints.document_id", "source": "proposal"}],
+                     }])
+    edition = {"id": "report", "ticker": "AAA", "scope": "separate", "edition_end": "2025-06-30"}
+    documents = [edition, {**edition, "id": "copy"}] if duplicate else [edition]
+    context = {**CATALOG, "documents": documents}
+    if duplicate:
+        with pytest.raises(FinancialPlanCorrection, match="constraints.document_id"):
+            _ground_plan(plan, context)
+    else:
+        grounded = _ground_plan(plan, context)
+        assert grounded.tasks[0].field_provenance[0].source == "verified_catalog"
+
+
+@pytest.mark.parametrize("compatible_sources", [True, False])
+def test_compact_financial_comparison_drops_only_covered_subcalculations(compatible_sources):
+    current, prior = "2025-06-30", "2024-12-31"
+    metrics = ["Tiền và tương đương tiền", "Hàng tồn kho"]
+    common = {
+        "service": "financial",
+        "entities": [{"mention": "AAA", "ticker": "AAA"}],
+        "interpreted_question": "So hai khoản qua hai kỳ",
+        "time_scope": {"kind": "comparison", "intervals": [{"date": current}, {"date": prior}]},
+        "constraints": {"scope": "separate", "document_id": "the-report"},
+    }
+    first = {
+        **common, "task_id": "one", "operation": "calculate", "metrics": metrics[:1],
+        "parameters": {"formula": "subtract", "operands": [current, prior]},
+    }
+    if not compatible_sources:
+        first["constraints"] = {"scope": "consolidated", "document_id": "another-report"}
+    grouped = {
+        **common, "task_id": "both", "operation": "compare", "metrics": metrics, "depends_on": ["one"],
+        "parameters": {"formula": "compare_absolute_changes", "comparison": "difference",
+                       "operands": [current, prior]},
+    }
+    raw = json.dumps({"action": "execute", "tasks": [first, grouped]})
+    question = "Từ đầu năm đến cuối tháng 6, tiền và hàng tồn của AAA đổi ra sao? Khoản nào đổi nhiều hơn?"
+    if compatible_sources:
+        plan = _interpreted_plan(raw, question, None, financial_request=True)
+        assert len(plan.tasks) == 1
+        assert plan.tasks[0].operation == "calculate"
+        assert plan.tasks[0].depends_on == []
+        assert plan.tasks[0].parameters.operands == metrics
+    else:
+        with pytest.raises(FinancialPlanCorrection, match="two ordered metrics"):
+            _interpreted_plan(raw, question, None, financial_request=True)
+
+
+def test_reserve_uses_explicit_gross_basis_and_magnitude():
+    current, prior = "2025-06-30", "2024-12-31"
+    metrics = ["Dự phòng rủi ro cho vay khách hàng", "Cho vay khách hàng"]
+    task = {
+        "task_id": "rates", "operation": "calculate", "service": "financial",
+        "interpreted_question": "Đối chiếu hai tỷ lệ dự phòng",
+        "metrics": metrics,
+        "parameters": {"formula": "percent_of_total_change", "operands": [current, prior]},
+        "time_scope": {"kind": "comparison", "intervals": [{"date": prior}, {"date": current}]},
+    }
+    plan = _interpreted_plan(
+        json.dumps({"action": "execute", "tasks": [task]}),
+        "Dự phòng bằng bao nhiêu phần trăm dư nợ trước khi trừ dự phòng, đổi mấy điểm phần trăm?",
+        None, financial_request=True,
+    )
+    assert plan.tasks[0].parameters.formula == "magnitude_share_change"
+    assert plan.tasks[0].metrics == [metrics[0], "gross_customer_loans"]
+    assert plan.tasks[0].time_scope.intervals[0].date.isoformat() == current
+
+
+@pytest.mark.parametrize("source_dates,question,expected", [
+    (["2025-12-31", "2026-06-30"], "Còn đầu năm thì sao?", "2025-12-31"),
+    (["2026-01-01", "2026-06-30"], "Còn đầu năm thì sao?", "2026-01-01"),
+    (["2025-12-31", "2026-06-30"], "Đầu năm đúng ngày 01/01/2026 thì sao?", "2026-01-01"),
+])
+def test_opening_balance_reference_uses_only_registered_dates(source_dates, question, expected):
+    from app.contexts.query.application.query_plan import QueryPlan
+
+    plan = QueryPlan(action="execute", original_question=question, tasks=[{
+        "task_id": "cash", "service": "financial", "operation": "lookup",
+        "interpreted_question": question,
+        "constraints": {"document_id": "test"},
+        "time_scope": {"kind": "date", "date": "2026-01-01"},
+    }])
+    _ground_opening_report_dates(plan, {"test": {"instant_dates": source_dates}})
+    assert plan.tasks[0].time_scope.date.isoformat() == expected
+
+
+@pytest.mark.parametrize("followup", [False, True])
+def test_verified_opening_date_is_preserved_in_the_dependent_calculation(followup):
+    from app.contexts.query.application.query_plan import QueryPlan
+
+    original = "Từ đầu 2026 đến cuối tháng 9, tài sản dài hạn của cả nhóm AAA đổi bao nhiêu?"
+    question = "Còn chỉ tính công ty mẹ thì sao?" if followup else original
+    first, closing = "2026-01-01", "2026-09-30"
+    common = {"service": "financial", "interpreted_question": question,
+              "constraints": {"document_id": "report"}}
+    leaves = [
+        {**common, "task_id": key, "operation": "lookup", "time_scope": {"kind": "date", "date": day}}
+        for key, day in (("opening", first), ("closing", closing))
+    ]
+    calculation = {**common, "task_id": "delta", "operation": "calculate",
+                   "depends_on": ["opening", "closing"],
+                   "time_scope": {"kind": "comparison", "intervals": [{"date": closing}, {"date": first}]}}
+    plan = QueryPlan(action="execute", original_question=question, tasks=[*leaves, calculation])
+    documents = {"report": {"ticker": "AAA", "instant_dates": ["2025-12-31", closing]},
+                 "prior": {"ticker": "AAA"}}
+    history = [{"question": original, "financial_report_id": "prior"}] if followup else []
+    _ground_opening_report_dates(plan, documents, history)
+    opening, close, result = plan.tasks
+    assert opening.time_scope.date.isoformat() == "2025-12-31"
+    assert [entry.date for entry in result.time_scope.intervals] == [
+        close.time_scope.date, opening.time_scope.date,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Cổ tức năm 2025 của AAA đã đổi thế nào từ tiền mặt sang cổ phiếu?", "evolution"),
+    ("Mức cổ tức năm 2025 của AAA cuối cùng bao nhiêu?", "latest"),
+])
+async def test_explicit_dividend_revision_is_grounded_as_history(question, expected):
+    gateway = Gateway({
+        "task_id": "news", "service": "news", "operation": "latest",
+        "interpreted_question": question,
+        "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+        "constraints": {"source_mode": "saved", "event": "cổ tức năm 2025"},
+    })
+    plan = await interpret_question(question, CATALOG, "test", gateway)
+    assert plan.tasks[0].operation == expected
+    if expected == "evolution":
+        assert any(item.field == "operation" and item.evidence == question
+                   for item in plan.tasks[0].field_provenance)
+
+
+def test_prompt_finds_symbols_beyond_old_500_limit_without_sending_full_market():
+    entities=[{'id':f'X{i:04}','ticker':f'X{i:04}','name':f'Company {i}',
+        'aliases':[f'X{i:04}'],'services':['market']} for i in range(2200)]
+    context={'entities':entities,'history':[]}
+    projected=interpreter_context(context,'So sánh giá X2199 và X1500')
+    assert {e['id'] for e in projected['entities']}=={'X2199','X1500'}
+    assert projected['entity_catalog_count']==2200
+    assert len(json.dumps(projected))<2000
 
 
 class Gateway:
@@ -48,6 +324,65 @@ class CorrectionGateway(Gateway):
             return attempt
         self.tasks = [attempt]
         return await super()._generate()
+
+
+async def test_market_query_does_not_need_ticker_or_fixed_metric_slots():
+    task = {"task_id": "screen", "service": "market", "operation": "query",
+            "interpreted_question": "Lọc 10 mã có khối lượng tăng mạnh và biên độ lớn", "entities": [],
+            "metrics": ["volume_growth", "high_minus_low"]}
+    result = await interpret_question("Lọc 10 mã có khối lượng tăng mạnh và biên độ lớn", CATALOG,
+                                       "owner", Gateway(task))
+    assert result.action == "execute"
+    assert result.tasks[0].operation == "query"
+    assert result.tasks[0].missing_fields == []
+
+
+async def test_orchestrator_provider_contract_does_not_force_market_dsl_fields():
+    proposal = {"task_id": "screen", "service": "market", "operation": "query",
+                "interpreted_question": "Xếp hạng cổ phiếu theo công thức mới", "missing_fields": [], "depends_on": []}
+
+    class MinimalGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            required = kwargs["response_schema"]["properties"]["tasks"]["items"]["required"]
+            assert "metrics" not in required and "time_scope" not in required
+            assert "Mỗi task Market chỉ có một metric" not in prompt
+            return await super()._generate(prompt, **kwargs)
+
+    result = await interpret_question("Xếp hạng cổ phiếu theo công thức mới", CATALOG,
+                                       "owner", MinimalGateway(proposal))
+    assert result.tasks[0].operation == "query"
+
+
+async def test_market_query_ignores_legacy_slot_gates_but_keeps_full_natural_request():
+    question = "Lọc tất cả mã có tỷ lệ tăng khối lượng, biên độ và các phép tính theo yêu cầu"
+    proposal = {"task_id": "screen", "service": "market", "operation": "query",
+        "interpreted_question": question,
+        "entities": [{"mention": "model hint", "entity_id": "UNKNOWN_MODEL_ID"}]*20,
+        "metrics": ["computed_measure_"+str(i) for i in range(20)],
+        "time_scope": {"kind": "date_range", "start": "2026-11-01"},
+        "field_provenance": [{"field": "metric", "source": "proposal"}],
+        "constraints": {"document_id": "UNRELATED_PRIVATE_DOCUMENT"}}
+    result = await interpret_question(question, CATALOG, "owner", Gateway(proposal))
+    assert result.action == "execute"
+    assert result.tasks[0].interpreted_question == question
+    assert result.tasks[0].time_scope.kind == "unspecified"
+    assert result.tasks[0].constraints.document_id is None
+
+
+async def test_month_start_return_resolves_calendar_boundary_not_nontrading_exact_date():
+    proposal = dict(task_id="m", service="market", operation="return",
+                    interpreted_question="Biến động giá AAA",
+                    entities=[dict(mention="AAA", ticker="AAA")], metrics=["price_bars.close"],
+                    time_scope={"kind": "comparison", "intervals": [
+                        {"date": "2026-11-01"}, {"date": "2026-11-17"}]})
+    result = await interpret_question(
+        "Giá của AAA hôm nay so với đầu tháng đã biến động bao nhiêu rồi",
+        {**CATALOG, "calendar_anchor": "2026-11-17T19:00:00+07:00"}, "owner", Gateway(proposal))
+    actual = result.tasks[0]
+    assert actual.time_scope.kind == "calendar_period"
+    assert str(actual.time_scope.start) == "2026-11-01"
+    assert str(actual.time_scope.end) == "2026-11-17"
+    assert actual.parameters.baseline == "interval_start"
 
 
 def financial_task(entities):
@@ -322,6 +657,34 @@ DISCLOSURE_CATALOG = {
     **CATALOG,
     "documents": [{"id": "aaa-report", "ticker": "AAA", "scope": "separate"}],
 }
+
+
+@pytest.mark.asyncio
+async def test_selected_registered_report_grounds_a_question_without_the_company_name():
+    question = "Tiền và tương đương tiền cuối kỳ là bao nhiêu?"
+    doc = {
+        "id": "aaa-report", "ticker": "AAA", "scope": "separate",
+        "report_period": {"kind": "duration", "start": "2024-01-01", "end": "2024-06-30"},
+    }
+    context = {
+        **CATALOG, "documents": [doc],
+        "selected_report": {
+            "document_id": doc["id"], "ticker": "AAA", "scope": "separate",
+            "report_period": doc["report_period"], "metadata_status": "verified",
+        },
+    }
+    task = disclosure_task("cash", "Tiền và tương đương tiền", question, operation="lookup",
+                           constraints={"scope": "unspecified"},
+                           time_scope={"kind": "latest_available"})
+    plan = await interpret_question(question, context, "owner", Gateway(task))
+    assert plan.tasks[0].entities[0].ticker == "AAA"
+    assert plan.tasks[0].entities[0].provenance == "confirmed_turn"
+    assert plan.tasks[0].constraints.document_id == "aaa-report"
+    task["service"] = "market"
+    task["operation"] = "quote"
+    task["metrics"] = ["price_bars.close"]
+    with pytest.raises(InterpretationError, match="not grounded"):
+        await interpret_question(question, context, "owner", Gateway(task))
 
 
 @pytest.mark.asyncio
@@ -858,6 +1221,197 @@ async def test_financial_material_proposal_is_sent_back_once_and_revalidated(val
     assert gateway.inputs[1]["question"] == question
     assert "collateral [constraints.table]" in gateway.inputs[1]["plan_correction"]
     assert gateway.debits == [("owner", 1), ("owner", 1)]
+
+
+@pytest.mark.asyncio
+async def test_expression_correction_requires_final_roe_and_grounds_opening_date():
+    question = (
+        "ROE sáu tháng 2025 của AAA là bao nhiêu, tính lãi sau thuế chia cho vốn chủ sở hữu "
+        "bình quân đầu và cuối kỳ?"
+    )
+    context = {
+        **CATALOG,
+        "documents": [{
+            "id": "aaa-half", "ticker": "AAA", "scope": "separate",
+            "edition_end": "2025-06-30", "instant_dates": ["2024-12-31", "2025-06-30"],
+        }],
+    }
+    lookup = {
+        "task_id": "return_on_equity", "service": "financial", "operation": "lookup",
+        "interpreted_question": question, "metrics": ["Lãi sau thuế"],
+        "entities": [{"mention": "AAA", "ticker": "AAA"}],
+        "constraints": {"document_id": "aaa-half", "scope": "separate"},
+        "time_scope": {"kind": "date_range", "start": "2025-01-01", "end": "2025-06-30"},
+    }
+    expression = {
+        "inputs": [
+            {"id": key, "metric": "Vốn chủ sở hữu", "time_scope": {"kind": "date", "date": day}}
+            for key, day in (("opening", "2025-01-01"), ("closing", "2025-06-30"))
+        ] + [{"id": "income", "metric": "Lãi sau thuế", "time_scope": lookup["time_scope"]}],
+        "steps": [
+            {"id": "average", "op": "mean", "args": ["opening", "closing"]},
+            {"id": "roe", "op": "percent_of_total", "args": ["income", "average"]},
+        ],
+        "result": "roe", "result_unit": "percent",
+    }
+    for leaf in expression["inputs"]:
+        scope = leaf.pop("time_scope")
+        leaf["period"] = scope.get("date") or f"{scope['start']}/{scope['end']}"
+    first = {"scope": "separate", "expression": {
+        **expression, "inputs": expression["inputs"][:2],
+        "steps": expression["steps"][:1], "result": "average", "result_unit": "vnd",
+    }}
+    second = {"scope": "separate", "expression": expression}
+    gateway = CorrectionGateway(json.dumps(first), json.dumps(second))
+
+    plan = await interpret_question(question, context, "owner", gateway)
+
+    assert len(gateway.inputs) == 2
+    assert "mean(opening balance, closing balance)" in gateway.inputs[1]["plan_correction"]
+    assert plan.tasks[0].expression.result == "roe"
+    assert plan.tasks[0].expression.inputs[0].time_scope.date.isoformat() == "2024-12-31"
+    assert plan.tasks[0].expression.inputs[2].time_scope.start.isoformat() == "2025-01-01"
+
+
+@pytest.mark.asyncio
+async def test_expression_compares_financial_income_less_signed_expenses_in_matching_quarters():
+    question = (
+        "Riêng quý III/2025, lấy doanh thu tài chính trừ chi phí tài chính của AAA theo báo cáo "
+        "riêng thì còn bao nhiêu? So với cùng quý 2024 tăng hay giảm bao nhiêu đồng?"
+    )
+    context = {
+        **CATALOG,
+        "documents": [{"id": "aaa-q3", "ticker": "AAA", "scope": "separate",
+                       "edition_end": "2025-09-30"}],
+    }
+    expression = {
+        "inputs": [
+            {"id": f"{key}{year}", "metric": metric,
+             "period": f"{year}-07-01/{year}-09-30"}
+            for year in (2025, 2024)
+            for key, metric in (("income", "Doanh thu tài chính"), ("expense", "Chi phí tài chính"))
+        ],
+        "steps": [
+            {"id": "current", "op": "subtract", "args": ["income2025", "expense2025"]},
+            {"id": "prior", "op": "subtract", "args": ["income2024", "expense2024"]},
+            {"id": "change", "op": "subtract", "args": ["current", "prior"]},
+        ],
+        "result": "change", "result_unit": "vnd",
+    }
+    wrong_period = deepcopy(expression)
+    wrong_period["inputs"][2]["period"] = wrong_period["inputs"][3]["period"] = (
+        "2024-01-01/2024-09-30"
+    )
+    gateway = CorrectionGateway(*(
+        json.dumps({"scope": "separate", "expression": formula})
+        for formula in (wrong_period, expression)
+    ))
+
+    plan = await interpret_question(question, context, "owner", gateway)
+
+    assert len(gateway.inputs) == 2
+    assert gateway.inputs[0]["required_periods_current_then_prior"] == [
+        "2025-07-01/2025-09-30", "2024-07-01/2024-09-30",
+    ]
+    assert plan.tasks[0].expression.result == "change"
+    assert plan.tasks[0].constraints.document_id == "aaa-q3"
+    assert {leaf.table for leaf in plan.tasks[0].expression.inputs} == {"income_statement"}
+    assert all(leaf.row_code is None for leaf in plan.tasks[0].expression.inputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mistake", ["same_extent", "rate_difference", "swapped", "wrong_metric"])
+async def test_derived_half_year_margin_requires_source_amounts_before_ratios(mistake):
+    question = (
+        "Trong BCTC tổng hợp AAA quý III/2026, biên lợi nhuận gộp riêng quý III cao hơn "
+        "hay thấp hơn sáu tháng đầu năm? Dùng lũy kế 9 tháng trừ quý III để suy ra sáu tháng đầu năm."
+    )
+    context = {
+        **CATALOG,
+        "documents": [
+            {"id": "aaa-combined", "ticker": "AAA", "scope": "combined", "edition_end": "2026-09-30"},
+            {"id": "aaa-own", "ticker": "AAA", "scope": "separate", "edition_end": "2026-09-30"},
+        ],
+    }
+    ytd = "2026-01-01/2026-09-30"
+    quarter = "2026-07-01/2026-09-30"
+    expression = {
+        "inputs": [
+            {"id": key, "metric": metric, "period": period}
+            for key, metric, period in (
+                ("gross_ytd", "Lợi nhuận gộp", ytd), ("sales_ytd", "Doanh thu thuần", ytd),
+                ("gross_q3", "Lợi nhuận gộp", quarter), ("sales_q3", "Doanh thu thuần", quarter),
+            )
+        ],
+        "steps": [
+            {"id": "gross_h1", "op": "period_difference", "args": ["gross_ytd", "gross_q3"]},
+            {"id": "sales_h1", "op": "period_difference", "args": ["sales_ytd", "sales_q3"]},
+            {"id": "quarter", "op": "percent_of_total", "args": ["gross_q3", "sales_q3"]},
+            {"id": "first_half", "op": "percent_of_total", "args": ["gross_h1", "sales_h1"]},
+            {"id": "delta", "op": "percentage_point_difference", "args": ["quarter", "first_half"]},
+        ],
+        "result": "delta", "result_unit": "percentage_point",
+    }
+    invalid = deepcopy(expression)
+    if mistake == "same_extent":
+        invalid["inputs"][0]["period"] = quarter
+    elif mistake == "rate_difference":
+        invalid["steps"] = [
+            {"id": "quarter", "op": "percent_of_total", "args": ["gross_q3", "sales_q3"]},
+            {"id": "first_half", "op": "percent_of_total", "args": ["gross_ytd", "sales_ytd"]},
+            invalid["steps"][-1],
+        ]
+    elif mistake == "swapped":
+        invalid["steps"][-1]["args"].reverse()
+    else:
+        invalid["inputs"][0]["metric"] = "Lợi nhuận sau thuế"
+    gateway = CorrectionGateway(*(
+        json.dumps({"scope": "separate", "expression": formula})
+        for formula in (invalid, expression)
+    ))
+
+    plan = await interpret_question(question, context, "owner", gateway)
+
+    assert len(gateway.inputs) == 2
+    assert gateway.inputs[0]["required_input_periods_ytd_then_trailing"] == [ytd, quarter]
+    assert "H1 gross profit" in gateway.inputs[1]["plan_correction"]
+    [task] = plan.tasks
+    assert task.constraints.document_id == "aaa-combined"
+    assert {leaf.table for leaf in task.expression.inputs} == {"income_statement"}
+    assert task.expression.result == "delta"
+
+
+@pytest.mark.parametrize("variant", ["untrusted_value", "forward_reference", "unused_input", "script"])
+def test_expression_has_only_sourced_inputs_and_connected_bounded_steps(variant):
+    question = "CAGR lãi sau thuế của AAA là bao nhiêu?"
+    spans = [
+        {"kind": "date_range", "start": f"{year}-01-01", "end": f"{year}-06-30"}
+        for year in (2024, 2025)
+    ]
+    expression = {
+        "inputs": [
+            {"id": f"p{index}", "metric": "Lãi sau thuế", "time_scope": span}
+            for index, span in enumerate(spans)
+        ],
+        "steps": [{"id": "growth", "op": "cagr", "args": ["p1", "p0"]}],
+        "result": "growth", "result_unit": "percent",
+    }
+    if variant == "untrusted_value":
+        expression["inputs"][0]["value"] = "500"
+    elif variant == "forward_reference":
+        expression["steps"][0]["args"] = ["growth", "p0"]
+    elif variant == "unused_input":
+        expression["inputs"].append({**expression["inputs"][0], "id": "unused"})
+    elif variant == "script":
+        expression["steps"][0]["op"] = "(p1/p0-1)*100"
+    task = {
+        "task_id": "cagr", "service": "financial", "operation": "calculate",
+        "interpreted_question": question, "expression": expression,
+    }
+
+    with pytest.raises(FinancialPlanCorrection, match="expression"):
+        _interpreted_plan(json.dumps({"action": "execute", "tasks": [task]}), question, None,
+                          financial_request=True)
 
 
 @pytest.mark.asyncio

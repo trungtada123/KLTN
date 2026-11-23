@@ -22,6 +22,10 @@ from typing import Any
 from uuid import uuid4
 
 from app.contexts.query.application.domain_requests import financial_question_from_task
+from app.contexts.query.application.financial_disclosure_aspects import (
+    inventory_policy_scenario,
+    requested_disclosure_aspects,
+)
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
@@ -33,6 +37,10 @@ from app.core.gemini_pool_budget import remaining_budget
 from app.core.gemini_pool_config import worker_pool_environment
 from app.integrations import financial_ai_dialogue
 from app.integrations.financial_answer_parts import independent_lookup_parts
+from app.integrations.financial_capital_contributions import (
+    ContributionDisclosure,
+    find_registered_capital_contributions,
+)
 from app.integrations.financial_exact_lookup import (
     ExactLookup,
     confirmed_company_question,
@@ -48,6 +56,7 @@ from app.integrations.financial_narrative_source import (
     find_registered_disclosure,
     find_registered_stock_dividend,
     registered_quote_box,
+    registered_quote_with_context,
 )
 from app.integrations.financial_publication_validator import (
     has_numeric_claim,
@@ -55,12 +64,15 @@ from app.integrations.financial_publication_validator import (
 )
 from app.integrations.financial_report_selection import (
     ANY_EDITION,
+    COMPANY_ALIASES,
     COMPANY_NOT_REGISTERED,
     COMPANY_REQUIRED,
     EDITION_NOT_AVAILABLE,
     EDITION_REQUIRED,
     MULTI_COMPANY,
     MULTI_EDITION,
+    catalog_report_scope,
+    current_report_documents,
     fold,
     has_requested_scope,
     requested_edition_dates,
@@ -152,6 +164,11 @@ class NarrativeTurn(ExactTurn):
     verified_answer: str
     verified_citations: tuple[tuple[str, int, str], ...]
     face_value_subject: str | None = None
+
+
+@dataclass(slots=True, kw_only=True)
+class CapitalContributionTurn(NarrativeTurn):
+    proof: ContributionDisclosure
 
 
 @dataclass(slots=True)
@@ -325,6 +342,23 @@ def _disclosure_address(part, excerpts, section_ref):
         ):
             return None, "section_mismatch"
     return (part.source_id, start, end), None
+
+
+def _retain_required_disclosure_aspects(question, excerpts, selected, missing):
+    for aspect in requested_disclosure_aspects(question):
+        missing_indices = [index for index, label in missing.items()
+                           if fold(label) == fold(aspect.label)]
+        if not any(aspect.source_span(excerpts[identity]["quote"].splitlines()[start - 1:end])
+                   for identity, start, end in selected.values()):
+            matches = [(identity, *bounds) for identity, passage in excerpts.items()
+                       if (bounds := aspect.source_span(passage["quote"].splitlines()))]
+            index = missing_indices[0] if missing_indices else max([*selected, *missing], default=0) + 1
+            if len(matches) != 1:
+                missing[index] = aspect.label
+                continue
+            selected[index] = matches[0]
+        for index in missing_indices:
+            missing.pop(index)
 
 
 def _compact_table(table: dict, question: str, anchor: dict, limit: int) -> tuple[str, list[int]]:
@@ -568,13 +602,20 @@ class FinancialReports:
                 )
                 if isinstance(company_name, str) and company_name.strip():
                     documents[-1]["company_name"] = company_name.strip()
+                elif aliases := COMPANY_ALIASES.get(ticker):
+                    documents[-1]["company_name"] = aliases[0]
                 if isinstance(period_end := disclosure.get("period_end"), str):
                     documents[-1]["period_end"] = period_end
+                if display_scope := catalog_report_scope(period or title, disclosure.get("report_scope")):
+                    documents[-1]["catalog_scope"] = display_scope
                 if provenance == "cafef" and disclosure.get("report_scope") == "combined":
                     documents[-1]["report_scope"] = "combined"
                 previous = disclosure.get("replaces_sha256")
                 if provenance == "cafef" and isinstance(previous, str) and SHA256.fullmatch(previous):
                     documents[-1]["replaces_sha256"] = previous
+            current_ids = {doc["document_id"] for doc in current_report_documents(documents)}
+            for doc in documents:
+                doc["catalog_current"] = doc["document_id"] in current_ids
             with self._state:
                 startup_state = self._startup_state
             result = dict(enabled=True, documents=documents, worker_startup=startup_state)
@@ -850,6 +891,8 @@ class FinancialReports:
             and not public.get("claims")
         ):
             return False
+        if isinstance(turn, CapitalContributionTurn):
+            return public.get("status") == ("draft" if turn.proof.complete else "partial")
         # A source sentence can disclose a date, a rate, or the denomination
         # of a security. Accounting amounts still need amount/column proof.
         literary = turn.verified_answer
@@ -863,6 +906,21 @@ class FinancialReports:
             )
         literary = re.sub(r"(?<!\w)[+−-]?\d+(?:[.,]\d+)*\s*%", "thuế suất", literary)
         return not has_numeric_claim(public, literary)
+
+    def verified_disclosure_excerpts(self, owner: str, public: dict) -> list[dict]:
+        """Expose only unchanged, highlighted passages from the persisted narrative turn."""
+        if not self.has_verified_narrative(owner, public.get("document_id"), public):
+            return []
+        try:
+            turn = self._read(owner, public["turn_id"])
+        except ReportError:
+            return []
+        if not isinstance(turn, NarrativeTurn):
+            return []
+        citations = public["citations"]
+        if not all((turn.sources.get(item["source_id"]) or {}).get("box") for item in citations):
+            return []
+        return citations
 
     def _active_session(self, turn: Turn) -> str:
         if self._client is None or turn.generation != self._generation:
@@ -1490,12 +1548,23 @@ class FinancialReports:
             raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
         # The planner can encode a named quarter as a date range. Those
         # calendar bounds select the edition; a heading may describe a YTD range.
-        named_edition_window = (
+        named_edition_window = False
+        if (
             task.operation == "narrative" and task.constraints.document_id == document
             and window.kind in {"date_range", "calendar_period"}
-            and requested_edition_dates(selected, original_question or task.interpreted_question)
-            == (window.start, window.end)
-        )
+            and (edition := requested_edition_dates(
+                selected, original_question or task.interpreted_question,
+            )) and edition[1] == window.end
+        ):
+            # A September filing can be called third-quarter or nine-month.
+            # This equivalence binds the document for prose, never an amount column.
+            closing = edition[1]
+            named_edition_window = window.start == edition[0] or (
+                (closing.month, closing.day) == (9, 30)
+                and {window.start, edition[0]} == {
+                    date(closing.year, 1, 1), date(closing.year, 7, 1),
+                }
+            )
         report_period = entry.get("report_period") or {}
         period = report_period.get("value") or {}
         witnesses = report_period.get("witnesses") or []
@@ -1549,12 +1618,20 @@ class FinancialReports:
             raise ReportError(422, "FINANCIAL_REPORT_PLAN_SOURCE_CONSTRAINT_MISMATCH")
         if task.operation == "narrative" and (
             (scope_requires_read and requested_scope != "unspecified") or task.constraints.section_ref
+            or inventory_policy_scenario(original_question or task.interpreted_question)
         ):
             return self._search_registered_narrative(owner, selected, task)
         # Recheck the registered PDF, not merely its model-visible title.
         pdf_source = exact.registered_pdf(selected)
         exact.pdf(pdf_source)
         if task.operation == "narrative" and not task.constraints.section_ref:
+            if scopes == {"separate"}:
+                contributions = find_registered_capital_contributions(
+                    exact, selected, original_question or task.interpreted_question,
+                    start=start, closing=end,
+                )
+                if contributions:
+                    return self._publish_capital_contributions(owner, selected, contributions, pdf_source)
             dividend = find_registered_stock_dividend(
                 exact, selected, task.interpreted_question, original_question=original_question,
             )
@@ -1620,6 +1697,47 @@ class FinancialReports:
         }
         return public
 
+    def _publish_capital_contributions(self, owner, document, proof: ContributionDisclosure, pdf_source) -> dict:
+        """Publish a bounded calculation with its registered note proofs."""
+        def money(amount: int) -> str:
+            return f"{amount:,d}".replace(",", ".") + " đồng"
+
+        answer = [f"Đến {proof.date:%d/%m/%Y}, theo mục công ty con trực tiếp:"]
+        outstanding = [entry for entry in proof.entries if entry.remaining]
+        for entry in outstanding:
+            answer.append(
+                f"- {entry.company}: còn {money(entry.remaining)} "
+                f"(được duyệt {money(entry.approved)}, đã góp {money(entry.paid)})."
+            )
+        if proof.complete:
+            if outstanding:
+                answer.append(f"Tổng số vốn còn phải góp là {money(sum(entry.remaining for entry in outstanding))}.")
+            else:
+                answer.append("Các đợt tăng vốn được thuyết minh đã góp đủ.")
+        else:
+            answer.append("Chưa xác minh đủ các đợt trong mục này để kết luận tổng số vốn còn phải góp.")
+        citations = []
+        sources = {}
+        for number, entry in enumerate(proof.entries, 1):
+            identity = f"capital-{number}-{entry.source_id}"
+            if not IDENTITY.fullmatch(identity):
+                raise unavailable()
+            citations.append(dict(source_id=identity, page=entry.page, quote=entry.quote))
+            sources[identity] = {**pdf_source, "page": entry.page, "box": entry.box}
+        turn_id, document_id = uuid4().hex, document["document_id"]
+        text = "\n".join(answer)
+        public = dict(
+            turn_id=turn_id, document_id=document_id, revision=1,
+            status="draft" if proof.complete else "partial",
+            report_title=document.get("title"), report_period=document.get("period"),
+            answer=text, options=[], citations=citations,
+            request_context={"source_recovery": "registered_capital_contributions"},
+        )
+        return self._save(turn_id, CapitalContributionTurn(
+            owner, document_id, sources, public, verified_answer=text, proof=proof,
+            verified_citations=tuple((item["source_id"], item["page"], item["quote"]) for item in citations),
+        ))
+
     def _publish_stock_dividend(self, owner, document, fact, pdf_source) -> dict:
         """Publish a share calculation with the ratio and record date in the cited note."""
         numeric = {key: f"{fact[key]:,d}".replace(",", ".") for key in ("held", "base", "issued", "received")}
@@ -1661,6 +1779,18 @@ class FinancialReports:
             if phrase >= 2:
                 matching.append(((phrase, shared), chunk))
         matching.sort(key=lambda item: item[0], reverse=True)
+        if matching:
+            lead_page = matching[0][1]["page"]
+            # A policy can continue onto the next PDF page with different vocabulary.
+            adjacent = next((index for index, (_, chunk) in enumerate(matching[1:], 1)
+                             if abs(chunk["page"] - lead_page) == 1), None)
+            if adjacent is not None:
+                matching.insert(1, matching.pop(adjacent))
+            for aspect in requested_disclosure_aspects(task.interpreted_question):
+                match = next((index for index, (_, chunk) in enumerate(matching)
+                              if aspect.source_span(chunk["content"].splitlines())), None)
+                if match is not None:
+                    matching.insert(0, matching.pop(match))
         return self._evidence_passages(
             document_id, [chunk for _, chunk in matching[:5]], workspace, entry,
             task.financial_search_query or task.interpreted_question, {},
@@ -1726,6 +1856,14 @@ class FinancialReports:
 
         selected, remaining_parts, attempts = {}, {}, []
         related_ids = ()
+        if inventory_policy_scenario(question):
+            _retain_required_disclosure_aspects(question, excerpts, selected, remaining_parts)
+            if selected and not remaining_parts:
+                context["disclosure_validation"] = [["verified"]]
+                return self._publish_registered_disclosure(
+                    owner, document, task, excerpts, selected, remaining_parts, related_ids, context,
+                    analysis_incomplete=False,
+                )
         feedback = ()
         interrupted = False
         deadline = monotonic() + self._ai_timeout()
@@ -1771,6 +1909,7 @@ class FinancialReports:
             code not in {"missing_evidence", "verified"} for code in attempts[-1]
         )
         if selected:
+            _retain_required_disclosure_aspects(question, excerpts, selected, remaining_parts)
             return self._publish_registered_disclosure(
                 owner, document, task, excerpts, selected, remaining_parts, related_ids, context,
                 analysis_incomplete=validation_failed,
@@ -1852,7 +1991,15 @@ class FinancialReports:
             lines = passage["quote"].splitlines(keepends=True)
             for start, end in merged:
                 quote = "".join(lines[start - 1:end]).strip()
-                box = registered_quote_box(self._exact, document, page, quote)
+                box, lead_in = registered_quote_with_context(self._exact, document, page, quote)
+                if lead_in and not note_section_reference(quote.splitlines()[0]):
+                    lead = lead_in["quote"]
+                    if not any(anchor_page == page and lead in text for _, anchor_page, text in anchors):
+                        lead_id = "lead-" + hashlib.sha256(
+                            f"{page}:{lead_in['source_id']}:{lead}".encode(),
+                        ).hexdigest()[:20]
+                        anchors.append((lead_id, page, lead))
+                        sources[lead_id] = {**pdf, "page": page, "box": lead_in["box"]}
                 source_id = identity
                 if len(merged) > 1:
                     short_id = hashlib.sha256(identity.encode()).hexdigest()[:12]
@@ -1874,6 +2021,13 @@ class FinancialReports:
             answer=answer, options=[], request_context=context,
             citations=[dict(source_id=identity, page=page, quote=quote) for identity, page, quote in anchors],
         )
+        required_sources = {
+            aspect.label: [identity for identity, _, quote in anchors
+                           if aspect.source_span(quote.splitlines())]
+            for aspect in requested_disclosure_aspects(task.interpreted_question)
+        }
+        if required_sources := {label: ids for label, ids in required_sources.items() if ids}:
+            context["disclosure_required_sources"] = required_sources
         if missing_labels:
             public["coverage"] = {
                 "verified_parts": len(selected), "unverified_requested_parts": missing_labels,
@@ -2296,6 +2450,9 @@ class FinancialReports:
                 for item in data.get("options", [])
             ]
             turn.public.update(status="clarify", answer=_text(data.get("prompt")), options=options)
+            target = data.get("clarification_target")
+            if target in {"metric", "primary_period"}:
+                turn.public["clarification_field"] = target
             fields = (data.get("intent_confirmation") or {}).get("fields", [])
             if (
                 prior is None and self._exact is not None and options

@@ -8,11 +8,17 @@ from zoneinfo import ZoneInfo
 from app.contexts.market.application.price_request import fold_price_text, parse_price_request
 from app.contexts.news.application.event_scope import named_news_month_range, named_news_scope
 from app.contexts.news.application.evidence_coverage import coverage_requirements
-from app.contexts.news.application.planner import AMBIGUOUS_TICKER_WORDS, infer_news_mode
+from app.contexts.news.application.planner import (
+    AMBIGUOUS_TICKER_WORDS,
+    infer_news_mode,
+    saved_only_news_requested,
+)
 from app.contexts.news.application.search_focus import SearchFocus, bind_named_event
+from app.contexts.query.application.news_routing import bounded_news_plan
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.integrations.financial_explicit_intent import disclosure_subjects, report_calendar_matches
+from app.integrations.financial_report_selection import has_requested_scope
 
 _PRICE = (
     r"\b(?:gia\s+(?:dong\s+cua|mo\s+cua|cao\s+nhat|thap\s+nhat|khop(?:\s+lenh)?)|"
@@ -26,6 +32,7 @@ _PRICE_SUBJECT = (
     r"(?: \((?P<ticker>[a-z][a-z0-9&]{1,11})\))?"
 )
 _PLAIN_PRICE = (
+    re.compile(r"cap nhat gia dong cua phien gan nhat cua " + _PRICE_SUBJECT + _PRICE_POLITENESS),
     re.compile(
         r"(?:(?:cho (?:minh|toi|tui)(?: xem| biet)?|xem|tra) )?gia "
         + rf"(?:{_PRICE_RECENCY} )?(?:cua )?"
@@ -54,6 +61,36 @@ _REPORT = (
       r"|bang rui ro tien te|bao cao (?:rieng|hop nhat)|bao cao luu chuyen tien te)\b"
 )
 _DATE = re.compile(r"(?<!\d)(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?!\d)")
+_DATED_CLOSE = re.compile(
+    r"(?:(?:cho (?:minh|toi|tui)(?: xem| biet)?|xem|tra) )?gia dong cua "
+    r"(?:cua )?" + _PRICE_SUBJECT + r" (?:vao )?(?:ngay |phien )?"
+    + _DATE.pattern + r"(?: (?:la )?bao nhieu(?: dong| vnd)?)?" + _PRICE_POLITENESS
+)
+_CLOSE_COMPARISON = re.compile(
+    r"(?:hay |giup (?:minh|toi|tui) )?so sanh gia dong cua (?:cua )?"
+    + _PRICE_SUBJECT + r" (?:trong )?(?:hai phien |2 phien )?(?:ngay |phien )?"
+    + _DATE.pattern + r" va (?:ngay |phien )?" + _DATE.pattern
+    + r"(?:[?,.;]? (?:chenh(?: lech| nhau)?|tang hay giam|thay doi)"
+      r" bao nhieu(?: dong(?:/co phieu| moi co phieu)?| phan tram| ?%)?"
+      r"(?: va (?:bao nhieu )?(?:phan tram|%))?)?"
+    + _PRICE_POLITENESS
+)
+_SESSION_RANGE_AVERAGE = re.compile(
+    r"(?:hay )?(?:tinh|cho (?:minh|toi|tui) biet) (?:muc )?(?:trung binh|binh quan)"
+    r"(?: cua)?(?: ty le)? \(\s*(?:gia cao nhat|high)\s*(?:-|−|tru)\s*"
+    r"(?:gia thap nhat|low)\s*\)\s*(?:/|÷|chia(?: cho)?)\s*(?:gia mo cua|open)"
+    r"\s*(?:\*|×|x|nhan)\s*100 (?:trong|qua|tren) (?P<count>[1-9]\d{0,2}) "
+    r"phien(?: giao dich)? gan nhat cua " + _PRICE_SUBJECT
+    + r"(?:,? (?:tinh )?(?:toi|den)(?: het)?(?: ngay)? (?P<cutoff>" + _DATE.pattern + r"))?"
+    + r"(?:[.,;?]? (?:cho biet|ghi|neu)(?: da tinh du| da tinh| duoc dung| luon)? "
+    r"(?:bao nhieu phien|so phien(?: da tinh| duoc dung)?))?"
+    + _PRICE_POLITENESS
+)
+_PUBLISHED_ON = re.compile(r"\b(?:dang|xuat ban) (?:dung |vao )?ngay " + _DATE.pattern)
+_ADDITIONAL_REQUEST = re.compile(
+    r"\b(?:va|dong thoi|kem theo) (?:cho biet|cho (?:minh|toi|tui) (?:xem|biet)|"
+    r"tinh|kiem tra|giai thich|tra cuu|du doan|cho xem)\b"
+)
 _COMPLEX_PRICE = re.compile(
     r"\b(?:so sanh|chenh lech|thay doi|trung binh|cao nhat|thap nhat|dinh gia|"
     r"mo cua|khoi luong|rsi|sma|toi thieu|it nhat|phan tram|lam tron)\b|%"
@@ -71,6 +108,15 @@ _RELATION = re.compile(
     r"\b(?:vi sao|tai sao|tac dong|anh huong|dan den|tu do|lien he|du doan|"
     r"co nen mua|co nen ban|khuyen nghi|khong lay|khong dung)\b"
 )
+_INDEPENDENT_NEWS_START = re.compile(
+    r"^(?:tach rieng\s*:\s*)?chi (?:trong|xem|doc|tra|dung|tim trong) kho tin\b"
+)
+_LINKED_FINANCIAL_NEWS = re.compile(
+    r"\b(?:ket hop|dua vao bai|bai (?:do|nay)|ket qua (?:tren|nay)|so lieu (?:tren|nay)|"
+    r"doi chieu (?:hai|2) nguon|giai thich bien|lien quan gi den|tu hai thong tin|vua tinh)\b"
+)
+_ARCHIVE_CITATION_GUIDANCE = re.compile(r"(?:vui long )?(?:dan|kem|cho) (?:link|duong dan|nguon)(?: bai)? goc[.!]?")
+_FINANCIAL_OPERAND_GUIDANCE = re.compile(r"(?:neu|ghi|cho biet) (?:ca )?(?:hai|cac) so goc")
 _CUMULATIVE = re.compile(r"\bluy ke (\d{1,2}) thang (?:nam )?(20\d{2})\b")
 _EXPLICIT_ROW_METRICS = (
     ("chung khoan dau tu giu den (?:ngay )?dao han",
@@ -87,7 +133,7 @@ _EXPLICIT_ROW_METRICS = (
 )
 _STATEMENT_PERIOD = re.compile(
     r"\b(?:(?:rieng )?quy\s*(?P<quarter>iv|iii|ii|i|[1-4])"
-    r"|(?:luy ke )?(?P<months>6|9|sau|chin) thang(?: dau)?)"
+    r"|(?:luy ke )?(?P<months>6|9|sau|chin) thang(?: dau)?|nua dau|ban nien)"
     r"(?:\s*[/.-]\s*|\s+(?:nam )?)(?P<year>20\d{2})\b"
 )
 _VERBAL_DATE = re.compile(r"\b(?:ngay )?(\d{1,2}) thang (\d{1,2}) (?:nam )?(20\d{2})\b")
@@ -101,6 +147,205 @@ _STATEMENT_NAMES = {
     "ket qua hoat dong kinh doanh": "income_statement",
     "luu chuyen tien te": "cash_flow",
 }
+_YOY = r"(?:so voi |voi )?(?:cung k[yi](?: nam (?:truoc|ngoai))?|nua dau nam (?:truoc|ngoai))"
+_YOY_SCOPE = re.compile(
+    r"\b(?:(?:theo |trong )?(?:ban|bctc|bao cao(?: tai chinh)?) "
+    r"(nay|rieng|cong ty me|hop nhat|tong hop)|(?:cua|o|tai) (rieng|cong ty me))\b"
+)
+_YOY_METRICS = (
+    (r"doanh thu (?:tu )?hoat dong tai chinh|doanh thu tai chinh",
+     "Doanh thu hoạt động tài chính", "income_statement"),
+    (r"doanh thu thuan(?: (?:ve |tu )?(?:ban hang va )?cung cap dich vu)?",
+     "Doanh thu thuần", "income_statement"),
+    (r"doanh thu ban hang va (?:cung cap )?dich vu sau (?:khi tru )?(?:cac khoan )?giam tru",
+     "Doanh thu thuần", "income_statement"),
+    (r"(?:tien )?(?:thuc )?thu (?:tu )?lai cho vay,? co tuc va loi nhuan duoc chia",
+     "Tiền thu lãi cho vay, cổ tức và lợi nhuận được chia", "cash_flow"),
+    (r"doanh thu dich vu sau khi tru (?:cac khoan )?giam tru",
+     "Doanh thu thuần về cung cấp dịch vụ", "income_statement"),
+    (r"doanh thu (?:dich vu|cung cap dich vu) truoc khi tru (?:cac khoan )?giam tru",
+     "Doanh thu cung cấp dịch vụ", "income_statement"),
+    (r"(?:tien lai thuan|thu nhap lai thuan)", "Thu nhập lãi thuần", "income_statement"),
+    (r"truoc khi tru chi phi lai,? thu nhap lai|thu nhap lai truoc khi tru chi phi lai",
+     "Thu nhập lãi và các khoản thu nhập tương tự", "income_statement"),
+    (r"(?:loi nhuan|lai) gop(?: ve cung cap dich vu)?", "Lợi nhuận gộp", "income_statement"),
+    (r"(?:loi nhuan|lai) truoc thue", "Lợi nhuận trước thuế", "income_statement"),
+    *((pattern, metric, table) for pattern, metric, table, _ in _EXPLICIT_ROW_METRICS),
+)
+
+
+def _comparison_catalog_document(documents, ticker, scopes, end, *, half_year, as_of):
+    candidates = []
+    for doc in documents:
+        if doc.get("ticker") != ticker or (scopes and doc.get("scope") not in scopes):
+            continue
+        cover = doc.get("report_period") or {}
+        closing = cover.get("end") or doc.get("edition_end")
+        if not closing or (as_of and closing > as_of):
+            continue
+        if end:
+            if end.isoformat() != closing:
+                continue
+        elif cover.get("kind") != "duration" or not cover.get("start"):
+            continue
+        if half_year and not end and (cover["start"][5:], closing[5:]) != ("01-01", "06-30"):
+            continue
+        candidates.append((closing, doc))
+    if not candidates:
+        return None
+    latest = max(closing for closing, _ in candidates)
+    matches = [doc for closing, doc in candidates if closing == latest]
+    return matches[0] if len(matches) == 1 else None
+
+
+def bind_catalog_period_comparison(question: str, context: dict) -> QueryPlan | None:
+    """Bind a standalone same-period comparison to an unambiguous catalog report."""
+    selected = context.get("selected_report") or {}
+    if selected and selected.get("metadata_status") != "verified":
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    if not re.search(rf"\b{_YOY}\b", text):
+        return None
+    entities = _entity(text, context, "financial")
+    if entities is None or (not selected and len(entities) != 1):
+        return None
+    if selected and any(entity["ticker"] != selected.get("ticker") for entity in entities):
+        return None
+    if entities:
+        mention = re.escape(fold_price_text(entities[0]["mention"]))
+        text = re.sub(rf"\b(?:cua )?{mention}\b", " ", text)
+    scope_names = {"rieng": "separate", "cong ty me": "separate",
+                   "hop nhat": "consolidated", "tong hop": "combined"}
+    requested_scopes = {scope_names[scope] for match in _YOY_SCOPE.finditer(text)
+                        if (scope := match[1] or match[2]) in scope_names}
+    if len(requested_scopes) > 1 or (selected and requested_scopes - {selected.get("scope")}):
+        return None
+    text = _YOY_SCOPE.sub(" ", text)
+    text = re.sub(rf"\b(?:trong|vao|o) +(?={_STATEMENT_PERIOD.pattern})", " ", text)
+    periods, remainder = _literal_row_periods(text)
+    if len(periods) > 1 or periods and "date" in periods[0]:
+        return None
+    half_year = bool(re.search(r"\bnua dau nam (?:truoc|ngoai)\b", text))
+    automatic = not selected
+    if automatic:
+        if context.get("as_of") or context.get("snapshot_id"):
+            return None
+        anchor = context.get("calendar_anchor")
+        boundary = (
+            datetime.fromisoformat(anchor).astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date().isoformat()
+            if anchor else ""
+        )
+        document = _comparison_catalog_document(
+            context.get("documents", []), entities[0]["ticker"], requested_scopes,
+            periods[0]["end"] if periods else None, half_year=half_year,
+            as_of=boundary,
+        )
+        if not document:
+            return None
+        selected = {**document, "document_id": document["id"]}
+    cover = selected.get("report_period") or {}
+    if not selected.get("ticker") or not selected.get("document_id"):
+        return None
+    if not periods and cover.get("kind") != "duration":
+        return None
+    start, end = (
+        (periods[0]["start"], periods[0]["end"]) if periods
+        else (date.fromisoformat(cover["start"]), date.fromisoformat(cover["end"]))
+    )
+    if half_year and (start.month, start.day, end.month, end.day) != (1, 1, 6, 30):
+        return None
+    prior_start = start.replace(year=start.year - 1, day=min(
+        start.day, monthrange(start.year - 1, start.month)[1],
+    ))
+    prior_end = end.replace(year=end.year - 1, day=min(
+        end.day, monthrange(end.year - 1, end.month)[1],
+    ))
+    remainder = " ".join(remainder.split()).strip(" ,")
+    if not re.search(r"\b(?:so voi|so sanh|thay doi|tang|giam|hon|chenh|lech)\b", remainder):
+        return None
+    # A full match leaves exclusions, other measures, and competing periods to the planner.
+    match = re.fullmatch(
+        rf"(?:(?:cho (?:tui|minh|toi) (?:biet|xem)|(?:tui|minh|toi) muon biet|"
+        rf"xem giup (?:tui|minh|toi)|so sanh|con|ghi nhan) )?(?:khoan )?"
+        rf"(?P<label>.+?)(?: dang)?(?:,? (?:tang hay giam|giam hay tang|thay doi|tang giam|"
+        rf"tang|giam|chenh|lech|nhieu hon|it hon|lon hon|nho hon)"
+        rf"(?: (?:bao nhieu(?: %| phan tram)?|the nao|ra sao|may phan tram))?)?"
+        rf"[, ]+{_YOY}"
+        rf"(?:,? (?:nhu the nao|the nao|ra sao|bao nhieu(?: %| phan tram)?|tang hay giam|"
+        rf"(?:tang|giam|thay doi|chenh|lech)"
+        rf"(?: (?:bao nhieu(?: %| phan tram)?|the nao|ra sao|may phan tram))?))?"
+        rf"(?: (?:nha|nhe|vay|a|voi|ban oi))?"
+        rf"(?:[.,?!] (?:(?:co )?(?:bao nhieu|may) phan tram|"
+        rf"dan (?:ca |tung )?(?:hai )?o(?: nguon)?|dan nguon))?",
+        remainder,
+    )
+    if not match:
+        return None
+    label = match["label"]
+    available = next((group for group in context.get("metric_ambiguities", [])
+                      if group.get("document_id") == selected["document_id"]
+                      and group.get("field") == "revenue_type"), {})
+    choices = available.get("candidates", [])
+    clarification = None
+    table = "income_statement"
+    metric = next((option["value"] for option in choices
+                   if fold_price_text(option["label"]) == label), None)
+    if metric is None and label == "doanh thu thuan":
+        net = [choice["value"] for choice in choices
+               if fold_price_text(choice["label"]).startswith("doanh thu thuan ")]
+        if len(net) == 1:
+            metric = net[0]
+    if label == "doanh thu" and choices:
+        clarification = dict(
+            fields=["revenue_type"], question=available["question"],
+            options=choices, task_ids=["report_yoy"],
+        )
+        metric = "Doanh thu"
+    elif metric is None:
+        named = next(((name, statement) for pattern, name, statement in _YOY_METRICS
+                      if re.fullmatch(pattern, label)), None)
+        if named is None:
+            return None
+        metric, table = named
+    task = QueryTask(
+        task_id="report_yoy", service="financial", operation="compare",
+        interpreted_question=question, metrics=[metric],
+        entities=entities or [dict(mention=selected["ticker"], ticker=selected["ticker"],
+                                  entity_id=selected["ticker"], provenance="confirmed_turn")],
+        constraints=dict(document_id=selected["document_id"],
+                         scope=selected.get("scope") or "unspecified", table=table),
+        time_scope=dict(kind="comparison", intervals=[dict(start=start, end=end),
+                                                       dict(start=prior_start, end=prior_end)]),
+        parameters=dict(comparison="percent_change", baseline="comparison_interval"),
+        missing_fields=["revenue_type"] if clarification else [],
+        field_provenance=[dict(field="time_scope", source="verified_catalog",
+                               evidence=selected["title"][:400])] if automatic and not periods else [],
+    )
+    return QueryPlan(original_question=question, action="clarify" if clarification else "execute",
+                     tasks=[task], clarification=clarification)
+
+
+def recover_revenue_choice(question: str, pending: QueryPlan, context: dict) -> QueryPlan | None:
+    """Accept a typed choice from the same options available as buttons."""
+    clarification = pending.clarification
+    if not clarification or clarification.fields != ["revenue_type"]:
+        return None
+    selected_id = (context.get("selected_report") or {}).get("document_id")
+    if selected_id and any(
+        task.constraints.document_id != selected_id for task in pending.tasks
+        if task.task_id in clarification.task_ids
+    ):
+        return None
+    reply = fold_price_text(question).strip(" .?!")
+    matches = [index for index, option in enumerate(clarification.options)
+               if reply in {fold_price_text(option.label), fold_price_text(option.value)}]
+    if len(matches) != 1:
+        return None
+    index = matches[0]
+    try:
+        return apply_plan_choice(pending, index, context, clarification.options[index].label)
+    except InvalidPlanChoice:
+        return None
 
 
 def _kind(text: str) -> str | None:
@@ -112,14 +357,16 @@ def _kind(text: str) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
-def _parts(question: str) -> list[str]:
+def _parts(question: str, *, strict_guidance: bool = False) -> list[str]:
     # Commas and conjunctions split only across independently named domains.
     # Keep arithmetic, amount punctuation, company groups and report constraints together.
     parts = []
     question = re.sub(r"(?m)^\s*\d{1,3}[.)]\s+", "", question.strip())
     for sentence in re.split(r"[;\n]+|(?<=[.?!])\s+", question):
         folded = fold_price_text(sentence)
-        if not sentence.strip() or _GUIDANCE.match(folded):
+        guidance = (_GUIDANCE.fullmatch(folded.rstrip(" .?!")) if strict_guidance
+                    else _GUIDANCE.match(folded))
+        if not sentence.strip() or guidance:
             continue
         if parts and re.fullmatch(
             r"(?:gia tang hay giam|chenh (?:nhau )?bao nhieu"
@@ -167,14 +414,7 @@ def _entity(text: str, context: dict, service: str, *, multiple=False) -> list[d
     return list(matches.values()) if len(matches) <= (4 if multiple else 1) else None
 
 
-def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | None:
-    """Use the latest daily close for an unqualified quote of one registered issuer."""
-    if context.get("selected_report") or len(question) > 400:
-        return None
-    text = fold_price_text(question).strip(" .?!")
-    match = next((match for pattern in _PLAIN_PRICE if (match := pattern.fullmatch(text))), None)
-    if match is None:
-        return None
+def _literal_price_entity(match: re.Match, question: str, context: dict) -> dict | None:
     name = match["name"]
     # Match the full subject so a parent ticker cannot capture a different company.
     entities = {
@@ -193,18 +433,176 @@ def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | No
             and not re.search(rf"\b{re.escape(ticker)}\b", question)
         ):
             return None
+    return {"mention": name, "ticker": ticker, "entity_id": row["id"]}
+
+
+def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | None:
+    """Use the latest daily close for an unqualified quote of one registered issuer."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    match = next((match for pattern in _PLAIN_PRICE if (match := pattern.fullmatch(text))), None)
+    if not match or not (entity := _literal_price_entity(match, question, context)):
+        return None
     task = QueryTask(
         task_id="literal_market_quote", service="market", operation="quote",
         interpreted_question=question,
-        entities=[{"mention": name, "ticker": ticker, "entity_id": row["id"]}],
+        entities=[entity],
         metrics=["price_bars.close"], quote_kind="daily_close",
         time_scope={"kind": "latest_available"},
     )
     return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 
+def _dated_market_close(question: str, context: dict) -> QueryTask | None:
+    text = fold_price_text(question).strip(" .?!")
+    match = _DATED_CLOSE.fullmatch(text)
+    cue = parse_price_request(question)
+    if not match or not cue.requested_date or cue.wants_intraday or cue.force_refresh:
+        return None
+    if not (entity := _literal_price_entity(match, question, context)):
+        return None
+    return QueryTask(
+        task_id="literal_market_close", service="market", operation="quote", interpreted_question=question,
+        entities=[entity], metrics=["price_bars.close"], quote_kind="daily_close",
+        time_scope={"kind": "date", "date": cue.requested_date},
+    )
+
+
+def recover_market_dated_close(question: str, context: dict, *, as_of: datetime) -> QueryPlan | None:
+    """Use the published daily bar when an exact, past session was requested."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    task = _dated_market_close(question, context)
+    if task is None or task.time_scope.date >= as_of.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date():
+        return None
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
+
+
+def recover_market_news_close(
+    question: str, context: dict, *, as_of: datetime, default_news_mode: str,
+    allow_partial: bool = False,
+) -> QueryPlan | None:
+    """Recover independent saved news and a dated close when explicitly identified."""
+    parts = _parts(question, strict_guidance=True)
+    if context.get("selected_report") or len(parts) != 2:
+        return None
+    by_service = {_kind(fold_price_text(part)): part for part in parts}
+    if set(by_service) != {"market", "news"}:
+        return None
+    price, news = by_service["market"], by_service["news"]
+    price_text = fold_price_text(price).strip(" .?!")
+    news_text = fold_price_text(news)
+    news_dates = _dates(news_text)
+    if (
+        not saved_only_news_requested(news) or not _PUBLISHED_ON.search(news_text)
+        or _RELATION.search(price_text)
+        or _RELATION.search(news_text) or _ADDITIONAL_REQUEST.search(news_text)
+        or len(news_dates) != 1 or news_dates[0] is None
+    ):
+        return None
+    market = _dated_market_close(price, context)
+    if market is None and not allow_partial:
+        return None
+    archived = bounded_news_plan(news, context, as_of=as_of, default_mode=default_news_mode)
+    if not archived or archived.tasks[0].time_scope.date != news_dates[0]:
+        return None
+    market = market or QueryTask(task_id="literal_market_close", service="market", operation="query",
+                                 interpreted_question=price)
+    tasks = {"market": market, "news": archived.tasks[0]}
+    return QueryPlan(original_question=question, action="execute",
+                     tasks=[tasks[key] for key in by_service])
+
+
+def independent_financial_news(
+    question: str, context: dict, *, as_of: datetime, ticker: str | None,
+) -> tuple[str, QueryTask] | None:
+    """Keep a separately stated archive search apart from the full financial clause."""
+    if context.get("selected_report") or len(question) > 2000:
+        return None
+    matches = []
+    for boundary in re.finditer(r"[.!?;\n]\s+|\n+", question):
+        tail = question[boundary.end():].strip()
+        if _INDEPENDENT_NEWS_START.match(fold_price_text(tail)):
+            matches.append((question[:boundary.start() + 1].strip(), tail))
+    if len(matches) != 1:
+        return None
+    financial, news = matches[0]
+    finance_text = fold_price_text(financial)
+    if (
+        _kind(finance_text) != "financial" or not has_requested_scope(financial)
+        or _kind(fold_price_text(news)) != "news"
+    ):
+        return None
+    tail_financial = re.split(r"[;!?\n]+|\.(?:\s+|$)", finance_text)[1:]
+    if _ADDITIONAL_REQUEST.search(finance_text) or any(part.strip() and not (
+        _FINANCIAL_OPERAND_GUIDANCE.fullmatch(part.strip())
+        or re.match(r"^tinh\s", part.strip())
+    ) for part in tail_financial):
+        return None
+    if any(pattern.search(fold_price_text(part)) for part in (financial, news)
+           for pattern in (_RELATION, _LINKED_FINANCIAL_NEWS)):
+        return None
+    if fold_price_text(news).startswith("tach rieng"):
+        news = news.split(":", 1)[1].strip()
+    text = fold_price_text(news)
+    trailing = re.split(r"[;!?\n]+|\.(?:\s+|$)", text)[1:]
+    if (
+        len(_dates(text)) != 1 or _ADDITIONAL_REQUEST.search(text)
+        or re.search(r"\b(?:tren web|internet|online)\b", text)
+        or any(part.strip() and not _ARCHIVE_CITATION_GUIDANCE.fullmatch(part.strip()) for part in trailing)
+    ):
+        return None
+    archived = bounded_news_plan(news, context, as_of=as_of, default_mode="snapshot", ticker=ticker)
+    if not archived or archived.tasks[0].time_scope.kind != "date":
+        return None
+    return financial, archived.tasks[0]
+
+
 def _dates(text: str) -> list:
     return [parse_price_request(item).requested_date for item in _DATE.findall(text)]
+
+
+def recover_market_close_comparison(question: str, context: dict) -> QueryPlan | None:
+    """Bind one issuer, two exact historical sessions and a chronological close comparison."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    match = _CLOSE_COMPARISON.fullmatch(text)
+    if not match or not (entity := _literal_price_entity(match, question, context)):
+        return None
+    days = _dates(text)
+    if len(days) != 2 or None in days or days[0] == days[1]:
+        return None
+    task = QueryTask(
+        task_id="literal_close_comparison", service="market", operation="return",
+        interpreted_question=question, entities=[entity], metrics=["price_bars.close"],
+        quote_kind="daily_close", time_scope={
+            "kind": "comparison", "intervals": [{"date": day} for day in sorted(days)],
+        },
+    )
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
+
+
+def recover_market_session_range(question: str, context: dict) -> QueryPlan | None:
+    """Bind an explicit average of per-session (high - low) * 100 / open."""
+    if context.get("selected_report") or len(question) > 400:
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    match = _SESSION_RANGE_AVERAGE.fullmatch(text)
+    if not match or not (entity := _literal_price_entity(match, question, context)):
+        return None
+    cutoff = match["cutoff"]
+    day = parse_price_request(cutoff).requested_date if cutoff else None
+    if cutoff and day is None:
+        return None
+    task = QueryTask(
+        task_id="market_session_range", service="market", operation="aggregate",
+        interpreted_question=question, entities=[entity], metrics=["session_range_percent"],
+        aggregation="mean", time_scope={"kind": "rolling", "unit": "trading_sessions",
+                                       "count": int(match["count"]), "end": day},
+    )
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 
 def _literal_row_periods(text: str) -> tuple[list[dict], str]:
@@ -221,7 +619,7 @@ def _literal_row_periods(text: str) -> tuple[list[dict], str]:
             number = int(quarter) if quarter.isdigit() else quarters[quarter]
             first, last = number * 3 - 2, number * 3
         else:
-            first, last = 1, 6 if match["months"] in {"sau", "6"} else 9
+            first, last = 1, 9 if match["months"] in {"chin", "9"} else 6
         periods.append({"start": date(year, first, 1),
                         "end": date(year, last, monthrange(year, last)[1])})
     return periods, _STATEMENT_PERIOD.sub(" ", text)

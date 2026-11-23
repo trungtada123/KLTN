@@ -40,7 +40,13 @@ def test_fixture_ready_reports_its_explicit_snapshot() -> None:
     }
 
 
-def test_portfolio_overview_accepts_point_in_time_cutoff() -> None:
+def test_portfolio_overview_accepts_point_in_time_cutoff(monkeypatch) -> None:
+    from app.api.v1 import portfolio
+    from app.core.config import Settings
+
+    settings = Settings(_env_file=None, account_auth_enabled=False)
+    monkeypatch.setattr(portfolio, "get_settings", lambda: settings)
+    monkeypatch.setenv("PORTFOLIO_DATA_MODE", "fixture")
     response = TestClient(app).get(
         "/api/v1/portfolio/overview",
         params={"as_of": "2026-09-01T08:00:00Z"},

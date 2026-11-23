@@ -9,11 +9,14 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
-from app.contexts.market.application.data_catalog import resolve_market_scope
+from app.contexts.market.application.data_catalog import build_data_catalog, resolve_market_scope
+from app.contexts.market.infrastructure.sql_projections import build_market_projection_sql
+from app.contexts.query.infrastructure.market_query_execution import MarketQueryResultLimit, execute_market_query
+from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable, GeminiRateLimitError
 from app.contexts.query.application.market_sql_results import requested_metric
 from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.market_scope_store import (
@@ -22,6 +25,14 @@ from app.contexts.query.infrastructure.market_scope_store import (
 )
 from app.contexts.query.infrastructure.market_sql_execution import execute_market_sql_task
 from app.core.gemini_pool_budget import remaining_budget
+from app.db.models import (
+    DatasetSnapshotRecord,
+    InstrumentRecord,
+    MarketFullSnapshotRecord,
+    MarketRuntimeRecord,
+    MarketSymbolSyncRecord,
+)
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
 
@@ -179,6 +190,41 @@ class MarketTaskService:
                 "attempted": False,
                 "reason": "requested_intraday_refresh_not_supported",
             }
+        if getattr(self.settings, "market_auto_enabled", False):
+
+            def cached_source():
+                with Session(self.sync_engine) as db:
+                    runtime = db.get(MarketRuntimeRecord, "full-market")
+                    if runtime is None:
+                        return {
+                            "mode": "collector_waiting",
+                            "attempted": False,
+                            "reason": "autonomous_collector_starting",
+                        }
+                    queued = 0
+                    if task.constraints.refresh:
+                        states = db.scalars(
+                            select(MarketSymbolSyncRecord)
+                            .join(InstrumentRecord)
+                            .where(InstrumentRecord.ticker.in_(tickers))
+                        ).all()
+                        for state in states:
+                            state.last_history_end = None
+                            state.next_retry_at = self.now()
+                            queued += 1
+                        db.commit()
+                    return {
+                        "mode": "collector_cache",
+                        "attempted": False,
+                        "refresh_queued": queued,
+                        "collector_phase": runtime.data.get("phase"),
+                        "heartbeat_at": runtime.heartbeat_at.isoformat(),
+                        "reason": "autonomous_collector_owns_source_updates",
+                    }
+
+            cached = await asyncio.to_thread(cached_source)
+            if cached is not None:
+                return cached
         from app.workers.market import (
             _fetch_histories,
             _persist_history,
@@ -303,8 +349,17 @@ class MarketTaskService:
             }
 
     async def execute(
-        self, task: QueryTask, *, user_id: str, as_of=None, snapshot_id=None, deadline=None,
+        self,
+        task: QueryTask,
+        *,
+        user_id: str,
+        as_of=None,
+        snapshot_id=None,
+        deadline=None,
         prefer_scoped_sql: bool = False,
+        fallback_close: QueryTask | None = None,
+        session_range: bool = False,
+        audit_sink: dict | None = None,
     ) -> dict:
         if as_of is not None and as_of.tzinfo is None:
             raise ValueError("Market knowledge boundary must be timezone-aware")
@@ -312,11 +367,20 @@ class MarketTaskService:
         if deadline is not None:
             budget = min(budget, max(0, deadline - time.monotonic()))
         refresh = {"mode": "not_started", "attempted": False}
-        trace = {"task": task.model_dump(mode="json"), "status": "STARTED"}
+        trace = audit_sink if audit_sink is not None else {}
+        trace.update(task=task.model_dump(mode="json"), status="STARTED")
         try:
             async with asyncio.timeout(budget):
                 return await self._execute(
-                    task, user_id, as_of, snapshot_id, refresh, trace, prefer_scoped_sql,
+                    task,
+                    user_id,
+                    as_of,
+                    snapshot_id,
+                    refresh,
+                    trace,
+                    prefer_scoped_sql,
+                    fallback_close,
+                    session_range,
                 )
         except TimeoutError:
             if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
@@ -337,6 +401,22 @@ class MarketTaskService:
             raise
         except Exception as exc:
             trace.update(status="FAILED", error_type=type(exc).__name__)
+            if isinstance(exc, (GeminiUnavailable, GeminiRateLimitError)):
+                limited = isinstance(exc, GeminiRateLimitError)
+                return {
+                    "status": "unavailable",
+                    "reason": "market_ai_rate_limited" if limited else "market_ai_unavailable",
+                    "error_type": type(exc).__name__,
+                    "answer": ("Dịch vụ AI đã chạm giới hạn lượt gọi. " if limited else
+                               "Dịch vụ AI chưa hoàn tất bước tạo hoặc kiểm tra SQL. ")
+                              + "Chưa có kết quả thị trường cho yêu cầu này; vui lòng thử lại sau.",
+                    "source_update": refresh, "sql_trace": trace,
+                }
+            if isinstance(exc, MarketQueryResultLimit):
+                return {"status": "source_limited", "reason": "market_result_display_limit",
+                        "answer": "Kết quả SQL vượt giới hạn hiển thị của một lượt. "
+                                  "Cần giới hạn số dòng hoặc chia khoảng dữ liệu; chưa trả một phần như kết quả đầy đủ.",
+                        "source_update": refresh, "sql_trace": trace}
             return {
                 "status": "review_required" if isinstance(exc, ValueError) else "unavailable",
                 "reason": "market_sql_or_scope_failed",
@@ -347,8 +427,21 @@ class MarketTaskService:
             }
 
     async def _execute(
-        self, task, user_id, as_of, snapshot_id, refresh, trace, prefer_scoped_sql=False,
+        self,
+        task,
+        user_id,
+        as_of,
+        snapshot_id,
+        refresh,
+        trace,
+        prefer_scoped_sql=False,
+        fallback_close=None,
+        session_range=False,
     ):
+        if task.operation == "query" or session_range:
+            return await self._execute_question(
+                task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
+            )
         if self.pinned_scope is not None:
             pin = self.pinned_scope
             if (
@@ -370,7 +463,15 @@ class MarketTaskService:
             # Old snapshot hashes pin cutoff/revisions/builds but NOT universe.
             # Until a versioned universe pin exists, never resolve today's (or a
             # backdated replacement) universe under an old snapshot's name.
-            if snapshot_id is not None and not snapshot_id.startswith("market-sql-"):
+            full_snapshot = False
+            if snapshot_id and snapshot_id.startswith("market-full-v3-"):
+                with Session(self.sync_engine) as db:
+                    full_snapshot = db.get(MarketFullSnapshotRecord, snapshot_id) is not None
+            if (
+                snapshot_id is not None
+                and not snapshot_id.startswith("market-sql-")
+                and not full_snapshot
+            ):
                 return {
                     "status": "source_limited",
                     "reason": "snapshot_universe_pin_required",
@@ -381,17 +482,46 @@ class MarketTaskService:
                 refresh.update(mode="historical", attempted=False)
             else:
                 refresh.update(await self._refresh(task, progress=refresh))
+            if (
+                snapshot_id is None
+                and getattr(self.settings, "market_auto_enabled", False)
+                and requested_metric(task)[0] in {"price_bars", "market_features"}
+                and task.parameters.adjustment != "adjusted"
+            ):
+                # Heartbeats can temporarily lose their pointer during backfill.
+                # Publication records, rather than worker state, own history.
+                with Session(self.sync_engine) as current:
+                    candidate = current.scalar(
+                        select(MarketFullSnapshotRecord.snapshot_id)
+                        .join(DatasetSnapshotRecord,
+                              DatasetSnapshotRecord.id == MarketFullSnapshotRecord.snapshot_id)
+                        .where(DatasetSnapshotRecord.status == "published",
+                               DatasetSnapshotRecord.slug == "market-full-v3",
+                               DatasetSnapshotRecord.as_of <= (as_of or self.now()))
+                        .order_by(DatasetSnapshotRecord.as_of.desc(),
+                                  DatasetSnapshotRecord.version.desc())
+                        .limit(1)
+                    )
+                if candidate is None:
+                    return {
+                        "status": "source_limited",
+                        "reason": "collector_snapshot_not_published",
+                        "answer": "Chưa có snapshot lịch sử đã công bố phù hợp với mốc yêu cầu.",
+                        "source_update": refresh,
+                    }
+                snapshot_id, full_snapshot = candidate, True
             from app.workers.market import _protocol, _provider
 
             async with AsyncSession(self.async_engine) as db:
                 scope = await db.run_sync(
                     lambda session: (
                         load_market_query_scope(session, snapshot_id, as_of=as_of)
-                        if snapshot_id
+                        if snapshot_id and not full_snapshot
                         else resolve_market_scope(
                             session,
                             providers=[_provider(_protocol(self.settings))],
                             as_of=as_of or self.now(),
+                            **({"snapshot_id": snapshot_id} if full_snapshot else {}),
                             adjustment_type=(
                                 task.parameters.adjustment
                                 if task.parameters.adjustment != "unspecified"
@@ -401,10 +531,13 @@ class MarketTaskService:
                     )
                 )
         # Daily bars/indicators get a durable universe+revision pin before SQL.
-        # Live quote observations without revision IDs cannot be promised as
-        # equivalent immutable snapshots; retain their exact rows in the trace.
+        # Live quotes/fundamentals without a history revision cannot be promised
+        # as immutable price snapshots; retain their exact rows in the trace.
         dataset_id = snapshot_id
-        if requested_metric(task)[0] != "quote_events" and scope.snapshot_id is None:
+        if (
+            requested_metric(task)[0] in {"price_bars", "market_features"}
+            and scope.snapshot_id is None
+        ):
             async with AsyncSession(self.async_engine) as db:
                 dataset_id = await db.run_sync(
                     lambda session: publish_market_query_scope(session, scope)
@@ -430,3 +563,91 @@ class MarketTaskService:
             "source_update": refresh,
             "dataset_snapshot_id": dataset_id or scope.snapshot_id or "ssi-live-observation",
         }
+
+    async def _execute_question(
+        self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
+    ):
+        """Resolve the public snapshot for generated SQL or a bound calculation."""
+        explicit_snapshot = snapshot_id is not None or self.pinned_scope is not None
+        if (
+            not explicit_snapshot and as_of is None
+            and task.constraints.refresh and task.constraints.source_mode in {"auto", "live"}
+            and task.entities and len(task.metrics) == 1
+        ):
+            refresh.update(await self._refresh(task, progress=refresh))
+        boundary = as_of or self.now()
+        if self.pinned_scope is not None:
+            scope = self.pinned_scope
+            if snapshot_id not in {None, scope.snapshot_id} or (as_of and as_of != scope.as_of):
+                raise ValueError("Pinned Market source context mismatch")
+        else:
+            with Session(self.sync_engine) as db:
+                if snapshot_id is None:
+                    snapshot_id = db.scalar(select(MarketFullSnapshotRecord.snapshot_id)
+                        .join(DatasetSnapshotRecord, DatasetSnapshotRecord.id == MarketFullSnapshotRecord.snapshot_id)
+                        .where(DatasetSnapshotRecord.status == "published",
+                               DatasetSnapshotRecord.slug == "market-full-v3",
+                               DatasetSnapshotRecord.as_of <= boundary)
+                        .order_by(DatasetSnapshotRecord.as_of.desc(), DatasetSnapshotRecord.version.desc()).limit(1))
+                if snapshot_id is None:
+                    if refresh["mode"] == "not_started":
+                        refresh.update(mode="collector_waiting", attempted=False)
+                    return {"status": "source_limited", "reason": "collector_snapshot_not_published",
+                            "answer": "Chưa có bộ dữ liệu Market đã công bố để truy vấn.",
+                            "source_update": refresh}
+                if snapshot_id.startswith("market-sql-"):
+                    scope = load_market_query_scope(db, snapshot_id, as_of=as_of)
+                elif db.get(MarketFullSnapshotRecord, snapshot_id) is not None:
+                    scope = resolve_market_scope(db, providers=["ssi-fcdata-v3"], as_of=boundary,
+                                                  snapshot_id=snapshot_id)
+                else:
+                    return {
+                        "status": "source_limited", "reason": "snapshot_universe_pin_required",
+                        "answer": "Bộ dữ liệu này chưa cố định universe cho Text-to-SQL.",
+                        "source_update": {"mode": "historical", "attempted": False},
+                    }
+        with Session(self.sync_engine) as db:
+            schema = db.scalar(text("SELECT current_schema()"))
+        projections = build_market_projection_sql(scope, schema=schema)
+        if not explicit_snapshot:
+            # Historical bars retain the publication pin. Live observation tables
+            # use the request cutoff, and are explicitly reported separately.
+            observation_scope = replace(scope, as_of=boundary, snapshot_id=None)
+            observations = build_market_projection_sql(observation_scope, schema=schema, latest_observations=True)
+            for name in ("quote_events", "market_fundamentals", "market_data_revisions"):
+                projections[name] = observations[name]
+        if refresh["mode"] == "not_started":
+            refresh.update(mode="fixed_source_replay" if explicit_snapshot else "collector_cache", attempted=False)
+        calendar_anchor = scope.as_of if explicit_snapshot else boundary
+        exact_task = {"session_range": task} if session_range else {}
+        try:
+            result = await execute_market_query(question=task.interpreted_question,
+                engine=self.async_engine, projections=projections, catalog=build_data_catalog(),
+                calendar_anchor=calendar_anchor, gateway=self.gateway, user_id=user_id, trace=trace,
+                **exact_task)
+        except (GeminiUnavailable, GeminiRateLimitError):
+            if fallback_close is None:
+                raise
+            model_attempt = {field: trace[field] for field in (
+                "phase", "provider_reason", "provider_status_codes", "error_type",
+            ) if field in trace}
+            trace.clear()
+            trace.update(fallback_reason="model_close_unavailable", model_attempt=model_attempt)
+            result = await execute_market_sql_task(
+                fallback_close, engine=self.async_engine, scope=scope, gateway=self.gateway,
+                user_id=user_id, calendar_anchor=calendar_anchor, prefer_scoped_sql=True, trace=trace,
+            )
+            return {
+                "status": "complete" if result["status"] == "COMPLETE" else "source_limited",
+                "market": result, "claims": [], "sql_trace": trace, "source_update": refresh,
+                "dataset_snapshot_id": scope.snapshot_id or "ssi-market-observation",
+            }
+        result["source_context"] = {"history_snapshot_id": scope.snapshot_id,
+            "history_as_of": scope.as_of.isoformat(), "observation_as_of":
+                (scope.as_of if explicit_snapshot else boundary).isoformat(),
+            "observations_immutable": explicit_snapshot}
+        complete = not session_range or result["rows"][0]["used_sessions"] == task.time_scope.count
+        return {"status": "complete" if complete else "source_limited",
+                "market_query": result, "claims": [],
+                "sql_trace": trace, "source_update": refresh,
+                "dataset_snapshot_id": scope.snapshot_id or "market-observation"}

@@ -37,6 +37,7 @@ describe("workspace smoke", () => {
 
     await expect(queryApi.trace("trace/a")).resolves.toMatchObject({ owner_scoped: true });
     expect(fetchMock).toHaveBeenCalledWith(`${apiBase}/traces/trace%2Fa`, {
+      credentials: "include",
       headers: { "X-Conversation-Key": capability },
     });
   });

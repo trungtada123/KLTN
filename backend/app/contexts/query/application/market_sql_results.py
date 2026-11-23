@@ -86,6 +86,14 @@ def is_opening_gap(task: QueryTask) -> bool:
     )
 
 
+def is_exact_close_comparison(task: QueryTask) -> bool:
+    return (
+        task.service == "market" and task.operation == "return"
+        and task.metrics == ["price_bars.close"] and task.quote_kind == "daily_close"
+        and task.time_scope.kind == "comparison" and task.parameters.baseline == "unspecified"
+    )
+
+
 def market_subtraction_dates(task: QueryTask) -> tuple[date, date] | None:
     """Return exact minuend/subtrahend days for supported Market calculations."""
     if task.operation != "calculate":
@@ -278,6 +286,13 @@ def _window(
             rows = [row for row in rows if start <= row["date"] <= end]
         else:
             raise MarketSqlResultError("Rolling calendar unit needs resolved date boundaries")
+    elif scope.kind == "comparison" and task.operation == "return":
+        days = [interval.date for interval in scope.intervals]
+        if len(days) != 2 or any(day is None for day in days) or days[0] >= days[1]:
+            raise MarketSqlResultError("Return comparison needs two chronological exact dates")
+        if any(not any(row["date"] == day for row in rows) for day in days):
+            return [], None
+        rows = [row for row in rows if row["date"] in days]
     elif scope.kind not in {"unspecified", "latest_available"}:
         raise MarketSqlResultError("Unresolved time scope cannot execute SQL")
     if task.operation == "indicator" and task.metrics[0].rsplit(".", 1)[-1] in {"sma", "rsi"}:
@@ -291,9 +306,13 @@ def _window(
         if task.parameters.baseline == "previous_trading_session":
             rows, required = rows[-2:], 2
         elif scope.kind in {"date_range", "calendar_period"}:
-            if not rows or rows[0]["date"] != scope.start or rows[-1]["date"] != scope.end:
+            first_session = scope.kind == "calendar_period" and task.parameters.baseline == "interval_start"
+            if (not rows or rows[-1]["date"] != scope.end
+                    or (not first_session and rows[0]["date"] != scope.start)):
                 return [], None
-            rows, required = [rows[0], rows[-1]], 2
+            rows, required = ([rows[0], rows[-1]] if len(rows) > 1 else rows), 2
+        elif scope.kind == "comparison":
+            required = 2
         elif scope.kind != "rolling":
             raise MarketSqlResultError(
                 "Return needs explicit endpoints or a trading-session baseline"
@@ -356,10 +375,13 @@ def reference_inputs(
                 for row in grouped[ticker]
             ):
                 selected, status = [], "AMBIGUOUS_TRADE_TIME"
-        if task.operation == "calculate" and len({row["date"] for row in selected}) < len(selected):
+        if ((task.operation == "calculate" or is_exact_close_comparison(task))
+                and len({row["date"] for row in selected}) < len(selected)):
             selected, status = [], "AMBIGUOUS_SESSION"
         elif any(row["value"] is None for row in selected):
             status = "MISSING_METRIC"
+        elif is_exact_close_comparison(task) and any(row["value"] <= 0 for row in selected):
+            status = "INVALID_PRICE"
         if required and len(selected) < required and status != "AMBIGUOUS_SESSION":
             status = "INSUFFICIENT_COVERAGE"
         result[ticker] = {"status": status, "inputs": selected, "required_rows": required}

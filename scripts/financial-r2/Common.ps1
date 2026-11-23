@@ -10,6 +10,14 @@ function Get-MainR2Context {
     $taskSettings = Get-Content -LiteralPath $taskConfig -Raw | ConvertFrom-Json
     $taskDistro = $taskSettings.distro
     $taskPython = $taskSettings.host_python
+    $taskFrontendPort = if ($taskSettings.PSObject.Properties['frontend_port']) { $taskSettings.frontend_port } else { 5173 }
+    $taskBackendPort = if ($taskSettings.PSObject.Properties['backend_port']) { $taskSettings.backend_port } else { 8000 }
+    foreach ($taskPort in @($taskFrontendPort, $taskBackendPort)) {
+        if (($taskPort -isnot [int] -and $taskPort -isnot [long]) -or $taskPort -lt 1024 -or $taskPort -gt 65535) {
+            throw 'Set frontend_port and backend_port to integers between 1024 and 65535 in machine.json.'
+        }
+    }
+    if ($taskFrontendPort -eq $taskBackendPort) { throw 'Use different ports for the frontend and backend.' }
     if ($taskDistro -isnot [string] -or [string]::IsNullOrWhiteSpace($taskDistro) -or $taskPython -isnot [string] -or -not $taskPython.StartsWith('/')) {
         throw 'Set distro and an absolute Linux host_python path in machine.json.'
     }
@@ -20,6 +28,7 @@ function Get-MainR2Context {
     [pscustomobject]@{
         Repo = $taskRepo; LinuxRepo = $taskLinuxRepo[-1].Trim(); LinuxRuntime = $taskLinuxRuntime[-1].Trim()
         Distro = $taskDistro; Python = $taskPython; Local = $taskLocal
+        FrontendPort = $taskFrontendPort; BackendPort = $taskBackendPort
         Frontend = Join-Path $taskRepo 'frontend'
         FrontendScript = Join-Path $PSScriptRoot 'serve_frontend.mjs'
     }

@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
 
 ProgressSink = Callable[[dict[str, Any]], Awaitable[None]]
+_MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 
 class BackendQueryError(RuntimeError):
@@ -112,6 +113,27 @@ async def delete_backend_conversation(
         response.raise_for_status()
 
 
+async def financial_catalog_backend(
+    client: httpx.AsyncClient, api_root: str, *, capability: str
+) -> list:
+    """Read the registered reports without starting an analysis turn."""
+    response = await client.get(
+        api_root + "/api/v1/financial-reports",
+        headers=_conversation_headers(capability),
+        timeout=10,
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise BackendQueryError("invalid_financial_catalog") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("documents"), list):
+        raise BackendQueryError("invalid_financial_catalog")
+    if payload.get("enabled") is not True:
+        raise BackendQueryError("financial_catalog_unavailable")
+    return payload["documents"]
+
+
 async def query_backend(
     client: httpx.AsyncClient,
     api_root: str,
@@ -119,11 +141,13 @@ async def query_backend(
     question: str,
     user_id: str,
     force_refresh: bool = False,
+    news_mode: Literal["live", "snapshot"] | None = None,
     progress: ProgressSink | None = None,
     timeout_seconds: int = 90,
     conversation_id: str | None = None,
     client_turn_id: str | None = None,
     conversation_capability: str | None = None,
+    document_id: str | None = None,
 ) -> dict[str, Any]:
     """Read bounded SSE frames. Never retry a costly query after an ambiguous failure."""
     body = {
@@ -131,6 +155,11 @@ async def query_backend(
         "channel": "telegram",
         "options": {"force_refresh": force_refresh, "include_trace": True},
     }
+    if news_mode is not None:
+        body["options"]["news_mode"] = news_mode
+    if document_id:
+        body["context"] = {"document_id": document_id}
+        body["options"]["financial_new_question"] = True
     headers = {"X-User-ID": user_id, "Accept": "text/event-stream"}
     supplied = (conversation_id, client_turn_id, conversation_capability)
     if any(value is not None for value in supplied):
@@ -176,7 +205,7 @@ async def query_backend(
             elif line.startswith("data:"):
                 value = line[5:].lstrip(" ")
                 frame_size += len(value.encode("utf-8"))
-                if frame_size > 512_000:
+                if frame_size > _MAX_FRAME_BYTES:
                     raise BackendQueryError("frame_too_large")
                 data.append(value)
         raise BackendQueryError("incomplete_stream")
@@ -196,3 +225,40 @@ async def cached_price_backend(
     )
     response.raise_for_status()
     return validate_result(response.json())
+
+
+async def saved_news_backend(
+    client: httpx.AsyncClient,
+    api_root: str,
+    *,
+    ticker: str,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Read public saved-news metadata by canonical ticker."""
+    ticker = ticker.upper()
+    response = await client.get(
+        api_root + "/api/v1/query/news/library",
+        params={"ticker": ticker, "limit": limit},
+        timeout=10,
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise BackendQueryError("invalid_saved_news") from exc
+    rows = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) > limit:
+        raise BackendQueryError("invalid_saved_news")
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not all(isinstance(row.get(field), str) for field in ("title", "source", "url"))
+            or not isinstance(row.get("tickers"), list)
+            or ticker not in row["tickers"]
+            or any(
+                row.get(field) is not None and not isinstance(row[field], str)
+                for field in ("published_at", "updated_at", "available_at")
+            )
+        ):
+            raise BackendQueryError("invalid_saved_news")
+    return rows

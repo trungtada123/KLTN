@@ -43,6 +43,40 @@ def answer_ipo_question(document: NewsDocument) -> dict[str, object]:
     return NewsService().answer(query, [document], snapshot_id="controlled-news")
 
 
+@pytest.mark.parametrize(("topic", "planned_topics", "expected"), [
+    ("tin kinh doanh", [], {"operations"}),
+    ("tin kinh doanh", ["kinh doanh"], {"operations"}),
+    ("tin về hoạt động kinh doanh hoặc cổ tức", ["hoạt động kinh doanh", "cổ tức"],
+     {"operations", "dividend"}),
+    ("tin về doanh thu, hợp đồng hoặc hoạt động kinh doanh",
+     ["hoạt động kinh doanh", "doanh thu", "hợp đồng"], {"operations"}),
+    ("tin về doanh thu, hợp đồng hoặc hoạt động kinh doanh", [], {"operations"}),
+])
+def test_recent_business_news_requires_operating_evidence(topic, planned_topics, expected):
+    question = f"Trong 48 giờ qua FPT có {topic} gì mới? Tìm thêm trên web."
+    task = QueryTask(
+        task_id="business", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "FPT", "ticker": "FPT"}],
+        constraints={"source_mode": "live", "topics": planned_topics},
+    )
+    query = news_request_from_task(task, as_of=AS_OF, literal_question=question)
+    articles = [
+        article("price", "Cổ phiếu FPT mất vốn hóa", (
+            "Cổ phiếu FPT giảm 5% trong phiên. Hoạt động kinh doanh của FPT vẫn tăng trưởng."
+        ), tickers=["FPT"]),
+        article("operations", "FPT ký hợp đồng mới", (
+            "FPT ký hợp đồng cung cấp dịch vụ điện toán cho một nhà bán lẻ."
+        ), tickers=["FPT"]),
+        article("dividend", "FPT công bố lịch cổ tức", (
+            "FPT sẽ trả cổ tức bằng tiền mặt vào cuối tháng."
+        ), tickers=["FPT"]),
+    ]
+    result = NewsService().answer(query, articles, include_trace=True)
+    assert {row["url"].rsplit("/", 1)[-1] for row in result["_news_retrieval_top"]} == expected
+    assert result["claims"]
+    assert all("vốn hóa" not in claim["statement"] for claim in result["claims"])
+
+
 def test_two_named_partners_must_be_part_of_the_same_cooperation_passage():
     question = "Theo tin đã lưu, Samsung Wallet và ShopeePay hợp tác gì, ở thị trường nào?"
     task = QueryTask(

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import manage
-from bootstrap import digest
+from bootstrap import config, digest
 from launch import linux_artifacts
 from releases import ACTIVE, MANIFEST, catalog_matches, selected_releases, validate_release, write_json
 
@@ -116,6 +116,31 @@ class ArtifactPathChecks(unittest.TestCase):
             linux_artifacts(r"\\fileserver\shared\news", "FinAgentFinalV1")
 
 
+class PortChecks(unittest.TestCase):
+    def test_legacy_machine_configuration_keeps_default_ports(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            self.write_machine(runtime)
+            settings = config(runtime)
+        self.assertEqual((settings["frontend_port"], settings["backend_port"]), (5173, 8000))
+
+    def test_distinct_integration_ports_and_invalid_aliases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            self.write_machine(runtime, frontend_port=15173, backend_port=18000)
+            settings = config(runtime)
+            self.assertEqual((settings["frontend_port"], settings["backend_port"]), (15173, 18000))
+            self.write_machine(runtime, frontend_port=15173, backend_port=15173)
+            with self.assertRaisesRegex(ValueError, "must be different"):
+                config(runtime)
+
+    def write_machine(self, runtime, **ports):
+        machine = runtime / "local/machine.json"
+        machine.parent.mkdir(exist_ok=True)
+        write_json(machine, {"distro": "Ubuntu", "host_python": sys.executable,
+                             "home": str(runtime), **ports})
+
+
 class ReleaseChecks(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="kltn-r2-releases-")
@@ -123,6 +148,7 @@ class ReleaseChecks(unittest.TestCase):
         self.home = Path(self.temporary.name)
         self.state = self.home / "state"
         self.state.mkdir()
+        self.config = {"home": self.home, "backend_port": 18000}
 
     def make_release(self, name, *, include=None):
         bundle = self.home / name
@@ -166,10 +192,12 @@ class ReleaseChecks(unittest.TestCase):
         pdf = Path(release["bundle"]) / "assets/pdfs/report.pdf"
         catalog = {"catalog_release": release, "worker_startup": "warming",
                    "documents": [{"document_id": "candidate", "sha256": digest(pdf)}]}
-        with patch.object(manage.urllib.request, "urlopen"), patch.object(
+        with patch.object(manage.urllib.request, "urlopen") as urlopen, patch.object(
             manage.json, "load", return_value=catalog,
         ):
-            self.assertFalse(manage.http_catalog(release, ready=True))
+            self.assertFalse(manage.http_catalog(release, ready=True, port=18000))
+            self.assertEqual(urlopen.call_args.args[0].full_url,
+                             "http://127.0.0.1:18000/api/v1/financial-reports")
             catalog["worker_startup"] = "unavailable"
             with self.assertRaisesRegex(RuntimeError, "worker could not load"):
                 manage.http_catalog(release, ready=True)
@@ -187,7 +215,7 @@ class ReleaseChecks(unittest.TestCase):
         with patch.object(manage, "preflight"), patch.object(manage, "stop_owned") as stop, patch.object(
             manage, "start_backend", side_effect=[RuntimeError("wrong catalog"), None],
         ) as start, self.assertRaisesRegex(RuntimeError, "previous selection retained"):
-            manage.change_release(args, {"home": self.home}, self.home, self.home, {"financial": True}, True)
+            manage.change_release(args, self.config, self.home, self.home, {"financial": True}, True)
         self.assertEqual(stop.call_count, 1)
         self.assertEqual(start.call_args_list[0].args[-1], candidate)
         self.assertEqual(start.call_args_list[1].kwargs["release"], prior)
@@ -201,11 +229,11 @@ class ReleaseChecks(unittest.TestCase):
         write_json(descriptor, second)
         with patch.object(manage, "preflight"), patch.object(manage, "start_backend") as start:
             manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
-                                  {"home": self.home}, self.home, self.home, {}, False)
+                                  self.config, self.home, self.home, {}, False)
             self.assertEqual(selected_releases(self.home), {"active": second, "previous": first})
             # Corruption of the active pair cannot prevent validation of the rollback pair.
             Path(second["exact_index"]).write_text("{}")
-            manage.change_release(SimpleNamespace(mode="rollback"), {"home": self.home},
+            manage.change_release(SimpleNamespace(mode="rollback"), self.config,
                                   self.home, self.home, {}, False)
             self.assertEqual(selected_releases(self.home), {"active": first, "previous": second})
         self.assertEqual([call.args[-1] for call in start.call_args_list], [second, first])
@@ -217,7 +245,7 @@ class ReleaseChecks(unittest.TestCase):
         write_json(descriptor, self.make_release("unrelated"))
         with patch.object(manage, "stop_owned") as stop, self.assertRaisesRegex(RuntimeError, "Candidate omits"):
             manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
-                                  {"home": self.home}, self.home, self.home, {"financial": True}, True)
+                                  self.config, self.home, self.home, {"financial": True}, True)
         stop.assert_not_called()
 
     def test_ready_candidate_is_committed_after_interruption_without_another_restart(self):
@@ -230,9 +258,9 @@ class ReleaseChecks(unittest.TestCase):
             manage, "http_catalog", return_value=True,
         ) as serving, patch.object(manage, "stop_owned") as stop:
             manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
-                                  {"home": self.home}, self.home, self.home,
+                                  self.config, self.home, self.home,
                                   {"financial": True}, True)
-        serving.assert_called_once_with(candidate, ready=True)
+        serving.assert_called_once_with(candidate, ready=True, port=18000)
         stop.assert_not_called()
         self.assertEqual(selected_releases(self.home), {"active": candidate, "previous": prior})
 

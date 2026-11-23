@@ -7,6 +7,17 @@ from app.integrations.financial_report_selection import (
     select_report,
 )
 
+
+def test_explicit_full_year_does_not_use_a_quarterly_report():
+    question = (
+        "Theo báo cáo tài chính hợp nhất cả năm 2025 của FPT, "
+        "doanh thu thuần cả năm 2025 là bao nhiêu?"
+    )
+    interim = {"ticker": "FPT", "period": "Báo cáo hợp nhất quý 3 2026"}
+    annual = {"ticker": "FPT", "period": "Báo cáo hợp nhất năm 2025"}
+    assert filter_requested_report_editions([interim], question) == []
+    assert filter_requested_report_editions([interim, annual], question) == [annual]
+
 DOCS = [
     dict(document_id=doc, ticker=doc.upper(), period=period, status="ready")
     for doc, period in (
@@ -187,3 +198,17 @@ def test_explicit_reviewed_semiannual_requires_that_edition_and_assurance(title)
     assert filter_requested_report_editions([*docs, reviewed], annual_question) == [docs[0]]
     assert filter_requested_report_editions(docs, f"{question} Còn HPG thì sao?") is None
     assert filter_requested_report_editions(docs, "Xem tổng tài sản TCB sáu tháng 2025.") is None
+
+
+def test_explicit_interim_date_only_uses_the_requested_edition_and_scope():
+    docs = [
+        dict(document_id=doc, ticker="AAA", period=period, status="ready")
+        for doc, period in (
+            ("quarter", "Báo cáo hợp nhất quý 3 2026"),
+            ("separate", "Báo cáo riêng bán niên 2026"),
+        )
+    ]
+    question = "Theo đúng báo cáo hợp nhất giữa niên độ của AAA tại 30/06/2026, hàng tồn kho bao nhiêu?"
+    assert filter_requested_report_editions(docs, question) == []
+    interim = {**docs[0], "document_id": "interim", "period": "Báo cáo hợp nhất 6 tháng 2026"}
+    assert filter_requested_report_editions([*docs, interim], question) == [interim]

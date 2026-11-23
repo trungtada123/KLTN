@@ -7,6 +7,7 @@ import "./styles/concept-a.css";
 import "./styles/concept-pages.css";
 import "./styles/concept-chat.css";
 import "./styles/concept-connections.css";
+import "./styles/workspace.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

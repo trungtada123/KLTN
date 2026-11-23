@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import tempfile
+from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -33,6 +34,8 @@ from app.contexts.identity.application.credential_vault import (
     credential_fingerprint,
 )
 from app.contexts.market.application.service import calculate_technicals
+from app.contexts.market.application.technical_series import technical_series
+from app.contexts.market.application.etl_runs import begin_run, finish_run
 from app.contexts.market.application.snapshots import publish_market_snapshot
 from app.contexts.market.domain.models import PriceBar, QuoteEvent
 from app.contexts.market.domain.popular_symbols import POPULAR_SYMBOLS
@@ -65,6 +68,7 @@ from app.db.models import (
     MarketDataRevisionRecord,
     MarketFeatureBuildRecord,
     MarketFeatureRecord,
+    MarketEtlRunRecord,
     PriceBarRecord,
     ProviderAuthSessionRecord,
     ProviderCredentialRecord,
@@ -207,6 +211,30 @@ def _fresh_settings() -> Settings:
     # Do not use get_settings(): its lru_cache would hide new credentials added
     # to the ignored repository .env while this worker is waiting.
     return Settings()
+
+
+def _quality_reason(error: Exception) -> str:
+    """Emit a bounded reason code, never raw provider/HTTP/credential text."""
+    message = str(error).lower()
+    for fragment, code in (
+        ('not finite', 'non_finite_number'),
+        ('missing', 'missing_required_field'),
+        ('malformed row', 'malformed_row'),
+        ('conflicting duplicate', 'conflicting_duplicate'),
+        ('future data', 'future_timestamp'),
+        ('outside the requested range', 'out_of_range'),
+        ('different symbol', 'wrong_symbol'),
+        ('different ticker', 'wrong_symbol'),
+        ('no rows', 'empty_history'),
+        ('no daily history', 'empty_history'),
+        ('pagination', 'invalid_pagination'),
+        ('ohlc range', 'invalid_ohlc'),
+        ('volume', 'invalid_volume'),
+        ('not numeric', 'invalid_numeric'),
+    ):
+        if fragment in message:
+            return code
+    return 'provider_timeout' if isinstance(error, (TimeoutError, httpx.TimeoutException)) else 'source_error'
 
 
 def _credentials(settings: Settings) -> tuple[str, str]:
@@ -562,10 +590,17 @@ async def _fetch_one_history(
     start: datetime,
     end: datetime,
     available_at: datetime,
+    metrics: dict | None = None,
 ) -> list[PriceBar]:
     for attempt in range(3):
         try:
             payload = await client.ohlc(ticker, start, end, "1d")
+            if metrics is not None:
+                rows = payload.get('data', []) if isinstance(payload, dict) else payload
+                if isinstance(rows, dict):
+                    rows = next((rows[k] for k in ('ohlc','OHLC','items','Items','bars','Bars')
+                                 if isinstance(rows.get(k), list)), [])
+                metrics['received_count'] = len(rows) if isinstance(rows, list) else 0
             bars = normalize_ohlc(payload, ticker=ticker, available_at=available_at)
             ordered = _deduplicate_history_bars(ticker, bars)
             if any(bar.ticker != ticker for bar in ordered):
@@ -582,6 +617,9 @@ async def _fetch_one_history(
                 raise MarketWorkerDataError(
                     f"SSI history returned rows outside the requested range for {ticker}."
                 )
+            if metrics is not None:
+                metrics['accepted_count'] = len(ordered)
+                metrics['duplicate_count'] = len(bars)-len(ordered)
             return ordered
         except SsiV2HttpError as exc:
             if exc.status_code in {401, 403} or attempt == 2:
@@ -601,6 +639,7 @@ async def _fetch_histories(
     *,
     history_days: int,
     available_at: datetime,
+    quality: dict | None = None,
 ) -> tuple[dict[str, list[PriceBar]], dict[str, str]]:
     end = _market_time(available_at)
     start = end - timedelta(days=history_days)
@@ -610,15 +649,24 @@ async def _fetch_histories(
 
     async def one(ticker: str) -> None:
         async with semaphore:
+            metrics = {'received_count':0, 'accepted_count':0, 'rejected_count':0,
+                       'duplicate_count':0, 'status':'failed', 'reason':None}
+            if quality is not None:
+                quality[ticker] = metrics
             try:
-                bars = await _fetch_one_history(client, ticker, start, end, available_at)
+                bars = await _fetch_one_history(client, ticker, start, end, available_at, metrics)
                 if not bars:
                     raise MarketWorkerDataError(
                         f"SSI returned no daily history for {ticker} in the requested range."
                     )
                 histories[ticker] = bars
+                metrics['status'] = 'accepted'
             except Exception as exc:
                 failures[ticker] = _safe_error(exc)
+                metrics['received_count'] = max(metrics['received_count'],
+                    getattr(client, 'history_received_counts', {}).get(ticker, 0))
+                metrics.update(accepted_count=0, rejected_count=metrics['received_count'],
+                               duplicate_count=0, reason=_quality_reason(exc))
 
     await asyncio.gather(*(one(ticker) for ticker in tickers))
     return histories, failures
@@ -635,6 +683,11 @@ def _timestamp_key(value: datetime) -> str:
     """Compare DB timestamps consistently when SQLite drops timezone metadata."""
     aware = value.replace(tzinfo=_VN) if value.tzinfo is None else value
     return aware.astimezone(UTC).isoformat()
+
+
+def _stored_timestamp_key(value: datetime) -> str:
+    # Canonical historical persistence writes UTC; SQLite drops tzinfo.
+    return (value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)).isoformat()
 
 
 def _deduplicate_history_bars(ticker: str, bars: list[PriceBar]) -> list[PriceBar]:
@@ -686,6 +739,7 @@ def _persist_history(
     failed_tickers: dict[str, str],
     provider: str = _PROVIDER,
     protocol: str = "v2",
+    publish: bool = True,
 ) -> dict[str, Any]:
     # Protect direct persistence callers as well as the provider fetch boundary.
     # Identical repeats collapse; conflicting rows for one provider timestamp fail.
@@ -721,7 +775,7 @@ def _persist_history(
             "ticker": ticker,
             "bars": [
                 [
-                    bar.timestamp.isoformat(),
+                    _timestamp_key(bar.timestamp),
                     str(bar.open),
                     str(bar.high),
                     str(bar.low),
@@ -760,7 +814,7 @@ def _persist_history(
             source_hash=source_hash,
             content_hash=source_hash,
             retrieved_at=retrieved_at,
-            availability_policy="provider_available_at",
+            availability_policy="observed_at_retrieval",
             status="published" if complete else "staged",
         )
         session.add(revision)
@@ -797,7 +851,7 @@ def _persist_history(
             PriceBarRecord.instrument_id.in_(instrument_ids),
         )
     ).all()
-    existing_bars = {(row.instrument_id, _timestamp_key(row.ts)) for row in bar_rows}
+    existing_bars = {(row.instrument_id, _stored_timestamp_key(row.ts)) for row in bar_rows}
     feature_rows = session.execute(
         select(MarketFeatureRecord.instrument_id, MarketFeatureRecord.ts).where(
             MarketFeatureRecord.feature_build_id == feature_build.id,
@@ -805,7 +859,7 @@ def _persist_history(
             MarketFeatureRecord.instrument_id.in_(instrument_ids),
         )
     ).all()
-    existing_features = {(row.instrument_id, _timestamp_key(row.ts)) for row in feature_rows}
+    existing_features = {(row.instrument_id, _stored_timestamp_key(row.ts)) for row in feature_rows}
 
     bar_id = _next_sqlite_id(session, PriceBarRecord)
     feature_id = _next_sqlite_id(session, MarketFeatureRecord)
@@ -814,6 +868,9 @@ def _persist_history(
     for ticker in successful_tickers:
         instrument = instruments[ticker]
         ordered = sorted(histories[ticker], key=lambda bar: bar.timestamp)
+        indicators = technical_series(ordered) if any(
+            (instrument.id, _timestamp_key(bar.timestamp)) not in existing_features for bar in ordered
+        ) else []
         new_bars: list[PriceBarRecord] = []
         new_features: list[MarketFeatureRecord] = []
         for index, bar in enumerate(ordered):
@@ -823,7 +880,7 @@ def _persist_history(
                     "revision_id": revision.id,
                     "instrument_id": instrument.id,
                     "timeframe": "1D",
-                    "ts": bar.timestamp,
+                    "ts": _market_time(bar.timestamp).astimezone(UTC),
                     "open": bar.open,
                     "high": bar.high,
                     "low": bar.low,
@@ -841,12 +898,12 @@ def _persist_history(
                 existing_bars.add(key)
                 bars_inserted += 1
             if key not in existing_features:
-                technicals = calculate_technicals(ordered[: index + 1])
+                technicals = indicators[index]
                 values = {
                     "feature_build_id": feature_build.id,
                     "instrument_id": instrument.id,
                     "timeframe": "1D",
-                    "ts": bar.timestamp,
+                    "ts": _market_time(bar.timestamp).astimezone(UTC),
                     "sma20": technicals.sma20,
                     "sma50": technicals.sma50,
                     "sma200": technicals.sma200,
@@ -874,7 +931,7 @@ def _persist_history(
 
     snapshot_id: str | None = None
     dataset_slug = f"market-ssi-{protocol}"
-    if complete:
+    if complete and publish:
         snapshot_id = dataset_slug + "-" + source_hash[:24]
         existing_snapshot = session.get(DatasetSnapshotRecord, snapshot_id)
         if existing_snapshot is None:
@@ -1000,7 +1057,7 @@ def _parse_v3_trade_time(value: object) -> datetime:
         except ValueError:
             pass
     if parsed is None:
-        for pattern in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        for pattern in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
             try:
                 parsed = datetime.strptime(raw, pattern)
                 break
@@ -1081,6 +1138,7 @@ def _persist_quotes(
     quotes: list[tuple[str, QuoteEvent, str]],
     *,
     provider: str = _PROVIDER,
+    commit: bool = True,
 ) -> int:
     if not quotes:
         return 0
@@ -1123,9 +1181,13 @@ def _persist_quotes(
             values["id"] = next_id
             next_id += 1
         records.append(QuoteEventRecord(**values))
+        existing.add(event_id)
     if records:
         session.add_all(records)
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     return len(records)
 
 
@@ -1272,23 +1334,30 @@ async def _sync_history(
     history_days: int,
     protocol: str = "v2",
     provider: str = _PROVIDER,
+    etl_run_id: str | None = None,
 ) -> dict[str, Any]:
-    retrieved_at = datetime.now(UTC)
-    histories, failures = await _fetch_histories(
-        client, tickers, history_days=history_days, available_at=retrieved_at
-    )
-    with Session(engine, autoflush=False, expire_on_commit=False) as session:
-        result = _persist_history(
-            session,
-            histories=histories,
-            tickers=tickers,
-            history_days=history_days,
-            retrieved_at=retrieved_at,
-            failed_tickers=failures,
-            provider=provider,
-            protocol=protocol,
+    run_id = etl_run_id or begin_run(engine, provider=provider, tickers=tickers, history_days=history_days)
+    quality: dict = {}
+    try:
+        with Session(engine) as db:
+            requested_end = db.get(MarketEtlRunRecord, run_id).requested_end
+            if requested_end.tzinfo is None:
+                requested_end = requested_end.replace(tzinfo=UTC)
+        histories, failures = await _fetch_histories(
+            client, tickers, history_days=history_days, available_at=requested_end, quality=quality
         )
-    return result
+        retrieved_at = datetime.now(UTC)
+        histories = {ticker:[replace(bar, available_at=retrieved_at) for bar in bars]
+                     for ticker,bars in histories.items()}
+        with Session(engine, autoflush=False, expire_on_commit=False) as session:
+            result = _persist_history(session, histories=histories, tickers=tickers,
+                history_days=history_days, retrieved_at=retrieved_at, failed_tickers=failures,
+                provider=provider, protocol=protocol)
+        finish_run(engine, run_id, result=result, quality=quality)
+        return {**result, 'etl_run_id':run_id, 'quality':quality}
+    except BaseException as exc:
+        finish_run(engine, run_id, quality=quality, error_code=type(exc).__name__)
+        raise
 
 
 async def _sync_initial_quotes(
@@ -1315,7 +1384,7 @@ async def _sync_initial_quotes(
     }
 
 
-async def _run_one_attempt(
+async def _collect_one_attempt(
     *,
     engine: Any,
     history_days: int,
@@ -1325,6 +1394,7 @@ async def _run_one_attempt(
     token: str | None = None,
     protocol: str | None = None,
     provider: str | None = None,
+    etl_run_id: str | None = None,
 ) -> dict[str, Any]:
     _credentials(settings)
     protocol = protocol or _protocol(settings)
@@ -1346,6 +1416,7 @@ async def _run_one_attempt(
         history_days=history_days,
         protocol=protocol,
         provider=provider,
+        etl_run_id=etl_run_id,
     )
     quotes = await _sync_initial_quotes(engine, client, tickers, provider=provider)
     current_status.update(history)
@@ -1364,6 +1435,18 @@ async def _run_one_attempt(
     return current_status
 
 
+async def _run_one_attempt(**kwargs) -> dict[str, Any]:
+    settings = kwargs['settings']
+    provider = kwargs.get('provider') or _provider(kwargs.get('protocol') or _protocol(settings))
+    run_id = begin_run(kwargs['engine'], provider=provider, tickers=kwargs['tickers'],
+                       history_days=kwargs['history_days'])
+    try:
+        return await _collect_one_attempt(**kwargs, etl_run_id=run_id)
+    except BaseException as exc:
+        finish_run(kwargs['engine'], run_id, error_code=type(exc).__name__)
+        raise
+
+
 async def _periodic_history_sync(
     *,
     engine: Any,
@@ -1378,7 +1461,9 @@ async def _periodic_history_sync(
     delay = 24 * 60 * 60 if status.get("coverage_complete") else 60 * 60
     while True:
         await asyncio.sleep(delay)
+        refresh_run_id = None
         try:
+            refresh_run_id = begin_run(engine, provider=provider, tickers=tickers, history_days=history_days)
             fresh_settings, token = await _issue_token()
             client = _new_market_client(protocol, fresh_settings, token)
             result = await _sync_history(
@@ -1388,6 +1473,7 @@ async def _periodic_history_sync(
                 history_days=history_days,
                 protocol=protocol,
                 provider=provider,
+                etl_run_id=refresh_run_id,
             )
             status.update(result)
             status["history_refreshed_at"] = datetime.now(UTC).isoformat()
@@ -1407,8 +1493,12 @@ async def _periodic_history_sync(
             _write_status(status_path, status)
             delay = 24 * 60 * 60 if result.get("coverage_complete") else 60 * 60
         except asyncio.CancelledError:
+            if refresh_run_id is not None:
+                finish_run(engine, refresh_run_id, error_code="CancelledError")
             raise
         except Exception as exc:
+            if refresh_run_id is not None:
+                finish_run(engine, refresh_run_id, error_code=type(exc).__name__)
             status["last_error"] = _safe_error(exc)
             status["history_refresh_error_at"] = datetime.now(UTC).isoformat()
             status["updated_at"] = status["history_refresh_error_at"]
@@ -1672,7 +1762,6 @@ async def run_market_worker(
             continue
 
         try:
-            _fresh, token = await _issue_token(settings)
             engine = create_engine(settings.database_url, pool_pre_ping=True)
             base.update(
                 await _run_one_attempt(
@@ -1681,7 +1770,6 @@ async def run_market_worker(
                     tickers=selected,
                     status_path=path,
                     settings=settings,
-                    token=token,
                     protocol="v2" if protocol == "legacy_v2" else protocol,
                     provider=provider,
                 )

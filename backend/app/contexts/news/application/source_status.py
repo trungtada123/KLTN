@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
+import unicodedata
 
 _INTERRUPTION_MARKERS = (
     "discovery failed",
@@ -82,40 +84,79 @@ def discovery_outcome(
     }
 
 
-def source_status_lines(outcome: dict | None) -> list[str]:
+def _requested_freshness(question: str) -> str | None:
+    text = "".join(
+        char for char in unicodedata.normalize("NFD", question.casefold().replace("đ", "d"))
+        if not unicodedata.combining(char)
+    )
+    units = {
+        "gio": "giờ", "tieng": "giờ", "h": "giờ", "hour": "giờ", "hours": "giờ",
+        "ngay": "ngày", "day": "ngày", "days": "ngày",
+        "tuan": "tuần", "week": "tuần", "weeks": "tuần",
+        "thang": "tháng", "month": "tháng", "months": "tháng",
+    }
+    unit = "|".join(units)
+    relative = re.search(
+        rf"\b(?P<count>\d{{1,3}})\s*(?P<unit>{unit})\s+"
+        r"(?:qua|gan nhat|gan day|vua qua|tro lai day)\b",
+        text,
+    ) or re.search(rf"\b(?:last|past)\s+(?P<count>\d{{1,3}})\s*(?P<unit>{unit})\b", text)
+    # A bare hour window is common in short news requests (e.g. 'FPT 48h').
+    # A period such as '3 tháng đầu năm 2025' is not a request for current news.
+    bare_hours = re.search(
+        r"\b(?P<count>\d{1,3})\s*(?P<unit>gio|tieng|h|hours?)\b", text,
+    )
+    if bare_hours and re.search(r"\b(?:luc|vao|at)\s*$", text[:bare_hours.start()]):
+        bare_hours = None
+    relative = relative or bare_hours
+    if relative:
+        return f"trong {relative['count']} {units[relative['unit']]} qua"
+    for marker, label in (
+        ("hom nay", "hôm nay"), ("hom qua", "hôm qua"), ("today", "hôm nay"),
+        ("yesterday", "hôm qua"), ("tuan nay", "tuần này"), ("thang nay", "tháng này"),
+        ("gan day", "gần đây"), ("moi nhat", "mới nhất"), ("tin moi", "mới nhất"),
+        ("co gi moi", "mới nhất"), ("hien tai", "hiện tại"), ("den nay", "đến nay"),
+        ("latest", "mới nhất"), ("recent", "gần đây"), ("recently", "gần đây"),
+    ):
+        if re.search(r"(?<!\w)" + marker + r"(?!\w)", text):
+            return label
+    return None
+
+
+def source_status_lines(
+    outcome: dict | None, *, question: str | None = None, answer_supported: bool = False,
+    answer_has_specific_gap: bool = False,
+) -> list[str]:
+    """Show only source limits that change how the answer should be read.
+
+    Collection counts and article-version attribution remain in the structured
+    outcome for traces; they do not describe the publication date of the news.
+    """
     if not isinstance(outcome, dict):
         return []
     status = outcome.get("status")
-    versions = outcome.get("cited_versions") or {}
-    total = versions.get("total", 0)
-    attribution = []
-    if total and versions.get("previously_saved") == total:
-        attribution.append("Các bài được dẫn bên dưới đều đã có trong kho trước lượt này.")
-    elif versions.get("collected_this_turn"):
-        fresh = versions["collected_this_turn"]
-        attribution.append(f"Có {fresh} phiên bản bài được dẫn vừa thu nhận trong lượt này.")
     if status == "historical":
-        return [
-            "**Nguồn: dữ liệu tại mốc đã chọn.** Lượt này không tìm web; "
-            "chỉ dùng phiên bản nguồn đã có tại thời điểm phân tích.",
-        ]
+        return ["Dữ liệu tại mốc bạn chọn; không tìm thêm trên web."]
     if status == "not_requested":
-        return ["**Nguồn: kho đã lưu.** Lượt này không tìm thêm bài trên web."]
+        return ["Theo tin đã lưu trong kho; không tìm thêm trên web."]
+    if status in {"failed", "partial"} and question is not None:
+        freshness = _requested_freshness(question)
+        if freshness:
+            if status == "failed":
+                return [f"Chưa cập nhật được tin {freshness}; kết quả dựa trên kho đã lưu."]
+            return [
+                f"Chưa kiểm tra đầy đủ tin {freshness}; "
+                "kết quả dựa trên các nguồn đã đọc.",
+            ]
+        if answer_supported or answer_has_specific_gap:
+            # A failed ancillary feed does not weaken an already supported
+            # answer about an earlier event. A missing requested item is already
+            # explained beside that item. Diagnostics remain in outcome.
+            return []
     if status == "failed":
-        return [
-            "**Nguồn: cập nhật web chưa thực hiện được.** Mình tiếp tục dùng nguồn đã lưu; "
-            "chưa thể kết luận có hay không có tin mới trên web.",
-        ] + attribution
+        return ["Chưa cập nhật được tin trên web; kết quả dựa trên kho đã lưu."]
     if status == "partial":
-        return [
-            "**Nguồn: đã thử cập nhật web, nhưng kiểm tra chưa đầy đủ.** Một số nguồn hoặc "
-            "nội dung chưa đọc được; các nguồn dùng được vẫn được giữ để trả lời.",
-        ] + attribution
-    if status == "complete":
-        return [
-            "**Nguồn: đã cập nhật web và đối chiếu kho.** Kết quả trong phạm vi các nguồn "
-            "và thời gian đã kiểm, không phải toàn bộ tin trên web.",
-        ] + attribution
+        return ["Một số nguồn chưa đọc được; kết quả dựa trên các nguồn đã dẫn."]
     return []
 
 

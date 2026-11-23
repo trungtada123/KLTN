@@ -33,6 +33,152 @@ def document(key, text, title="NVIDIA update"):
     )
 
 
+@pytest.mark.parametrize("label", ["tin kinh doanh", "kinh doanh", "tin doanh nghiệp"])
+def test_latest_issuer_business_news_does_not_require_a_category_phrase_in_the_source(label):
+    question = (
+        "FPT có tin kinh doanh gì đáng chú ý trong 48 giờ qua? Tìm thêm trên web, "
+        "ghi ngày đăng và dẫn link từng bài. Nếu không cập nhật được, nói rõ phần nào đã kiểm được."
+    )
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "FPT", "ticker": "FPT"}],
+        time_scope={"kind": "rolling", "count": 48, "unit": "hours"},
+        constraints={"source_mode": "live", "topics": [label], "event": label},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    official = document(
+        "fpt-results",
+        "Lũy kế 10 tháng, FPT ghi nhận doanh thu 44.959 tỷ đồng và lợi nhuận trước thuế 9.954 tỷ đồng.",
+        title="FPT công bố doanh thu và lợi nhuận 10 tháng",
+    ).model_copy(update={"country": "VN"})
+
+    assert query.window_end - query.window_start == timedelta(hours=48)
+    assert not query.topics
+    assert [source.id for source in retrieve_news(query, [official]).documents] == [official.id]
+
+
+def test_latest_issuer_preserves_user_requested_product_topic():
+    question = "FPT có tin kinh doanh về nhà máy AI trong 48 giờ qua không?"
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "FPT", "ticker": "FPT"}],
+        time_scope={"kind": "rolling", "count": 48, "unit": "hours"},
+        constraints={"source_mode": "live", "topics": ["tin kinh doanh", "nhà máy AI"]},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    assert query.topics == ["nhà máy ai"]
+    assert query.search_focus.required_topic_groups
+
+
+@pytest.mark.parametrize("topic", ["phương án cổ tức", "phương án trả cổ tức", "kế hoạch cổ tức"])
+@pytest.mark.parametrize("planned_topics", [[], ["cổ tức"]])
+def test_archived_dividend_plan_matches_reporting_variants_on_the_exact_publication_day(
+    topic, planned_topics,
+):
+    question = (
+        f"Chỉ xem kho tin đã lưu. Tìm tin về {topic} của HPG đăng đúng ngày "
+        "08/04/2025, cho mình link bài gốc."
+    )
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "HPG", "ticker": "HPG"}],
+        time_scope={"kind": "date", "date": "2025-04-08"},
+        constraints={"source_mode": "saved", "event": topic, "topics": planned_topics},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    published = datetime(2025, 4, 8, 13, 30, 5, tzinfo=UTC)
+    wanted = document(
+        "dividend-plan", "Hòa Phát điều chỉnh phương án trả cổ tức bằng cổ phiếu với tỷ lệ 20%.",
+        title="HPG thông qua phương án chi trả cổ tức",
+    ).model_copy(update={"published_at": published, "country": "VN", "tickers": ["HPG"]})
+    rejected = [
+        document(
+            "next-day", "Hòa Phát công bố kế hoạch trả cổ tức khác cho cổ đông.",
+            title="HPG công bố kế hoạch cổ tức mới",
+        ).model_copy(update={
+            "published_at": published + timedelta(days=1), "country": "VN", "tickers": ["HPG"],
+        }),
+        document(
+            "different-issuer", "Techcombank điều chỉnh phương án trả cổ tức bằng cổ phiếu với tỷ lệ 20%.",
+            title="TCB thông qua phương án cổ tức",
+        ).model_copy(update={"published_at": published, "country": "VN", "tickers": ["TCB"]}),
+        document(
+            "different-event", "Hòa Phát thông qua phương án phát hành cổ phiếu riêng lẻ cho nhà đầu tư.",
+            title="HPG huy động vốn",
+        ).model_copy(update={"published_at": published, "country": "VN", "tickers": ["HPG"]}),
+    ]
+
+    assert query.window_basis == "publication" and query.explicit_window
+    assert query.window_start == datetime(2025, 4, 7, 17, tzinfo=UTC)
+    assert query.window_end == datetime(2025, 4, 8, 17, tzinfo=UTC)
+    assert [row.id for row in retrieve_news(query, [*rejected, wanted]).documents] == [wanted.id]
+    result = NewsService().answer(query, [*rejected, wanted])
+    assert result["status"] == "success"
+    assert result["claims"]
+    assert {
+        evidence["source_document_id"]
+        for claim in result["claims"] for evidence in claim["evidence"]
+    } == {wanted.id}
+
+
+@pytest.mark.parametrize("qualifier", ["tiền mặt", "bằng cổ phiếu"])
+def test_dividend_plan_aliases_keep_explicit_payment_qualifiers(qualifier):
+    topic = f"phương án cổ tức {qualifier}"
+    question = f"Chỉ xem kho tin đã lưu. Tìm tin {topic} của HPG đăng đúng ngày 08/04/2025."
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "HPG", "ticker": "HPG"}],
+        time_scope={"kind": "date", "date": "2025-04-08"},
+        constraints={"source_mode": "saved", "event": topic},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    unrelated = document(
+        "unqualified-dividend", "Hòa Phát điều chỉnh phương án trả cổ tức cho cổ đông.",
+        title="HPG điều chỉnh cổ tức",
+    ).model_copy(update={
+        "published_at": datetime(2025, 4, 8, 13, 30, tzinfo=UTC),
+        "country": "VN", "tickers": ["HPG"],
+    })
+    assert not retrieve_news(query, [unrelated]).documents
+
+
+def test_live_steel_partnership_matches_equivalent_reporting_and_excludes_unrelated_topics():
+    question = "Tin gì mới về hợp tác sản xuất thép của Hòa Phát trong 48 giờ qua?"
+    topic = "hợp tác sản xuất thép"
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": "Hòa Phát", "ticker": "HPG"}],
+        time_scope={"kind": "rolling", "count": 48, "unit": "hours"},
+        constraints={"source_mode": "live", "topics": [topic], "event": topic},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    articles = [
+        document("steel-partner", "Hòa Phát phối hợp với đối tác phát triển các mác thép mới."),
+        document("steel-sales", "Hòa Phát công bố sản lượng thép và dự báo nhu cầu."),
+        document("other-partnership", "Hòa Phát hợp tác đào tạo nhân sự ngành công nghệ."),
+    ]
+    articles = [row.model_copy(update={"country": "VN", "title": row.text}) for row in articles]
+    assert [row.id for row in retrieve_news(query, articles).documents] == ["steel-partner"]
+
+
+def test_archived_brand_ranking_matches_separate_issuer_articles_and_the_named_ranker():
+    question = "Trong kho tin, Forbes Việt Nam vinh danh thương hiệu ACB và SHB ở hạng nào?"
+    task = QueryTask(
+        task_id="news", service="news", operation="latest", interpreted_question=question,
+        entities=[{"mention": ticker, "ticker": ticker} for ticker in ("ACB", "SHB")],
+        constraints={"source_mode": "saved", "event": "Forbes Việt Nam vinh danh thương hiệu"},
+    )
+    query = news_request_from_task(task, as_of=NOW, literal_question=question)
+    docs = [
+        document("acb-brand", "Forbes Việt Nam vinh danh ACB trong Top 3 thương hiệu ngân hàng."),
+        document("shb-brand", "SHB đứng thứ 10 trong bảng xếp hạng thương hiệu của Forbes Việt Nam."),
+        document("other-ranker", "Brand Finance xếp hạng SHB trong Top 10 thương hiệu."),
+        document("unrelated-rank", "Forbes Việt Nam xếp hạng ACB theo số lượng chi nhánh."),
+    ]
+    docs = [row.model_copy(update={"country": "VN", "title": row.text}) for row in docs]
+    assert {row.id for row in retrieve_news(query, docs).documents} == {"acb-brand", "shb-brand"}
+
+
 def test_verification_never_fills_topk_with_other_entities_or_other_nvidia_events():
     wanted = document("wealth", "NVIDIA CEO Jensen Huang lost 15.1 billion dollars in wealth.")
     wrong_entity = document("trial", "A businessman lost 15 billion dollars.", "Shark trial")
@@ -213,8 +359,15 @@ def test_broad_company_news_excludes_school_match_without_excluding_sponsorship(
         "sponsorship", "FPT ký hợp đồng tài trợ giải bóng rổ học sinh.",
         "FPT ký hợp đồng tài trợ giải bóng rổ học sinh",
     ).model_copy(update={"country": "VN"})
+    round_only = document(
+        "school-round", "Tại Hà NộiTHPT FPT Tây Hà Nội thi đấu bán kết giải bóng rổ trẻ.",
+        "Bán kết nam: FPT Tây Hà Nội gặp Cầu Giấy",
+    ).model_copy(update={"country": "VN"})
     query = plan_news_query("Trong kho tin đã lưu, FPT có tin gì mới?", context_as_of=NOW)
-    assert [d.id for d in retrieve_news(query, [match, sponsor]).documents] == ["sponsorship"]
+    general = retrieve_news(query, [match, round_only, sponsor])
+    assert [d.id for d in general.documents] == ["sponsorship"]
+    sports = plan_news_query("Tin bóng rổ học sinh của FPT", context_as_of=NOW)
+    assert "school-round" in {d.id for d in retrieve_news(sports, [round_only, sponsor]).documents}
 
 
 @pytest.mark.asyncio
