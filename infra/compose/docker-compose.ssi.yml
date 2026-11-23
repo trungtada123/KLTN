@@ -1,0 +1,9 @@
+services:
+  api:
+    stop_grace_period: 35s
+    env_file: ${ASTROFI_SSI_ENV_FILE:?Set ASTROFI_SSI_ENV_FILE to the private SSI env file}
+    environment:
+      MARKET_DATA_MODE: live
+      MARKET_AUTO_ENABLED: "true"
+      MARKET_DATA_SNAPSHOT_ID: ""
+      SSI_LIVE_ENABLED: "true"

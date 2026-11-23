@@ -184,8 +184,11 @@ class TelegramBot:
         self.settings = settings
         self.token = settings.telegram_bot_token.strip()
         self._bot_id = self.token.partition(":")[0]
-        self.api_url = f"http://127.0.0.1:{settings.api_port}/api/v1/query"
-        self._api_root = self.api_url.rsplit("/api/v1/query", 1)[0]
+        self._api_root = (
+            settings.telegram_api_base_url.strip().rstrip("/")
+            or f"http://127.0.0.1:{settings.api_port}"
+        )
+        self.api_url = f"{self._api_root}/api/v1/query"
         self.web_url = safe_web_base_url(settings.telegram_web_url)
         if not self.web_url:
             raise ValueError("Invalid Telegram web URL")

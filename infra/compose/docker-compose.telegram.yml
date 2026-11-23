@@ -1,0 +1,32 @@
+x-telegram-env: &telegram-env
+  TELEGRAM_RUNTIME_MODE: worker
+  TELEGRAM_WEB_URL: ${ASTROFI_TELEGRAM_WEB_URL:?Set ASTROFI_TELEGRAM_WEB_URL to the HTTPS web URL}
+
+services:
+  api:
+    env_file: ${ASTROFI_TELEGRAM_ENV_FILE:?Set ASTROFI_TELEGRAM_ENV_FILE to the private Telegram env file}
+    environment:
+      <<: *telegram-env
+
+  telegram:
+    image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
+    pull_policy: never
+    command: ["python", "-m", "app.integrations.telegram"]
+    env_file: ${ASTROFI_TELEGRAM_ENV_FILE:?Set ASTROFI_TELEGRAM_ENV_FILE to the private Telegram env file}
+    environment:
+      <<: *telegram-env
+      DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
+      TELEGRAM_ENABLED: "true"
+      TELEGRAM_API_BASE_URL: http://api:8000
+      TELEGRAM_STATE_PATH: /var/lib/astrofi/telegram/state.sqlite3
+      ACCOUNT_AUTH_ENABLED: "true"
+      CREDENTIAL_STORAGE_MODE: database
+    volumes:
+      - telegram_state:/var/lib/astrofi/telegram
+    depends_on:
+      api:
+        condition: service_healthy
+        restart: true
+
+volumes:
+  telegram_state:

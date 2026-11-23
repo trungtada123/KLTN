@@ -121,6 +121,7 @@ class Settings(BaseSettings):
     telegram_requests_per_day: int = Field(default=500, ge=1, le=1000000)
     telegram_per_chat_per_minute: int = Field(default=5, ge=1, le=60)
     telegram_runtime_mode: str = Field(default="embedded", pattern="^(embedded|worker)$")
+    telegram_api_base_url: str = ""
     telegram_web_url: str = "https://app.trungai.io.vn"
     telegram_allowed_chat_ids: str = ""
     telegram_state_path: str = ".runtime/telegram/state.sqlite3"
