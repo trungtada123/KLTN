@@ -1060,45 +1060,39 @@ def test_exact_past_close_uses_verified_source_without_a_model_call(client, monk
     assert ("45.000" in body["answer"]) is available
 
 
-@pytest.mark.parametrize("client", [True], indirect=True)
-@pytest.mark.parametrize("second_available", [True, False])
-def test_same_session_closes_use_verified_prices_without_ai(client, monkeypatch, second_available):
-    browser, market, _ = client
-    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 23, 12, tzinfo=UTC)
+@pytest.mark.parametrize("provider_down", [False, True])
+def test_multiple_closes_on_one_date_require_model_sql(client, monkeypatch, provider_down):
+    browser, market, calls = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 24, 12, tzinfo=UTC)
     with closing(browser.app.dependency_overrides[get_db]()) as sessions:
         db = next(sessions)
         db.add(InstrumentRecord(id="instrument-b", ticker="BBB", exchange="HOSE",
                                 company_name="Beta", currency="VND", sector="General"))
         db.commit()
 
-    async def no_model(*args, **kwargs):
-        raise AssertionError("Explicit session and symbols should use published close sources")
-
-    async def close(task, **kwargs):
-        assert kwargs["prefer_scoped_sql"] and task.operation == "quote"
-        assert task.time_scope.date == date(2026, 11, 23)
-        assert [entity.ticker for entity in task.entities] == ["AAA", "BBB"]
-        entities = {
-            ticker: {"status": "ANSWERABLE", "value": Decimal(amount), "sample_count": 1,
-                     "inputs": [{"date": "2026-11-23", "value": Decimal(amount)}]}
-            for ticker, amount in (("AAA", 46850), ("BBB", 50300))
-        }
-        if not second_available:
-            entities["BBB"] = {"status": "NO_DATA", "inputs": [], "value": None}
-        return {"status": "complete" if second_available else "source_limited",
-                "market": {"entities": entities}}
-
-    monkeypatch.setattr(runtime, "interpret_question", no_model)
-    monkeypatch.setattr(runtime, "synthesize_answer", no_model)
-    monkeypatch.setattr(market, "execute", close)
     question = "So sánh giá đóng cửa AAA và BBB trong phiên 23/11/2026. Mỗi mã đóng cửa bao nhiêu?"
-    response = ask(browser, new_conversation(browser), question)
-    assert response.status_code == 200
-    result = response.json()
-    assert result["status"] == ("success" if second_available else "partial"), result
-    assert all(item in result["answer"] for item in ("AAA", "BBB", "46.850"))
-    assert ("50.300" in result["answer"]) is second_available
-    assert ("Chưa có đủ dữ liệu" in result["answer"]) is not second_available
+
+    async def execute(task, **kwargs):
+        assert task.operation == "query" and task.interpreted_question.startswith(question)
+        assert not kwargs.get("prefer_scoped_sql") and not kwargs.get("fallback_close")
+        trace = {"sql_origin": "model", "phase": "generating_sql"}
+        if provider_down:
+            return {"status": "unavailable", "reason": "market_ai_unavailable",
+                    "answer": "Dịch vụ AI chưa tạo được SQL.", "sql_trace": trace}
+        return {
+            "status": "complete", "sql_trace": trace,
+            "market_query": {
+                "columns": [{"name": "ticker", "kind": "text"}, {"name": "close", "kind": "number"}],
+                "rows": [{"ticker": "AAA", "close": "12300"}, {"ticker": "BBB", "close": "45600"}],
+            },
+        }
+
+    monkeypatch.setattr(market, "execute", execute)
+    result = ask(browser, new_conversation(browser), question).json()
+    assert [original for original, _ in calls] == [question]
+    assert result["sections"][0]["sql_trace"]["sql_origin"] == "model"
+    assert result["status"] == ("partial" if provider_down else "success")
+    assert ("market_query" in result["sections"][0]) is not provider_down
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)

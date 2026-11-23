@@ -66,26 +66,6 @@ _DATED_CLOSE = re.compile(
     r"(?:cua )?" + _PRICE_SUBJECT + r" (?:vao )?(?:ngay |phien )?"
     + _DATE.pattern + r"(?: (?:la )?bao nhieu(?: dong| vnd)?)?" + _PRICE_POLITENESS
 )
-_TICKER_SEPARATOR = r"(?:\s*,\s*(?:va\s+)?|\s+va\s+)"
-_TICKER_CODE = r"[a-z][a-z0-9&]{1,11}"
-_TICKER_LIST = rf"(?P<tickers>{_TICKER_CODE}(?:{_TICKER_SEPARATOR}{_TICKER_CODE}){{1,3}})"
-_CLOSE_AMOUNT = (
-    r"(?: (?:la )?bao nhieu(?: dong| vnd)?|[.?!] (?:moi ma|tung ma) dong cua bao nhieu)?"
-)
-_SAME_SESSION_CLOSE = (
-    re.compile(
-        r"(?:(?:hay )?so sanh |cho (?:minh|toi|tui)(?: xem| biet)? |xem |tra )?"
-        r"gia dong cua (?:cua )?(?:(?:tung |cac )?ma )?" + _TICKER_LIST
-        + r" (?:trong |vao )?(?:ngay |phien(?: giao dich)? )?(?P<day>" + _DATE.pattern
-        + r")" + _CLOSE_AMOUNT + _PRICE_POLITENESS
-    ),
-    re.compile(
-        r"(?:ngay |phien(?: giao dich)? )?(?P<day>" + _DATE.pattern + r")[, ]+"
-        r"(?:cho (?:minh|toi|tui)(?: xem| biet)? |xem |tra )?"
-        r"gia dong cua (?:cua )?(?:(?:tung |cac )?ma )?" + _TICKER_LIST
-        + _CLOSE_AMOUNT + _PRICE_POLITENESS
-    ),
-)
 _CLOSE_COMPARISON = re.compile(
     r"(?:hay |giup (?:minh|toi|tui) )?so sanh gia dong cua (?:cua )?"
     + _PRICE_SUBJECT + r" (?:trong )?(?:hai phien |2 phien )?(?:ngay |phien )?"
@@ -490,46 +470,12 @@ def _dated_market_close(question: str, context: dict) -> QueryTask | None:
 
 
 def recover_market_dated_close(question: str, context: dict, *, as_of: datetime) -> QueryPlan | None:
-    """Use verified published daily bars for an explicit session and registered tickers."""
+    """Use the published daily bar when an exact, past session was requested."""
     if context.get("selected_report") or len(question) > 400:
         return None
     task = _dated_market_close(question, context)
-    local_day = as_of.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
-    if task is not None:
-        if task.time_scope.date >= local_day:
-            return None
-        return QueryPlan(original_question=question, action="execute", tasks=[task])
-
-    text = fold_price_text(question).strip(" .?!")
-    match = next(
-        (item for pattern in _SAME_SESSION_CLOSE if (item := pattern.fullmatch(text))), None,
-    )
-    if not match:
+    if task is None or task.time_scope.date >= as_of.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date():
         return None
-    day = parse_price_request(match["day"]).requested_date
-    if day is None or day > local_day:
-        return None
-    tickers = [code.upper() for code in re.split(_TICKER_SEPARATOR, match["tickers"])]
-    known = {
-        row["ticker"]: row for row in context.get("entities", [])
-        if "market" in row.get("services", []) and row.get("ticker")
-    }
-    if len(set(tickers)) != len(tickers) or any(
-        ticker not in known or (ticker in AMBIGUOUS_TICKER_WORDS
-                               and not re.search(rf"\b{re.escape(ticker)}\b", question))
-        for ticker in tickers
-    ):
-        return None
-    task = QueryTask(
-        task_id="literal_market_close", service="market", operation="quote",
-        interpreted_question=question,
-        entities=[
-            {"mention": ticker, "ticker": ticker, "entity_id": known[ticker]["id"]}
-            for ticker in tickers
-        ],
-        metrics=["price_bars.close"], quote_kind="daily_close",
-        time_scope={"kind": "date", "date": day},
-    )
     return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 

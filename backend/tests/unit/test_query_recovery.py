@@ -615,36 +615,6 @@ def test_exact_past_close_keeps_ticker_and_day_without_capturing_other_market_in
         assert recover_market_dated_close(unbound, CONTEXT, as_of=clock) is None
 
 
-@pytest.mark.parametrize(("question", "tickers"), [
-    ("So sánh giá đóng cửa FPT và HPG trong phiên 23/11/2026. Mỗi mã đóng cửa bao nhiêu?",
-     ["FPT", "HPG"]),
-    ("Ngày 2026-11-23, cho tôi giá đóng cửa của từng mã HPG, FPT và SHS.",
-     ["HPG", "FPT", "SHS"]),
-])
-def test_same_session_close_binds_registered_tickers_and_explicit_date(question, tickers):
-    clock = datetime(2026, 11, 23, 12, tzinfo=UTC)
-    close = recover_market_dated_close(question, CONTEXT, as_of=clock)
-    [task] = close.tasks
-    assert [entity.ticker for entity in task.entities] == tickers
-    assert task.time_scope.date == date(2026, 11, 23)
-    assert task.operation == "quote" and task.quote_kind == "daily_close"
-
-
-@pytest.mark.parametrize("question", [
-    "So sánh giá đóng cửa FPT và HPG phiên gần nhất.",
-    "Giá đóng cửa FPT và HPG phiên 24/11/2026.",
-    "Giá đóng cửa FPT và HPG phiên 31/11/2026.",
-    "Giá đóng cửa FPT và ZZZ phiên 23/11/2026.",
-    "Giá đóng cửa FPT và FPT phiên 23/11/2026.",
-    "So sánh giá đóng cửa FPT và HPG phiên 23/11/2026 và 24/11/2026.",
-    "Giá đóng cửa FPT và HPG phiên 23/11/2026. Khối lượng bao nhiêu?",
-])
-def test_same_session_close_does_not_capture_other_market_requests(question):
-    assert recover_market_dated_close(
-        question, CONTEXT, as_of=datetime(2026, 11, 23, 12, tzinfo=UTC),
-    ) is None
-
-
 def test_recovers_three_independent_requests_without_losing_dates_or_saved_mode():
     plan, partial = recover_explicit_plan(
         "Cho mình giá đóng cửa HPG phiên 06/11/2026, hạng mục giải thưởng của FPT AI Factory "
