@@ -11,6 +11,8 @@ from app.contexts.query.application.answer_synthesis_evidence import (
     summary_is_limited,
     synthesis_evidence,
 )
+from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiRateLimitError
+from app.core.operations_status import record_gemini_stage
 
 _KINDS = ["number", "excerpt", "compare", "sign_change", "explanation"]
 _SCHEMA = {
@@ -293,6 +295,7 @@ async def synthesize_answer(
     request_timeout_seconds: float = 24.0,
 ) -> tuple[dict | None, str | None]:
     """Make one bounded call. Preserve the verified branch output on failure."""
+    attempted = False
     try:
         evidence = synthesis_evidence(sections)
         if not evidence:
@@ -312,6 +315,7 @@ async def synthesize_answer(
             )
         prompt = instructions + "\n" + json.dumps(payload, ensure_ascii=False)
         async with asyncio.timeout(remaining):
+            attempted = True
             gateway._allow(user_id, calls=1)
             draft = await gateway._generate(prompt, response_schema=_SCHEMA, max_output_tokens=1200)
         result = _render_draft(draft, evidence)
@@ -324,12 +328,20 @@ async def synthesize_answer(
         if any(section.get("status") != "complete" or section.get("task_id") not in evidence_tasks
                for section in sections):
             result["answer"] += "\n\nCác yêu cầu còn giới hạn và nguồn chi tiết nằm bên dưới."
+        record_gemini_stage("synthesis", "ok")
         return result, None
     except asyncio.CancelledError:
         raise
-    except TimeoutError:
+    except TimeoutError as exc:
+        if attempted:
+            record_gemini_stage("synthesis", "timeout", error=exc)
         return None, "query_synthesis_timeout"
-    except (ArithmeticError, KeyError, TypeError, ValueError):
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        if attempted:
+            record_gemini_stage("synthesis", "rejected", error=exc)
         return None, "query_synthesis_rejected"
-    except Exception:
+    except Exception as exc:
+        if attempted:
+            status = "rate_limited" if isinstance(exc, GeminiRateLimitError) else "failed"
+            record_gemini_stage("synthesis", status, error=exc)
         return None, "query_synthesis_unavailable"

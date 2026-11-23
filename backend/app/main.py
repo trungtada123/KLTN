@@ -11,6 +11,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.api.v1.router import api_router
 from app.core.config import get_settings, split_csv
 from app.core.gemini_pool_budget import GeminiPoolBudgetMiddleware
+from app.core.operations_status import publish_operations_status
 from app.integrations.financial_reports import FinancialReports
 from app.integrations.telegram_bot import run_telegram_bot
 
@@ -27,6 +28,10 @@ async def lifespan(_app: FastAPI):
         market_task = asyncio.create_task(supervise_market())
     reports = FinancialReports(settings)
     _app.state.financial_reports = reports
+    operations_status = (
+        asyncio.create_task(publish_operations_status(settings, reports))
+        if settings.operations_status_dir is not None else None
+    )
     report_warmup = (
         asyncio.create_task(asyncio.to_thread(reports.prewarm))
         if settings.financial_reports_enabled and settings.financial_reports_prewarm
@@ -44,6 +49,12 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        if operations_status is not None:
+            operations_status.cancel()
+            try:
+                await operations_status
+            except asyncio.CancelledError:
+                pass
         if market_task is not None:
             market_task.cancel()
             try:

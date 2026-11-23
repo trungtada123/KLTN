@@ -40,6 +40,9 @@ def configure(repo: Path, runtime: Path, financial: bool, descriptor: Path | Non
     base = Settings()
     cfg = config(runtime)
     frontend_port = cfg["frontend_port"]
+    os.environ.setdefault(
+        "OPERATIONS_STATUS_DIR", str(base.operations_status_dir or repo / ".runtime/operations-status")
+    )
     os.environ.update(
         QUERY_ROUTER_MODE="ai",
         MARKET_QUERY_ENGINE="text_to_sql",

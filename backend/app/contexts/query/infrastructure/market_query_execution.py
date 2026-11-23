@@ -11,6 +11,8 @@ from app.contexts.query.infrastructure.market_sql_execution import _bounded_rows
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable, GeminiRateLimitError
 from app.contexts.query.application.progress import report_progress
+from app.core.config import get_settings
+from app.core.operations_status import record_gemini_stage
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -122,6 +124,24 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         return prepared
 
     audit.update(status="STARTED", mode="question_led_text_to_sql", sql_origin="model")
+    async def generate(stage, *, samples, previous_draft=None, feedback=None):
+        model = get_settings().gemini_model
+        try:
+            draft = await generate_market_query(
+                market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
+                market_samples=samples, gateway=gateway, user_id=user_id,
+                previous_draft=previous_draft, repair_feedback=feedback,
+            )
+        except (TimeoutError, ValueError, GeminiRateLimitError, GeminiUnavailable) as exc:
+            status = {
+                TimeoutError: "timeout", GeminiRateLimitError: "rate_limited", ValueError: "rejected",
+            }
+            outcome = next((name for kind, name in status.items() if isinstance(exc, kind)), "failed")
+            record_gemini_stage(stage, outcome, error=exc, model=model)
+            raise
+        record_gemini_stage(stage, "ok", model=model)
+        return draft
+
     try:
         async with engine.connect() as connection:
             async with connection.begin():
@@ -149,9 +169,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         cap=3, byte_cap=100000)
                 audit["phase"] = "generating_sql"
                 report_progress("market", "running", "AI đang sinh SQL từ câu hỏi và schema")
-                draft = await generate_market_query(
-                    market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id)
+                draft = await generate("sql_generation", samples=samples)
                 audit["initial_sql"] = draft.sql
                 try:
                     prepared = prepare(draft)
@@ -162,10 +180,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
-                reviewed = await generate_market_query(
-                    market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id, previous_draft=draft,
-                    repair_feedback=feedback)
+                reviewed = await generate("sql_review", samples=samples, previous_draft=draft, feedback=feedback)
                 audit["model_review"] = {"performed": True, "sql_changed": reviewed.sql != draft.sql}
                 if reviewed != draft:
                     prepared = None
@@ -201,10 +216,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
                         audit["phase"] = "repairing_sql"
                         report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
-                        draft = await generate_market_query(
-                            market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                            market_samples=samples, gateway=gateway, user_id=user_id,
-                            previous_draft=draft, repair_feedback=feedback)
+                        draft = await generate("sql_repair", samples=samples, previous_draft=draft, feedback=feedback)
                         prepared = None
                 result = {"columns": [column.model_dump() for column in draft.columns],
                           "rows": rows, "row_count": len(rows),

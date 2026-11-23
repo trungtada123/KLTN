@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     admin_allowed_hosts: str = "localhost,127.0.0.1,testserver"
     admin_session_minutes: int = Field(default=480, ge=15, le=720)
     admin_idle_minutes: int = Field(default=30, ge=5, le=60)
+    admin_financial_release: Path | None = None
+    admin_financial_update_receipt: Path | None = None
+    operations_status_dir: Path | None = None
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
     market_data_mode: str = "fixture"
     market_auto_enabled: bool = True
