@@ -190,13 +190,19 @@ async def test_v3_auth_uses_api_pair_without_consumer_or_signing_keys(monkeypatc
     ]
 
 
-def test_v3_trade_keeps_provider_price_volume_and_event_availability_distinct() -> None:
+@pytest.mark.parametrize(("provider_time", "microsecond"), [
+    ("2026/10/03 10:59:59", 0),
+    ("2026/10/03 10:59:59.379", 379000),
+])
+def test_v3_trade_keeps_provider_price_volume_and_event_availability_distinct(
+    provider_time: str, microsecond: int,
+) -> None:
     event = SimpleNamespace(
         topic="trade.FPT",
         received_at=datetime(2026, 10, 3, 4, 0, tzinfo=UTC),
         content={
             "s": "FPT",
-            "t": "2026/10/03 10:59:59",
+            "t": provider_time,
             "p": "45.50",
             "q": 25,
             "si": "B",
@@ -209,7 +215,7 @@ def test_v3_trade_keeps_provider_price_volume_and_event_availability_distinct() 
     assert parsed is not None
     assert parsed[1].price == Decimal("45.50")
     assert parsed[1].volume == 950000
-    assert parsed[1].event_time == datetime(2026, 10, 3, 3, 59, 59, tzinfo=UTC)
+    assert parsed[1].event_time == datetime(2026, 10, 3, 3, 59, 59, microsecond, tzinfo=UTC)
     assert parsed[1].available_at == event.received_at
     assert parsed[1].channel == "ssi_v3_trade"
 

@@ -1057,7 +1057,7 @@ def _parse_v3_trade_time(value: object) -> datetime:
         except ValueError:
             pass
     if parsed is None:
-        for pattern in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        for pattern in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
             try:
                 parsed = datetime.strptime(raw, pattern)
                 break
