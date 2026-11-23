@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -214,6 +215,9 @@ def catalog_status(
 
     query_ticker = ticker.strip().upper()
     query_period = fold(period.strip())
+    if query_period.count("/") == 2:
+        with suppress(ValueError):
+            query_period = datetime.strptime(query_period, "%d/%m/%Y").date().isoformat()
     documents = [
         {**doc, "period_end": _registered_end(catalog, doc)} for doc in catalog.documents
         if (not query_ticker or (doc.get("ticker") or "").upper() == query_ticker)

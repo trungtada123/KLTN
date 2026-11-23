@@ -124,7 +124,8 @@ def test_catalog_filters_reports_and_exposes_only_safe_etl_metadata(installed):
     report = body["items"][0]
     assert report["document_id"] == DOC_ID and report["index_state"] == "confirmed"
     assert report["period_end"] == "2025-06-30"
-    assert client.get(BASE + "/catalog", params={"period": "2025-06-30"}).json()["total"] == 1
+    for period in ("2025-06-30", "30/06/2025"):
+        assert client.get(BASE + "/catalog", params={"period": period}).json()["total"] == 1
     assert client.get(report["pdf_url"]).content == PDF
     assert body["update"] == {
         "observed_at": "2026-11-22T08:30:00+07:00",
