@@ -491,8 +491,8 @@
   font: 600 16px/1.5 var(--chat-ui);
 }
 .market-answer-facts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 1px;
   margin: 14px 0 0;
   overflow: hidden;
@@ -501,10 +501,12 @@
   background: var(--border-subtle);
 }
 .market-answer-facts > div {
+  flex: 1 1 min(100%, 140px);
   min-width: 0;
   padding: 12px 14px;
   background: var(--bg-canvas);
 }
+.market-answer-facts:has(> :nth-child(5):last-child) > div { flex-basis: max(min(100%, 140px), 30%); }
 .market-answer-facts dt {
   margin-bottom: 4px;
   color: var(--text-secondary);

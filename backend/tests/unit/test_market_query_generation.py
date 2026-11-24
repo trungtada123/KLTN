@@ -115,3 +115,20 @@ def test_postgres_repair_feedback_does_not_include_raw_internal_error_or_paramet
     assert "PRIVATE_SENTINEL" not in json.dumps(feedback)
     assert "private_accounts" not in json.dumps(feedback)
     assert "internal_schema" not in json.dumps(feedback)
+
+
+@pytest.mark.parametrize("question,sources,valid", [
+    ("XYZ đóng cửa cao nhất vào ngày nào?", ("price_bars.close", "price_bars.ts"), True),
+    ("Giá đóng cửa cao nhất trong kỳ của XYZ là bao nhiêu?", ("price_bars.high", "price_bars.close"), False),
+    ("Phiên nào XYZ đóng cửa thấp nhất?", ("price_bars.low",), False),
+    ("Tìm giá cao nhất trong phiên của XYZ", ("price_bars.high",), True),
+    ("So đỉnh đóng cửa với giá cao nhất trong phiên", ("price_bars.close", "price_bars.high"), True),
+])
+def test_explicit_close_extremes_cannot_use_intraday_values_as_closes(question, sources, valid):
+    from app.contexts.query.infrastructure.market_query_execution import _check_closing_extreme
+
+    if valid:
+        _check_closing_extreme(question, sources)
+    else:
+        with pytest.raises(ValueError, match="price_bars.close"):
+            _check_closing_extreme(question, sources)

@@ -1,8 +1,10 @@
 """Execute question-led SQL without selecting operands or replacing model SQL."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
+from app.contexts.market.application.price_request import fold_price_text
 from app.contexts.query.application.market_sql_results import VN
 from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.market_query_generation import generate_market_query
@@ -17,6 +19,27 @@ from sqlalchemy.exc import DBAPIError
 
 class MarketQueryResultLimit(ValueError):
     """Do not let repair silently shrink a requested complete result."""
+
+
+_CLOSE_EXTREME = re.compile(
+    r"\b(?:dong cua (?:cao|thap) nhat|(?:dinh|day) (?:gia )?dong cua|"
+    r"(?:highest|lowest|peak) clos(?:e|ing price)|closing (?:high|low))\b"
+)
+_INTRADAY_EXTREME = re.compile(
+    r"\b(?:gia (?:cao|thap) nhat|trong phien|intraday|high of the session|low of the session)\b"
+)
+
+
+def _check_closing_extreme(question: str, sources: tuple[str, ...]) -> None:
+    """Check lineage when the question explicitly asks for a closing-price extreme."""
+    normalized = fold_price_text(question)
+    if not _CLOSE_EXTREME.search(normalized) or _INTRADAY_EXTREME.search(normalized):
+        return
+    if "price_bars.close" not in sources or {"price_bars.high", "price_bars.low"}.intersection(sources):
+        raise ValueError(
+            "The requested highest or lowest closing price must use price_bars.close for the extreme "
+            "price, its trading date and all derived changes. Do not substitute the intraday high or low."
+        )
 
 
 def _repair_feedback(error):
@@ -186,6 +209,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         audit["phase"] = "validating_sql"
                         if prepared is None:
                             prepared = prepare(draft)
+                        _check_closing_extreme(question, prepared.source_columns)
                         audit.update(executed_sql=prepared.executed_sql,
                                      column_lineage=prepared.column_lineage,
                                      source_columns=prepared.source_columns)

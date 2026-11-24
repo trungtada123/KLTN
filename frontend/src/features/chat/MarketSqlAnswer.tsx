@@ -5,8 +5,8 @@ import { hasSimulatedMarketClaims } from "../news/newsPresentation";
 
 type MarketQuery = NonNullable<QuerySection["market_query"]>;
 type Column = MarketQuery["columns"][number];
-type ComparisonRow = { ticker: string; start: unknown; end: unknown; change: number; rawChange: unknown };
-type Comparison = { period: string | null; rows: ComparisonRow[]; unit: string; prices: [Column, Column] };
+type ComparisonRow = { ticker: string; start: unknown; end: unknown; delta?: unknown; change: number; rawChange: unknown };
+type Comparison = { days: [string, string] | null; rows: ComparisonRow[]; unit: string; prices: [Column, Column]; delta?: Column };
 
 const PERCENT = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const MARKET_DATE = new Intl.DateTimeFormat("vi-VN", {
@@ -88,15 +88,16 @@ function displayLabel(column: Column): string {
     return `Đóng cửa ${tradingDay}`;
   }
   const compactLabels: [RegExp, string][] = [
-    [/^số phiên giao dịch(?:\b|$)/i, "Số phiên"],
+    [/^số (?:lượng )?phiên giao dịch(?:\b|$)/i, "Số phiên"],
     [/^tổng khối lượng(?:\s+cổ phiếu)?\s+giao dịch(?:\b|$)/i, "Tổng khối lượng"],
     [/^khối lượng giao dịch bình quân\s+mỗi phiên(?:\b|$)/i, "Bình quân mỗi phiên"],
     [/^ngày có khối lượng giao dịch (?:cao|lớn) nhất(?:\b|$)/i, "Phiên có khối lượng cao nhất"],
+    [/^khối lượng giao dịch của phiên (?:cao|lớn) nhất(?:\b|$)/i, "Khối lượng phiên cao nhất"],
     [/^ngày có mức giá đóng cửa cao nhất(?:\b|$)/i, "Ngày đạt đỉnh"],
     [/^(?:mức )?giá đóng cửa cao nhất(?:\b|$)/i, "Giá đóng cửa cao nhất"],
     [/^ngày giao dịch cuối kỳ(?:\b|$)/i, "Ngày cuối kỳ"],
-    [/^mức thay đổi (?:tuyệt đối )?về giá(?:\b|$)/i, "Chênh lệch giá"],
-    [/^tỷ lệ phần trăm thay đổi giá(?:\b|$)/i, "Thay đổi (%)"],
+    [/^mức thay đổi (?:tuyệt đối )?(?:về )?giá(?:\b|$)/i, "Chênh lệch giá"],
+    [/^tỷ lệ phần trăm (?:thay đổi giá|giá thay đổi)(?:\b|$)/i, "Thay đổi (%)"],
     [/^tỷ lệ phần trăm giá cuối kỳ thấp hơn(?:\b|$)/i, "Thấp hơn đỉnh"],
   ];
   return compactLabels.find(([pattern]) => pattern.test(label))?.[1] ?? label;
@@ -122,20 +123,25 @@ export function marketCloseComparison(section?: QuerySection): Comparison | null
     CURRENCY_NAMES.includes(column.name) || lineage?.[column.name]?.includes("instruments.currency")
   ));
   const dates = query.columns.filter(column => column.kind === "date");
-  const prices = query.columns.filter(column => column.kind === "number" && marketUnit(column) !== "%" && (
+  const deltaColumns = query.columns.filter(column => column.kind === "number" && marketUnit(column) !== "%"
+    && (/^(?:mức )?(?:thay đổi|chênh lệch) (?:tuyệt đối )?(?:về )?giá(?:\b|$)/i.test(column.description)
+      || /(?:^|_)(?:price_delta|price_change|change_amount|chenh_lech_gia|thay_doi_gia)(?:_|$)/i.test(column.name)));
+  const prices = query.columns.filter(column => column.kind === "number" && marketUnit(column) !== "%"
+    && !deltaColumns.includes(column) && (
     lineage?.[column.name]?.includes("price_bars.close") || /\bclose\b/i.test(column.name.replaceAll("_", " "))
     || /(?:^|\s)giá đóng cửa(?=\s|$)/i.test(column.description)
   ));
   const changes = query.columns.filter(column => column.kind === "number" && marketUnit(column) === "%");
-  if (!ticker || (dates.length !== 0 && dates.length !== 2) || prices.length !== 2 ||
-      changes.length !== 1 || query.columns.length !== 4 + dates.length + Number(Boolean(currency))) return null;
+  if (!ticker || (dates.length !== 0 && dates.length !== 2) || prices.length !== 2 || deltaColumns.length > 1 ||
+      changes.length !== 1 || query.columns.length !== 4 + dates.length + deltaColumns.length + Number(Boolean(currency))) return null;
   const [from, to] = dates;
   const [start, end] = prices;
   const [change] = changes;
+  const [delta] = deltaColumns;
   const first = query.rows[0];
   if (!start || !end || !change || !first) return null;
   const unit = marketUnit(start);
-  if (!unit || unit !== marketUnit(end)) return null;
+  if (!unit || unit !== marketUnit(end) || (delta && unit !== marketUnit(delta))) return null;
   const currencyCode = currency ? first[currency.name] : null;
   if (currency && (typeof currencyCode !== "string" || !/^[A-Z]{3}$/.test(currencyCode))) return null;
   const firstDay = from ? marketDate(first[from.name]) : null;
@@ -154,13 +160,20 @@ export function marketCloseComparison(section?: QuerySection): Comparison | null
         (from && marketDate(row[from.name]) !== firstDay) || (to && marketDate(row[to.name]) !== lastDay) ||
         opening === null || closing === null || pct === null || opening <= 0 || closing <= 0 ||
         Math.abs((closing / opening - 1) * 100 - pct) > 0.005) return null;
+    const rawDelta = delta ? row[delta.name] : undefined;
+    if (delta) {
+      const changeAmount = finiteNumber(rawDelta);
+      const observed = closing - opening;
+      if (changeAmount === null || Math.min(Math.abs(changeAmount - observed),
+        Math.abs(changeAmount - Math.abs(observed))) > 0.005) return null;
+    }
     symbols.add(symbol);
-    rows.push({ ticker: symbol, start: row[start.name], end: row[end.name], change: pct, rawChange: row[change.name] });
+    rows.push({ ticker: symbol, start: row[start.name], end: row[end.name], delta: rawDelta,
+      change: pct, rawChange: row[change.name] });
   }
   const shownUnit = currencyCode && currencyCode !== "VND" && !unit.includes(String(currencyCode))
     ? `${unit} · ${String(currencyCode)}` : unit;
-  const period = firstDay && lastDay ? `${firstDay} – ${lastDay}` : null;
-  return { period, rows, unit: shownUnit, prices: [start, end] };
+  return { days: firstDay && lastDay ? [firstDay, lastDay] : null, rows, unit: shownUnit, prices: [start, end], delta };
 }
 
 function comparisonHeadline(rows: ComparisonRow[]): string {
@@ -202,12 +215,12 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
   const isSigned = (column: Column) => query.verification !== "scoped_session_range" && signedPercentage(column);
   const takeaway = conclusion || query.conclusion;
   const title = comparison
-    ? (comparison.period && !takeaway ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa")
+    ? (comparison.days && !takeaway ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa")
     : simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường";
   return <section className="chat-answer market-sql-answer" aria-label="Kết quả thị trường">
     {comparison ? <header className="market-answer-heading">
       <h3>{title}</h3>
-      <p>{comparison.period && `${comparison.period} · `}Giá đóng cửa, {comparison.unit}</p>
+      <p>Giá đóng cửa · {comparison.unit}</p>
     </header> : <h3 className="chat-answer-kicker">{title}</h3>}
     {comparison && simulated && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
     {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
@@ -229,11 +242,14 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
       })}
     </dl> : query.rows.length > 0 && <div className="market-answer-table" tabIndex={0} aria-label="Bảng số liệu thị trường">
       {comparison ? <table className="market-answer-comparison">
-        <thead><tr><th scope="col">Mã</th><th scope="col">Đầu kỳ</th><th scope="col">Cuối kỳ</th><th scope="col">Thay đổi</th></tr></thead>
+        <thead><tr><th scope="col">Mã</th><th scope="col">{comparison.days?.[0] ?? "Đầu kỳ"}</th>
+          <th scope="col">{comparison.days?.[1] ?? "Cuối kỳ"}</th>
+          {comparison.delta && <th scope="col">Chênh lệch</th>}<th scope="col">Thay đổi (%)</th></tr></thead>
         <tbody>{comparison.rows.map(row => <tr key={row.ticker}>
           <th scope="row">{row.ticker}</th>
           <td title={String(row.start)}>{displayCell(row.start, comparison.prices[0])}</td>
           <td title={String(row.end)}>{displayCell(row.end, comparison.prices[1])}</td>
+          {comparison.delta && <td title={String(row.delta)}>{displayCell(row.delta, comparison.delta)}</td>}
           <td className={priceTone(row.change)} title={String(row.rawChange)}>{formatPercent(row.change)}</td>
         </tr>)}</tbody>
       </table> : <table>

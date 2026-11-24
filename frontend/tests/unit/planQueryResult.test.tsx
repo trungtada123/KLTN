@@ -142,6 +142,20 @@ describe("plan results", () => {
     expect(html).toContain("snapshot-prices");
   });
 
+  it("keeps the cash difference when two tickers share the same sessions and price unit", () => {
+    const query = priceComparison.market_query!;
+    const section: QuerySection = { ...priceComparison, market_query: { ...query,
+      columns: [...query.columns,
+        { name: "price_delta", description: "Mức thay đổi giá bằng đồng", kind: "number", unit: "đồng/cổ phiếu" }],
+      rows: query.rows.map((row, index) => ({ ...row, price_delta: index === 0 ? -12400 : -5600 })),
+    } };
+    const html = renderResult({ ...base, status: "success", sections: [section] });
+    expect(html).toContain('class="market-answer-comparison"');
+    expect(html.match(/20\/10\/2026/g)).toHaveLength(1);
+    expect(html).toContain("Chênh lệch");
+    expect(html).toContain(">-12.400</td>");
+  });
+
   it("keeps unequal or missing trading periods visible without a comparison headline", () => {
     const original = priceComparison.market_query!;
     const rows = original.rows.map((row, index) => index === 1

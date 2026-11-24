@@ -256,6 +256,40 @@ async def test_question_led_provider_failure_never_returns_typed_sql_fallback(da
     assert "raw_sql" not in result["sql_trace"]
 
 
+async def test_closing_peak_requests_repair_instead_of_using_the_intraday_high(database):
+    engine, dsn, snapshot_id = database
+
+    class PeakGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            if kwargs["response_schema"]["properties"].get("action"):
+                return '{"action":"accept"}'
+            measure = "close" if len(self.prompts) == 3 else "high"
+            return json.dumps({
+                "sql": f"SELECT MAX({measure}) AS peak FROM price_bars",
+                "interpretation": "Giá đóng cửa cao nhất",
+                "assumptions": [],
+                "columns": [{"name": "peak", "description": "Giá đóng cửa cao nhất",
+                             "unit": "VND", "kind": "number"}],
+            })
+
+    gateway = PeakGateway("")
+    service = MarketTaskService(settings=Settings(database_url=dsn.render_as_string(hide_password=False)),
+                                sync_engine=engine, gateway=gateway, client_provider=None)
+    task = QueryTask(task_id="peak", service="market", operation="query",
+                     interpreted_question="Trong khoảng này, giá đóng cửa cao nhất là bao nhiêu?")
+    try:
+        result = await service.execute(task, user_id="qa-owner", snapshot_id=snapshot_id)
+    finally:
+        await service.close()
+    assert result["status"] == "complete"
+    assert result["market_query"]["rows"] == [{"peak": 100}]
+    trace = result["sql_trace"]
+    assert trace["sql_origin"] == "model"
+    assert trace["repairs"][0]["failed_sql"] == "SELECT MAX(high) AS peak FROM price_bars"
+    assert "price_bars.close" in trace["repairs"][0]["feedback"]["message"]
+
+
 @pytest.mark.parametrize("alternate_available", [True, False])
 async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
     database, monkeypatch, alternate_available,
