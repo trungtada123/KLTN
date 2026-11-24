@@ -182,6 +182,7 @@ def _publish_incomplete(targets, reason, verified_applications=None):
 
 async def compose_financial_disclosures(
     question, sections, reports, owner, gateway, *, user_id, deadline,
+    request_timeout_seconds: float = 8.0,
 ):
     """Handle extractive disclosure results, keeping source proof separate from the AI answer."""
     extract = getattr(reports, "verified_disclosure_excerpts", None)
@@ -226,7 +227,7 @@ async def compose_financial_disclosures(
             entry["request"], [source["text"] for source in entry["sources"]],
         ))
     }
-    remaining = min(8.0, deadline - monotonic())
+    remaining = min(request_timeout_seconds, deadline - monotonic())
     if not entries or remaining <= 0.2:
         _publish_incomplete(targets.values(), "evidence_unavailable" if not entries else "deadline",
                             verified_applications)

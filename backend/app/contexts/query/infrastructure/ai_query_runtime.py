@@ -1629,6 +1629,7 @@ async def execute_owned_ai_query(
             handled_disclosure = await compose_financial_disclosures(
                 plan.original_question, sections, reports, owner, gateway,
                 user_id=user_id, deadline=deadline,
+                request_timeout_seconds=settings.gemini_pool_request_timeout_seconds,
             )
         labels = {
             "market": "Thị trường",

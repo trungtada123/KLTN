@@ -1,3 +1,4 @@
+import asyncio
 import json
 from time import monotonic
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from app.contexts.query.application.financial_disclosure_aspects import (
 from app.contexts.query.application.financial_disclosure_summary import (
     compose_financial_disclosures,
 )
+from app.contexts.query.application import financial_disclosure_summary as summary
 
 PASSAGE = "Tài sản và nợ phải trả được quy đổi theo tỷ giá giao dịch thực tế cuối kỳ."
 INVENTORY_SCENARIO = (
@@ -62,6 +64,24 @@ def test_inventory_policy_requires_evidence_that_net_realisable_value_is_lower()
         "giá trị thuần có thể thực hiện được không thấp hơn giá gốc."
     )
     assert apply_verified_inventory_policy(INVENTORY_SCENARIO, [quote]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("turn_seconds", "expected"), [(60, 24), (12, 12)])
+async def test_disclosure_timeout_uses_provider_budget_without_exceeding_turn(monkeypatch, turn_seconds, expected):
+    public, section = report()
+    transport = gateway("Doanh nghiệp dùng tỷ giá thực tế cuối kỳ để đổi các khoản tài sản và nợ.")
+    reports = SimpleNamespace(settings=object(), verified_disclosure_excerpts=Mock(return_value=public["citations"]))
+    timeout = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(summary.asyncio, "timeout", timeout)
+    monkeypatch.setattr(summary, "monotonic", lambda: 100.0)
+
+    assert await compose_financial_disclosures(
+        "Đổi các khoản tài sản thế nào?", [section], reports, "owner", transport,
+        user_id="guest", deadline=100 + turn_seconds, request_timeout_seconds=24,
+    )
+    timeout.assert_called_once_with(expected)
+    assert section["financial"]["ai_processing"]["answer"] == "gemini"
 
 
 @pytest.mark.asyncio

@@ -53,6 +53,8 @@ Tạo mật khẩu Admin bằng chức năng `hash_password` hiện có. Trong f
 
 PDF, chỉ mục và worker R2 được gắn từ bên ngoài. Container `financial-init` dựng môi trường Python riêng và lưu vào volume `financial_worker`. Mô hình và tokenizer dùng volume `financial_models`. Có thể nạp cache có sẵn với hai thư mục `sentence_transformers/` và `tiktoken/`, hoặc đặt `BCTC_DOWNLOAD_MODELS=true` khi khởi tạo cache. Cùng tên project sẽ dùng lại các volume khi đổi image web hoặc API. Đặt `ASTROFI_BCTC_ENV_FILE` cho cấu hình Gemini của luồng BCTC khi cần.
 
+Để kiểm câu hỏi có Gemini qua chat, bật `LLM_ENABLED=true`, `QUERY_ROUTER_MODE=ai`, `MARKET_QUERY_ENGINE=text_to_sql` và `FINANCIAL_REPORTS_AI_DIALOGUE_ENABLED=true` trong file này cùng cấu hình khóa Gemini. Có thể đặt `FINANCIAL_REPORTS_PREWARM=true` để nạp bộ đọc ngay khi API khởi động. Khi nghiệm thu luồng đọc thuyết minh, chờ `worker_startup` chuyển sang `ready` trong phản hồi danh mục BCTC.
+
 Tạo sẵn thư mục `bundle/workspace/finagent_v1_1/.runtime_cache` trong bản phát hành để Compose gắn volume đầu ra. Trên Windows, có thể để model cache ở ổ D bằng `BCTC_MODEL_CACHE_TYPE=bind` và `BCTC_MODEL_CACHE_SOURCE=D:/astrofi/bctc-cache`. Tạo thư mục cache trước khi chạy và giữ cấu trúc hai thư mục con như trên. [Chuẩn bị worker và bản phát hành BCTC](../../scripts/financial-r2/README.md)
 
 ```powershell
