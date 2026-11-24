@@ -42,6 +42,18 @@ def test_narrative_preserves_other_observed_session_metrics():
     assert "giá cao nhất là 9.250 đồng" in answer
 
 
+def test_reported_exchange_is_short_context_for_an_open_close_summary():
+    market = section([
+        ("exchange", "Sàn giao dịch", "text", "", "instruments.exchange"),
+        ("session", "Ngày giao dịch của phiên", "date", "", "price_bars.ts"),
+        ("start", "Giá mở cửa trong phiên", "number", "VND", "price_bars.open"),
+        ("last", "Giá đóng cửa trong phiên", "number", "đồng", "price_bars.close"),
+    ], [{"exchange": "HNX", "session": "2026-10-12", "start": "9120", "last": "8970"}])
+    answer = market_narrative(market, "Tóm tắt phiên và giá mở cửa, đóng cửa.")
+    assert "AAA trên HNX mở cửa ở 9.120 đồng và đóng cửa ở 8.970 đồng." in answer
+    assert "Giá đóng cửa thấp hơn lúc mở cửa 150 đồng." in answer
+
+
 def test_volume_peak_compares_published_volume_with_its_average():
     field = "price_bars.volume"
     market = section([

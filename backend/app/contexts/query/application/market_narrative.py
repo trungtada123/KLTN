@@ -116,14 +116,16 @@ def _single_row(question: str, ticker: str, cells: list[Cell]) -> str | None:
         opening, closing = openings[0], closes[0]
         extra = [cell for cell in cells if cell not in (opening, closing, *dates)]
         is_open_close = frozenset({"price_bars.open", "price_bars.close"})
+        exchange = next((cell for cell in extra if cell.sources == {"instruments.exchange"}), None)
         if (ticker and opening.unit and opening.unit == closing.unit
                 and not any(_AVERAGE.search(cell.search_text) or _PEAK.search(cell.search_text)
                             for cell in (opening, closing))
                 and all(cell.sources - _GROUP_KEYS == is_open_close and _SESSION_DIRECTION.search(cell.search_text)
-                        for cell in extra)):
+                        for cell in extra if cell != exchange)):
             delta = _difference(closing, opening)
+            subject = f"{ticker} trên {exchange.value}" if exchange else ticker
             return (
-                f"Phiên {dates[0].value}, {ticker} mở cửa ở {opening.amount} và đóng cửa ở {closing.amount}. "
+                f"Phiên {dates[0].value}, {subject} mở cửa ở {opening.amount} và đóng cửa ở {closing.amount}. "
                 f"Giá đóng cửa {_direction(delta, closing.unit, 'lúc mở cửa')}."
             )
     average = _pick(volumes, _AVERAGE)
