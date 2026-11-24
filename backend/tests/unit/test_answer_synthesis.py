@@ -33,6 +33,19 @@ def test_sql_comparison_uses_numbers_from_the_same_result_column(kind, unit, exp
         synthesis._render_draft(draft, evidence)
 
 
+@pytest.mark.parametrize("question,conclusion", [
+    ("Mã nào tăng mạnh hơn so với bình quân?", "BBB cao hơn AAA 15,00 điểm phần trăm"),
+    ("Which had the largest increase?", "BBB cao hơn AAA 15,00 điểm phần trăm"),
+    ("Mã nào biến động mạnh hơn bất kể chiều?", "AAA có mức biến động lớn hơn BBB"),
+    ("Mã nào tăng mạnh hơn nếu dùng trị tuyệt đối?", "AAA có mức biến động lớn hơn BBB"),
+])
+def test_model_magnitude_comparison_preserves_an_explicit_directional_ranking(question, conclusion):
+    fields = dict(operation="query", result_column="change", metric="Mức thay đổi", unit="%")
+    evidence = [_number("E1", "AAA", value="-12", **fields), _number("E2", "BBB", value="3", **fields)]
+    draft = _draft({"kind": "market_magnitude_compare", "refs": ["E1", "E2"]})
+    assert conclusion in synthesis._render_draft(draft, evidence, question=question)["answer"]
+
+
 def test_intraday_direction_checks_both_source_fields_and_the_difference():
     fields = dict(operation="query", result_row=0, unit="đồng/cổ phiếu")
     evidence = [

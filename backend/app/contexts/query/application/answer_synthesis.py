@@ -52,9 +52,10 @@ Chỉ trả JSON theo schema. Mỗi đoạn cần dẫn ref của bằng chứng
 - Với bằng chứng operation=query khác từ bảng SQL tổng quát: dùng number cho từng
   ref số. Nếu người dùng hỏi mã nào cao hơn hoặc tăng mạnh hơn, dùng
   market_column_compare với hai ref khác mã cùng result_column, cùng đơn vị và
-  phạm vi phù hợp theo câu hỏi. Nếu hỏi mã nào biến động mạnh hơn bất kể chiều,
-  dùng market_magnitude_compare cho cột tỷ lệ thay đổi có dấu. Hệ thống diễn đạt
-  thứ tự theo số đã truy vấn. Không khẳng định các mã có cùng tập phiên chỉ vì
+  phạm vi phù hợp theo câu hỏi. Khi xếp mức tăng, giá trị âm luôn thấp hơn giá
+  trị dương, kể cả nếu có độ lớn tuyệt đối cao hơn. Chỉ dùng market_magnitude_compare
+  cho cột tỷ lệ thay đổi có dấu khi người dùng hỏi độ lớn biến động bất kể chiều.
+  Hệ thống diễn đạt thứ tự theo số đã truy vấn. Không khẳng định các mã có cùng tập phiên chỉ vì
   câu hỏi cùng nói N phiên. Nếu hai giá trị cần so nằm ở hai cột trong cùng một
   dòng, cùng đơn vị và cùng một cột nguồn, dùng market_row_compare với hai ref.
   Với câu hỏi giá tăng hay giảm so với mở cửa,
@@ -74,6 +75,14 @@ _MARKET_LABELS = {
     "opening_gap_pct": "mức thay đổi lúc mở cửa so với giá đóng cửa phiên trước",
 }
 _DIFFERENCE_LABEL = re.compile(r"\b(?:chenh lech|muc chenh|difference|diff|delta|spread)\b")
+_INCREASE_RANKING = re.compile(
+    r"\b(?:tang|phuc hoi) (?:hon|nhat|(?:manh|nhieu|cao|lon) (?:hon|nhat))\b"
+    r"|\b(?:larger|greater|biggest|largest|highest) (?:increase|gain|rise)\b"
+)
+_ABSOLUTE_RANKING = re.compile(
+    r"\b(?:tri tuyet doi|khong ke chieu|khong phan biet chieu|bat ke chieu|"
+    r"khong ke tang hay giam|absolute|regardless of direction)\b"
+)
 _MARKET_GROUP_KEYS = frozenset({"instruments.ticker", "instruments.id", "price_bars.instrument_id", "price_bars.ts"})
 _AGGREGATE_LABELS = {"mean": "bình quân", "min": "thấp nhất", "max": "cao nhất", "sum": "tổng"}
 _FORMULA_LABELS = {
@@ -90,12 +99,13 @@ def _compact(text: str) -> str:
 
 def _display_amount(value: str | Decimal, unit: str) -> str:
     amount = Decimal(value)
-    if unit == "%" and (not amount or abs(amount) >= Decimal("0.01")):
+    rate_unit = unit in {"%", "điểm phần trăm"}
+    if rate_unit and (not amount or abs(amount) >= Decimal("0.01")):
         amount_text = format(amount, ",.2f")
     else:
         amount_text = format(amount, ",f")
     whole, separator, fraction = amount_text.partition(".")
-    if unit != "%":
+    if not rate_unit:
         fraction = fraction.rstrip("0")
     number = whole.replace(",", ".")
     if separator and fraction:
@@ -237,7 +247,9 @@ def _market_session_compare(facts: list[dict]) -> str:
     return "\n".join([heading, *entries, "", conclusion, "Nguồn SSI FCData."])
 
 
-def _market_column_compare(first: dict, second: dict, *, magnitude: bool) -> str:
+def _market_column_compare(
+    first: dict, second: dict, *, magnitude: bool, rank_increases: bool = False
+) -> str:
     if (
         any(fact.get("kind") != "number" or fact.get("service") != "market"
             or fact.get("operation") != "query" or not fact.get("ticker")
@@ -250,6 +262,7 @@ def _market_column_compare(first: dict, second: dict, *, magnitude: bool) -> str
     ):
         raise ValueError("column comparison needs comparable observations from one result column")
     left, right = (Decimal(fact["value"]) for fact in (first, second))
+    magnitude = magnitude and not rank_increases
     if magnitude:
         left, right = abs(left), abs(right)
     if left == right:
@@ -394,8 +407,12 @@ def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:
     )
 
 
-def _render_draft(raw: str, evidence: list[dict]) -> dict:
+def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict:
     by_ref = {row["ref"]: row for row in evidence}
+    folded_question = fold_price_text(question)
+    rank_increases = bool(
+        _INCREASE_RANKING.search(folded_question) and not _ABSOLUTE_RANKING.search(folded_question)
+    )
     payload = json.loads(raw)
     if not isinstance(payload, dict) or set(payload) != {"paragraphs"}:
         raise ValueError("invalid synthesis response")
@@ -460,7 +477,9 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
             covered_numbers.update(refs)
             session_comparison_refs.update(refs)
         elif kind in {"market_column_compare", "market_magnitude_compare"}:
-            line = _market_column_compare(*facts, magnitude=kind == "market_magnitude_compare")
+            line = _market_column_compare(
+                *facts, magnitude=kind == "market_magnitude_compare", rank_increases=rank_increases
+            )
             covered_numbers.update(refs)
             compared_market_refs.update(refs)
         elif kind == "market_row_compare":
@@ -541,7 +560,7 @@ async def synthesize_answer(
                 draft = await gateway._generate(prompt, **options)
             else:
                 draft = await market_editor(prompt, timeout_seconds=remaining, **options)
-        result = _render_draft(draft, evidence)
+        result = _render_draft(draft, evidence, question=payload["question"])
         if limited:
             result.pop("market_session_comparison", None)
             result["answer"] += (
