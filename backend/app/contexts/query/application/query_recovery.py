@@ -10,11 +10,12 @@ from app.contexts.news.application.event_scope import named_news_month_range, na
 from app.contexts.news.application.evidence_coverage import coverage_requirements
 from app.contexts.news.application.planner import (
     AMBIGUOUS_TICKER_WORDS,
+    explicit_web_news_requested,
     infer_news_mode,
     saved_only_news_requested,
 )
 from app.contexts.news.application.search_focus import SearchFocus, bind_named_event
-from app.contexts.query.application.news_routing import bounded_news_plan
+from app.contexts.query.application.news_routing import bounded_news_plan, dated_archived_article_requested
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.integrations.financial_explicit_intent import disclosure_subjects, report_calendar_matches
@@ -22,7 +23,7 @@ from app.integrations.financial_report_selection import has_requested_scope
 
 _PRICE = (
     r"\b(?:gia\s+(?:dong\s+cua|mo\s+cua|cao\s+nhat|thap\s+nhat|khop(?:\s+lenh)?)|"
-    r"dong\s+cua\s+bao\s+nhieu|khoi\s+luong\s+(?:giao\s+dich|binh\s+quan|trung\s+binh)|"
+    r"dong\s+cua\s+(?:bao\s+nhieu|phien)|khoi\s+luong\s+(?:giao\s+dich|binh\s+quan|trung\s+binh)|"
     r"gia\s+tri\s+giao\s+dich|sma\s*\d+)\b"
 )
 _PRICE_POLITENESS = r"(?:,? (?:di(?: ban)?|ban(?: oi)?|nha|nhe|a|vay|voi))*"
@@ -47,12 +48,13 @@ _PLAIN_PRICE = (
 )
 _NEWS = (
     r"\b(?:tin\s+tuc|tin\s+moi|tin\s+(?:gi\s+)?moi|kho\s+tin|"
-    r"tin\s+(?:da\s+luu|trong\s+kho)|kho\s+da\s+luu|bai\s+bao)\b"
+    r"tin\s+(?:da\s+luu|trong\s+kho)|kho\s+da\s+luu|bai\s+bao|tim\s+bai\s+ve)\b"
 )
 _BALANCE = (
     (r"(?:tong\s+cong\s+tai\s+san|tong\s+tai\s+san)", "tổng cộng tài sản", "270"),
     (r"(?:tong\s+no\s+phai\s+tra|no\s+phai\s+tra)", "nợ phải trả", "300"),
     (r"(?:tong\s+von\s+chu\s+so\s+huu|von\s+chu\s+so\s+huu)", "vốn chủ sở hữu", "400"),
+    (r"tien\s+va\s+(?:cac\s+khoan\s+)?tuong\s+duong\s+tien", "tiền và tương đương tiền", "110"),
 )
 _BALANCE_TERMS = "|".join(item[0] for item in _BALANCE)
 _REPORT = (
@@ -354,6 +356,8 @@ def _kind(text: str) -> str | None:
         for service, pattern in (("market", _PRICE), ("news", _NEWS), ("financial", _REPORT))
         if re.search(pattern, text)
     ]
+    if "news" not in found and dated_archived_article_requested(text):
+        found.append("news")
     return found[0] if len(found) == 1 else None
 
 
@@ -1253,6 +1257,78 @@ def recover_explicit_plan(question: str, context: dict) -> tuple[QueryPlan | Non
         tasks=tasks,
         clarification=clarification,
     ), len(tasks) < len(parts)
+
+
+def recover_independent_sources(
+    question: str, context: dict, *, as_of: datetime, default_news_mode: str,
+) -> tuple[QueryPlan | None, list[tuple[str, str]]]:
+    """Recover express, independent requests without widening their source scope."""
+    text = fold_price_text(question)
+    if (context.get("selected_report") or _RELATION.search(text)
+            or _LINKED_FINANCIAL_NEWS.search(text) or re.search(
+                r"\b(?:ma do|co phieu do|cong ty do|dua vao|roi tu|sau do)\b", text,
+            )):
+        return None, []
+    parts = _parts(question, strict_guidance=True)
+    source_directives = [
+        part for part in parts
+        if re.fullmatch(
+            r"(?:chi (?:doc|dung|tra cuu)(?: trong)? kho(?: tin)?(?: da luu)?|khong (?:tim|tra cuu)(?: them)?(?: tren)? web)",
+            fold_price_text(part).strip(" .!?:"),
+        )
+    ]
+    parts = [part for part in parts if part not in source_directives]
+    issuer = None
+    if parts and (intro := re.fullmatch(
+        r"(?:cho (?:minh|toi|tui) |hay )?(?:hai|ba|bon|[234]) y rieng ve (.+)",
+        fold_price_text(parts[0]).strip(" .!?:"),
+    )):
+        registered = {
+            row["ticker"] for row in context.get("entities", []) if row.get("ticker")
+            and intro[1] in {fold_price_text(alias) for alias in (row["ticker"], *row.get("aliases", []))}
+        }
+        if len(registered) != 1:
+            return None, []
+        issuer = registered.pop()
+        parts = parts[1:]
+    services = [_kind(fold_price_text(part)) for part in parts]
+    if not 2 <= len(parts) <= 4 or len(set(services) - {None}) < 2:
+        return None, []
+    if any(service is None for service in services):
+        return None, []
+    scoped_context = {
+        **context,
+        **({"source_mode": "saved"} if source_directives else {}),
+    }
+    local_day = as_of.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+    tasks, skipped = [], []
+    for index, (part, service) in enumerate(zip(parts, services, strict=True), 1):
+        if issuer and _entity(fold_price_text(part), scoped_context, service, multiple=True) == []:
+            part = f"{issuer} {part}"
+        if service == "news":
+            news = (
+                None if source_directives and explicit_web_news_requested(part)
+                else bounded_news_plan(part, scoped_context, as_of=as_of, default_mode=default_news_mode)
+            )
+            task = news.tasks[0] if news and len(news.tasks) == 1 else None
+        else:
+            task = _task(part, scoped_context, index)
+        if (task is None or task.service != service or not task.entities
+                or task.missing_fields or task.depends_on
+                or service == "market" and (
+                    task.operation != "quote" or task.time_scope.kind != "date"
+                    or task.quote_kind != "daily_close" or task.time_scope.date >= local_day
+                )
+                or service == "financial" and (
+                    task.operation != "lookup" or task.time_scope.kind != "date"
+                    or task.constraints.scope == "unspecified"
+                )):
+            skipped.append((service, part))
+            continue
+        tasks.append(task.model_copy(update={"task_id": f"recovery_{index}"}))
+    if not tasks:
+        return None, []
+    return QueryPlan(original_question=question, action="execute", tasks=tasks), skipped
 
 
 def _recover_report_narrative(question: str, context: dict) -> QueryTask | None:

@@ -188,6 +188,7 @@ class SourceConstraints(PlanModel):
     topics: list[str] = Field(default_factory=list, max_length=12)
     compare_previous: bool = False
     exclude: list[str] = Field(default_factory=list, max_length=8)
+    news_scope: Literal["publication", "prior_effective"] | None = None
 
     @field_validator("section_ref", mode="before")
     @classmethod
@@ -268,6 +269,24 @@ class FinancialExpression(PlanModel):
         return self
 
 
+class MarketReturnWinnerDependency(PlanModel):
+    kind: Literal["market_close_return_winner"] = "market_close_return_winner"
+    source_task_id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
+    candidates: list[str] = Field(min_length=2, max_length=2)
+    start_date: CalendarDate
+    end_date: CalendarDate
+
+    @model_validator(mode="after")
+    def exact_comparison(self):
+        if len(set(self.candidates)) != 2 or any(
+            not re.fullmatch(r"[A-Z][A-Z0-9.-]{1,15}", ticker) for ticker in self.candidates
+        ):
+            raise ValueError("Market output dependency needs two distinct candidate ticker symbols")
+        if self.start_date >= self.end_date:
+            raise ValueError("Market output dependency needs two ordered trading dates")
+        return self
+
+
 class QueryTask(PlanModel):
     task_id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_-]+$")
     service: Service
@@ -312,6 +331,7 @@ class QueryTask(PlanModel):
     missing_fields: list[str] = Field(default_factory=list, max_length=8)
     field_provenance: list[FieldProvenance] = Field(default_factory=list, max_length=24)
     depends_on: list[str] = Field(default_factory=list, max_length=4)
+    entity_dependency: MarketReturnWinnerDependency | None = None
     expression: FinancialExpression | None = None
 
     @model_validator(mode="before")
@@ -481,6 +501,14 @@ class QueryTask(PlanModel):
             raise ValueError("An aggregation must remain aggregate or compare")
         if self.task_id in self.depends_on:
             raise ValueError("Task cannot depend on itself")
+        if self.entity_dependency is not None and (
+            (self.service, self.operation) != ("financial", "lookup") or self.entities
+            or self.depends_on != [self.entity_dependency.source_task_id]
+            or len(self.metrics) != 1 or self.time_scope.kind != "date"
+            or self.constraints.scope not in {"separate", "consolidated"}
+            or self.constraints.document_id or self.parameters.formula or self.expression
+        ):
+            raise ValueError("A Market winner must bind one unresolved, exact Financial lookup")
         if self.expression is not None and (
             self.service != "financial" or self.operation != "calculate"
             or self.depends_on or self.parameters.formula or self.parameters.factor
@@ -621,6 +649,12 @@ class QueryPlan(PlanModel):
         dependencies = {task.task_id: set(task.depends_on) for task in self.tasks}
         if any(deps - known for deps in dependencies.values()):
             raise ValueError("Unknown task dependency")
+        by_id = {task.task_id: task for task in self.tasks}
+        for task in self.tasks:
+            if dependency := task.entity_dependency:
+                source = by_id[dependency.source_task_id]
+                if (source.service, source.operation) != ("market", "query") or source.depends_on:
+                    raise ValueError("The Market winner source must be an independent Market query")
         visiting: set[str] = set()
         visited: set[str] = set()
 

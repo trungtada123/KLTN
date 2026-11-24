@@ -38,7 +38,16 @@ from app.contexts.query.application.financial_scope import (
     require_financial_scope_choice,
     unproven_financial_component_scope,
 )
-from app.contexts.query.application.market_narrative import annotate_news_price_context, market_narrative
+from app.contexts.query.application.market_narrative import (
+    annotate_news_price_context,
+    market_narrative,
+    market_period_comparison,
+)
+from app.contexts.query.application.market_return_dependency import (
+    bind_market_return_winner,
+    market_return_dependency_plan,
+    market_return_tie_plan,
+)
 from app.contexts.query.application.market_sql_results import (
     is_exact_close_comparison,
     is_opening_gap,
@@ -54,6 +63,7 @@ from app.contexts.query.application.news_routing import (
     explicit_archive_facts,
     ground_disclosure_plan,
     should_ground_news_request,
+    split_news_time_scopes,
 )
 from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.application.plan_continuation import (
@@ -68,6 +78,7 @@ from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
     independent_financial_news,
     recover_financial_equality,
+    recover_independent_sources,
     recover_literal_market_quote,
     recover_market_close_comparison,
     recover_market_dated_close,
@@ -113,10 +124,14 @@ _PLANNER_ERRORS = {
     ),
     InterpretationError: (
         "ai_query_plan_invalid",
-        "Chưa xác định được cách xử lý câu hỏi một cách đáng tin cậy.",
+        "Hệ thống chưa lập được kế hoạch tra cứu hợp lệ.",
     ),
 }
 _PLANNER_WARNING_CODES = {item[0] for item in _PLANNER_ERRORS.values()}
+_NEWS_SCOPE_TITLES = {
+    "publication": "Tin trong kỳ",
+    "prior_effective": "Sự kiện cũ còn ảnh hưởng",
+}
 _SECTION_FAILURES = {
     "request_deadline": ("query_section_deadline", "Phần này đã hết thời gian xử lý."),
     "dependency_not_complete": (
@@ -1044,6 +1059,13 @@ async def execute_owned_ai_query(
         bound_dividend = False
         recovered_news = False
         pending = pending_clarification(context) if plan is None else None
+        if plan is None and pending is None and settings.news_enabled:
+            plan = split_news_time_scopes(
+                request.question, context, as_of=request.context.as_of or clock,
+                default_mode=settings.news_mode, ticker=request.context.ticker,
+            )
+        if plan is None and pending is None and settings.query_mixed_financial_enabled:
+            plan = market_return_dependency_plan(request.question, context)
         session_range_plan = (
             recover_market_session_range(request.question, context)
             if plan is None and pending is None and not request.options.force_refresh else None
@@ -1069,6 +1091,8 @@ async def execute_owned_ai_query(
         )
         recovered_mixed = False
         recovered_comparison = False
+        recovered_independent = False
+        skipped_requests = []
         financial_addendum = None
         if plan is None and reports is not None and reports.unified_chat_enabled:
             if pending:
@@ -1119,10 +1143,7 @@ async def execute_owned_ai_query(
                 if independent:
                     clause, archive_task = independent
                     # Leave a share of the request deadline for the archived News lookup.
-                    async with asyncio.timeout(min(
-                        settings.gemini_pool_request_timeout_seconds,
-                        max(0.0, deadline - time.monotonic()) * 0.5,
-                    )):
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic()) * 0.5):
                         financial_plan = await plan_financial_expression(clause, context, gateway, user_id)
                     if financial_plan:
                         financial_plan = require_financial_scope_choice(financial_plan, context)
@@ -1133,9 +1154,9 @@ async def execute_owned_ai_query(
                         financial_clause = clause
                     independent = None
                 if plan is None:
-                    async with asyncio.timeout(min(
-                        settings.gemini_pool_request_timeout_seconds, max(0, deadline - time.monotonic()),
-                    )):
+                    # Routing can use more than one call. Each call has its own
+                    # transport limit and all of them share the turn deadline.
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                         if financial_addendum:
                             primary, addition = financial_addendum
                             extra = await interpret_question(addition, context, user_id, gateway)
@@ -1194,12 +1215,24 @@ async def execute_owned_ai_query(
                 elif mixed_recovery_plan:
                     plan = mixed_recovery_plan
                     recovered_mixed = True
-                elif pending is None and settings.news_enabled:
+                elif pending is None and not request.options.force_refresh:
+                    plan, skipped_requests = recover_independent_sources(
+                        request.question, context, as_of=request.context.as_of or clock,
+                        default_news_mode=settings.news_mode,
+                    )
+                    recovered_independent = plan is not None
+                    if recovered_independent:
+                        base["warnings"].append("ai_query_planner_fallback")
+                        if skipped_requests:
+                            base["warnings"].append(code)
+                if plan is None and pending is None and settings.news_enabled:
                     plan = bounded_news_plan(
                         request.question, context, as_of=request.context.as_of or clock,
                         default_mode=settings.news_mode, ticker=request.context.ticker,
                     )
-                if plan is not None and not (recovered_comparison or financial_addendum_failure):
+                if plan is not None and not (
+                    recovered_comparison or recovered_independent or financial_addendum_failure
+                ):
                     recovered_news = True
                     base["warnings"].append(
                         "market_news_planner_fallback" if recovered_mixed else "news_planner_fallback"
@@ -1230,7 +1263,8 @@ async def execute_owned_ai_query(
         recover_financial_equality(plan)
         if interpreted_by_ai and financial_clause is None:
             plan = require_financial_scope_choice(plan, context)
-        resolve_plan_news_source_modes(plan, context)
+        if not recovered_independent:
+            resolve_plan_news_source_modes(plan, context)
         # The channel's explicit refresh control must not depend on whether
         # the planner repeated that request in its natural-language rewrite.
         # Fixed-source replay and saved-only requests retain their boundaries.
@@ -1253,7 +1287,10 @@ async def execute_owned_ai_query(
                     task = task.model_copy(update=updates)
                 tasks.append(task)
             plan = plan.model_copy(update={"tasks": tasks})
-        scoped_recovery = scoped_session_range or dated_close_plan is not None or recovered_mixed or recovered_comparison
+        scoped_recovery = (
+            scoped_session_range or dated_close_plan is not None
+            or recovered_mixed or recovered_comparison or recovered_independent
+        )
         plan = question_led_market_plan(plan, scoped_close=scoped_recovery)
         close_fallback = None
         if (mixed_recovery_plan and not recovered_mixed and len(plan.tasks) == 2
@@ -1296,11 +1333,16 @@ async def execute_owned_ai_query(
         ) else 0.0
         execution_deadline = deadline - reserve
         market_traces = {}
+        endpoint_contracts = {
+            task.entity_dependency.source_task_id: task.entity_dependency
+            for task in plan.tasks if task.entity_dependency is not None
+        }
 
         async def market(task, dependencies):
             if recovered_mixed and task.operation == "query":
                 return {
                     "status": "unavailable", "reason": "market_ai_unavailable",
+                    "source_status": "not_queried",
                     "answer": "Dịch vụ phân tích đang gián đoạn. Phần Thị trường chưa được truy vấn.",
                 }
             report_progress("market", "running", "Đang cập nhật nguồn và truy vấn SQL")
@@ -1313,6 +1355,8 @@ async def execute_owned_ai_query(
                 recovery["prefer_scoped_sql"] = True
             elif close_fallback:
                 recovery["fallback_close"] = close_fallback.model_copy(update={"task_id": task.task_id})
+            if task.task_id in endpoint_contracts:
+                recovery["endpoint_contract"] = endpoint_contracts[task.task_id]
             response = await market_service.execute(
                 task,
                 user_id=user_id,
@@ -1439,7 +1483,8 @@ async def execute_owned_ai_query(
                     gateway,
                     user_id=user_id,
                     cache_root=None,
-                    allow_model=not task.constraints.compare_previous and (
+                    allow_model=task.constraints.news_scope != "prior_effective"
+                    and not task.constraints.compare_previous and (
                         not recovered_news or bool(result.get("_news_answer_coverage"))
                     ),
                     deadline=execution_deadline,
@@ -1485,6 +1530,11 @@ async def execute_owned_ai_query(
                 else "partial"
                 if result.get("claims") or compared_previous and source_status == "partial"
                 else "source_limited",
+                **({"title": _NEWS_SCOPE_TITLES[task.constraints.news_scope]}
+                   if task.constraints.news_scope else {}),
+                **({"source_status": "verified"} if any(
+                    claim.get("evidence") for claim in result.get("claims", [])
+                ) else {"source_status": "insufficient"} if not unavailable else {}),
                 "warnings": warnings,
                 "task": task.model_dump(mode="json"),
             }
@@ -1500,7 +1550,9 @@ async def execute_owned_ai_query(
             )
             return result
 
-        executors = {"market": market, "news": news, "general": general}
+        executors = {"market": market, "general": general}
+        if settings.news_enabled:
+            executors["news"] = news
         if reports is not None and reports.unified_chat_enabled:
             financial_question = financial_clause or plan.original_question
             financial_as_of = min(clock, request.context.as_of or clock).astimezone(
@@ -1516,6 +1568,35 @@ async def execute_owned_ai_query(
                     return financial_addendum_failure
                 if financial_planning_failure is not None:
                     return financial_planning_failure
+                if dependency := task.entity_dependency:
+                    bound, proof = bind_market_return_winner(
+                        task, dependencies.get(dependency.source_task_id, {}), context,
+                    )
+                    if bound is not None:
+                        result = await financial_executor(bound, {})
+                        return {**result, "market_dependency": proof}
+                    reason = proof["reason"]
+                    first, second = dependency.candidates
+                    messages = {
+                        "market_return_tie": f"{first} và {second} đồng hạng. Bạn muốn đọc BCTC của mã nào?",
+                        "market_return_no_increase": "Cả hai mã đều không tăng trong hai phiên được hỏi.",
+                        "market_return_incomplete": "Chưa có đủ giá đúng phiên để chọn mã mở BCTC.",
+                        "winner_report_unavailable": (
+                            f"Kho chưa có BCTC của {proof.get('winner')} đúng kỳ và phạm vi bạn yêu cầu."
+                        ),
+                        "winner_report_ambiguous": (
+                            f"Có nhiều BCTC phù hợp của {proof.get('winner')}. Bạn muốn xem bản nào?"
+                        ),
+                    }
+                    return {
+                        "status": "clarify" if reason in {
+                            "market_return_tie", "winner_report_ambiguous",
+                        } else "source_limited",
+                        "reason": reason,
+                        "source_status": "not_queried",
+                        "answer": messages[reason],
+                        "market_dependency": proof,
+                    }
                 if message := unproven_financial_component_scope(task, financial_question, context):
                     return {
                         "status": "source_limited", "answer": message, "claims": [],
@@ -1527,6 +1608,31 @@ async def execute_owned_ai_query(
             executors["financial"] = financial
         outcome = await execute_query_plan(plan, executors, deadline=execution_deadline)
         sections = outcome["sections"]
+        has_market_dependencies = any(task.entity_dependency for task in plan.tasks)
+        market_by_id = {section["task_id"]: section for section in sections if section["service"] == "market"}
+        clarification_plan = plan
+        tasks_by_id = {task.task_id: task for task in plan.tasks}
+        for section in sections:
+            if not (proof := section.get("market_dependency")):
+                continue
+            source = market_by_id[proof["source_task_id"]]
+            if proof["reason"] == "market_return_incomplete" and source["status"] == "complete":
+                table = source.get("market_query") or {}
+                source["status"] = "partial" if table.get("rows") else "source_limited"
+                source["answer"] = "Chưa xác minh đủ giá đóng cửa cho cả hai mã ở hai phiên để so sánh."
+                if table:
+                    table["narrative"] = source["answer"]
+            if not proof.get("returns"):
+                continue
+            comparison = " và ".join(f"{ticker} {change}" for ticker, change in proof["returns"].items())
+            conclusion = f" {proof['winner']} tăng mạnh hơn." if proof.get("winner") else ""
+            source["answer"] = f"Mức thay đổi giá đóng cửa lần lượt là {comparison}.{conclusion}"
+            source["market_query"]["narrative"] = source["answer"]
+            source["market_return_proof"] = proof
+            if tie_plan := market_return_tie_plan(tasks_by_id[section["task_id"]], proof, request.question):
+                clarification_plan = tie_plan
+                base["query_plan"] = tie_plan.model_dump(mode="json")
+                outcome["clarification"] = tie_plan.clarification.model_dump(mode="json")
         for section in sections:
             if section.get("service") == "market" and not section.get("sql_trace"):
                 interrupted = market_traces.get(section.get("task_id"))
@@ -1553,11 +1659,16 @@ async def execute_owned_ai_query(
             if section.get("market_query") and market_instruments:
                 section = {**section, "_market_session_instruments": market_instruments}
             synthesis_sections.append(section)
+        standalone_period_comparison = False
         for section in sections:
             if failure := _SECTION_FAILURES.get(section.get("reason")):
                 code, message = failure
                 if code == "query_section_dependency_incomplete" and section["service"] == "financial":
-                    message = "Chưa tính được kết quả vì ít nhất một số gốc chưa được xác minh."
+                    if tasks_by_id[section["task_id"]].entity_dependency is not None:
+                        message = "Chưa truy vấn BCTC vì bước đối chiếu giá chưa hoàn tất."
+                        section["source_status"] = "not_queried"
+                    else:
+                        message = "Chưa tính được kết quả vì ít nhất một số gốc chưa được xác minh."
                 section.setdefault("warnings", []).append(code)
                 section.setdefault("answer", message)
             section.setdefault(
@@ -1573,14 +1684,20 @@ async def execute_owned_ai_query(
             )
             section.setdefault("claims", [])
             section.setdefault("warnings", [])
-            if section["service"] == "market" and (narrative := market_narrative(
-                section, plan.original_question, instruments=market_instruments
-            )):
-                section["market_query"]["narrative"] = narrative
+            if section["service"] == "market":
+                period_comparison = market_period_comparison(section, plan.original_question)
+                if period_comparison:
+                    section["answer"] = period_comparison
+                    standalone_period_comparison = len(sections) == 1
+                narrative = period_comparison or market_narrative(
+                    section, plan.original_question, instruments=market_instruments,
+                )
+                if narrative:
+                    section["market_query"].setdefault("narrative", narrative)
         annotate_news_price_context(sections, plan.original_question)
         clarification = outcome.get("clarification")
         if clarification:
-            clarification["supported_option_indices"] = supported_choice_indices(plan, context)
+            clarification["supported_option_indices"] = supported_choice_indices(clarification_plan, context)
         composed_financial = False
         if compose_scalar and not clarification:
             calculated_inputs = {
@@ -1638,7 +1755,7 @@ async def execute_owned_ai_query(
             "general": "Hỗ trợ",
         }
         answer = "\n\n".join(
-            (f"### {labels[section['service']]}\n\n" if len(sections) > 1 else "")
+            (f"### {section.get('title') or labels[section['service']]}\n\n" if len(sections) > 1 else "")
             + section["answer"]
             for section in sections
         )
@@ -1693,14 +1810,18 @@ async def execute_owned_ai_query(
             == "NOT_REQUIRED_TYPED_CLOSE_COMPARISON"
             for section in sections if section["service"] == "market"
         )
-        standalone_news = len(sections) == len(plan.tasks) == 1 and plan.services == ["news"]
+        standalone_news = plan.services == ["news"] and (
+            len(sections) == 1 or all(task.constraints.news_scope for task in plan.tasks)
+        )
         verified_financial_breakdown = (
             len(plan.tasks) == 1 and plan.tasks[0].parameters.formula in FINANCIAL_MULTI_POINT_FORMULAS
         )
         # The News executor has already synthesized and checked this answer.
         # The cross-section editor is useful when combining independent tasks.
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
-                and not verified_close_comparison and not scoped_session_range and dated_close_plan is None
+                and not recovered_independent and not has_market_dependencies
+                and not verified_close_comparison and not standalone_period_comparison
+                and not scoped_session_range and dated_close_plan is None
                 and not standalone_news
                 and not verified_financial_breakdown
                 and not clarification and not financial_summary
@@ -1789,6 +1910,23 @@ async def execute_owned_ai_query(
                 sections[0]["market_query"]["narrative"] = verified_narrative
             if verified_narrative and synthesis is None:
                 base["answer"] = verified_narrative
+        if skipped_requests:
+            base["status"] = "partial"
+            base["warnings"].append("ai_query_planner_partial_fallback")
+            for service, clause in skipped_requests:
+                message = f"Phần {labels[service]} chưa được truy vấn trong lượt này."
+                base["sections"].append({
+                    "service": service,
+                    "task_id": f"not_queried_{len(base['sections']) + 1}",
+                    "status": "unavailable",
+                    "source_status": "not_queried",
+                    "reason": "planning_incomplete",
+                    "answer": message,
+                    "requested_clause": clause,
+                    "claims": [],
+                    "warnings": [],
+                })
+                base["answer"] = "\n\n".join(filter(None, [base["answer"], message]))
         return json_values(base)
     except HTTPException:
         raise

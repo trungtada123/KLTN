@@ -72,6 +72,8 @@ export type QuerySection = {
   task_id: string;
   service: "market" | "news" | "financial" | "general";
   status: string;
+  title?: string;
+  source_status?: "not_queried" | "insufficient" | "verified";
   reason?: string;
   answer: string;
   claims: QueryClaim[];

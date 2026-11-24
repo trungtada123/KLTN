@@ -150,6 +150,7 @@ export function primaryQueryIssue(warnings: string[]) {
 export function sectionWarnings(section: QuerySection): string[] {
   const issues = section.reason && queryIssue(section.reason) ? [section.reason] : [];
   const warnings = [...issues, ...(section.warnings ?? [])];
+  if (section.source_status === "not_queried" && section.reason === "planning_incomplete") return warnings;
   if (section.status === "unavailable") {
     const operational = warnings.filter((warning) => issueCode(warning) !== "query_section_source_limited");
     const hasOperationalIssue = operational.some((warning) => (

@@ -413,8 +413,11 @@
 .chat-agent-chip.status-running > span:first-child { background: currentColor; animation: chat-agent-pulse 1.4s ease-in-out infinite; }
 .chat-agent-chip.status-completed { border-color: color-mix(in srgb, var(--state-success, var(--price-up)) 32%, var(--border-main)); color: var(--state-success, var(--price-up)); }
 .chat-agent-chip.status-completed > span:first-child { background: currentColor; }
-.chat-agent-chip.status-warning { border-color: color-mix(in srgb, var(--state-warning, var(--price-ref)) 34%, var(--border-main)); color: var(--state-warning, var(--price-ref)); }
-.chat-agent-chip.status-warning > span:first-child { background: currentColor; }
+.chat-agent-chip.status-warning,
+.chat-agent-chip.status-no-result { border-color: color-mix(in srgb, var(--state-warning, var(--price-ref)) 34%, var(--border-main)); color: var(--state-warning, var(--price-ref)); }
+.chat-agent-chip.status-warning > span:first-child,
+.chat-agent-chip.status-no-result > span:first-child { background: currentColor; }
+.chat-agent-chip.status-not-queried,
 .chat-agent-chip.status-stopped,
 .chat-agent-chip.status-interrupted,
 .chat-agent-chip.status-ended { color: var(--text-muted); }

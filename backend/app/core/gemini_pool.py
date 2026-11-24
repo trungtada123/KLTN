@@ -107,9 +107,10 @@ def parse_credentials(config: str) -> list[Credential]:
 
 
 class PoolUnavailable(RuntimeError):
-    def __init__(self, retry_after_seconds: float = 0) -> None:
+    def __init__(self, retry_after_seconds: float = 0, *, credential_busy: bool = False) -> None:
         super().__init__("No Gemini credential is currently available")
         self.retry_after_seconds = max(0.0, retry_after_seconds)
+        self.credential_busy = credential_busy
 
 
 @dataclass(frozen=True)
@@ -331,6 +332,7 @@ class CredentialPool:
         omitted = set(exclude)
         candidates = [item for item in self.credentials if workload in item.workloads]
         waits: list[float] = []
+        busy_waits: list[float] = []
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM leases WHERE expires<=?", (now,))
@@ -363,7 +365,6 @@ class CredentialPool:
                     (identity, model),
                 ).fetchone()
                 until = max(
-                    float(busy or 0),
                     float(group_pause[0] if group_pause else 0),
                     float(key_pause[0] if key_pause else 0),
                 )
@@ -381,6 +382,9 @@ class CredentialPool:
                     continue
                 if len(minute) >= rpm or sum(event[1] for event in minute) + estimated_tokens > tpm:
                     waits.append(max(0.01, minute[0][0] + 60 - now) if minute else 60)
+                    continue
+                if busy is not None and busy > now:
+                    busy_waits.append(busy - now)
                     continue
                 token = uuid.uuid4().hex
                 db.execute(
@@ -405,6 +409,8 @@ class CredentialPool:
                     model,
                     int(attempt.lastrowid or 0),
                 )
+        if busy_waits:
+            raise PoolUnavailable(min(busy_waits), credential_busy=True)
         raise PoolUnavailable(min(waits) if waits else 0)
 
     def finish(

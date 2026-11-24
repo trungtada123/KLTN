@@ -677,3 +677,23 @@ async def test_backfilling_uses_last_published_history_or_reports_waiting_not_ro
         assert result["status"] == "source_limited"
         assert result["reason"] == "collector_snapshot_not_published"
         assert not harness.sql
+
+
+async def test_recovered_exact_close_uses_published_history_with_collector_off(harness, monkeypatch):
+    service = harness.build()
+    service.settings.market_auto_enabled = False
+    snapshot_id = "market-full-v3-existing"
+    monkeypatch.setattr(Session, "scalar", lambda self, statement: snapshot_id)
+
+    def resolve(_db, **kwargs):
+        harness.providers.append(kwargs)
+        return SimpleNamespace(snapshot_id=kwargs["snapshot_id"], as_of=NOW)
+
+    monkeypatch.setattr(module, "resolve_market_scope", resolve)
+    requested = task(quote_kind="daily_close", time_scope={"kind": "date", "date": "2026-07-01"})
+    result = await service.execute(requested, user_id="owner", prefer_scoped_sql=True)
+    assert result["status"] == "complete"
+    assert result["dataset_snapshot_id"] == snapshot_id
+    assert result["source_update"] == {"mode": "historical", "attempted": False}
+    assert not harness.fetches
+    assert harness.sql[0][1]["prefer_scoped_sql"]

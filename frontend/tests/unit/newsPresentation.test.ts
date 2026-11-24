@@ -48,7 +48,7 @@ describe("news result presentation", () => {
     const details = html.match(/<details class="news-processing-details">[\s\S]*?<\/details>/)?.[0] ?? "";
     const visible = html.replace(details, "");
     expect(visible).toContain("20% bằng cổ phiếu");
-    expect(visible).toContain("Kết quả một phần");
+    expect(visible).toContain("Hoàn tất một phần");
     expect(visible).not.toContain("Giới hạn dữ liệu");
     expect(visible).not.toContain("Một số nguồn chưa đọc được");
     expect(visible).not.toContain("Chưa đọc được nguồn cập nhật Vietstock");

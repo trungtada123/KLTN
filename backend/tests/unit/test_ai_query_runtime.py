@@ -1,5 +1,6 @@
 """Actual HTTP/SQLite state and ACL tests; planner/Market are simulated here."""
 
+import asyncio
 import json
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
@@ -735,6 +736,34 @@ def test_mixed_question_timeout_does_not_guess_a_price_task(
     assert not market.calls
 
 
+@pytest.mark.parametrize("turn_limit, expected", [(5, "success"), (1, "partial")])
+def test_query_planner_uses_the_turn_deadline(client, monkeypatch, turn_limit, expected):
+    browser, market, _ = client
+    settings = query.get_settings().model_copy(update={
+        "gemini_pool_request_timeout_seconds": 1,
+        "gemini_pool_turn_timeout_seconds": turn_limit,
+    })
+    monkeypatch.setattr(query, "get_settings", lambda: settings)
+
+    async def analyze_after_two_calls(question, *_args):
+        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.6)
+        return plan(question)
+
+    monkeypatch.setattr(runtime, "interpret_question", analyze_after_two_calls)
+    response = ask(browser, new_conversation(browser), "Giá đóng cửa AAA là bao nhiêu?")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == expected
+    if expected == "success":
+        assert len(market.calls) == 1
+        assert "ai_query_planner_timeout" not in result["warnings"]
+    else:
+        assert not market.calls
+        assert result["dataset_snapshot_id"] == "not_queried"
+        assert result["warnings"] == ["ai_query_planner_timeout"]
+
+
 @pytest.mark.parametrize(
     "question, ticker, source, unit",
     [
@@ -1058,6 +1087,124 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
         assert "Phần Thị trường chưa được truy vấn" in result["answer"]
 
 
+@pytest.mark.parametrize("services, failure, archive_form", [
+    (("market", "news"), "none", None),
+    (("financial", "market"), "none", None),
+    (("news", "financial"), "none", None),
+    (("market", "news", "financial"), "none", None),
+    (("financial", "news", "market"), "planner_503", None),
+    (("news", "market", "financial"), "news_outage", None),
+    (("market", "financial", "news"), "finance_missing", None),
+    (("financial", "market", "news"), "finance_unplanned", None),
+    (
+        ("market", "news", "financial"), "planner_503",
+        "Tìm bài cổ tức AAA đăng ngày 08/04/2025 trong kho.",
+    ),
+    (
+        ("news", "financial", "market"), "none",
+        "Đọc giúp tui bài viết về cổ tức AAA xuất bản ngày 08/04/2025 trong thư viện tin.",
+    ),
+])
+def test_mixed_sources_preserve_dates_sources_and_independent_results(
+    client, monkeypatch, services, failure, archive_form,
+):
+    from types import SimpleNamespace
+
+    from app.contexts.query.application.query_recovery import recover_independent_sources
+
+    browser, market, _ = client
+    settings = query.get_settings().model_copy(update={"query_mixed_financial_enabled": True})
+    monkeypatch.setattr(query, "get_settings", lambda: settings)
+    report = SimpleNamespace(
+        enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=False, _exact=None,
+        catalog=lambda: {"documents": [{
+            "document_id": "report-a", "ticker": "AAA", "period_end": "2025-06-30",
+            "title": "AAA · Báo cáo riêng 6 tháng 2025", "report_scope": "separate", "status": "ready",
+        }]},
+    )
+    browser.app.dependency_overrides[query._report_service] = lambda: report
+    clauses = {
+        "market": "Giá đóng cửa AAA ngày 06/11/2026 là bao nhiêu?",
+        "news": "Chỉ dùng kho tin đã lưu, tìm bài về phương án cổ tức AAA đăng đúng ngày 08/04/2025.",
+        "financial": "Tiền và tương đương tiền của AAA tại 30/06/2025 trong BCTC riêng là bao nhiêu?",
+    }
+    if archive_form:
+        clauses["market"] = "AAA đóng cửa phiên 06/11/2026 bao nhiêu?"
+        clauses["news"] = archive_form
+        clauses["financial"] = (
+            "Cho tui thêm tiền và tương đương tiền trong BCTC riêng của AAA tại 30/06/2025, kèm ô PDF."
+        )
+    if failure == "finance_unplanned":
+        clauses["financial"] = clauses["financial"].replace("BCTC riêng", "BCTC")
+    question = " ".join(clauses[service] for service in services)
+    handled = {}
+
+    async def interpret(text, context, *_args):
+        if failure in {"planner_503", "finance_unplanned"}:
+            raise runtime.GeminiUnavailable("temporary", status_code=503)
+        parsed, skipped = recover_independent_sources(
+            text, context, as_of=browser.app.state.ai_calendar_clock(), default_news_mode="live",
+        )
+        assert parsed and not skipped
+        return parsed
+
+    original_market = market.execute
+
+    async def execute_market(task, **kwargs):
+        assert task.entities[0].ticker == "AAA"
+        assert task.time_scope.date == date(2026, 11, 6)
+        assert "08/04/2025" not in task.interpreted_question
+        handled["market"] = task.operation
+        return await original_market(task, **kwargs)
+
+    def make_financial(*_args, **_kwargs):
+        async def execute(task, dependencies):
+            assert not dependencies
+            assert task.entities[0].ticker == "AAA"
+            assert task.constraints.scope == "separate" and task.time_scope.date == date(2025, 6, 30)
+            assert "08/04/2025" not in task.interpreted_question
+            handled["financial"] = task.operation
+            if failure == "finance_missing":
+                return {"status": "source_limited", "answer": "Đã đọc PDF nhưng thiếu ô số phù hợp."}
+            return {"status": "complete", "answer": "Số tiền đã kiểm trong ô PDF."}
+        return execute
+
+    async def find_news(request, db, user_id, *, planned_query):
+        assert planned_query.tickers == ["AAA"] and planned_query.mode == "snapshot"
+        assert planned_query.requested_day == date(2025, 4, 8)
+        assert "30/06/2025" not in request.question
+        handled["news"] = planned_query.mode
+        if failure == "news_outage":
+            return {"status": "error", "answer": "Kho tin đang gián đoạn.",
+                    "warnings": ["news_storage_unavailable"], "claims": []}
+        return {"status": "success", "answer": "Đã tìm đúng bài cổ tức.", "warnings": [],
+                "claims": [{"claim_type": "fact", "evidence": [{"source_url": "https://example.com/news"}]}]}
+
+    async def keep_news(_question, result, *_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute_market)
+    monkeypatch.setattr(runtime, "FinancialTaskExecutor", make_financial)
+    monkeypatch.setattr(news_query, "answer_news_request", find_news)
+    monkeypatch.setattr(runtime, "synthesize_news_result", keep_news)
+    result = ask(browser, new_conversation(browser), question, options={"news_mode": "live"}).json()
+    sections = {section["service"]: section for section in result["sections"]}
+    assert set(sections) == set(services), result
+    assert set(handled) == set(services) - ({"financial"} if failure == "finance_unplanned" else set())
+    assert result["status"] == ("success" if failure in {"none", "planner_503"} else "partial")
+    if "market" in services:
+        assert "12.345,67" in sections["market"]["answer"]
+    if failure == "planner_503":
+        assert "ai_query_planner_fallback" in result["warnings"] and handled["market"] == "quote"
+    if failure == "finance_unplanned":
+        assert sections["financial"]["source_status"] == "not_queried"
+    if failure == "news_outage":
+        assert sections["news"]["status"] == "unavailable"
+    if failure == "finance_missing":
+        assert sections["financial"]["status"] == "source_limited"
+
+
 @pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("available", [True, False])
 def test_exact_past_close_uses_verified_source_without_a_model_call(client, monkeypatch, available):
@@ -1158,6 +1305,79 @@ def test_market_sql_rows_remain_visible_and_channels_use_validated_comparison(
     else:
         assert "market_interpretation_unavailable" in result["sections"][0]["warnings"]
         assert "Phần nhận xét chưa hoàn tất" in telegram_text
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("show_each_session", [False, True])
+def test_long_close_series_answers_comparison_without_losing_rows(
+    client, monkeypatch, show_each_session,
+):
+    from app.integrations.telegram.presentation import render_answer
+
+    browser, market, _ = client
+    rows = [
+        {"symbol": ticker, "session": f"2026-10-{i:02}", "closing": first + step * (i - 1)}
+        for ticker, first, step in (("AAA", 15000, -200), ("BBB", 10000, -50))
+        for i in range(1, 22)
+    ]
+
+    async def execute(task, **kwargs):
+        return {
+            "status": "complete",
+            "sql_trace": {
+                "status": "COMPLETED", "sql_origin": "model", "model_review": {"performed": True},
+                "same_session_columns": {
+                    "ticker": "symbol", "day": "session", "metric": "closing",
+                    "measure": "price_bars.close",
+                },
+                "column_lineage": {
+                    "symbol": ["instruments.ticker"], "session": ["price_bars.ts"],
+                    "closing": ["price_bars.close"],
+                },
+            },
+            "market_query": {
+                "columns": [
+                    {"name": "symbol", "kind": "text"}, {"name": "session", "kind": "date"},
+                    {"name": "closing", "kind": "number", "unit": "đồng/cổ phiếu"},
+                ],
+                "rows": rows, "row_count": len(rows), "verification": "read_only_sql_execution",
+            },
+        }
+
+    synthesis_calls = []
+
+    async def synthesize(*args, **kwargs):
+        synthesis_calls.append(True)
+        return None, None
+
+    async def interpret(question, *args, **kwargs):
+        task = market_task()
+        task["entities"] += market_task("BBB")["entities"]
+        return QueryPlan.model_validate({
+            "original_question": question, "action": "execute", "tasks": [task],
+        })
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute)
+    monkeypatch.setattr(runtime, "synthesize_answer", synthesize)
+    question = "So sánh giá đóng cửa AAA và BBB trong tháng qua"
+    if show_each_session:
+        question += ", liệt kê từng phiên."
+    result = ask(browser, new_conversation(browser), question).json()
+    assert result["status"] == "success", result
+    table = result["sections"][0]["market_query"]
+    assert table["rows"] == rows
+    if show_each_session:
+        assert "narrative" not in table
+        assert synthesis_calls == [True]
+    else:
+        assert synthesis_calls == []
+        answer = table["narrative"]
+        assert answer == result["answer"]
+        assert "AAA giảm 26,67%" in answer and "BBB giảm 10,00%" in answer
+        assert "AAA giảm mạnh hơn BBB" in answer
+        assert "01/10/2026" in answer and "21/10/2026" in answer
+        assert answer in "\n".join(render_answer(result).parts)
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)

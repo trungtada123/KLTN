@@ -81,7 +81,7 @@ const AGENT_LABELS: Record<string, string> = {
   synthesis: "Tổng hợp",
 };
 
-type AgentRunStatus = "selected" | "running" | "completed" | "warning" | "stopped" | "interrupted" | "ended";
+type AgentRunStatus = "selected" | "running" | "completed" | "warning" | "not-queried" | "no-result" | "stopped" | "interrupted" | "ended";
 
 const AGENT_STAGES: Record<string, readonly QueryProgressEvent["stage"][]> = {
   general: ["general"],
@@ -95,14 +95,17 @@ export function deriveAgentStatuses(
   progress: QueryProgressEvent[],
   turnStatus: TurnStatus,
   active: boolean,
+  sections: readonly QuerySection[] = [],
 ) {
   const routing = progress
     .filter((event) => event.stage === "routing" && event.state === "completed" && event.agents?.length)
     .reduce<QueryProgressEvent | undefined>((latest, event) =>
       !latest || event.sequence > latest.sequence ? event : latest, undefined);
+  const finished = !active && (turnStatus === "success" || turnStatus === "partial");
   const agents = [...new Set([
     ...(routing?.agents ?? progress.flatMap((event) => event.agents ?? [])),
     ...progress.filter((event) => event.stage !== "routing").flatMap((event) => event.agents ?? []),
+    ...(finished ? sections.map((section) => section.service) : []),
   ])];
 
   return agents.map((agent) => {
@@ -115,7 +118,16 @@ export function deriveAgentStatuses(
         !current || event.sequence > current.sequence ? event : current, undefined);
 
     let state: AgentRunStatus = "selected";
-    if (latest?.state === "running") {
+    const outcomes = finished ? sections.filter((section) => section.service === agent) : [];
+    if (outcomes.length) {
+      if (outcomes.every((section) => section.status === "complete" && sectionHasResult(section))) {
+        state = "completed";
+      } else if (outcomes.some(sectionHasResult)) {
+        state = "warning";
+      } else {
+        state = outcomes.every((section) => section.source_status === "not_queried") ? "not-queried" : "no-result";
+      }
+    } else if (latest?.state === "running") {
       state = active
         ? "running"
         : turnStatus === "cancelled"
@@ -140,6 +152,8 @@ function agentStatusLabel(status: AgentRunStatus) {
     case "running": return "Đang chạy";
     case "completed": return "Hoàn tất";
     case "warning": return "Có giới hạn";
+    case "not-queried": return "Chưa truy vấn";
+    case "no-result": return "Chưa có kết quả";
     case "stopped": return "Đã dừng";
     case "interrupted": return "Chưa hoàn tất";
     case "ended": return "Kết thúc cùng yêu cầu";
@@ -239,18 +253,27 @@ function plannerFailureIssue(result: QueryResponse) {
   )));
 }
 
-function AssistantAnswer({ result, service, question }: { result: QueryResponse; service?: QuerySection["service"]; question?: string }) {
+function AssistantAnswer({ result, service, question, section, title }: {
+  result: QueryResponse; service?: QuerySection["service"]; question?: string; section?: QuerySection; title?: string;
+}) {
   const newsCounts = uniqueNewsCounts(result.claims);
   const isNews = service === "news" || newsCounts.articles > 0 || result.dataset_snapshot_id.startsWith("news-");
   const synthesisMode = finalSynthesisMode(result.warnings);
   const originalQuestion = question ?? (typeof result.query_plan?.original_question === "string" ? result.query_plan.original_question : "");
   const readableAnswer = newsAnswerText(result.answer, originalQuestion, result.claims, result.warnings);
   const processingCodes = isNews ? newsProcessingWarnings(result.warnings) : processingWarnings(result.warnings);
-  const visibleWarnings = isNews ? newsAnswerWarnings(result.warnings, readableAnswer) : chatWarnings(result.warnings);
+  const sourceNotQueried = section?.source_status
+    ? section.source_status === "not_queried" : result.dataset_snapshot_id === "not_queried";
+  const visibleWarnings = (isNews ? newsAnswerWarnings(result.warnings, readableAnswer) : chatWarnings(result.warnings))
+    .filter((warning) => !sourceNotQueried || warning !== "query_section_source_limited");
   const issue = primaryQueryIssue(isNews && !result.claims.length ? chatWarnings(result.warnings) : visibleWarnings);
   const warningLabels = [...new Set(visibleWarnings.map(newsWarningLabel))];
   const warningHeading = issue || visibleWarnings.includes("ai_query_planner_fallback") ? "Lưu ý" : "Giới hạn dữ liệu";
-  const incompleteStatus = issue?.title ?? incompleteStatuses[result.status] ?? "Kết quả một phần";
+  const status = section?.source_status === "insufficient" && result.status === "success"
+    ? "insufficient_evidence" : result.status;
+  const outcome = queryOutcomeLabel(status, result, section ? [section] : undefined);
+  const statusLabel = incompleteStatuses[status]
+    ?? (outcome === "Hoàn thành" || outcome === "Hoàn tất một phần" ? outcome : issue?.title ?? outcome);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [selectedClaimIndex, setSelectedClaimIndex] = useState<number | undefined>();
   const claimRefs = useRef<Array<HTMLElement | null>>([]);
@@ -259,7 +282,7 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
     ? queryProgressLabel(readableAnswer)
     : readableAnswer;
   const sourceTotal = sourceCount(claims);
-  const marketNotQueried = service === "market" && result.dataset_snapshot_id === "not_queried";
+  const showEvidenceInfo = !sourceNotQueried && status !== "unavailable" && status !== "error";
 
   useEffect(() => {
     if (!evidenceOpen || selectedClaimIndex === undefined) return;
@@ -295,13 +318,13 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
   };
 
   return (
-    <section className="chat-answer" aria-label="Câu trả lời">
+    <section className="chat-answer" aria-label={title ?? "Câu trả lời"}>
       <div className="chat-answer-heading">
         <span className="chat-answer-mark"><Sparkles size={16} /></span>
         <div>
-          <p className="chat-answer-kicker">Astro Fi · Kết quả nghiên cứu</p>
-          <span className={`chat-result-pill ${result.status === "success" ? "is-success" : "is-partial"}`}>
-            {result.status === "success" ? <><CheckCircle2 size={13} /> Hoàn thành</> : <><TriangleAlert size={13} /> {result.status === "error" ? "Lỗi xử lý" : incompleteStatus}</>}
+          <p className="chat-answer-kicker">{title || "Astro Fi · Kết quả nghiên cứu"}</p>
+          <span className={`chat-result-pill ${statusLabel === "Hoàn thành" ? "is-success" : "is-partial"}`}>
+            {statusLabel === "Hoàn thành" ? <CheckCircle2 size={13} /> : <TriangleAlert size={13} />} {statusLabel}
           </span>
         </div>
       </div>
@@ -367,7 +390,7 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
         </div>
       )}
 
-      {!marketNotQueried && <div className="chat-answer-actions">
+      {showEvidenceInfo && <div className="chat-answer-actions">
         <span className="muted">{service === "market"
           ? "Kết quả thị trường được đối chiếu với dữ liệu nguồn và ngày giao dịch."
           : "Bằng chứng giữ ngày công bố, đoạn trích và mức xác minh của từng nhận định."}</span>
@@ -379,7 +402,7 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
         )}
       </div>}
 
-      {!marketNotQueried && claims.length === 0 && <p className="muted chat-no-claims">{service === "market"
+      {showEvidenceInfo && claims.length === 0 && <p className="muted chat-no-claims">{service === "market"
         ? "Chưa có kết quả thị trường đã xác minh."
         : "Chưa có nhận định đủ điều kiện để hiển thị."}</p>}
 
@@ -387,8 +410,8 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
         <summary><span><Layers size={15} /> Chi tiết truy vết</span><ChevronDown size={15} /></summary>
         <dl>
           <div><dt>Mã truy vết</dt><dd><code>{result.trace_id}</code></dd></div>
-          {marketNotQueried
-            ? <div><dt>Dữ liệu thị trường</dt><dd>Chưa truy vấn</dd></div>
+          {sourceNotQueried
+            ? <div><dt>{service === "market" ? "Dữ liệu thị trường" : "Nguồn dữ liệu"}</dt><dd>Chưa truy vấn</dd></div>
             : result.dataset_snapshot_id && <div><dt>Bộ dữ liệu đã chốt</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>}
         </dl>
         <Link to={`/evidence/${encodeURIComponent(result.trace_id)}`}>Mở trang truy vết đầy đủ <ArrowRight size={14} /></Link>
@@ -484,6 +507,47 @@ function hasVerifiedFinancialCalculation(section: QuerySection): boolean {
 
 function financialSectionSources(section: QuerySection): FinancialReportTurn[] {
   return section.source_turns?.length ? section.source_turns : section.financial ? [section.financial] : [];
+}
+
+function sectionHasResult(section: QuerySection): boolean {
+  if (section.source_status) return section.source_status === "verified";
+  if (section.claims.length) return true;
+  if (section.market_query) {
+    return section.market_query.rows.some((row) => Object.values(row).some((value) => value != null));
+  }
+  if (section.service === "financial") {
+    return financialSectionSources(section).some((source) =>
+      (source.coverage?.verified_parts ?? 0) > 0 || source.publication_validation?.valid === true
+      || (section.status === "complete" && source.citations.length > 0));
+  }
+  return section.status === "complete" && Boolean(section.answer.trim())
+    && (section.service === "general" || (section.service === "market" && !section.reason));
+}
+
+export function queryOutcomeLabel(status: string, result?: QueryResponse, sections = result?.sections) {
+  if (status === "error") return "Có lỗi";
+  if (!["success", "partial", "source_limited", "insufficient_evidence", "unavailable"].includes(status)) {
+    return incompleteStatuses[status] ?? "Chưa có kết quả";
+  }
+  const hasResults = Boolean(sections?.some(sectionHasResult) || result?.claims.length
+    || (result?.financial?.coverage?.verified_parts ?? 0) > 0
+    || result?.financial?.publication_validation?.valid === true);
+  if (status === "success" && (hasResults || !sections?.length)) return "Hoàn thành";
+  if (hasResults) return "Hoàn tất một phần";
+  if (result?.clarification || result?.financial?.status === "clarify") return "Cần làm rõ";
+  const warnings = [...(result?.warnings ?? []), ...(sections ?? []).flatMap(sectionWarnings)];
+  const issue = primaryQueryIssue(warnings.filter((warning) => warning !== "query_section_source_limited"));
+  if (issue) return issue.title;
+  if ((sections?.length && sections.every((section) => section.source_status === "not_queried"))
+      || (!sections?.some((section) => section.source_status === "insufficient" || section.market_query)
+        && result?.dataset_snapshot_id === "not_queried")) return "Chưa truy vấn";
+  if (status === "unavailable") return "Dịch vụ tạm gián đoạn";
+  if (status === "insufficient_evidence" || status === "source_limited"
+      || sections?.some((section) => section.source_status === "insufficient"
+        || section.status === "source_limited" || section.market_query?.rows.length === 0)) {
+    return "Chưa đủ dữ liệu";
+  }
+  return "Chưa có kết quả";
 }
 
 function hasVerifiedFinancialLookup(section: QuerySection): boolean {
@@ -734,6 +798,11 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
     : undefined;
   let remainingRelated = relatedFinancialSources(blocks.flatMap((block) => block.sources ?? [])).slice(0, 3);
   const reportFor = (id: string | null) => id ? documents.find((item) => item.document_id === id) : undefined;
+  const sectionTitle = (section: QuerySection) => {
+    if (section.title?.trim()) return section.title.trim();
+    const siblings = result.sections?.filter((item) => item.service === section.service) ?? [];
+    return siblings.length > 1 ? `${AGENT_LABELS[section.service]} · Phần ${siblings.indexOf(section) + 1}` : undefined;
+  };
   return <>
     {synthesisAnswer && <section className="chat-answer" aria-label="Tổng hợp">
       <h3 className="chat-answer-kicker">Tổng hợp</h3>
@@ -750,9 +819,10 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       const { sections, sources, documentId } = block;
       const section = sections[0];
       const warnings = sectionWarnings(section);
+      const title = sectionTitle(section);
       if (section.service === "market" && section.market_query) {
         return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison}
-          question={question} coveredBySynthesis={Boolean(synthesisAnswer)}
+          question={question} coveredBySynthesis={Boolean(synthesisAnswer)} title={title}
           conclusion={compactMarket ? result.synthesis?.market_conclusion : undefined}
           savedExplanation={compactMarket && !result.synthesis?.market_conclusion ? result.synthesis?.answer : undefined} />;
       }
@@ -763,12 +833,12 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
             Nội dung khái niệm, không phải số liệu thị trường đã truy vấn.
           </p>}
         </>;
-        return <section key={section.task_id} className="chat-answer" aria-label="Giải thích chung">
+        return <section key={section.task_id} className="chat-answer" aria-label={title ?? "Giải thích chung"}>
           {synthesisAnswer && section.status === "complete" ? <details className="chat-trace-details">
             <summary>Nội dung từ tác nhân giải thích</summary>
             {explanation}
           </details> : <>
-            <h3 className="chat-answer-kicker">Giải thích</h3>
+            <h3 className="chat-answer-kicker">{title ?? "Giải thích"}</h3>
             {explanation}
           </>}
         </section>;
@@ -847,8 +917,11 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
           item.answer?.trim() || primaryQueryIssue(sectionWarnings(item))?.detail || "Chưa thể hoàn tất phần báo cáo tài chính."
         )))];
         if (messages.every((message) => shownFinancialOutages.has(message))) return null;
-        return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label="Kết quả báo cáo tài chính">
-          <p className="financial-report-status">Cần kiểm tra lại</p>
+        const heading = section.source_status
+          ? queryOutcomeLabel(section.status, undefined, sections) : "Cần kiểm tra lại";
+        return <section key={section.task_id} className="chat-answer financial-report-exchange" aria-label={title ?? "Kết quả báo cáo tài chính"}>
+          {title && <h3 className="chat-answer-kicker">{title}</h3>}
+          <p className="financial-report-status">{heading}</p>
           {messages.filter((message) => !shownFinancialOutages.has(message)).map((message) => {
             shownFinancialOutages.add(message);
             return <p key={message} className="financial-report-answer">{queryProgressLabel(message)}</p>;
@@ -856,10 +929,10 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
           {result.trace_id && <Link className="chat-history-button" to={`/evidence/${result.trace_id}`}>Mở trang truy vết đầy đủ</Link>}
         </section>;
       }
-      return <AssistantAnswer key={section.task_id} service={section.service} question={question} result={{
+      return <AssistantAnswer key={section.task_id} service={section.service} question={question} section={section} title={title} result={{
         ...result, status: section.status === "complete" ? "success" : section.status,
         answer: section.answer ?? "", claims: section.claims ?? [], warnings,
-        dataset_snapshot_id: section.dataset_snapshot_id ?? result.dataset_snapshot_id,
+        dataset_snapshot_id: section.dataset_snapshot_id ?? ((result.sections?.length ?? 0) <= 1 ? result.dataset_snapshot_id : ""),
         financial: undefined, sections: undefined, clarification: undefined,
       }} />;
     })}
@@ -870,13 +943,13 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
   </>;
 }
 
-function turnStatusLabel(status: TurnStatus) {
+function turnStatusLabel(status: TurnStatus, response?: QueryResponse) {
   switch (status) {
     case "accepted": return "Đã tiếp nhận";
     case "connecting": return "Đang kết nối";
     case "processing": return "Đang xử lý";
-    case "success": return "Hoàn thành";
-    case "partial": return "Hoàn tất một phần";
+    case "success":
+    case "partial": return response ? queryOutcomeLabel(response.status, response) : "Chưa có kết quả";
     case "error": return "Có lỗi";
     case "cancelled": return "Đã hủy";
   }
@@ -909,7 +982,9 @@ function ProgressPanel({ turn, now, active, onCancel }: {
   useEffect(() => {
     if (active && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [active, turn.progress.length]);
-  const agents = deriveAgentStatuses(turn.progress, turn.status, active);
+  const agents = deriveAgentStatuses(turn.progress, turn.status, active, turn.response?.sections);
+  const statusLabel = turnStatusLabel(turn.status, turn.response);
+  const statusTone = turn.status === "success" && statusLabel !== "Hoàn thành" ? "partial" : turn.status;
   const duration = elapsedLabel(turn.startedAt, turn.finishedAt, now);
   const sections = turn.response?.sections;
   const singleResult = sections?.length === 1 ? sections[0] : undefined;
@@ -929,13 +1004,13 @@ function ProgressPanel({ turn, now, active, onCancel }: {
   );
 
   return (
-    <section className={`chat-progress-card ${active ? "is-active" : "is-finished"} status-${turn.status}`} aria-label="Tiến trình xử lý">
+    <section className={`chat-progress-card ${active ? "is-active" : "is-finished"} status-${statusTone}`} aria-label="Tiến trình xử lý">
       <div className="chat-progress-topline">
         <span className="chat-assistant-avatar"><AstroFiLogo size={24} /></span>
         <div className="chat-progress-title">
           <span>Astro Fi</span>
-          <strong className={`chat-progress-status status-${turn.status}`} role={active ? "status" : undefined} aria-live={active ? "polite" : undefined}>
-            {statusIcon(turn.status)} {turnStatusLabel(turn.status)}
+          <strong className={`chat-progress-status status-${statusTone}`} role={active ? "status" : undefined} aria-live={active ? "polite" : undefined}>
+            {statusIcon(statusTone)} {statusLabel}
           </strong>
         </div>
         <span className="chat-elapsed"><Clock3 size={13} /> {duration}</span>
@@ -971,7 +1046,7 @@ function ProgressPanel({ turn, now, active, onCancel }: {
             ) : active ? (
               <strong>Đang chờ sự kiện tiếp theo từ máy chủ</strong>
             ) : (
-              <strong>{turnStatusLabel(turn.status)}</strong>
+              <strong>{statusLabel}</strong>
             )}
             {runningOperations.length > 1 ? (
               <ul className="chat-running-operations">
@@ -1016,7 +1091,7 @@ function ProgressPanel({ turn, now, active, onCancel }: {
                   <strong>{queryProgressLabel(event.label)}</strong>
                   <span>
                     {pending && !active
-                      ? turn.status === "cancelled" ? "Đã dừng" : turn.status === "error" ? "Dừng do lỗi" : "Đã nhận kết quả"
+                      ? turn.status === "cancelled" ? "Đã dừng" : turn.status === "error" ? "Dừng do lỗi" : "Đã kết thúc"
                       : `${(event.elapsed_ms / 1000).toFixed(1)} giây`}
                   </span>
                 </div>

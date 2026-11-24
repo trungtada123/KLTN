@@ -56,6 +56,26 @@ const priceComparison: QuerySection = {
   },
 };
 
+const dailySeries: QuerySection = {
+  ...priceComparison,
+  market_query: {
+    ...priceComparison.market_query!,
+    columns: [
+      { name: "ticker", description: "Mã", kind: "text", unit: "" },
+      { name: "trading_day", description: "Ngày giao dịch", kind: "date", unit: "" },
+      { name: "close", description: "Giá đóng cửa", kind: "number", unit: "đồng/cổ phiếu" },
+    ],
+    rows: Array.from({ length: 42 }, (_, index) => ({
+      ticker: index % 2 === 0 ? "AAA" : "BBB",
+      trading_day: `2026-11-${String(Math.floor(index / 2) + 1).padStart(2, "0")}`,
+      close: 10000 + index,
+    })),
+    row_count: 42,
+    narrative: "AAA tăng trong kỳ. BBB giảm.",
+    interpretation: "Giá đóng cửa theo phiên",
+  },
+};
+
 describe("plan results", () => {
   it("labels simulated market data without marking cached SSI as simulated", () => {
     const market: QuerySection = {
@@ -124,6 +144,40 @@ describe("plan results", () => {
     expect(renderResult(result)).not.toContain("Xem số liệu");
     expect(renderResult(result, true, false, "Viết thành một đoạn dù số liệu có nhiều mã")).toContain("Xem số liệu");
     expect(renderResult(result, true, false, "Cho biết diễn biến, không cần trình bày dạng bảng")).toContain("Xem số liệu");
+  });
+
+  it.each([true, false])("leads a long series with its verified summary (%s current)", (current) => {
+    const html = renderResult({ ...base, status: "success", sections: [dailySeries],
+      synthesis: { answer: "Số liệu cũ liệt kê lại từng dòng.", source_refs: [] },
+    }, current, false, "So sánh giá đóng cửa AAA và BBB trong tháng qua");
+    expect(html).toContain('<div class="market-answer-narrative"><p>AAA tăng trong kỳ. BBB giảm.');
+    expect(html).toContain('<details class="chat-trace-details market-answer-data"><summary><span>Xem số liệu theo phiên · 42 dòng');
+    expect(html.match(/<tr>/g)).toHaveLength(43);
+    expect(html).toContain("10.041");
+    expect(html).not.toContain("Số liệu cũ liệt kê");
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
+    expect(html).toContain("snapshot-prices");
+  });
+
+  it.each([
+    "So sánh dưới dạng bảng giá đóng cửa",
+    "Cho tôi giá đóng cửa từng phiên giao dịch",
+  ])("keeps a long series visible when requested (%s)", (question) => {
+    const html = renderResult({ ...base, status: "success", sections: [dailySeries] }, true, false, question);
+    expect(html).not.toContain("Xem số liệu theo phiên");
+    expect(html.match(/<tr>/g)).toHaveLength(43);
+    expect(html).toContain("10.041");
+  });
+
+  it("keeps all series data visible when no verified summary exists", () => {
+    const market = { ...dailySeries, market_query: { ...dailySeries.market_query!, narrative: undefined } };
+    const html = renderResult({ ...base, status: "success", sections: [market],
+      synthesis: { answer: "Số liệu cũ liệt kê lại từng dòng.", source_refs: [] },
+    }, false, false, "So sánh giá đóng cửa AAA và BBB trong tháng qua");
+    expect(html).not.toContain("Số liệu cũ liệt kê");
+    expect(html).not.toContain("Xem số liệu theo phiên");
+    expect(html.match(/<tr>/g)).toHaveLength(43);
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
   });
 
   it("uses the Market paragraph with the independent News caveat", () => {
@@ -363,6 +417,56 @@ describe("plan results", () => {
     expect(html).toContain('href="/evidence/trace-a"');
     expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
     expect(html).not.toContain("Kết quả nghiên cứu");
+  });
+
+  it("keeps different news requests and their own source outcomes separate", () => {
+    const html = renderResult({ ...base, dataset_snapshot_id: "news-aggregate", sections: [
+      { task_id: "news-local", service: "news", title: "Tin lưu về HPG", status: "source_limited",
+        source_status: "insufficient", dataset_snapshot_id: "news-saved", answer: "Kho đã kiểm không có tin phù hợp.",
+        claims: [], warnings: [] },
+      { task_id: "news-web", service: "news", title: "Tin trên web về FPT", status: "unavailable",
+        source_status: "not_queried", reason: "domain_execution_error", answer: "Dịch vụ tìm tin tạm gián đoạn.",
+        claims: [], warnings: [] },
+    ] });
+    expect(html).toContain('aria-label="Tin lưu về HPG"');
+    expect(html).toContain('aria-label="Tin trên web về FPT"');
+    expect(html).toContain("Chưa đủ nguồn");
+    expect(html).toContain("Dịch vụ tạm gián đoạn");
+    expect(html).toContain("<dd>Chưa truy vấn</dd>");
+    expect(html).toContain("news-saved");
+    expect(html).not.toContain("news-aggregate");
+    expect(html).not.toContain("Hoàn tất một phần");
+  });
+
+  it("keeps the earlier Market result when report lookup has not started", () => {
+    const html = renderResult({ ...base, sections: [
+      { task_id: "market-a", service: "market", status: "complete", source_status: "verified",
+        answer: "FPT tăng 4,11%.", claims: [], warnings: [] },
+      { task_id: "financial-a", service: "financial", status: "unavailable", source_status: "not_queried",
+        reason: "planning_incomplete", answer: "Phần Báo cáo tài chính chưa được truy vấn trong lượt này.",
+        claims: [], warnings: [] },
+    ] });
+    expect(html).toContain("FPT tăng 4,11%.");
+    expect(html).toContain("Chưa truy vấn</p>");
+    expect(html).not.toContain("Dịch vụ tạm gián đoạn");
+  });
+
+  it("renders weekly News separately when older events lack current evidence", () => {
+    const html = renderResult({ ...base, sections: [
+      { task_id: "news_current", service: "news", title: "Tin trong kỳ", status: "complete",
+        source_status: "verified", answer: "FPT công bố tin mới trong tuần.",
+        claims: [], warnings: [], dataset_snapshot_id: "weekly-saved" },
+      { task_id: "news_prior", service: "news", title: "Sự kiện cũ còn ảnh hưởng", status: "source_limited",
+        source_status: "insufficient", answer: "Đã kiểm kho tin và chưa đủ căn cứ về ảnh hưởng hiện tại.",
+        claims: [], warnings: [], dataset_snapshot_id: "prior-saved" },
+    ] });
+    expect(html).toContain('aria-label="Tin trong kỳ"');
+    expect(html).toContain('aria-label="Sự kiện cũ còn ảnh hưởng"');
+    expect(html).toContain("FPT công bố tin mới trong tuần.");
+    expect(html).toContain("Chưa đủ nguồn");
+    expect(html).toContain("weekly-saved");
+    expect(html).toContain("prior-saved");
+    expect(html).not.toContain("Chưa truy vấn");
   });
 
   it("keeps checked financial rows once when a separate calculation lacks its inputs", () => {

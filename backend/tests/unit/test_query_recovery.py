@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 from app.contexts.news.application.planner import infer_news_mode
+from app.contexts.query.application.news_routing import dated_archived_article_requested
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
     bind_literal_news_categories,
@@ -44,6 +45,16 @@ INDEPENDENT_FINANCIAL_NEWS_QUESTION = (
     "tính biên lợi nhuận gộp trên doanh thu thuần. Tách riêng: chỉ trong kho tin đã lưu, "
     "tìm bài HPG ngày 08/04/2025 nói về phương án cổ tức, cho link gốc."
 )
+
+
+@pytest.mark.parametrize("question", [
+    "Tìm bài toán định giá HPG ngày 08/04/2025 trong kho.",
+    "Tìm bài cổ tức HPG đăng ngày 08/04/2025 trong kho và tìm thêm trên web.",
+    "Đừng đọc bài viết về HPG đăng ngày 08/04/2025 trong kho.",
+    "Đọc bài viết về HPG trong kho.",
+])
+def test_dated_archive_article_requires_an_affirmative_lookup_with_an_exact_date(question):
+    assert not dated_archived_article_requested(question)
 
 
 def test_independent_financial_news_keeps_semicolon_inside_financial_clause():

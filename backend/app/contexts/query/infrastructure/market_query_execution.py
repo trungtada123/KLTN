@@ -1,13 +1,17 @@
 """Execute question-led SQL without selecting operands or replacing model SQL."""
 from __future__ import annotations
 
+import asyncio
 import re
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from time import monotonic
 
 from app.contexts.market.application.price_request import fold_price_text
-from app.contexts.query.application.market_sql_results import VN
-from app.contexts.query.application.query_plan import QueryTask
-from app.contexts.query.infrastructure.market_query_generation import generate_market_query
+from app.contexts.query.application.market_sql_results import VN, source_day
+from app.contexts.query.application.query_plan import MarketReturnWinnerDependency, QueryTask
+from app.contexts.query.infrastructure.market_query_generation import (
+    MarketQueryDraft, generate_market_query, market_calendar_month,
+)
 from app.contexts.query.infrastructure.market_sql_ast import prepare_market_sql
 from app.contexts.query.infrastructure.market_sql_execution import _bounded_rows, _hash
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
@@ -30,6 +34,77 @@ _CLOSE_EXTREME = re.compile(
 _INTRADAY_EXTREME = re.compile(
     r"\b(?:gia (?:cao|thap) nhat|trong phien|intraday|high of the session|low of the session)\b"
 )
+_PUBLIC_NOTE_DATE = re.compile(
+    r"(?<!\d)(?:(\d{4})-(\d{1,2})-(\d{1,2})|(\d{1,2})/(\d{1,2})/(\d{4}))(?!\d)"
+)
+_INTERNAL_ANCHOR_LABEL = re.compile(r"\bcalendar[ _-]+anchor\b", re.IGNORECASE)
+_MARKET_OBSERVATION_TIME = {"price_bars": "ts", "market_features": "ts", "quote_events": "event_time"}
+
+
+def _note_dates(text: str) -> set[date]:
+    dates = set()
+    for year, month, day, day_first, month_first, year_last in _PUBLIC_NOTE_DATE.findall(text):
+        try:
+            dates.add(date(int(year or year_last), int(month or month_first), int(day or day_first)))
+        except ValueError:
+            continue
+    return dates
+
+
+def _public_market_notes(
+    draft: MarketQueryDraft, question: str, calendar_anchor: datetime, rows: list[dict],
+    calendar_window: tuple[date, date] | None = None,
+) -> tuple[str, list[str]]:
+    """Model-generated source notes cannot introduce unsupported calendar dates."""
+    allowed_dates = _note_dates(question) | _note_dates(draft.sql) | {calendar_anchor.astimezone(VN).date()}
+    for column in draft.columns:
+        if column.kind == "date":
+            for row in rows:
+                allowed_dates.update(_note_dates(str(row.get(column.name, ""))))
+
+    def is_grounded(note: str) -> bool:
+        note_dates = _note_dates(note)
+        return (
+            not _INTERNAL_ANCHOR_LABEL.search(note) and note_dates <= allowed_dates
+            and (calendar_window is None
+                 or all(calendar_window[0] <= day <= calendar_window[1] for day in note_dates))
+        )
+
+    return (
+        draft.interpretation if is_grounded(draft.interpretation) else "",
+        [note for note in draft.assumptions if is_grounded(note)],
+    )
+
+
+def _calendar_market_projections(
+    projections: dict[str, str], window: tuple[date, date]
+) -> dict[str, str]:
+    start = datetime.combine(window[0], time.min, VN).isoformat()
+    stop = datetime.combine(window[1] + timedelta(days=1), time.min, VN).isoformat()
+    bounded = dict(projections)
+    for relation, timestamp in _MARKET_OBSERVATION_TIME.items():
+        if relation not in projections:
+            continue
+        bounded[relation] = (
+            f"SELECT * FROM ({projections[relation]}) AS observed "
+            f"WHERE observed.{timestamp} >= TIMESTAMPTZ '{start}' "
+            f"AND observed.{timestamp} < TIMESTAMPTZ '{stop}'"
+        )
+    return bounded
+
+
+def _check_calendar_result(draft: MarketQueryDraft, rows: list[dict], window: tuple[date, date]) -> None:
+    start, stop = window
+    for column in draft.columns:
+        if column.kind != "date":
+            continue
+        for row in rows:
+            value = row[column.name]
+            if isinstance(value, str) and len(value) > 10:
+                timestamp = datetime.fromisoformat(value)
+                value = timestamp if timestamp.tzinfo else timestamp.date()
+            if value is not None and not start <= source_day(value) <= stop:
+                raise ValueError("Market result dates must stay within the requested calendar window.")
 
 
 def _check_closing_extreme(question: str, sources: tuple[str, ...]) -> None:
@@ -63,6 +138,20 @@ def _repair_feedback(error):
     if code in messages:
         return {"stage": "postgres_execution", "sqlstate": code, "message": messages[code]}
     return None
+
+
+def _endpoint_columns_feedback(prepared):
+    columns = prepared.same_session_columns
+    if columns.get("measure") == "price_bars.close" and {
+        "ticker", "day", "metric", "currency", "adjustment", "timeframe",
+    } <= columns.keys():
+        return None
+    return {
+        "stage": "sql_validation",
+        "message": "Observed endpoints need one direct instruments/price_bars ID join. "
+                   "Select ticker, local session date, close, currency, adjustment_type and timeframe "
+                   "from their source columns. Keep each requested 1D price as its own row.",
+    }
 
 
 async def _session_range_result(connection, task, projections, calendar_anchor, audit):
@@ -119,7 +208,9 @@ async def _session_range_result(connection, task, projections, calendar_anchor, 
 async def execute_market_query(*, question: str, engine, projections: dict[str, str],
                                catalog: dict, calendar_anchor: datetime, gateway, user_id: str,
                                trace: dict | None = None, max_rows: int = 500,
-                               session_range: QueryTask | None = None):
+                               session_range: QueryTask | None = None,
+                               endpoint_contract: MarketReturnWinnerDependency | None = None,
+                               deadline: float | None = None):
     """The caller supplies trusted public projections and the assigned question.
 
     Safety, output shape and resource checks do not determine the business query.
@@ -136,6 +227,14 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
     if not schema.keys() <= projections.keys():
         raise ValueError("All public Market relations must be available")
     public_projections = {name: projections[name] for name in schema}
+    calendar_window = None if session_range is not None else market_calendar_month(question, calendar_anchor)
+    calendar_metadata = None
+    permitted_literals = set()
+    if calendar_window:
+        public_projections = _calendar_market_projections(public_projections, calendar_window)
+        calendar_metadata = {"start_inclusive": calendar_window[0].isoformat(),
+                             "end_inclusive": calendar_window[1].isoformat()}
+        permitted_literals = {*calendar_window, calendar_window[1] + timedelta(days=1)}
 
     def prepare(draft):
         prepared = prepare_market_sql(
@@ -144,9 +243,16 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         )
         if prepared.output_columns != tuple(column.name for column in draft.columns):
             raise ValueError("SQL columns disagree with the declared result schema")
+        if calendar_window and _note_dates(draft.sql) - permitted_literals:
+            raise ValueError(
+                "Use the full requested_calendar_window. The server already restricts observations to that "
+                "window. Do not replace its start or end with another calendar date."
+            )
         return prepared
 
     audit.update(status="STARTED", mode="question_led_text_to_sql", sql_origin="model")
+    if calendar_metadata:
+        audit["requested_calendar_window"] = calendar_metadata
     model_attempts = {}
     audit["model_attempts"] = model_attempts
 
@@ -158,7 +264,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
                 market_samples=samples, gateway=gateway, user_id=user_id,
                 previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
-                review=phase == "review",
+                review=phase == "review", endpoint_contract=endpoint_contract,
             )
         except (TimeoutError, ValueError, GeminiRateLimitError, GeminiUnavailable) as exc:
             status = {
@@ -171,6 +277,13 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         model = attempts[-1]["model"] if attempts else get_settings().gemini_model
         record_gemini_stage(f"sql_{phase}", "ok", model=model)
         return draft
+
+    def trace_prepared(prepared):
+        audit.update(executed_sql=prepared.executed_sql, column_lineage=prepared.column_lineage,
+                     source_columns=prepared.source_columns)
+        audit.pop("same_session_columns", None)
+        if prepared.same_session_columns:
+            audit["same_session_columns"] = prepared.same_session_columns
 
     try:
         async with engine.connect() as connection:
@@ -195,7 +308,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 for table, columns in schema.items():
                     selected = ", ".join('"' + column.replace('"', '""') + '"' for column in columns)
                     samples[table] = await _bounded_rows(
-                        connection, f"SELECT {selected} FROM ({projections[table]}) AS sample LIMIT 3",
+                        connection, f"SELECT {selected} FROM ({public_projections[table]}) AS sample LIMIT 3",
                         cap=3, byte_cap=100000)
                 audit["phase"] = "generating_sql"
                 report_progress("market", "running", "AI đang sinh SQL từ câu hỏi và schema")
@@ -203,10 +316,11 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 audit["initial_sql"] = draft.sql
                 try:
                     prepared = prepare(draft)
-                    feedback = None
+                    feedback = _endpoint_columns_feedback(prepared) if endpoint_contract else None
                 except ValueError as error:
                     prepared = None
                     feedback = _repair_feedback(error)
+                if feedback:
                     audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
@@ -216,6 +330,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     prepared = None
                 draft = reviewed
                 audit["repairs"] = []
+                provisional = None
                 for attempt in range(2):
                     audit.update(raw_sql=draft.sql, interpretation=draft.interpretation,
                                  assumptions=draft.assumptions)
@@ -224,12 +339,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         if prepared is None:
                             prepared = prepare(draft)
                         _check_closing_extreme(question, prepared.source_columns)
-                        audit.update(executed_sql=prepared.executed_sql,
-                                     column_lineage=prepared.column_lineage,
-                                     source_columns=prepared.source_columns)
-                        audit.pop("same_session_columns", None)
-                        if prepared.same_session_columns:
-                            audit["same_session_columns"] = prepared.same_session_columns
+                        trace_prepared(prepared)
                         # A failed PG statement must be rolled back before model
                         # repair; the outer read-only snapshot remains unchanged.
                         async with connection.begin_nested():
@@ -238,25 +348,60 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                             try:
                                 rows = await _bounded_rows(connection, prepared.executed_sql,
                                                            cap=max_rows, byte_cap=1000000)
+                                if calendar_window:
+                                    _check_calendar_result(draft, rows, calendar_window)
                             except ValueError as exc:
                                 if "budget" in str(exc):
                                     raise MarketQueryResultLimit("Market SQL result exceeds this turn's display budget") from None
                                 raise
-                        break
                     except (ValueError, DBAPIError) as exc:
                         feedback = _repair_feedback(exc)
                         if attempt or feedback is None:
+                            if provisional is None:
+                                raise
+                            break
+                    else:
+                        feedback = _endpoint_columns_feedback(prepared) if endpoint_contract else None
+                        if feedback is None:
+                            provisional = None
+                            break
+                        if attempt:
+                            break
+                        if rows:
+                            provisional = draft, prepared, rows
+                    audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
+                    audit["phase"] = "repairing_sql"
+                    report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
+                    # Leave room for the second PostgreSQL statement and returning the first one.
+                    repair_timeout = (max(0, deadline - monotonic() - 5.5)
+                                      if provisional is not None and deadline is not None else None)
+                    try:
+                        async with asyncio.timeout(repair_timeout):
+                            draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
+                    except (TimeoutError, ValueError, GeminiUnavailable, GeminiRateLimitError) as exc:
+                        if provisional is None:
                             raise
-                        audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
-                        audit["phase"] = "repairing_sql"
-                        report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
-                        draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
-                        prepared = None
+                        audit["endpoint_repair_error"] = type(exc).__name__
+                        break
+                    prepared = None
+                if provisional is not None:
+                    draft, prepared, rows = provisional
+                    trace_prepared(prepared)
+                    audit.update(raw_sql=draft.sql, interpretation=draft.interpretation,
+                                 assumptions=draft.assumptions)
+                    audit["endpoint_repair_preserved_market"] = True
+                if endpoint_contract:
+                    audit["endpoint_columns_verified"] = _endpoint_columns_feedback(prepared) is None
+                interpretation, assumptions = _public_market_notes(
+                    draft, question, calendar_anchor, rows, calendar_window
+                )
                 result = {"columns": [column.model_dump() for column in draft.columns],
                           "rows": rows, "row_count": len(rows),
-                          "interpretation": draft.interpretation,
-                          "assumptions": draft.assumptions,
+                          "interpretation": interpretation,
+                          "assumptions": assumptions,
                           "verification": "read_only_sql_execution"}
+                if calendar_metadata:
+                    result["requested_calendar_window"] = calendar_metadata
                 audit.update(status="COMPLETED", phase="completed", rows=rows, rows_sha256=_hash(rows))
                 return result
     except Exception as exc:
@@ -269,8 +414,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 "Gemini response không hợp lệ": "model_invalid_response",
                 "Gemini credential configuration unavailable": "provider_configuration",
             }
-            audit["provider_reason"] = ("rate_limited" if isinstance(exc, GeminiRateLimitError)
-                                        else reasons.get(str(exc), "provider_unavailable"))
+            audit["provider_reason"] = exc.reason or reasons.get(str(exc), "provider_unavailable")
             audit["provider_status_codes"] = list(getattr(exc, "provider_status_codes", ()))
             audit["provider_transport_errors"] = list(getattr(exc, "provider_transport_errors", ()))
         if isinstance(exc, ValueError):

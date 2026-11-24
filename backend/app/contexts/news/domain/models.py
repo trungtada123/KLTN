@@ -289,6 +289,7 @@ class NewsQuery(BaseModel):
     snapshot_id: str | None = None
     top_k: int = Field(default=8, ge=1, le=50)
     include_background: bool = True
+    prior_publication_cutoff: datetime | None = None
     # Internal typed-planner handoff. Legacy callers omit these fields.
     request_operation: (
         Literal["latest", "verify", "evolution", "impact", "compare_previous_read"] | None
@@ -301,6 +302,11 @@ class NewsQuery(BaseModel):
     @classmethod
     def timestamps_are_aware_utc(cls, value: datetime) -> datetime:
         return _as_aware_utc(value)  # type: ignore[return-value]
+
+    @field_validator("prior_publication_cutoff", mode="after")
+    @classmethod
+    def prior_cutoff_is_aware_utc(cls, value: datetime | None) -> datetime | None:
+        return _as_aware_utc(value) if value is not None else None
 
     @field_validator("tickers", mode="before")
     @classmethod
@@ -324,4 +330,8 @@ class NewsQuery(BaseModel):
             raise ValueError("window_end must be at or after window_start.")
         if self.window_end > self.as_of:
             raise ValueError("window_end cannot be after as_of.")
+        if self.prior_publication_cutoff is not None and (
+            self.prior_publication_cutoff > self.as_of or self.mode != "snapshot"
+        ):
+            raise ValueError("Prior event status requires an as-of saved corpus.")
         return self

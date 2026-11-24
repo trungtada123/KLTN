@@ -20,6 +20,7 @@ _ERRORS = {
     "provider_unavailable", "rate_limited", "timeout", "invalid_output", "configuration",
     "request_rejected", "invalid_response", "output_budget", "empty_response",
     "credential_access_denied", "no_eligible_credential",
+    "credential_busy", "local_admission_limit", "rate_limit", "daily_quota",
 }
 _READER_STATUS = {"disabled", "cold", "warming", "ready", "unavailable"}
 _HEARTBEAT = "main.json"

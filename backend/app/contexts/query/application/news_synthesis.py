@@ -945,6 +945,9 @@ def compose_rules(
     market_answer: str | None = None,
     question: str = "",
 ) -> str:
+    research = result.get("_news_research")
+    if market_answer is None and isinstance(research, dict) and research.get("prior_effective") is True:
+        return str(result.get("answer") or "Chưa đủ bằng chứng về sự kiện cũ.")
     news_facts = [fact for fact in facts if fact.get("evidence")]
     if not news_facts:
         if any(fact.get("kind") == "market_metric" for fact in facts):
@@ -954,7 +957,6 @@ def compose_rules(
                 or "SSI có dữ liệu thị trường đã đối soát cho câu hỏi này."
             )
         answer = str(result.get("answer") or "Chưa có đủ bằng chứng tin tức để tổng hợp.")
-        research = result.get("_news_research")
         if question:
             notices = _research_notices(
                 question, facts, research if isinstance(research, dict) else None,

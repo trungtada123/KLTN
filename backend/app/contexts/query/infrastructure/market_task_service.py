@@ -18,7 +18,7 @@ from app.contexts.market.infrastructure.sql_projections import build_market_proj
 from app.contexts.query.infrastructure.market_query_execution import MarketQueryResultLimit, execute_market_query
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable, GeminiRateLimitError
 from app.contexts.query.application.market_sql_results import requested_metric
-from app.contexts.query.application.query_plan import QueryTask
+from app.contexts.query.application.query_plan import MarketReturnWinnerDependency, QueryTask
 from app.contexts.query.infrastructure.market_scope_store import (
     load_market_query_scope,
     publish_market_query_scope,
@@ -360,6 +360,7 @@ class MarketTaskService:
         fallback_close: QueryTask | None = None,
         session_range: bool = False,
         audit_sink: dict | None = None,
+        endpoint_contract: MarketReturnWinnerDependency | None = None,
     ) -> dict:
         if as_of is not None and as_of.tzinfo is None:
             raise ValueError("Market knowledge boundary must be timezone-aware")
@@ -381,6 +382,8 @@ class MarketTaskService:
                     prefer_scoped_sql,
                     fallback_close,
                     session_range,
+                    endpoint_contract,
+                    time.monotonic() + budget if endpoint_contract is not None else None,
                 )
         except TimeoutError:
             if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
@@ -413,7 +416,12 @@ class MarketTaskService:
                 else:
                     message = "Dịch vụ AI chưa hoàn tất bước tạo hoặc kiểm tra SQL. "
                 if limited:
-                    message += "Dịch vụ AI đã chạm giới hạn lượt gọi. "
+                    message += (
+                        "Google Gemini trả HTTP 429 do giới hạn lượt gọi. "
+                        if exc.status_code == 429 else "Astro Fi đã chạm giới hạn cấp lượt gọi AI. "
+                    )
+                elif exc.reason == "credential_busy":
+                    message += "Khóa Gemini đang bận và lượt này đã hết thời gian chờ khóa. "
                 return {
                     "status": "unavailable",
                     "reason": "market_ai_rate_limited" if limited else "market_ai_unavailable",
@@ -446,10 +454,13 @@ class MarketTaskService:
         prefer_scoped_sql=False,
         fallback_close=None,
         session_range=False,
+        endpoint_contract=None,
+        deadline=None,
     ):
         if task.operation == "query" or session_range:
             return await self._execute_question(
                 task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
+                endpoint_contract, deadline,
             )
         if self.pinned_scope is not None:
             pin = self.pinned_scope
@@ -487,13 +498,18 @@ class MarketTaskService:
                     "answer": "Bộ dữ liệu này chưa cố định universe cho Text-to-SQL.",
                     "source_update": {"mode": "historical", "attempted": False},
                 }
-            if as_of is not None or snapshot_id is not None:
+            scoped_dated_close = (
+                prefer_scoped_sql and task.operation == "quote" and task.quote_kind == "daily_close"
+                and task.time_scope.kind == "date"
+            )
+            if as_of is not None or snapshot_id is not None or scoped_dated_close:
                 refresh.update(mode="historical", attempted=False)
             else:
                 refresh.update(await self._refresh(task, progress=refresh))
+            collector_enabled = getattr(self.settings, "market_auto_enabled", False)
             if (
                 snapshot_id is None
-                and getattr(self.settings, "market_auto_enabled", False)
+                and (collector_enabled or scoped_dated_close)
                 and requested_metric(task)[0] in {"price_bars", "market_features"}
                 and task.parameters.adjustment != "adjusted"
             ):
@@ -511,14 +527,15 @@ class MarketTaskService:
                                   DatasetSnapshotRecord.version.desc())
                         .limit(1)
                     )
-                if candidate is None:
+                if candidate is None and collector_enabled:
                     return {
                         "status": "source_limited",
                         "reason": "collector_snapshot_not_published",
                         "answer": "Chưa có snapshot lịch sử đã công bố phù hợp với mốc yêu cầu.",
                         "source_update": refresh,
                     }
-                snapshot_id, full_snapshot = candidate, True
+                if candidate is not None:
+                    snapshot_id, full_snapshot = candidate, True
             from app.workers.market import _protocol, _provider
 
             async with AsyncSession(self.async_engine) as db:
@@ -575,6 +592,7 @@ class MarketTaskService:
 
     async def _execute_question(
         self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
+        endpoint_contract=None, deadline=None,
     ):
         """Resolve the public snapshot for generated SQL or a bound calculation."""
         explicit_snapshot = snapshot_id is not None or self.pinned_scope is not None
@@ -629,6 +647,8 @@ class MarketTaskService:
             refresh.update(mode="fixed_source_replay" if explicit_snapshot else "collector_cache", attempted=False)
         calendar_anchor = scope.as_of if explicit_snapshot else boundary
         exact_task = {"session_range": task} if session_range else {}
+        if endpoint_contract is not None:
+            exact_task.update(endpoint_contract=endpoint_contract, deadline=deadline)
         try:
             result = await execute_market_query(question=task.interpreted_question,
                 engine=self.async_engine, projections=projections, catalog=build_data_catalog(),
