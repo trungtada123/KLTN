@@ -416,7 +416,12 @@ class MarketTaskService:
                 else:
                     message = "Dịch vụ AI chưa hoàn tất bước tạo hoặc kiểm tra SQL. "
                 if limited:
-                    message += "Dịch vụ AI đã chạm giới hạn lượt gọi. "
+                    message += (
+                        "Google Gemini trả HTTP 429 do giới hạn lượt gọi. "
+                        if exc.status_code == 429 else "Astro Fi đã chạm giới hạn cấp lượt gọi AI. "
+                    )
+                elif exc.reason == "credential_busy":
+                    message += "Khóa Gemini đang bận và lượt này đã hết thời gian chờ khóa. "
                 return {
                     "status": "unavailable",
                     "reason": "market_ai_rate_limited" if limited else "market_ai_unavailable",

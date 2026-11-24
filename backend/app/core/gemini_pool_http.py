@@ -13,7 +13,10 @@ from app.core.gemini_pool_budget import remaining_budget
 
 
 class PoolRateLimited(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, status_codes: list[int] | tuple[int, ...] = ()) -> None:
+        super().__init__("Gemini credentials temporarily unavailable")
+        self.reason = reason
+        self.status_codes = tuple(status_codes)
 
 
 class PoolProviderUnavailable(RuntimeError):
@@ -40,6 +43,7 @@ async def generate_with_pool(
     transport_errors: list[str] = []
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     last_status = None
+    waiting_for_credential = False
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -53,9 +57,19 @@ async def generate_with_pool(
                 lease_seconds=remaining + 2,
             )
         except PoolUnavailable as exc:
+            if exc.credential_busy:
+                waiting_for_credential = True
+                # Another workload can release its lease well before expiry.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.2, remaining, exc.retry_after_seconds))
+                continue
+            waiting_for_credential = False
             if attempts.last_reason is None and exc.retry_after_seconds:
-                raise PoolRateLimited("Gemini credentials temporarily unavailable") from None
+                raise PoolRateLimited("local_admission_limit") from None
             break
+        waiting_for_credential = False
         try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -97,8 +111,9 @@ async def generate_with_pool(
         if delay:
             await asyncio.sleep(delay)
     if attempts.quota_rejected:
-        raise PoolRateLimited("Gemini credentials temporarily unavailable")
+        raise PoolRateLimited(attempts.last_reason or "rate_limit", status_codes=status_codes)
     raise PoolProviderUnavailable(
-        attempts.last_reason or "no_eligible_credential", last_status,
+        "credential_busy" if waiting_for_credential else attempts.last_reason or "no_eligible_credential",
+        last_status,
         status_codes=status_codes, transport_errors=transport_errors,
     )

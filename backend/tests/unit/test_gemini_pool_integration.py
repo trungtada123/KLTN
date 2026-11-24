@@ -6,8 +6,10 @@ import httpx
 import pytest
 from app.contexts.query.infrastructure import gemini_text_to_sql as gateway
 from app.core.config import Settings
+from app.core.gemini_pool import PoolUnavailable
 from app.core.gemini_pool_budget import GeminiPoolBudgetMiddleware, remaining_budget
 from app.core.gemini_pool_config import configured_pool, pool_config, worker_pool_environment
+from app.core.gemini_pool_http import PoolProviderUnavailable, PoolRateLimited, generate_with_pool
 
 
 def settings_for(tmp_path, **overrides):
@@ -202,6 +204,82 @@ async def test_cancellation_releases_inflight_lease(tmp_path, monkeypatch):
     pool = configured_pool(settings)
     lease = pool.acquire(model=settings.gemini_model, workload="financial")
     pool.finish(lease, status_code=200)
+
+
+@pytest.mark.asyncio
+async def test_single_busy_credential_waits_then_sends_one_request(tmp_path, monkeypatch):
+    settings = settings_for(tmp_path, gemini_pool_key_2="")
+    pool = configured_pool(settings)
+    active = pool.acquire(model=settings.gemini_model, workload="main")
+    waiting = asyncio.Event()
+    acquire = pool.acquire
+
+    def observe_acquire(**arguments):
+        try:
+            return acquire(**arguments)
+        except PoolUnavailable:
+            waiting.set()
+            raise
+
+    monkeypatch.setattr(pool, "acquire", observe_acquire)
+    with patch("httpx.AsyncClient.post", AsyncMock(return_value=response(200, GOOD))) as post:
+        pending = asyncio.create_task(generate_with_pool(
+            pool, model=settings.gemini_model, body={}, timeout_seconds=3,
+        ))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=1)
+            post.assert_not_awaited()
+            assert not pending.done()
+            pool.finish(active, status_code=200)
+            assert await pending == GOOD
+            post.assert_awaited_once()
+        finally:
+            pool.finish(active, status_code=200)
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_busy_credential_expires_at_call_deadline_without_sending(tmp_path):
+    settings = settings_for(tmp_path, gemini_pool_key_2="")
+    pool = configured_pool(settings)
+    active = pool.acquire(model=settings.gemini_model, workload="main")
+    try:
+        with patch("httpx.AsyncClient.post", AsyncMock()) as post:
+            with pytest.raises(PoolProviderUnavailable) as busy:
+                await generate_with_pool(pool, model=settings.gemini_model, body={}, timeout_seconds=0.25)
+            post.assert_not_awaited()
+        assert busy.value.reason == "credential_busy"
+        assert busy.value.status_codes == ()
+    finally:
+        pool.finish(active, status_code=200)
+
+
+@pytest.mark.asyncio
+async def test_provider_429_preserves_status_and_reason(tmp_path):
+    settings = settings_for(tmp_path, gemini_pool_key_2="")
+    pool = configured_pool(settings)
+    with patch("httpx.AsyncClient.post", AsyncMock(return_value=response(429, {}))) as post:
+        with pytest.raises(PoolRateLimited) as limited:
+            await generate_with_pool(pool, model=settings.gemini_model, body={}, timeout_seconds=2)
+        post.assert_awaited_once()
+    assert limited.value.reason == "rate_limit"
+    assert limited.value.status_codes == (429,)
+
+
+@pytest.mark.asyncio
+async def test_local_rpm_limit_has_no_provider_status(tmp_path):
+    settings = settings_for(tmp_path, gemini_pool_key_2="", gemini_pool_requests_per_minute=1)
+    pool = configured_pool(settings)
+    first = pool.acquire(model=settings.gemini_model, workload="main")
+    pool.finish(first, status_code=200)
+    with patch("httpx.AsyncClient.post", AsyncMock()) as post:
+        with pytest.raises(PoolRateLimited) as limited:
+            await generate_with_pool(pool, model=settings.gemini_model, body={}, timeout_seconds=2)
+        post.assert_not_awaited()
+    assert limited.value.reason == "local_admission_limit"
+    assert limited.value.status_codes == ()
 
 
 @pytest.mark.asyncio

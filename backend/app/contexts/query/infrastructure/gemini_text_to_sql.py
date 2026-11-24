@@ -26,7 +26,14 @@ from sqlalchemy.orm import Session
 
 
 class GeminiRateLimitError(RuntimeError):
-    pass
+    def __init__(
+        self, message: str = "", *, reason: str = "local_admission_limit",
+        provider_status_codes: tuple[int, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.provider_status_codes = provider_status_codes
+        self.status_code = 429 if 429 in provider_status_codes else None
 
 
 class GeminiUnavailable(RuntimeError):
@@ -566,8 +573,11 @@ class GeminiTextToSql:
             except GeminiUnavailable as error:
                 details.update(_market_provider_attempt(error))
                 raise
-            except GeminiRateLimitError:
-                details["status"] = "rate_limited"
+            except GeminiRateLimitError as error:
+                details.update(
+                    status="rate_limited", reason=error.reason,
+                    provider_status_codes=list(error.provider_status_codes),
+                )
                 raise
             except TimeoutError:
                 details["status"] = "timeout"
@@ -648,8 +658,11 @@ class GeminiTextToSql:
                     timeout_seconds=timeout,
                     **({"workload": "financial"} if financial_settings is not None else {}),
                 )
-            except PoolRateLimited:
-                raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời") from None
+            except PoolRateLimited as exc:
+                raise GeminiRateLimitError(
+                    "Gemini đã hết hạn mức tạm thời", reason=exc.reason,
+                    provider_status_codes=exc.status_codes,
+                ) from None
             except PoolProviderUnavailable as exc:
                 raise GeminiUnavailable(
                     "Gemini provider unavailable", reason=exc.reason, status_code=exc.status_code,
@@ -682,7 +695,10 @@ class GeminiTextToSql:
                     )
                     statuses.append(response.status_code)
                     if response.status_code == 429:
-                        raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời")
+                        raise GeminiRateLimitError(
+                            "Gemini đã hết hạn mức tạm thời", reason="rate_limit",
+                            provider_status_codes=tuple(statuses),
+                        )
                     if 400 <= response.status_code < 500:
                         reason = ("provider_unavailable" if response.status_code == 408
                                   else "request_rejected")

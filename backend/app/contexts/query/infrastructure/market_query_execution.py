@@ -414,8 +414,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 "Gemini response không hợp lệ": "model_invalid_response",
                 "Gemini credential configuration unavailable": "provider_configuration",
             }
-            audit["provider_reason"] = ("rate_limited" if isinstance(exc, GeminiRateLimitError)
-                                        else reasons.get(str(exc), "provider_unavailable"))
+            audit["provider_reason"] = exc.reason or reasons.get(str(exc), "provider_unavailable")
             audit["provider_status_codes"] = list(getattr(exc, "provider_status_codes", ()))
             audit["provider_transport_errors"] = list(getattr(exc, "provider_transport_errors", ()))
         if isinstance(exc, ValueError):
