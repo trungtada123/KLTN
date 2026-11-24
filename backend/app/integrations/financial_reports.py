@@ -634,6 +634,22 @@ class FinancialReports:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise unavailable() from None
 
+    def operations_catalog(self) -> dict:
+        """Read the catalog and reader liveness without opening a worker session."""
+        catalog = self.catalog()
+        startup = catalog.get("worker_startup")
+        status = startup
+        if startup == "ready":
+            # The pinned reader client exposes its child as a Popen handle.
+            process = getattr(self._client, "_process", None)
+            try:
+                status = None if process is None else (
+                    "ready" if process.poll() is None else "unavailable"
+                )
+            except (AttributeError, OSError):
+                status = None
+        return {**catalog, "worker_status": status}
+
     def _document(self, doc_id: str) -> dict:
         for doc in self.catalog()["documents"]:
             if doc["document_id"] == doc_id:

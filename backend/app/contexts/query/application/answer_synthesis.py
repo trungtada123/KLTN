@@ -12,6 +12,7 @@ from app.contexts.query.application.answer_synthesis_evidence import (
     synthesis_evidence,
 )
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiRateLimitError
+from app.core.config import get_settings
 from app.core.operations_status import record_gemini_stage
 
 _KINDS = ["number", "excerpt", "compare", "sign_change", "explanation"]
@@ -296,6 +297,7 @@ async def synthesize_answer(
 ) -> tuple[dict | None, str | None]:
     """Make one bounded call. Preserve the verified branch output on failure."""
     attempted = False
+    model = get_settings().gemini_model
     try:
         evidence = synthesis_evidence(sections)
         if not evidence:
@@ -328,20 +330,20 @@ async def synthesize_answer(
         if any(section.get("status") != "complete" or section.get("task_id") not in evidence_tasks
                for section in sections):
             result["answer"] += "\n\nCác yêu cầu còn giới hạn và nguồn chi tiết nằm bên dưới."
-        record_gemini_stage("synthesis", "ok")
+        record_gemini_stage("synthesis", "ok", model=model)
         return result, None
     except asyncio.CancelledError:
         raise
     except TimeoutError as exc:
         if attempted:
-            record_gemini_stage("synthesis", "timeout", error=exc)
+            record_gemini_stage("synthesis", "timeout", error=exc, model=model)
         return None, "query_synthesis_timeout"
     except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
         if attempted:
-            record_gemini_stage("synthesis", "rejected", error=exc)
+            record_gemini_stage("synthesis", "rejected", error=exc, model=model)
         return None, "query_synthesis_rejected"
     except Exception as exc:
         if attempted:
             status = "rate_limited" if isinstance(exc, GeminiRateLimitError) else "failed"
-            record_gemini_stage("synthesis", status, error=exc)
+            record_gemini_stage("synthesis", status, error=exc, model=model)
         return None, "query_synthesis_unavailable"

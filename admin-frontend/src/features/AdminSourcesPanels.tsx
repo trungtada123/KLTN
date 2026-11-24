@@ -2,7 +2,7 @@ import { useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { marketNumber, marketTime } from "../../../frontend/src/features/market/marketPresentation";
-import { adminApi, type AdminFinancialScope } from "../api/adminApi";
+import { adminApi, type AdminFinancialCatalog, type AdminFinancialScope } from "../api/adminApi";
 
 const scopes: Record<AdminFinancialScope, string> = {
   "": "Tất cả", separate: "Riêng", consolidated: "Hợp nhất", combined: "Tổng hợp", unknown: "Chưa xác nhận",
@@ -22,7 +22,7 @@ const labels: Record<string, string> = {
   warming: "Đang khởi động", receiving: "Đang nhận dữ liệu", connected: "Đã kết nối",
   connected_waiting: "Đã kết nối, đang chờ dữ liệu", outside_session: "Ngoài phiên",
   stale: "Lần ghi nhận đã cũ", pending: "Đang chờ", timeout: "Hết thời gian", rate_limited: "Giới hạn lượt gọi",
-  observed: "Đã có kết quả ghi nhận", idle: "Chưa nhận giao dịch mới", connecting: "Đang kết nối",
+  observed: "Đã có kết quả ghi nhận", idle: "Đã kết nối, chưa thấy giao dịch mới", connecting: "Đang kết nối",
   interrupted: "Luồng bị gián đoạn", stopped: "Đã dừng", rejected: "Chưa qua kiểm tra",
   verified: "Đã xác minh", incomplete: "Chưa hoàn tất", work_pending: "Còn việc cần xử lý",
   no_new_reports: "Chưa có báo cáo mới", coalesced: "Dùng kết quả lượt đang chạy",
@@ -41,6 +41,15 @@ function Status({ value }: { value: string | null | undefined }) {
 
 function Observed({ time }: { time: string | null | undefined }) {
   return <span className="admin-source-observation">{time ? `Ghi nhận lúc ${marketTime(time)}` : "Chưa có thời điểm ghi nhận"}</span>;
+}
+
+function WorkerStatus({ worker }: { worker: AdminFinancialCatalog["worker"] }) {
+  return <>
+    <Status value={worker.status} />
+    <Observed time={worker.observed_at} />
+    {worker.status !== worker.startup_status && worker.startup_status &&
+      <small>Lần khởi động gần nhất · {labels[worker.startup_status]}</small>}
+  </>;
 }
 
 function Pagination({ total, offset, pending, setOffset }: {
@@ -86,7 +95,7 @@ export function AdminFinancialPanel() {
         <div><h3>Danh mục báo cáo</h3><Status value={data.catalog_status} /><Observed time={data.observed_at} />
           {data.release && <small>{marketNumber(data.release.document_count)} báo cáo trong kho</small>}</div>
         <div><h3>Chỉ mục ô số</h3><Status value={data.release?.index_state} /></div>
-        <div><h3>Bộ đọc BCTC</h3><Status value={data.worker?.status} /><Observed time={data.worker?.observed_at} /></div>
+        <div><h3>Bộ đọc BCTC</h3><WorkerStatus worker={data.worker} /></div>
         <div><h3>Cập nhật kho gần nhất</h3><Status value={data.update?.status} /><Observed time={data.update?.observed_at} />
           {data.update && <small>{marketNumber(data.update.verified_count)} mục đã kiểm · {marketNumber(data.update.error_count)} lỗi</small>}
         </div>
@@ -181,18 +190,21 @@ export function AdminServicesPanel() {
           {data.ssi.history.snapshot_id && <small>{data.ssi.history.snapshot_id}</small>}</div>
         <div><h3>SSI realtime</h3><Status value={data.ssi.realtime.status} /><Observed time={data.ssi.realtime.observed_at} />
           <small>Giao dịch gần nhất {marketTime(data.ssi.realtime.last_trade_at)}</small></div>
-        <div><h3>Bộ đọc BCTC</h3><Status value={data.financial.status} /><Observed time={data.financial.observed_at} /></div>
+        <div><h3>Bộ đọc BCTC</h3><WorkerStatus worker={data.financial} /></div>
         <div><h3>Gemini</h3><Status value={data.gemini.status} /><Observed time={data.gemini.observed_at} />
           <small>Model chính {data.gemini.model ?? "Chưa xác nhận"}</small>
           {data.gemini.config_observed_at && <small>Cấu hình ghi nhận {marketTime(data.gemini.config_observed_at)}</small>}
           {data.gemini.fallback_model && <small>Model dự phòng {data.gemini.fallback_model}</small>}</div>
       </div>
-      <h3 className="admin-service-steps">Các bước AI đã ghi nhận</h3>
+      <h3 className="admin-service-steps">Ghi nhận gần nhất theo bước AI</h3>
+      <p className="muted">Mỗi bước có thể được ghi nhận từ một lượt hỏi khác nhau.</p>
       {data.gemini.stages.length ? <div className="table-wrap" tabIndex={0} role="region" aria-label="Các bước AI">
         <table><thead><tr><th scope="col">Bước</th><th scope="col">Kết quả</th><th scope="col">Model</th>
           <th scope="col">Thời điểm</th></tr></thead>
           <tbody>{data.gemini.stages.map(stage => <tr key={stage.stage}>
             <td>{phases[stage.stage] ?? stage.stage}</td><td><Status value={stage.status} />
+              {stage.status === "unknown" && stage.last_status &&
+                <small>Lần ghi nhận đã cũ · {labels[stage.last_status]}</small>}
               {stage.http_status != null && <small>HTTP {stage.http_status}</small>}</td>
             <td>{stage.model ?? "Chưa xác nhận"}</td><td>{marketTime(stage.observed_at)}</td>
           </tr>)}</tbody>

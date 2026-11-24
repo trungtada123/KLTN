@@ -94,10 +94,10 @@ class Gateway:
 
 
 def test_live_auto_readiness_checks_published_history_without_trade_events(database, monkeypatch):
-    from app.api.v1 import credentials, health
+    from app.api.v1 import admin_services, credentials, health
     from app.main import app
     from fastapi.testclient import TestClient
-    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.orm import Session, sessionmaker
 
     engine, _, snapshot_id = database
     monkeypatch.setenv("MARKET_DATA_MODE", "live")
@@ -122,6 +122,11 @@ def test_live_auto_readiness_checks_published_history_without_trade_events(datab
         "dataset_snapshot_id": snapshot_id,
         "market_data": "published_history",
     }
+    with Session(engine) as db:
+        observation = admin_services.ssi_observation(db, datetime.now(UTC))
+    assert observation["history"]["status"] == "published"
+    assert observation["history"]["snapshot_id"] == snapshot_id
+    assert observation["realtime"]["status"] == "unknown"
 
     with engine.begin() as db:
         db.execute(
@@ -131,6 +136,10 @@ def test_live_auto_readiness_checks_published_history_without_trade_events(datab
     result = client.get("/api/v1/ready")
     assert result.status_code == 503
     assert "no queryable SSI history" in result.json()["detail"]
+    with Session(engine) as db:
+        observation = admin_services.ssi_observation(db, datetime.now(UTC))
+    assert observation["history"]["status"] == "unknown"
+    assert observation["history"]["snapshot_id"] == snapshot_id
 
 
 @pytest.mark.parametrize("attack", [False, True])

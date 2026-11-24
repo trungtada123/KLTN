@@ -8,11 +8,12 @@ export type AdminSession = {username:string;csrf_token:string;expires_at:string;
 export type AdminCheckpoint = {ticker:string;exchange:string;status:string;rows:number;last_success_at:string|null;next_retry_at:string|null;error_code:string|null;rejected_count:number};
 export type AdminAudit = {id:string;created_at:string;actor:string|null;action:string;outcome:string;targets:string[]};
 type Observation = { status: string; observed_at: string | null };
+type FinancialWorker = Observation & { startup_status: string | null };
 export type AdminFinancialScope = "" | "separate" | "consolidated" | "combined" | "unknown";
 export type AdminFinancialCatalog = {
   observed_at: string;
   catalog_status: string;
-  worker: Observation;
+  worker: FinancialWorker;
   release: { manifest_sha256: string; exact_index_sha256: string | null; index_state: string; document_count: number } | null;
   update: { observed_at: string; status: string; verified_count: number | null; error_count: number | null;
     served_manifest?: string | null } | null;
@@ -39,10 +40,11 @@ export type AdminServiceStatus = {
     history: Observation & { snapshot_id: string | null; as_of: string | null };
     realtime: Observation & { stream_state: string | null; last_trade_at: string | null };
   };
-  financial: Observation;
+  financial: FinancialWorker;
   gemini: Observation & { configured: boolean | null; model: string | null; fallback_model: string | null;
     config_observed_at: string | null;
-    stages: (Observation & { stage: string; error_code: string | null; http_status: number | null; model: string | null })[] };
+    stages: (Observation & { stage: string; last_status: string | null; error_code: string | null;
+      http_status: number | null; model: string | null })[] };
 };
 async function request<T>(path:string,init:RequestInit={}):Promise<T> {
   const response = await fetch(`${apiBase}/admin${path}`,{...init,credentials:"same-origin",cache:"no-store"});

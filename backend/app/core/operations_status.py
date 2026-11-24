@@ -104,6 +104,7 @@ def financial_observation(directory: Path | None, now: datetime | None = None) -
         "last_status": previous,
         "observed_at": timestamp,
         "source": "main_api" if timestamp else None,
+        "startup_status": _word(heartbeat.get("financial_startup_status"), _READER_STATUS) if timestamp else None,
         "catalog_release": (
             {"source_manifest_sha256": source_manifest, "exact_index_sha256": index}
             if source_manifest and index else None
@@ -183,23 +184,24 @@ def _publish_heartbeat(directory: Path, settings, reports) -> None:
     # Read the metadata projection of the actual Main instance. Neither this
     # call nor an operator polling the receipt starts a worker or calls Gemini.
     try:
-        catalog = reports.catalog()
+        catalog = reports.operations_catalog()
     except Exception as exc:
         logger.debug("Admin financial status unavailable (%s)", type(exc).__name__)
         catalog = {}
     release = catalog.get("catalog_release") or {}
-    reader = _word(catalog.get("worker_startup"), _READER_STATUS) if reports.enabled else "disabled"
+    reader = _word(catalog.get("worker_status"), _READER_STATUS) if reports.enabled else "disabled"
     gemini = bool(
         settings.llm_enabled and (settings.gemini_api_key.strip() or pool_requested(settings))
     )
     _replace(directory, _HEARTBEAT, {
         "observed_at": datetime.now(UTC).isoformat(),
         "financial_status": reader,
+        "financial_startup_status": _word(catalog.get("worker_startup"), _READER_STATUS),
         "source_manifest_sha256": _sha(release.get("source_manifest_sha256")),
         "exact_index_sha256": _sha(release.get("exact_index_sha256")),
         "gemini_configured": gemini,
         "gemini_model": _model(settings.gemini_model),
-        "gemini_fallback_model": _model(settings.gemini_market_fallback_model),
+        "gemini_fallback_model": _model(getattr(settings, "gemini_market_fallback_model", None)),
     })
     with _pending_lock:
         stages = dict(_pending)

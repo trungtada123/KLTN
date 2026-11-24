@@ -592,12 +592,14 @@ class GeminiTextToSql:
                     if response.status_code == 429:
                         raise GeminiRateLimitError("Gemini đã hết hạn mức tạm thời")
                     if 400 <= response.status_code < 500:
-                        raise GeminiUnavailable(f"Gemini request rejected ({response.status_code})")
+                        raise GeminiUnavailable(f"Gemini request rejected ({response.status_code})",
+                                                reason="request_rejected", status_code=response.status_code)
                     if response.status_code >= 500 and attempt < 1:
                         await asyncio.sleep(0.25)
                         continue
                     if response.status_code >= 500:
-                        raise GeminiUnavailable("Gemini provider unavailable")
+                        raise GeminiUnavailable("Gemini provider unavailable",
+                                                reason="provider_unavailable", status_code=response.status_code)
                     response.raise_for_status()
                     payload: Any = response.json()
                     break

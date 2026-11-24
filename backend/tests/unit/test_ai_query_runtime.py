@@ -174,6 +174,7 @@ def test_planner_503_emits_only_operator_metadata(client, monkeypatch, tmp_path)
     report = operations_status._pending["routing"]
     assert report["status"] == "failed" and report["http_status"] == 503
     assert report["error_code"] == "provider_unavailable"
+    assert report["model"].startswith("gemini-")
     assert "private" not in str(report) and "provider-body" not in str(report)
 
 

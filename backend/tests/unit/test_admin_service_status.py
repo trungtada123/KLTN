@@ -2,12 +2,14 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 from app.api.v1 import admin_services
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
 from app.core import operations_status
 from app.core.config import Settings
 from app.db.models import Base, DatasetSnapshotRecord, MarketFullSnapshotRecord
+from app.integrations.financial_reports import FinancialReports
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -19,7 +21,6 @@ def test_runtime_receipt_keeps_only_evidence_and_masks_stale_observations(tmp_pa
         llm_enabled=True,
         gemini_api_key="unpublished-api-key",
         gemini_model="gemini-3.5-flash-lite",
-        gemini_market_fallback_model="gemini-3.1-flash-lite",
     )
     monkeypatch.setattr(operations_status, "get_settings", lambda: settings)
     monkeypatch.setattr(operations_status, "_pending", {})
@@ -28,9 +29,10 @@ def test_runtime_receipt_keeps_only_evidence_and_masks_stale_observations(tmp_pa
     class Reports:
         enabled = True
 
-        def catalog(self):
+        def operations_catalog(self):
             return {
                 "worker_startup": "ready",
+                "worker_status": "ready",
                 "catalog_release": {
                     "source_manifest_sha256": manifest, "exact_index_sha256": index,
                 },
@@ -69,6 +71,19 @@ def test_runtime_receipt_keeps_only_evidence_and_masks_stale_observations(tmp_pa
     assert stale["stages"][0]["status"] == "unknown" and stale["stages"][0]["http_status"] == 503
 
 
+def test_financial_operations_checks_liveness_without_restarting_reader(monkeypatch):
+    reports = FinancialReports(Settings(_env_file=None))
+    monkeypatch.setattr(reports, "catalog", lambda: {"worker_startup": "ready"})
+    assert reports.operations_catalog()["worker_status"] is None
+
+    reports._client = SimpleNamespace(_process=SimpleNamespace(poll=lambda: None))
+    assert reports.operations_catalog()["worker_status"] == "ready"
+
+    reports._client._process.poll = lambda: 1
+    assert reports.operations_catalog()["worker_status"] == "unavailable"
+    assert reports.operations_catalog()["worker_startup"] == "ready"
+
+
 def test_unknown_on_missing_or_malformed_evidence_does_not_write(tmp_path):
     main = tmp_path / "main.json"
     assert operations_status.financial_observation(tmp_path)["status"] == "unknown"
@@ -84,7 +99,7 @@ def test_unknown_on_missing_or_malformed_evidence_does_not_write(tmp_path):
     assert main.read_bytes() == snapshot
 
 
-def test_published_ssi_snapshot_does_not_imply_current_realtime(monkeypatch):
+def test_empty_ssi_snapshot_does_not_confirm_history_or_realtime(monkeypatch):
     now = datetime.now(UTC)
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -104,7 +119,7 @@ def test_published_ssi_snapshot_does_not_imply_current_realtime(monkeypatch):
         }
         monkeypatch.setattr(admin_services, "read_market_status", lambda db, operational: runtime)
         observation = admin_services.ssi_observation(db, now)
-        assert observation["history"]["status"] == "published"
+        assert observation["history"]["status"] == "unknown"
         assert observation["history"]["snapshot_id"] == "test-published"
         assert observation["realtime"]["status"] == "unknown"
         assert observation["realtime"]["observed_at"] == runtime["heartbeat_at"]
@@ -112,4 +127,12 @@ def test_published_ssi_snapshot_does_not_imply_current_realtime(monkeypatch):
         assert admin_services.ssi_observation(db, now)["realtime"]["status"] == "idle"
         runtime.update(stream_state="streaming", last_trade_at=now)
         assert admin_services.ssi_observation(db, now)["realtime"]["status"] == "receiving"
+        assert admin_services.ssi_observation(db, now)["history"]["status"] == "unknown"
+
+        runtime.update(last_trade_at=now + timedelta(seconds=1))
+        observation = admin_services.ssi_observation(db, now)["realtime"]
+        assert observation["status"] == "unknown" and observation["last_trade_at"] is None
+        runtime.update(heartbeat_at=now + timedelta(seconds=1), last_trade_at=now)
+        observation = admin_services.ssi_observation(db, now)["realtime"]
+        assert observation["status"] == "unknown" and observation["observed_at"] is None
     engine.dispose()
