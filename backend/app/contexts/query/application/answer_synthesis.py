@@ -121,6 +121,15 @@ def _display_unit(value: str) -> str:
     }.get(value, value)
 
 
+def _market_sql_unit(value: str) -> str:
+    unit = fold_price_text(value)
+    if re.fullmatch(r"(?:vnd|dong)\s*(?:/|moi|tren)\s*(?:mot\s+)?co phieu", unit):
+        return "đồng/cổ phiếu"
+    if re.fullmatch(r"co phieu\s*(?:/|moi|tren)\s*(?:mot\s+)?phien", unit):
+        return "cổ phiếu/phiên"
+    return _display_unit(value)
+
+
 def _day(value: str) -> str:
     year, month, day = value.split("-")
     return f"{day}/{month}/{year}"
@@ -162,8 +171,6 @@ def _number(fact: dict) -> str:
         if fact.get("formula") == "multiply" and (factor := fact.get("factor")) is not None:
             label += f" với hệ số {_display_amount(factor, '')}"
     issuer = f" của {fact['ticker']}" if fact.get("ticker") else ""
-    if fact.get("operation") == "query" and fact.get("row_context"):
-        issuer += " [" + fact["row_context"] + "]"
     amount = _display_amount(display_value, _display_unit(fact["unit"]))
     when = _period(fact)
     if stamp := fact.get("event_time"):
@@ -181,6 +188,26 @@ def _number(fact: dict) -> str:
     if dates := fact.get("extreme_dates"):
         line += f" Đạt mức này vào phiên {', '.join(map(_day, dates))}."
     return line
+
+
+def _market_sql_row(facts: list[dict]) -> str:
+    """Render each verified cell once and keep its row context attached."""
+    ticker = facts[0].get("ticker")
+    fields = []
+    for fact in facts:
+        label = fact.get("metric") or "Kết quả"
+        if ticker:
+            label = re.sub(
+                rf"\s+của\s+(?:cổ phiếu\s+)?{re.escape(ticker)}\b", "", label, flags=re.I
+            )
+        label = re.sub(
+            r"\s+(?:trong khoảng thời gian|trong giai đoạn|trong khoảng xét)$", "", label, flags=re.I
+        )
+        unit = _market_sql_unit(fact["unit"])
+        fields.append(f"• {label} · {_display_amount(fact['value'], unit)}")
+    for dimension in facts[0].get("row_dimensions", ()):
+        fields.append(f"• {dimension['label']} · {dimension['value']}")
+    return "\n".join([ticker, *fields] if ticker else fields)
 
 
 def _compare(first: dict, second: dict) -> str:
@@ -214,7 +241,7 @@ def _compare(first: dict, second: dict) -> str:
     )
 
 
-def _market_session_compare(facts: list[dict]) -> str:
+def _market_session_compare(facts: list[dict]) -> tuple[str, str]:
     prices = [fact.get("same_session_price") or {} for fact in facts]
     first = prices[0]
     keys = ("metric", "day", "currency")
@@ -244,7 +271,7 @@ def _market_session_compare(facts: list[dict]) -> str:
         else:
             conclusion = f"{highest} có giá cao nhất, {lowest} có giá thấp nhất."
     heading = f"{metric} phiên {_day(first['day'])}"
-    return "\n".join([heading, *entries, "", conclusion, "Nguồn SSI FCData."])
+    return "\n".join([heading, *entries, "", conclusion, "Nguồn SSI FCData."]), conclusion
 
 
 def _market_column_compare(
@@ -274,10 +301,10 @@ def _market_column_compare(
         quantity = " có mức biến động lớn hơn " if magnitude else " cao hơn "
         conclusion = high["ticker"] + quantity + low["ticker"] + "."
         if not magnitude:
-            unit = _display_unit(first["unit"])
+            unit = _market_sql_unit(first["unit"])
             unit = "điểm phần trăm" if unit.casefold() in {"%", "phần trăm"} else unit
             conclusion = conclusion[:-1] + f" {_display_amount(abs(left - right), unit)}."
-    return " ".join((_number(first), _number(second), conclusion))
+    return conclusion
 
 
 def _market_measures(fact: dict) -> set[str]:
@@ -299,9 +326,9 @@ def _market_row_compare(first: dict, second: dict) -> str:
         raise ValueError("row comparison needs two observations of the same source field")
     left, right = (Decimal(fact["value"]) for fact in (first, second))
     if left == right:
-        return " ".join((_number(first), _number(second), "Hai giá trị bằng nhau."))
+        return "Hai giá trị bằng nhau."
     high, low = (first, second) if left > right else (second, first)
-    return " ".join((_number(first), _number(second), f"{high['metric']} cao hơn {low['metric']}."))
+    return f"{high['metric']} cao hơn {low['metric']}."
 
 
 def _market_open_close_conclusion(opening: dict, closing: dict, difference: dict) -> str:
@@ -320,7 +347,7 @@ def _market_open_close_conclusion(opening: dict, closing: dict, difference: dict
     if delta != Decimal(difference["value"]):
         raise ValueError("the SQL difference disagrees with the observed prices")
     direction = "không đổi" if not delta else (
-        ("tăng " if delta > 0 else "giảm ") + _display_amount(abs(delta), _display_unit(difference["unit"]))
+        ("tăng " if delta > 0 else "giảm ") + _display_amount(abs(delta), _market_sql_unit(difference["unit"]))
     )
     return f"{opening['ticker']} đóng cửa {direction} so với lúc mở cửa."
 
@@ -374,7 +401,7 @@ def market_difference_conclusion(evidence: list[dict]) -> str | None:
     if left == right:
         return "Hai giá trị bằng nhau."
     high, low = (first, second) if left > right else (second, first)
-    unit = _display_unit(first["unit"])
+    unit = _market_sql_unit(first["unit"])
     unit = "điểm phần trăm" if unit.casefold() in {"%", "phần trăm"} else unit
     shown = _display_amount(difference, unit)
     label = "metric" if wide else "ticker"
@@ -422,8 +449,9 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
     used, paragraphs, seen = [], [], set()
     covered_numbers = set()
     session_comparison_refs = set()
-    compared_market_refs = set()
-    number_lines = {}
+    market_rows = {}
+    market_conclusions = []
+    market_change_refs = set()
     for block in blocks:
         if not isinstance(block, dict) or set(block) - {"kind", "refs", "excerpt"}:
             raise ValueError("invalid synthesis paragraph")
@@ -445,8 +473,13 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
         seen.add(key)
         facts = [by_ref[ref] for ref in refs]
         first = facts[0]
+        sql_cells = []
+        line = None
         if kind == "number" and first["kind"] == "number":
-            line = _number(first)
+            if first.get("service") == "market" and first.get("operation") == "query":
+                sql_cells = facts
+            else:
+                line = _number(first)
             covered_numbers.add(first["ref"])
         elif kind == "excerpt" and first["kind"] == "passage":
             excerpt = block.get("excerpt")
@@ -460,7 +493,10 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
             page = f", trang PDF {source['page']}" if source.get("page") else ""
             published = first.get("published_at")
             day = f" (đăng ngày {_day(published[:10])})" if published else ""
-            line = f"Theo {name}{page}{day}, “{quote}”"
+            if first["service"] == "market" and name == "SSI FCData · SQL":
+                line = quote
+            else:
+                line = f"Theo {name}{page}{day}, “{quote}”"
             if first.get("support_status") == "disputed":
                 line += " Thông tin này còn có nguồn đưa khác nhau."
         elif kind == "explanation" and first["kind"] == "explanation":
@@ -473,23 +509,28 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
             line = _compare(*facts)
             covered_numbers.update(refs)
         elif kind == "market_session_compare":
-            line = _market_session_compare(facts)
+            line, conclusion = _market_session_compare(facts)
+            market_conclusions.append(conclusion)
             covered_numbers.update(refs)
             session_comparison_refs.update(refs)
         elif kind in {"market_column_compare", "market_magnitude_compare"}:
             line = _market_column_compare(
                 *facts, magnitude=kind == "market_magnitude_compare", rank_increases=rank_increases
             )
+            market_conclusions.append(line)
+            sql_cells = facts
             covered_numbers.update(refs)
-            compared_market_refs.update(refs)
         elif kind == "market_row_compare":
             line = _market_row_compare(*facts)
+            market_conclusions.append(line)
+            sql_cells = facts
             covered_numbers.update(refs)
-            compared_market_refs.update(refs)
         elif kind == "market_open_close_change":
-            line = " ".join((_number(facts[0]), _number(facts[1]), _market_open_close_conclusion(*facts)))
+            line = _market_open_close_conclusion(*facts)
+            market_conclusions.append(line)
+            sql_cells = facts[:2]
+            market_change_refs.add(refs[2])
             covered_numbers.update(refs)
-            compared_market_refs.update(refs)
         elif kind == "sign_change":
             line, operands = _sign_change(first, by_ref)
             facts.extend(operands)
@@ -497,9 +538,14 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
         else:
             raise ValueError("paragraph disagrees with referenced evidence")
         used.extend(fact["ref"] for fact in facts)
-        if kind == "number":
-            number_lines[len(paragraphs)] = first["ref"]
-        paragraphs.append(line)
+        for cell in sql_cells:
+            row = (cell["task_id"], cell.get("result_row"), cell.get("ticker"))
+            if row not in market_rows:
+                market_rows[row] = {}
+                paragraphs.append(row)
+            market_rows[row][cell["ref"]] = cell
+        if line:
+            paragraphs.append(line)
     if {by_ref[ref]["task_id"] for ref in used} != {row["task_id"] for row in evidence}:
         raise ValueError("synthesis omitted a task with verified evidence")
     if {row["ref"] for row in evidence if row["kind"] == "number"} - covered_numbers:
@@ -508,11 +554,18 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
         raise ValueError("synthesis omitted a required data limitation")
     if any(used.count(ref) != 1 for ref in session_comparison_refs):
         raise ValueError("synthesis repeated a same-session price")
-    answer = "\n\n".join(line for index, line in enumerate(paragraphs)
-                         if number_lines.get(index) not in compared_market_refs)
+    rendered = []
+    for paragraph in paragraphs:
+        if isinstance(paragraph, str):
+            rendered.append(paragraph)
+        elif cells := [fact for ref, fact in market_rows[paragraph].items() if ref not in market_change_refs]:
+            rendered.append(_market_sql_row(cells))
+    answer = "\n\n".join(rendered)
     if len(answer) > 2200:
         raise ValueError("synthesis exceeds display budget")
     result = {"answer": answer, "source_refs": list(dict.fromkeys(used))}
+    if market_conclusions:
+        result["market_conclusion"] = "\n".join(dict.fromkeys(market_conclusions))
     if (len(blocks) == 1 and blocks[0]["kind"] == "market_session_compare"
             and len(used) == len(evidence)):
         result["market_session_comparison"] = True

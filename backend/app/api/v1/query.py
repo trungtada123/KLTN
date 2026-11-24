@@ -465,6 +465,7 @@ class QuerySynthesis(BaseModel):
     answer: str
     source_refs: list[str]
     market_session_comparison: bool | None = None
+    market_conclusion: str | None = None
 
 
 class FinancialCalculationSummary(BaseModel):

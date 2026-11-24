@@ -17,13 +17,14 @@ const MARKET_TIME = new Intl.DateTimeFormat("vi-VN", {
 });
 const DECIMAL = /^(-?)(\d+)(?:\.(\d+))?$/;
 const TICKER_NAMES = ["ticker", "symbol", "ma_chung_khoan", "ma_co_phieu"];
-const CURRENCY_NAMES = ["currency", "dong_tien", "tien_te"];
+const CURRENCY_NAMES = ["currency", "currency_code", "dong_tien", "tien_te", "don_vi_tien_te"];
 
 function marketUnit(column: Column): string {
   const unit = column.unit.trim();
   if (column.kind !== "number" || /^(?:none|không đơn vị)$/i.test(unit)) return "";
   if (/^(?:%|percent|phần trăm)$/i.test(unit)) return "%";
   if (/^(?:vnd|vnđ|đồng)(?:\s*(?:\/|mỗi|trên)\s*(?:một\s+)?cổ phiếu)$/i.test(unit)) return "đồng/cổ phiếu";
+  if (/^cổ phiếu\s*(?:\/|mỗi|trên)\s*(?:một\s+)?phiên$/i.test(unit)) return "cổ phiếu/phiên";
   return unit;
 }
 
@@ -35,7 +36,8 @@ function finiteNumber(value: unknown): number | null {
 
 function formatPercent(amount: number, isChange = true): string {
   if (amount !== 0 && Math.abs(amount) < 0.005) {
-    return isChange ? `${amount < 0 ? "Giảm" : "Tăng"} <0,01%` : "<0,01%";
+    if (amount < 0) return "Giảm <0,01%";
+    return isChange ? "Tăng <0,01%" : "<0,01%";
   }
   return `${isChange && amount > 0 ? "+" : ""}${PERCENT.format(amount === 0 ? 0 : amount)}%`;
 }
@@ -54,7 +56,7 @@ function marketDate(value: unknown): string | null {
   return time === "00:00:00" && stamp.getUTCMilliseconds() === 0 ? day : `${day} ${time}`;
 }
 
-function displayCell(value: unknown, column: Column, percentIsChange = true): string {
+function displayCell(value: unknown, column: Column, percentIsChange = false): string {
   if (value == null) return "—";
   const raw = String(value);
   if (column.kind === "date") return marketDate(value) ?? raw;
@@ -78,7 +80,34 @@ function displayLabel(column: Column): string {
     gia_cuoi_ky: "Giá cuối kỳ", ty_suat_sinh_loi: "Thay đổi", ty_le_thay_doi: "Thay đổi",
     close_start: "Giá đầu kỳ", close_end: "Giá cuối kỳ", percent_return: "Thay đổi",
   };
-  return labels[column.name] ?? (column.description || column.name);
+  const known = labels[column.name];
+  if (known) return known;
+  const label = column.description.trim() || column.name;
+  const tradingDay = label.match(/\b\d{1,2}\/\d{1,2}(?:\/\d{4})?\b/)?.[0];
+  if (tradingDay && /^giá đóng cửa\s+(?:vào\s+)?(?:ngày|phiên)\b/i.test(label)) {
+    return `Đóng cửa ${tradingDay}`;
+  }
+  const compactLabels: [RegExp, string][] = [
+    [/^số phiên giao dịch(?:\b|$)/i, "Số phiên"],
+    [/^tổng khối lượng(?:\s+cổ phiếu)?\s+giao dịch(?:\b|$)/i, "Tổng khối lượng"],
+    [/^khối lượng giao dịch bình quân\s+mỗi phiên(?:\b|$)/i, "Bình quân mỗi phiên"],
+    [/^ngày có khối lượng giao dịch (?:cao|lớn) nhất(?:\b|$)/i, "Phiên có khối lượng cao nhất"],
+    [/^ngày có mức giá đóng cửa cao nhất(?:\b|$)/i, "Ngày đạt đỉnh"],
+    [/^(?:mức )?giá đóng cửa cao nhất(?:\b|$)/i, "Giá đóng cửa cao nhất"],
+    [/^ngày giao dịch cuối kỳ(?:\b|$)/i, "Ngày cuối kỳ"],
+    [/^mức thay đổi (?:tuyệt đối )?về giá(?:\b|$)/i, "Chênh lệch giá"],
+    [/^tỷ lệ phần trăm thay đổi giá(?:\b|$)/i, "Thay đổi (%)"],
+    [/^tỷ lệ phần trăm giá cuối kỳ thấp hơn(?:\b|$)/i, "Thấp hơn đỉnh"],
+  ];
+  return compactLabels.find(([pattern]) => pattern.test(label))?.[1] ?? label;
+}
+
+function signedPercentage(column: Column): boolean {
+  if (marketUnit(column) !== "%") return false;
+  const label = column.description.toLocaleLowerCase("vi-VN");
+  if (/tuyệt đối|thấp hơn|cao hơn|mức giảm từ|tỷ trọng|tỉ trọng/.test(label)) return false;
+  return /thay đổi|tăng trưởng|sinh lợi|tăng.*giảm/.test(label)
+    || /(?:^|_)(?:change|return|ty_le_thay_doi|ty_suat_sinh_loi)(?:_|$)/i.test(column.name);
 }
 
 export function marketCloseComparison(section?: QuerySection): Comparison | null {
@@ -148,27 +177,57 @@ function priceTone(amount: number | null): string | undefined {
   return amount ? amount > 0 ? "market-answer-up" : "market-answer-down" : undefined;
 }
 
-export function MarketSqlAnswer({ section, traceId, comparison }: {
+export function MarketSqlAnswer({ section, traceId, comparison, conclusion, savedExplanation }: {
   section: QuerySection; traceId: string; comparison: Comparison | null;
+  conclusion?: string | null;
+  savedExplanation?: string;
 }) {
   const query = section.market_query;
   if (!query) return null;
   const simulated = hasSimulatedMarketClaims(section.claims);
-  const hasMissingData = query.rows.some(row => query.columns.some(column => row[column.name] == null));
+  const currencyColumn = query.columns.find(column => column.kind === "text" && (
+    CURRENCY_NAMES.includes(column.name) || /^đơn vị tiền tệ(?:\s|$)/i.test(column.description)
+  ));
+  const hasVndPrices = query.columns.some(column => marketUnit(column) === "đồng/cổ phiếu");
+  const redundantCurrency = hasVndPrices && currencyColumn && query.rows.every(row => row[currencyColumn.name] === "VND");
+  const columns = redundantCurrency ? query.columns.filter(column => column !== currencyColumn) : query.columns;
+  const labels = columns.map(displayLabel);
+  const labelFor = (column: Column, index: number) => {
+    const label = labels[index];
+    return label && labels.indexOf(label) === labels.lastIndexOf(label) ? label : (column.description || column.name);
+  };
+  const firstRow = query.rows.length === 1 && columns.length > 1 ? query.rows[0] : undefined;
+  const hasMissingData = query.rows.some(row => columns.some(column => row[column.name] == null));
   const source = query.source_context;
-  const percentIsChange = query.verification !== "scoped_session_range";
-  return <section className="chat-answer market-sql-answer" aria-label="Kết quả SQL thị trường">
+  const isSigned = (column: Column) => query.verification !== "scoped_session_range" && signedPercentage(column);
+  const takeaway = conclusion || query.conclusion;
+  const title = comparison
+    ? (comparison.period && !takeaway ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa")
+    : simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường";
+  return <section className="chat-answer market-sql-answer" aria-label="Kết quả thị trường">
     {comparison ? <header className="market-answer-heading">
-      <h3>{comparison.period ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa"}</h3>
+      <h3>{title}</h3>
       <p>{comparison.period && `${comparison.period} · `}Giá đóng cửa, {comparison.unit}</p>
-    </header> : <h3 className="chat-answer-kicker">{simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường"}</h3>}
+    </header> : <h3 className="chat-answer-kicker">{title}</h3>}
     {comparison && simulated && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
     {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
-    {query.conclusion && <p>{query.conclusion}</p>}
+    {takeaway && <p className="market-answer-conclusion">{takeaway}</p>}
     {section.warnings?.includes("market_interpretation_unavailable") && <p className="market-answer-note">
-      Đã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất.
+      Dữ liệu đã được xác minh. Diễn giải tự động chưa hoàn tất.
     </p>}
-    {query.rows.length > 0 && <div className="market-answer-table" tabIndex={0} aria-label="Bảng kết quả truy vấn">
+    {firstRow ? <dl className="market-answer-facts">
+      {columns.map((column, index) => {
+        const unit = marketUnit(column);
+        const value = firstRow[column.name];
+        return <div key={column.name}>
+          <dt title={column.description || column.name}>{labelFor(column, index)}</dt>
+          <dd title={value == null ? undefined : String(value)}>
+            {displayCell(value, column, isSigned(column))}
+            {value != null && unit && unit !== "%" && <small>{unit}</small>}
+          </dd>
+        </div>;
+      })}
+    </dl> : query.rows.length > 0 && <div className="market-answer-table" tabIndex={0} aria-label="Bảng số liệu thị trường">
       {comparison ? <table className="market-answer-comparison">
         <thead><tr><th scope="col">Mã</th><th scope="col">Đầu kỳ</th><th scope="col">Cuối kỳ</th><th scope="col">Thay đổi</th></tr></thead>
         <tbody>{comparison.rows.map(row => <tr key={row.ticker}>
@@ -178,23 +237,26 @@ export function MarketSqlAnswer({ section, traceId, comparison }: {
           <td className={priceTone(row.change)} title={String(row.rawChange)}>{formatPercent(row.change)}</td>
         </tr>)}</tbody>
       </table> : <table>
-        <thead><tr>{query.columns.map(column => {
+        <thead><tr>{columns.map((column, index) => {
           const unit = marketUnit(column);
           return <th scope="col" key={column.name} title={column.description || column.name}
             className={column.kind === "number" ? "market-answer-number" : undefined}>
-            {displayLabel(column)}{unit && unit !== "%" && <small>{unit}</small>}
+            {labelFor(column, index)}{unit && unit !== "%" && <small>{unit}</small>}
           </th>;
         })}</tr></thead>
-        <tbody>{query.rows.map((row, index) => <tr key={index}>{query.columns.map(column => <td
+        <tbody>{query.rows.map((row, index) => <tr key={index}>{columns.map(column => <td
           key={column.name} title={row[column.name] == null ? undefined : String(row[column.name])}
-          className={column.kind === "number" ? "market-answer-number" : undefined}>
-          {displayCell(row[column.name], column, percentIsChange)}
+          className={column.kind === "number" ? ["market-answer-number", isSigned(column) && priceTone(finiteNumber(row[column.name]))].filter(Boolean).join(" ") : undefined}>
+          {displayCell(row[column.name], column, isSigned(column))}
         </td>)}</tr>)}</tbody>
       </table>}
     </div>}
     {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
     <details className="chat-trace-details market-answer-sources">
       <summary><span>Cách tính và nguồn dữ liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
+      {savedExplanation && !comparison && <div className="market-answer-explanation">
+        {savedExplanation.trim().split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
+      </div>}
       {query.interpretation && <p>{query.interpretation}</p>}
       {query.assumptions.length > 0 && <ul>{query.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul>}
       <dl>

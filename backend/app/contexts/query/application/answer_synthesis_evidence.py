@@ -101,7 +101,20 @@ def market_empty_message(task, question: str | None = None):
     if day:
         year, month, date = day.split("-")
         scope += f" trong phiên {date}/{month}/{year}"
-    return f"Truy vấn SQL đã thực thi nhưng không tìm thấy dữ liệu thị trường{scope}."
+    return f"Không tìm thấy dữ liệu thị trường{scope}."
+
+
+def _market_dimension(value, kind):
+    if kind == "date":
+        if local_day := _iso(value, day=True):
+            return date.fromisoformat(local_day).strftime("%d/%m/%Y")
+        if timestamp := _iso(value):
+            local = datetime.fromisoformat(timestamp).astimezone(_MARKET_TZ)
+            date_format = "%d/%m/%Y %H:%M:%S" if local.time() != datetime.min.time() else "%d/%m/%Y"
+            return local.strftime(date_format)
+    if kind == "boolean" and type(value) is bool:
+        return "Có" if value else "Không"
+    return _text(str(value), 160) if value is not None else None
 
 
 def _market_query(section, task):
@@ -125,6 +138,20 @@ def _market_query(section, task):
     for index, row in enumerate(_items(table.get("rows"), 501)):
         if not isinstance(row, dict):
             continue
+        dimensions = []
+        for column in columns:
+            name, kind = column.get("name"), column.get("kind")
+            if name == ticker_column or kind not in {"text", "date", "boolean"}:
+                continue
+            value = row.get(name)
+            if value == "VND" and (
+                lineage.get(name) in (["instruments.currency"], ("instruments.currency",))
+                or name == "currency"
+            ):
+                continue
+            label = _text(column.get("description") or name, 160)
+            if label and (shown := _market_dimension(value, kind)):
+                dimensions.append({"label": label, "value": shown})
         context = "; ".join(
             str(column.get("description") or column.get("name")) + ": " + str(row.get(column.get("name")))
             for column in columns if column.get("kind") in {"text", "date", "boolean"}
@@ -157,6 +184,7 @@ def _market_query(section, task):
                 "result_row": index,
                 "column_sources": list(lineage.get(name) or []),
                 "row_context": _text(context, 500),
+                "row_dimensions": dimensions,
                 "verification": table.get("verification"), "source": {"name": "SSI FCData · SQL"},
                 **({"same_session_price": session_price} if session_price else {}),
             }

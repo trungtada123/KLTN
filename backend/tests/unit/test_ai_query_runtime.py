@@ -1134,7 +1134,7 @@ def test_market_sql_rows_remain_visible_and_channels_use_validated_comparison(
         assert result["answer"] == comparison and comparison in telegram_text
     else:
         assert "market_interpretation_unavailable" in result["sections"][0]["warnings"]
-        assert "Phần diễn giải tự động chưa hoàn tất" in telegram_text
+        assert "Phần nhận xét chưa hoàn tất" in telegram_text
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)

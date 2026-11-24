@@ -54,7 +54,7 @@ export type QueryResponse = {
   owner_scoped?: boolean;
   query_plan?: Record<string, unknown>;
   sections?: QuerySection[];
-  synthesis?: { answer: string; source_refs: string[] } | null;
+  synthesis?: { answer: string; source_refs: string[]; market_conclusion?: string | null } | null;
   financial_summary?: { answer: string; mode: "ai" | "fallback"; elapsed_ms: number; task_ids?: string[] } | null;
   clarification?: PlanClarification | null;
 };

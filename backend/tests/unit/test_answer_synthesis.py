@@ -27,7 +27,9 @@ def test_sql_comparison_uses_numbers_from_the_same_result_column(kind, unit, exp
     fields = dict(operation="query", result_column="observed", metric="Chỉ tiêu", unit=unit, row_context="Phiên 2026-10-21")
     evidence = [_number("E1", "AAA", value="-12", **fields), _number("E2", "BBB", value="3", **fields)]
     draft = _draft({"kind": kind, "refs": ["E1", "E2"]})
-    assert expected in synthesis._render_draft(draft, evidence)["answer"]
+    result = synthesis._render_draft(draft, evidence)
+    assert expected in result["answer"]
+    assert expected in result["market_conclusion"]
     evidence[1]["row_context"] = "Phiên 2026-10-20"
     with pytest.raises(ValueError, match="comparable"):
         synthesis._render_draft(draft, evidence)
@@ -97,6 +99,36 @@ def test_empty_market_result_remembers_literal_exact_date_without_selecting_anot
     assert "cho XYZ trong phiên 01/11/2026" in market_empty_message(task)
     task["interpreted_question"] = "Giá từ ngày 01/11/2026 của XYZ"
     assert "01/11/2026" not in market_empty_message(task)
+
+
+def test_market_sql_summary_groups_verified_values_and_keeps_the_observed_date_once():
+    section = {
+        "service": "market", "task_id": "statistics", "status": "complete",
+        "market_query": {
+            "columns": [
+                {"name": "ticker", "kind": "text"},
+                {"name": "currency", "kind": "text", "description": "Đơn vị tiền tệ"},
+                {"name": "sessions", "kind": "number", "description": "Số phiên của cổ phiếu ZZQ",
+                 "unit": "phiên"},
+                {"name": "volume", "kind": "number", "description": "Tổng khối lượng",
+                 "unit": "cổ phiếu"},
+                {"name": "peak_day", "kind": "date", "description": "Ngày giao dịch nhiều nhất"},
+            ],
+            "rows": [{"ticker": "ZZQ", "currency": "VND", "sessions": 4, "volume": 123456,
+                      "peak_day": "2026-11-18T17:00:00+00:00"}],
+        },
+    }
+    evidence = synthesis.synthesis_evidence([section])
+    result = synthesis._render_draft(
+        _draft({"kind": "number", "refs": ["E1"]}, {"kind": "number", "refs": ["E2"]}), evidence
+    )
+    assert result["answer"] == (
+        "ZZQ\n"
+        "• Số phiên · 4 phiên\n"
+        "• Tổng khối lượng · 123.456 cổ phiếu\n"
+        "• Ngày giao dịch nhiều nhất · 19/11/2026"
+    )
+    assert result["source_refs"] == ["E1", "E2"]
 
 
 def test_comparison_uses_the_verified_sessions_and_computes_the_gap():

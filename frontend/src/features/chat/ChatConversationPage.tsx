@@ -705,10 +705,13 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
     <MarkdownAnswer text={queryProgressLabel(result.answer.trim() || planningIssue.detail)} />
     {result.trace_id && <Link className="chat-history-button" to={`/evidence/${result.trace_id}`}>Mở trang truy vết đầy đủ</Link>}
   </section>;
-  const comparison = result.sections?.length === 1 ? marketCloseComparison(result.sections[0]) : null;
+  const standaloneSection = result.sections?.length === 1 ? result.sections[0] : undefined;
+  const comparison = marketCloseComparison(standaloneSection);
+  const compactMarket = standaloneSection?.service === "market" && standaloneSection.status === "complete"
+    && Boolean(standaloneSection.market_query?.rows.length);
   const hasOnlyFinancialDetails = !!result.sections?.length && !!result.conversation_id
     && result.sections.every((section) => section.service === "financial");
-  const synthesisAnswer = comparison || (hasOnlyFinancialDetails && result.status === "partial")
+  const synthesisAnswer = compactMarket || (hasOnlyFinancialDetails && result.status === "partial")
     ? undefined : result.synthesis?.answer.trim();
   const summarizedTasks = result.financial_summary?.task_ids;
   const isSummarizedCalculation = (section: QuerySection) =>
@@ -744,7 +747,9 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       const section = sections[0];
       const warnings = sectionWarnings(section);
       if (section.service === "market" && section.market_query) {
-        return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison} />;
+        return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison}
+          conclusion={compactMarket ? result.synthesis?.market_conclusion : undefined}
+          savedExplanation={compactMarket && !result.synthesis?.market_conclusion ? result.synthesis?.answer : undefined} />;
       }
       if (section.service === "general") {
         const explanation = <>

@@ -1710,6 +1710,7 @@ async def execute_owned_ai_query(
             market_conclusion = (
                 market_intraday_conclusion(market_evidence) or market_difference_conclusion(market_evidence)
             )
+            market_note = "\n\nCó số liệu. Phần nhận xét chưa hoàn tất."
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
             report_progress(
@@ -1743,23 +1744,24 @@ async def execute_owned_ai_query(
                     if market_rows_ready and not summary_is_limited(
                         synthesis_sections, market_evidence
                     ):
-                        if market_conclusion and market_conclusion not in synthesis["answer"]:
-                            synthesis["answer"] += "\n\n" + market_conclusion
+                        if market_conclusion and not synthesis.get("market_conclusion"):
+                            synthesis["market_conclusion"] = market_conclusion
+                            if market_conclusion not in synthesis["answer"]:
+                                synthesis["answer"] += "\n\n" + market_conclusion
                         base["answer"] = synthesis["answer"]
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
                 if synthesis is None and market_rows_ready:
                     sections[0]["warnings"].append("market_interpretation_unavailable")
-                    base["answer"] += "\n\nĐã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất."
+                    base["answer"] += market_note
                 elif (
                     synthesis is None and close_fallback is None and not market_empty_verified
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):
                     base["status"] = "partial"
             if synthesis is None and market_conclusion:
-                message = "\n\nĐã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất."
                 sections[0]["market_query"]["conclusion"] = market_conclusion
-                base["answer"] = base["answer"].removesuffix(message) + "\n\n" + market_conclusion + message
+                base["answer"] = base["answer"].removesuffix(market_note) + "\n\n" + market_conclusion + market_note
         return json_values(base)
     except HTTPException:
         raise

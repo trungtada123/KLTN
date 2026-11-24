@@ -118,6 +118,30 @@ describe("plan results", () => {
     expect(html).toContain(">4,29%</td>");
   });
 
+  it("shows the checked takeaway with one set of figures and preserves detailed sources", () => {
+    const section: QuerySection = { ...priceComparison, market_query: { ...priceComparison.market_query!,
+      columns: [
+        { name: "peak_day", description: "Ngày có mức giá đóng cửa cao nhất trong giai đoạn", kind: "date", unit: "ngày" },
+        { name: "peak_price", description: "Mức giá đóng cửa cao nhất trong giai đoạn", kind: "number", unit: "đồng mỗi cổ phiếu" },
+        { name: "down_pct", description: "Tỷ lệ phần trăm giá cuối kỳ thấp hơn đỉnh", kind: "number", unit: "%" },
+      ], rows: [{ peak_day: "2026-11-16", peak_price: "21050", down_pct: "3.09" }], row_count: 1,
+    } };
+    const html = renderResult({ ...base, status: "success", sections: [section], synthesis: {
+      answer: "Văn bản tổng hợp chứa các số và hậu tố nguồn lặp lại.",
+      market_conclusion: "Giá cuối kỳ thấp hơn đỉnh.",
+      source_refs: ["E1"],
+    } });
+    expect(html).toContain("Giá cuối kỳ thấp hơn đỉnh.");
+    expect(html).toContain("Ngày đạt đỉnh");
+    expect(html).toContain("16/11/2026");
+    expect(html).toContain("21.050");
+    expect(html).toContain(">3,09%</dd>");
+    expect(html).not.toContain("+3,09%");
+    expect(html).not.toContain("Văn bản tổng hợp chứa");
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
+    expect(html).toContain("snapshot-prices");
+  });
+
   it("keeps unequal or missing trading periods visible without a comparison headline", () => {
     const original = priceComparison.market_query!;
     const rows = original.rows.map((row, index) => index === 1
