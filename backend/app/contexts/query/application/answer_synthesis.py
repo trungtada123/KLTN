@@ -74,6 +74,7 @@ _MARKET_LABELS = {
     "opening_gap_pct": "mức thay đổi lúc mở cửa so với giá đóng cửa phiên trước",
 }
 _DIFFERENCE_LABEL = re.compile(r"\b(?:chenh lech|muc chenh|difference|diff|delta|spread)\b")
+_MARKET_GROUP_KEYS = frozenset({"instruments.ticker", "instruments.id", "price_bars.instrument_id", "price_bars.ts"})
 _AGGREGATE_LABELS = {"mean": "bình quân", "min": "thấp nhất", "max": "cao nhất", "sum": "tổng"}
 _FORMULA_LABELS = {
     "subtract": "Chênh lệch", "add": "Tổng", "multiply": "Tích", "mean": "Bình quân",
@@ -105,7 +106,7 @@ def _display_amount(value: str | Decimal, unit: str) -> str:
 def _display_unit(value: str) -> str:
     return {
         "vnd": "đồng", "million_vnd": "triệu đồng", "percent": "%", "ratio": "lần",
-        "shares": "cổ phiếu", "none": "",
+        "shares": "cổ phiếu", "co phieu": "cổ phiếu", "none": "", "phần trăm": "%",
         "instrument.currency per share": "đơn vị tiền tệ/cổ phiếu",
     }.get(value, value)
 
@@ -266,6 +267,11 @@ def _market_column_compare(first: dict, second: dict, *, magnitude: bool) -> str
     return " ".join((_number(first), _number(second), conclusion))
 
 
+def _market_measures(fact: dict) -> set[str]:
+    # Grouping and pivot keys appear in SQL lineage but are not measured values.
+    return set(fact.get("column_sources") or ()) - _MARKET_GROUP_KEYS
+
+
 def _market_row_compare(first: dict, second: dict) -> str:
     if (
         any(fact.get("kind") != "number" or fact.get("service") != "market"
@@ -273,8 +279,9 @@ def _market_row_compare(first: dict, second: dict) -> str:
             or not fact.get("result_column") or not fact.get("metric") for fact in (first, second))
         or first["result_column"] == second["result_column"]
         or first["metric"] == second["metric"]
-        or any(first.get(key) != second.get(key) for key in ("task_id", "result_row", "unit", "column_sources"))
-        or len(first.get("column_sources") or ()) != 1
+        or any(first.get(key) != second.get(key) for key in ("task_id", "result_row", "unit"))
+        or _market_measures(first) != _market_measures(second)
+        or len(_market_measures(first)) != 1
     ):
         raise ValueError("row comparison needs two observations of the same source field")
     left, right = (Decimal(fact["value"]) for fact in (first, second))
@@ -334,9 +341,12 @@ def market_difference_conclusion(evidence: list[dict]) -> str | None:
     if not gaps or len(amounts) != 2 or len({fact.get("result_column") for fact in gaps}) != 1:
         return None
     first, second = amounts
+    measure = _market_measures(first)
+    if len(measure) != 1 or _market_measures(second) != measure:
+        return None
     left, right = (Decimal(fact["value"]) for fact in (first, second))
     difference = abs(left - right)
-    if any(gap.get("column_sources") != first.get("column_sources")
+    if any(_market_measures(gap) != measure
            or gap.get("unit") != first.get("unit") or abs(Decimal(gap["value"])) != difference
            for gap in gaps):
         return None

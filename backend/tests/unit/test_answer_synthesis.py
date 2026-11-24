@@ -67,7 +67,10 @@ def test_same_row_market_comparison_rejects_incommensurate_source_fields():
     assert synthesis.market_difference_conclusion([*evidence, {**gap, "value": "351"}]) is None
     rows = [{**fact, "ticker": ticker, "result_row": row, "metric": "Khối lượng", "result_column": "volume"}
             for row, (ticker, fact) in enumerate(zip(("AAA", "BBB"), evidence, strict=True))]
+    gap = {**gap, "column_sources": ["instruments.ticker", "price_bars.volume"]}
     assert synthesis.market_difference_conclusion([*rows, gap, {**gap, "result_row": 1}]) == "BBB cao hơn AAA 350 cổ phiếu."
+    pivot = [{**fact, "column_sources": gap["column_sources"]} for fact in evidence]
+    assert "BBB cao hơn Khối lượng AAA" in synthesis.market_difference_conclusion([*pivot, gap])
     evidence[1]["column_sources"] = ["price_bars.value"]
     with pytest.raises(ValueError, match="same source field"):
         synthesis._render_draft(draft, evidence)
