@@ -24,8 +24,8 @@ const base: QueryResponse = {
   dataset_snapshot_id: "snapshot-a", conversation_id: "conversation-a", turn_id: "conversation-turn-a",
 };
 
-function renderResult(result: QueryResponse, current = true, retry = false) {
-  return renderToStaticMarkup(<MemoryRouter><PlanQueryResult result={result} current={current}
+function renderResult(result: QueryResponse, current = true, retry = false, question?: string) {
+  return renderToStaticMarkup(<MemoryRouter><PlanQueryResult result={result} current={current} question={question}
     documents={[{ document_id: "report-a", title: "Báo cáo tài chính riêng", sha256: "hash-a", ticker: "AAA",
       period: "2025", provenance: "research_bundle", status: "ready" }]}
     financialRetry={retry ? () => ({ label: "Thử lại", submit: () => undefined }) : undefined}
@@ -87,6 +87,55 @@ describe("plan results", () => {
     expect(html).toContain(">—</td>");
     expect(html).toContain("Giá chưa điều chỉnh");
     expect(html).not.toContain("Chưa có nhận định đủ điều kiện");
+  });
+
+  it("shows a short Market paragraph before figures by default for current and saved responses", () => {
+    const query = priceComparison.market_query!;
+    const narrative = "FPT giảm 21,60%. VCB giảm 10,04% trong cùng kỳ.";
+    const market = { ...priceComparison, market_query: { ...query, narrative },
+      warnings: ["market_interpretation_unavailable"] };
+    const html = renderResult({ ...base, status: "success", sections: [market],
+      synthesis: { answer: "Tóm tắt cũ của cùng dữ liệu", source_refs: [] } }, false);
+    expect(html).toContain('<div class="market-answer-narrative"><p>' + narrative);
+    expect(html).toContain('<details class="chat-trace-details market-answer-data"><summary><span>Xem số liệu');
+    expect(html.indexOf(narrative)).toBeLessThan(html.indexOf("Xem số liệu"));
+    expect(html.indexOf("Xem số liệu")).toBeLessThan(html.indexOf("Cách tính và nguồn dữ liệu"));
+    expect(html).not.toContain("Diễn giải tự động chưa hoàn tất");
+    expect(html).not.toContain("Tóm tắt cũ");
+  });
+
+  it("honors a requested table over a general request to summarize a small result", () => {
+    const query = priceComparison.market_query!;
+    const market = { ...priceComparison, market_query: { ...query, rows: query.rows.slice(0, 1), row_count: 1,
+      narrative: "FPT giảm 21,60% trong kỳ." } };
+    const html = renderResult({ ...base, status: "success", sections: [market] }, true, false,
+      "Tóm tắt giá đóng cửa FPT dưới dạng bảng");
+    expect(html).toContain("<table");
+    expect(html).not.toContain("Xem số liệu");
+    expect(html).not.toContain("market-answer-narrative");
+  });
+
+  it("shows large results as a table unless the user asks for prose or rules out a table", () => {
+    const query = priceComparison.market_query!;
+    const market = { ...priceComparison, market_query: { ...query,
+      rows: Array.from({ length: 6 }, (_, index) => ({ ...query.rows[0], ticker: `AA${index}` })),
+      row_count: 6, narrative: "Có sáu mã trong danh sách." } };
+    const result = { ...base, status: "success" as const, sections: [market] };
+    expect(renderResult(result)).not.toContain("Xem số liệu");
+    expect(renderResult(result, true, false, "Viết thành một đoạn dù số liệu có nhiều mã")).toContain("Xem số liệu");
+    expect(renderResult(result, true, false, "Cho biết diễn biến, không cần trình bày dạng bảng")).toContain("Xem số liệu");
+  });
+
+  it("uses the Market paragraph with the independent News caveat", () => {
+    const market = { ...priceComparison, market_query: { ...priceComparison.market_query!,
+      narrative: "Giá đóng cửa giảm trong giai đoạn được hỏi." } };
+    const html = renderResult({ ...base, sections: [market, {
+      task_id: "news-a", service: "news", status: "source_limited", answer: "Chưa tìm thấy bài phù hợp để giải thích diễn biến.",
+      claims: [], warnings: [],
+    }], synthesis: { answer: "Tóm tắt lặp số liệu và tin tức.", source_refs: [] } });
+    expect(html).toContain("<p>Giá đóng cửa giảm trong giai đoạn được hỏi.</p>");
+    expect(html).toContain("Chưa tìm thấy bài phù hợp");
+    expect(html).not.toContain("Tóm tắt lặp số liệu");
   });
 
   it.each([true, false])("renders one compact comparison for current and saved turns (%s current)", (current) => {

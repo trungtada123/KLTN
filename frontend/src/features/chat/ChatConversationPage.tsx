@@ -711,7 +711,11 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
     && Boolean(standaloneSection.market_query?.rows.length);
   const hasOnlyFinancialDetails = !!result.sections?.length && !!result.conversation_id
     && result.sections.every((section) => section.service === "financial");
-  const synthesisAnswer = compactMarket || (hasOnlyFinancialDetails && result.status === "partial")
+  const marketNewsNarrative = !result.clarification && !!result.sections?.some((section) => section.service === "news")
+    && result.sections.every((section) => section.service === "market" || section.service === "news")
+    && result.sections.some((section) => section.service === "market" && section.status === "complete"
+      && !!section.market_query?.narrative?.trim());
+  const synthesisAnswer = compactMarket || marketNewsNarrative || (hasOnlyFinancialDetails && result.status === "partial")
     ? undefined : result.synthesis?.answer.trim();
   const summarizedTasks = result.financial_summary?.task_ids;
   const isSummarizedCalculation = (section: QuerySection) =>
@@ -748,6 +752,7 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       const warnings = sectionWarnings(section);
       if (section.service === "market" && section.market_query) {
         return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison}
+          question={question} coveredBySynthesis={Boolean(synthesisAnswer)}
           conclusion={compactMarket ? result.synthesis?.market_conclusion : undefined}
           savedExplanation={compactMarket && !result.synthesis?.market_conclusion ? result.synthesis?.answer : undefined} />;
       }

@@ -38,6 +38,7 @@ from app.contexts.query.application.financial_scope import (
     require_financial_scope_choice,
     unproven_financial_component_scope,
 )
+from app.contexts.query.application.market_narrative import market_narrative
 from app.contexts.query.application.market_sql_results import (
     is_exact_close_comparison,
     is_opening_gap,
@@ -1564,6 +1565,8 @@ async def execute_owned_ai_query(
             )
             section.setdefault("claims", [])
             section.setdefault("warnings", [])
+            if section["service"] == "market" and (narrative := market_narrative(section, plan.original_question)):
+                section["market_query"]["narrative"] = narrative
         clarification = outcome.get("clarification")
         if clarification:
             clarification["supported_option_indices"] = supported_choice_indices(plan, context)
@@ -1707,6 +1710,9 @@ async def execute_owned_ai_query(
                 and (sections[0].get("market_query") or {}).get("rows") == []
             )
             market_evidence = synthesis_evidence(synthesis_sections) if market_rows_ready else []
+            verified_narrative = (
+                sections[0]["market_query"].get("narrative") if market_rows_ready else None
+            )
             market_conclusion = (
                 market_intraday_conclusion(market_evidence) or market_difference_conclusion(market_evidence)
             )
@@ -1726,8 +1732,9 @@ async def execute_owned_ai_query(
                 **({"financial_context": financial_context} if financial_context else {}),
             )
             report_progress(
-                "synthesis", "completed" if synthesis is not None else "warning",
+                "synthesis", "completed" if synthesis is not None or verified_narrative else "warning",
                 "Đã tổng hợp câu trả lời" if synthesis is not None
+                else "Đã trình bày dữ liệu đã xác minh" if verified_narrative
                 else "Giữ kết quả nguồn; chưa có bản tổng hợp đã kiểm",
                 agents=["synthesis"],
             )
@@ -1751,17 +1758,19 @@ async def execute_owned_ai_query(
                         base["answer"] = synthesis["answer"]
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
-                if synthesis is None and market_rows_ready:
+                if synthesis is None and market_rows_ready and not verified_narrative:
                     sections[0]["warnings"].append("market_interpretation_unavailable")
                     base["answer"] += market_note
                 elif (
-                    synthesis is None and close_fallback is None and not market_empty_verified
+                    synthesis is None and not verified_narrative and close_fallback is None and not market_empty_verified
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):
                     base["status"] = "partial"
             if synthesis is None and market_conclusion:
                 sections[0]["market_query"]["conclusion"] = market_conclusion
                 base["answer"] = base["answer"].removesuffix(market_note) + "\n\n" + market_conclusion + market_note
+            if verified_narrative and synthesis is None:
+                base["answer"] = verified_narrative
         return json_values(base)
     except HTTPException:
         raise

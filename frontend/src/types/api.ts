@@ -97,6 +97,7 @@ export type QuerySection = {
     row_count: number;
     interpretation: string;
     conclusion?: string;
+    narrative?: string | null;
     assumptions: string[];
     verification: string;
     source_context?: { history_snapshot_id?: string; history_as_of: string; observation_as_of: string; observations_immutable: boolean };

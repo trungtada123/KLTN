@@ -18,6 +18,20 @@ const MARKET_TIME = new Intl.DateTimeFormat("vi-VN", {
 const DECIMAL = /^(-?)(\d+)(?:\.(\d+))?$/;
 const TICKER_NAMES = ["ticker", "symbol", "ma_chung_khoan", "ma_co_phieu"];
 const CURRENCY_NAMES = ["currency", "currency_code", "dong_tien", "tien_te", "don_vi_tien_te"];
+const PARAGRAPH_FORMAT = /\b(?:(?:viet|ke|tra loi|dien giai|trinh bay)(?: lai)? (?:bang |thanh |duoi dang |duoi hinh thuc )?(?:mot |moi )?(?:doan|vai cau|\d+\s*(?:[-–]\s*\d+\s*)?cau)|(?:nhu|kieu) (?:mot )?ban tin|(?:khong can|dung|khong duoc|khong muon) (?:dung |lap |tao |hien |trinh bay )?(?:dang |thanh )?bang)\b/u;
+const TABLE_FORMAT = /\b(?:(?:dang|thanh|bang) (?:mot )?bang|(?:lap|tao|ve|cho|hien) (?:tui |toi |minh |em )?(?:xem |mot )?bang|bang (?:so sanh|doi chieu|liet ke|thong ke|chi tiet|so lieu))\b/u;
+
+function marketPresentation(question: string, query: MarketQuery): "paragraph" | "table" | "auto" {
+  const folded = question.toLocaleLowerCase("vi-VN").normalize("NFD")
+    .replace(/\p{M}/gu, "").replaceAll("đ", "d");
+  if (PARAGRAPH_FORMAT.test(folded)) return "paragraph";
+  if (TABLE_FORMAT.test(folded)) return "table";
+  if (/\b(?:tom tat|nhan xet)\b/u.test(folded)) return "paragraph";
+  if (/\bliet ke\b/u.test(folded)) return "table";
+  const rows = Math.max(query.row_count, query.rows.length);
+  const measures = query.columns.filter(column => column.kind === "number").length;
+  return rows > 4 || rows * measures > 10 ? "table" : "auto";
+}
 
 function marketUnit(column: Column): string {
   const unit = column.unit.trim();
@@ -212,10 +226,12 @@ function priceTone(amount: number | null): string | undefined {
   return amount ? amount > 0 ? "market-answer-up" : "market-answer-down" : undefined;
 }
 
-export function MarketSqlAnswer({ section, traceId, comparison, conclusion, savedExplanation }: {
+export function MarketSqlAnswer({ section, traceId, comparison, conclusion, savedExplanation, question = "", coveredBySynthesis = false }: {
   section: QuerySection; traceId: string; comparison: Comparison | null;
   conclusion?: string | null;
   savedExplanation?: string;
+  question?: string;
+  coveredBySynthesis?: boolean;
 }) {
   const query = section.market_query;
   if (!query) return null;
@@ -231,7 +247,12 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
     const label = labels[index];
     return label && labels.indexOf(label) === labels.lastIndexOf(label) ? label : (column.description || column.name);
   };
-  const firstRow = query.rows.length === 1 && columns.length > 1 ? query.rows[0] : undefined;
+  const presentation = marketPresentation(question, query);
+  const narrative = section.status === "complete" && query.rows.length > 0 ? query.narrative?.trim() : undefined;
+  const collapseData = Boolean(narrative) && presentation !== "table";
+  const showNarrative = collapseData && !coveredBySynthesis;
+  const firstRow = presentation !== "table" && query.rows.length === 1 && columns.length > 1
+    ? query.rows[0] : undefined;
   const hasMissingData = query.rows.some(row => columns.some(column => row[column.name] == null));
   const source = query.source_context;
   const isSigned = (column: Column) => query.verification !== "scoped_session_range" && signedPercentage(column);
@@ -239,18 +260,7 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
   const title = comparison
     ? (comparison.days && !takeaway ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa")
     : simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường";
-  return <section className="chat-answer market-sql-answer" aria-label="Kết quả thị trường">
-    {comparison ? <header className="market-answer-heading">
-      <h3>{title}</h3>
-      <p>Giá đóng cửa · {comparison.unit}</p>
-    </header> : <h3 className="chat-answer-kicker">{title}</h3>}
-    {comparison && simulated && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
-    {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
-    {takeaway && <p className="market-answer-conclusion">{takeaway}</p>}
-    {section.warnings?.includes("market_interpretation_unavailable") && <p className="market-answer-note">
-      Dữ liệu đã được xác minh. Diễn giải tự động chưa hoàn tất.
-    </p>}
-    {firstRow ? <dl className="market-answer-facts">
+  const figures = firstRow ? <dl className="market-answer-facts">
       {columns.map((column, index) => {
         const unit = marketUnit(column);
         const value = firstRow[column.name];
@@ -289,11 +299,33 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
           {displayCell(row[column.name], column, isSigned(column))}
         </td>)}</tr>)}</tbody>
       </table>}
+    </div>;
+  return <section className="chat-answer market-sql-answer" aria-label="Kết quả thị trường">
+    {comparison && !collapseData ? <header className="market-answer-heading">
+      <h3>{title}</h3>
+      <p>Giá đóng cửa · {comparison.unit}</p>
+    </header> : <h3 className="chat-answer-kicker">{collapseData && !simulated ? "Thị trường" : title}</h3>}
+    {comparison && simulated && !collapseData && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
+    {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
+    {showNarrative && <div className="market-answer-narrative">
+      {narrative?.split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
     </div>}
-    {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
+    {!collapseData && !coveredBySynthesis && takeaway && <p className="market-answer-conclusion">{takeaway}</p>}
+    {!narrative && section.warnings?.includes("market_interpretation_unavailable") && <p className="market-answer-note">
+      Dữ liệu đã được xác minh. Diễn giải tự động chưa hoàn tất.
+    </p>}
+    {collapseData ? <details className="chat-trace-details market-answer-data">
+      <summary><span>Xem số liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
+      {comparison && <p className="market-answer-note">Giá đóng cửa · {comparison.unit}</p>}
+      {figures}
+      {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
+    </details> : <>
+      {figures}
+      {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
+    </>}
     <details className="chat-trace-details market-answer-sources">
       <summary><span>Cách tính và nguồn dữ liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
-      {savedExplanation && !comparison && <div className="market-answer-explanation">
+      {savedExplanation && !narrative && !comparison && <div className="market-answer-explanation">
         {savedExplanation.trim().split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
       </div>}
       {query.interpretation && <p>{query.interpretation}</p>}
