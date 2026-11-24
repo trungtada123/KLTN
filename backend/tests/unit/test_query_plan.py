@@ -497,6 +497,37 @@ async def test_invalid_transport_json_is_not_retried_or_reinterpreted():
 
 
 @pytest.mark.asyncio
+async def test_news_lost_calendar_expression_is_restored_only_in_the_matching_task():
+    news = market_task(
+        service="news", operation="latest", metrics=[],
+        interpreted_question="Tóm tắt tin tức AAA tuần này.",
+        time_scope={"kind": "calendar_period", "start": "2025-12-29", "end": "2026-01-04"},
+    )
+    gateway = FakeGateway(payload(tasks=[news]))
+    plan = await interpret_question("Tóm tắt tin tức AAA tuần này.", CONTEXT, "owner", gateway)
+    assert plan.tasks[0].time_scope.expression == "tuan nay"
+    assert plan.tasks[0].time_scope.start.isoformat() == "2026-01-05"
+    assert plan.tasks[0].time_scope.end.isoformat() == "2026-01-11"
+    assert len(gateway.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_news_ambiguous_calendar_expression_gets_at_most_one_correction():
+    news = market_task(
+        service="news", operation="latest", metrics=[],
+        interpreted_question="Tóm tắt tin tức AAA tuần này.",
+        time_scope={"kind": "calendar_period", "start": "2026-01-05", "end": "2026-01-10"},
+    )
+    gateway = FakeGateway(payload(tasks=[news]))
+    with pytest.raises(InterpretationError, match="requested expression"):
+        await interpret_question(
+            "Đối chiếu tin tức AAA tuần này với tuần trước.", CONTEXT, "owner", gateway,
+        )
+    assert len(gateway.calls) == 2
+    assert "plan_correction" in gateway.prompts[-1][0]
+
+
+@pytest.mark.asyncio
 async def test_unknown_document_and_private_service_are_rejected():
     for task in (
         market_task(constraints={"document_id": "made-up"}),

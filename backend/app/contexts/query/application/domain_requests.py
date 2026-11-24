@@ -71,6 +71,7 @@ def news_request_from_task(
     if task.service != "news" or task.missing_fields or as_of.tzinfo is None:
         raise ValueError("News requires a confirmed task and aware source boundary")
     window = task.time_scope
+    news_scope = task.constraints.news_scope
     scope = (
         named_news_scope(literal_question)
         if literal_question and len(task.entities) == 1 and not task.unverified_hints
@@ -104,7 +105,23 @@ def news_request_from_task(
         )
         and has_only_dividend_fiscal_year(literal_question, fiscal_start.year)
     )
-    if hours is not None:
+    if news_scope is not None:
+        # Both tasks derive their boundary from the same confirmed calendar slots.
+        # The prior task uses the start as an exclusive publication cutoff.
+        if window.kind == "date":
+            start = datetime.combine(window.date, time.min, VN).astimezone(UTC)
+            end = min(start + timedelta(days=1), as_of)
+        elif window.kind == "date_range":
+            start = datetime.combine(window.start, time.min, VN).astimezone(UTC)
+            end = min(datetime.combine(window.end + timedelta(days=1), time.min, VN).astimezone(UTC), as_of)
+        elif window.kind == "rolling" and window.unit in {"hours", "calendar_days"}:
+            duration = timedelta(hours=window.count) if window.unit == "hours" else timedelta(days=window.count)
+            start = as_of - duration
+        else:
+            raise ValueError("Split News scope requires a confirmed publication window")
+        requested_day = window.date if news_scope == "publication" and window.kind == "date" else None
+        explicit = True
+    elif hours is not None:
         # A model plan can preserve the number while changing the unit.
         start = as_of - timedelta(hours=hours)
         explicit = True
@@ -164,6 +181,8 @@ def news_request_from_task(
     elif window.kind not in {"unspecified", "latest_available", "since_previous_read"}:
         raise ValueError("Unresolved News time window")
     mode = "live" if task.constraints.source_mode == "live" and not knowledge_day else "snapshot"
+    if news_scope == "prior_effective":
+        mode = "snapshot"
     if (
         mode == "snapshot" and window.kind in {"unspecified", "latest_available"} and not explicit
         and len(task.entities) == 1 and not task.unverified_hints
@@ -315,13 +334,21 @@ def news_request_from_task(
         keywords=keywords,
         as_of=as_of,
         window_start=min(start, end),
-        window_end=end,
+        window_end=as_of if news_scope == "prior_effective" else end,
         explicit_window=explicit,
-        window_basis=news_window_basis(request_text, explicit=explicit),
-        requested_day=requested_day or (window.date if window.kind == "date" else None),
+        window_basis=(
+            "publication" if news_scope == "publication" else
+            "activity" if news_scope == "prior_effective" else news_window_basis(request_text, explicit=explicit)
+        ),
+        requested_day=(
+            None if news_scope == "prior_effective"
+            else requested_day or (window.date if window.kind == "date" else None)
+        ),
         mode=mode,
         snapshot_id=snapshot_id,
         top_k=top_k,
+        include_background=news_scope != "publication",
+        prior_publication_cutoff=min(start, as_of) if news_scope == "prior_effective" else None,
         request_operation=task.operation,
         compare_previous=task.constraints.compare_previous,
         unverified_hints=list(task.unverified_hints),

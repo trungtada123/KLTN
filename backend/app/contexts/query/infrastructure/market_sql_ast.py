@@ -400,6 +400,8 @@ def _same_session_columns(query: exp.Expr) -> dict[str, str]:
         (instruments, "ticker"): "ticker",
         (instruments, "currency"): "currency",
         (bars, "ts"): "day",
+        (bars, "adjustment_type"): "adjustment",
+        (bars, "timeframe"): "timeframe",
     }
     columns = {}
     for selected in query.selects:

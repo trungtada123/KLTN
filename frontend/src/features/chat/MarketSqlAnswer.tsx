@@ -233,12 +233,13 @@ function priceTone(amount: number | null): string | undefined {
   return amount ? amount > 0 ? "market-answer-up" : "market-answer-down" : undefined;
 }
 
-export function MarketSqlAnswer({ section, traceId, comparison, conclusion, savedExplanation, question = "", coveredBySynthesis = false }: {
+export function MarketSqlAnswer({ section, traceId, comparison, conclusion, savedExplanation, question = "", coveredBySynthesis = false, title: sectionTitle }: {
   section: QuerySection; traceId: string; comparison: Comparison | null;
   conclusion?: string | null;
   savedExplanation?: string;
   question?: string;
   coveredBySynthesis?: boolean;
+  title?: string;
 }) {
   const query = section.market_query;
   if (!query) return null;
@@ -268,9 +269,9 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
   const source = query.source_context;
   const isSigned = (column: Column) => query.verification !== "scoped_session_range" && signedPercentage(column);
   const takeaway = conclusion || query.conclusion;
-  const title = comparison
+  const title = sectionTitle ?? (comparison
     ? (comparison.days && !takeaway ? comparisonHeadline(comparison.rows) : "So sánh giá đóng cửa")
-    : simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường";
+    : simulated ? "Dữ liệu thị trường mô phỏng" : "Dữ liệu thị trường");
   const figures = firstRow ? <dl className="market-answer-facts">
       {columns.map((column, index) => {
         const unit = marketUnit(column);
@@ -311,11 +312,11 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
         </td>)}</tr>)}</tbody>
       </table>}
     </div>;
-  return <section className="chat-answer market-sql-answer" aria-label="Kết quả thị trường">
+  return <section className="chat-answer market-sql-answer" aria-label={sectionTitle ?? "Kết quả thị trường"}>
     {comparison && !collapseData ? <header className="market-answer-heading">
       <h3>{title}</h3>
       <p>Giá đóng cửa · {comparison.unit}</p>
-    </header> : <h3 className="chat-answer-kicker">{collapseData && !simulated ? "Thị trường" : title}</h3>}
+    </header> : <h3 className="chat-answer-kicker">{collapseData && !simulated && !sectionTitle ? "Thị trường" : title}</h3>}
     {comparison && simulated && !collapseData && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
     {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
     {showNarrative && <div className="market-answer-narrative">

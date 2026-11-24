@@ -419,6 +419,56 @@ describe("plan results", () => {
     expect(html).not.toContain("Kết quả nghiên cứu");
   });
 
+  it("keeps different news requests and their own source outcomes separate", () => {
+    const html = renderResult({ ...base, dataset_snapshot_id: "news-aggregate", sections: [
+      { task_id: "news-local", service: "news", title: "Tin lưu về HPG", status: "source_limited",
+        source_status: "insufficient", dataset_snapshot_id: "news-saved", answer: "Kho đã kiểm không có tin phù hợp.",
+        claims: [], warnings: [] },
+      { task_id: "news-web", service: "news", title: "Tin trên web về FPT", status: "unavailable",
+        source_status: "not_queried", reason: "domain_execution_error", answer: "Dịch vụ tìm tin tạm gián đoạn.",
+        claims: [], warnings: [] },
+    ] });
+    expect(html).toContain('aria-label="Tin lưu về HPG"');
+    expect(html).toContain('aria-label="Tin trên web về FPT"');
+    expect(html).toContain("Chưa đủ nguồn");
+    expect(html).toContain("Dịch vụ tạm gián đoạn");
+    expect(html).toContain("<dd>Chưa truy vấn</dd>");
+    expect(html).toContain("news-saved");
+    expect(html).not.toContain("news-aggregate");
+    expect(html).not.toContain("Hoàn tất một phần");
+  });
+
+  it("keeps the earlier Market result when report lookup has not started", () => {
+    const html = renderResult({ ...base, sections: [
+      { task_id: "market-a", service: "market", status: "complete", source_status: "verified",
+        answer: "FPT tăng 4,11%.", claims: [], warnings: [] },
+      { task_id: "financial-a", service: "financial", status: "unavailable", source_status: "not_queried",
+        reason: "planning_incomplete", answer: "Phần Báo cáo tài chính chưa được truy vấn trong lượt này.",
+        claims: [], warnings: [] },
+    ] });
+    expect(html).toContain("FPT tăng 4,11%.");
+    expect(html).toContain("Chưa truy vấn</p>");
+    expect(html).not.toContain("Dịch vụ tạm gián đoạn");
+  });
+
+  it("renders weekly News separately when older events lack current evidence", () => {
+    const html = renderResult({ ...base, sections: [
+      { task_id: "news_current", service: "news", title: "Tin trong kỳ", status: "complete",
+        source_status: "verified", answer: "FPT công bố tin mới trong tuần.",
+        claims: [], warnings: [], dataset_snapshot_id: "weekly-saved" },
+      { task_id: "news_prior", service: "news", title: "Sự kiện cũ còn ảnh hưởng", status: "source_limited",
+        source_status: "insufficient", answer: "Đã kiểm kho tin và chưa đủ căn cứ về ảnh hưởng hiện tại.",
+        claims: [], warnings: [], dataset_snapshot_id: "prior-saved" },
+    ] });
+    expect(html).toContain('aria-label="Tin trong kỳ"');
+    expect(html).toContain('aria-label="Sự kiện cũ còn ảnh hưởng"');
+    expect(html).toContain("FPT công bố tin mới trong tuần.");
+    expect(html).toContain("Chưa đủ nguồn");
+    expect(html).toContain("weekly-saved");
+    expect(html).toContain("prior-saved");
+    expect(html).not.toContain("Chưa truy vấn");
+  });
+
   it("keeps checked financial rows once when a separate calculation lacks its inputs", () => {
     const source = { ...worker, answer: "Lãi sau thuế riêng quý III là 7.546.104.911 đồng." };
     const reason = "Bước lập phép tính chưa xác định được thứ tự các toán hạng.";

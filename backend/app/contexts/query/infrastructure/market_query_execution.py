@@ -1,12 +1,14 @@
 """Execute question-led SQL without selecting operands or replacing model SQL."""
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 
 from app.contexts.market.application.price_request import fold_price_text
 from app.contexts.query.application.market_sql_results import VN, source_day
-from app.contexts.query.application.query_plan import QueryTask
+from app.contexts.query.application.query_plan import MarketReturnWinnerDependency, QueryTask
 from app.contexts.query.infrastructure.market_query_generation import (
     MarketQueryDraft, generate_market_query, market_calendar_month,
 )
@@ -138,6 +140,20 @@ def _repair_feedback(error):
     return None
 
 
+def _endpoint_columns_feedback(prepared):
+    columns = prepared.same_session_columns
+    if columns.get("measure") == "price_bars.close" and {
+        "ticker", "day", "metric", "currency", "adjustment", "timeframe",
+    } <= columns.keys():
+        return None
+    return {
+        "stage": "sql_validation",
+        "message": "Observed endpoints need one direct instruments/price_bars ID join. "
+                   "Select ticker, local session date, close, currency, adjustment_type and timeframe "
+                   "from their source columns. Keep each requested 1D price as its own row.",
+    }
+
+
 async def _session_range_result(connection, task, projections, calendar_anchor, audit):
     scope = task.time_scope
     ticker = task.entities[0].ticker
@@ -192,7 +208,9 @@ async def _session_range_result(connection, task, projections, calendar_anchor, 
 async def execute_market_query(*, question: str, engine, projections: dict[str, str],
                                catalog: dict, calendar_anchor: datetime, gateway, user_id: str,
                                trace: dict | None = None, max_rows: int = 500,
-                               session_range: QueryTask | None = None):
+                               session_range: QueryTask | None = None,
+                               endpoint_contract: MarketReturnWinnerDependency | None = None,
+                               deadline: float | None = None):
     """The caller supplies trusted public projections and the assigned question.
 
     Safety, output shape and resource checks do not determine the business query.
@@ -246,7 +264,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
                 market_samples=samples, gateway=gateway, user_id=user_id,
                 previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
-                review=phase == "review",
+                review=phase == "review", endpoint_contract=endpoint_contract,
             )
         except (TimeoutError, ValueError, GeminiRateLimitError, GeminiUnavailable) as exc:
             status = {
@@ -259,6 +277,13 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         model = attempts[-1]["model"] if attempts else get_settings().gemini_model
         record_gemini_stage(f"sql_{phase}", "ok", model=model)
         return draft
+
+    def trace_prepared(prepared):
+        audit.update(executed_sql=prepared.executed_sql, column_lineage=prepared.column_lineage,
+                     source_columns=prepared.source_columns)
+        audit.pop("same_session_columns", None)
+        if prepared.same_session_columns:
+            audit["same_session_columns"] = prepared.same_session_columns
 
     try:
         async with engine.connect() as connection:
@@ -291,10 +316,11 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 audit["initial_sql"] = draft.sql
                 try:
                     prepared = prepare(draft)
-                    feedback = None
+                    feedback = _endpoint_columns_feedback(prepared) if endpoint_contract else None
                 except ValueError as error:
                     prepared = None
                     feedback = _repair_feedback(error)
+                if feedback:
                     audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
@@ -304,6 +330,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     prepared = None
                 draft = reviewed
                 audit["repairs"] = []
+                provisional = None
                 for attempt in range(2):
                     audit.update(raw_sql=draft.sql, interpretation=draft.interpretation,
                                  assumptions=draft.assumptions)
@@ -312,12 +339,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         if prepared is None:
                             prepared = prepare(draft)
                         _check_closing_extreme(question, prepared.source_columns)
-                        audit.update(executed_sql=prepared.executed_sql,
-                                     column_lineage=prepared.column_lineage,
-                                     source_columns=prepared.source_columns)
-                        audit.pop("same_session_columns", None)
-                        if prepared.same_session_columns:
-                            audit["same_session_columns"] = prepared.same_session_columns
+                        trace_prepared(prepared)
                         # A failed PG statement must be rolled back before model
                         # repair; the outer read-only snapshot remains unchanged.
                         async with connection.begin_nested():
@@ -332,16 +354,44 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                                 if "budget" in str(exc):
                                     raise MarketQueryResultLimit("Market SQL result exceeds this turn's display budget") from None
                                 raise
-                        break
                     except (ValueError, DBAPIError) as exc:
                         feedback = _repair_feedback(exc)
                         if attempt or feedback is None:
+                            if provisional is None:
+                                raise
+                            break
+                    else:
+                        feedback = _endpoint_columns_feedback(prepared) if endpoint_contract else None
+                        if feedback is None:
+                            provisional = None
+                            break
+                        if attempt:
+                            break
+                        if rows:
+                            provisional = draft, prepared, rows
+                    audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
+                    audit["phase"] = "repairing_sql"
+                    report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
+                    # Leave room for the second PostgreSQL statement and returning the first one.
+                    repair_timeout = (max(0, deadline - monotonic() - 5.5)
+                                      if provisional is not None and deadline is not None else None)
+                    try:
+                        async with asyncio.timeout(repair_timeout):
+                            draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
+                    except (TimeoutError, ValueError, GeminiUnavailable, GeminiRateLimitError) as exc:
+                        if provisional is None:
                             raise
-                        audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
-                        audit["phase"] = "repairing_sql"
-                        report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
-                        draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
-                        prepared = None
+                        audit["endpoint_repair_error"] = type(exc).__name__
+                        break
+                    prepared = None
+                if provisional is not None:
+                    draft, prepared, rows = provisional
+                    trace_prepared(prepared)
+                    audit.update(raw_sql=draft.sql, interpretation=draft.interpretation,
+                                 assumptions=draft.assumptions)
+                    audit["endpoint_repair_preserved_market"] = True
+                if endpoint_contract:
+                    audit["endpoint_columns_verified"] = _endpoint_columns_feedback(prepared) is None
                 interpretation, assumptions = _public_market_notes(
                     draft, question, calendar_anchor, rows, calendar_window
                 )

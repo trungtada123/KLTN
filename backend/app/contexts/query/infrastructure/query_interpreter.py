@@ -63,7 +63,11 @@ class InterpretationError(ValueError):
     """Provider output could not be made into a grounded executable request."""
 
 
-class FinancialPlanCorrection(InterpretationError):
+class QueryPlanCorrection(InterpretationError):
+    """A typed plan has a specific field the provider can correct once."""
+
+
+class FinancialPlanCorrection(QueryPlanCorrection):
     """An executable financial plan needs a bounded provider correction."""
 
 
@@ -911,6 +915,10 @@ def _calendar_reference(context: Mapping[str, Any]) -> dict[str, Any]:
             "start": date(today.year, 1, 1).isoformat(),
             "end": date(today.year, 12, 31).isoformat(),
         },
+        "previous_year": {
+            "start": date(today.year - 1, 1, 1).isoformat(),
+            "end": date(today.year - 1, 12, 31).isoformat(),
+        },
     }
 
 
@@ -1555,6 +1563,10 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
     """Apply the user's source boundary to each News task before it can fetch."""
     for task in plan.tasks:
         if task.service != "news":
+            continue
+        if task.constraints.news_scope is not None:
+            # These scopes are server-owned. The split already applied the original
+            # request's source controls before the clauses were separated.
             continue
         configured = context.get("source_mode")
         question = plan.original_question if len(plan.tasks) == 1 else task.interpreted_question
@@ -4396,8 +4408,40 @@ async def plan_financial_expression(question, context, gateway, user_id):
     raise FinancialPlanCorrection(f"Invalid financial calculation plan: {previous_error}")
 
 
+_NEWS_CALENDAR_PHRASE = re.compile(r"\b(?:tuan|thang|quy|nam) (?:nay|truoc)\b")
+
+
+def _restore_news_calendar_expression(payload: dict, question: str, calendar: Mapping[str, Any]) -> None:
+    """Repair only a uniquely shared time phrase in the original and News task."""
+    tasks = payload.get("tasks")
+    if not isinstance(tasks, list):
+        return
+    original_phrases = set(_NEWS_CALENDAR_PHRASE.findall(_fold(question)))
+    if len(original_phrases) != 1:
+        return
+    eligible = [
+        task for task in tasks if isinstance(task, dict) and task.get("service") == "news"
+        and isinstance(task.get("interpreted_question"), str)
+        and set(_NEWS_CALENDAR_PHRASE.findall(_fold(task["interpreted_question"])))
+        == original_phrases
+    ]
+    if len(eligible) != 1:
+        return
+    scope = eligible[0].get("time_scope")
+    if not isinstance(scope, dict) or scope.get("kind") != "calendar_period" or scope.get("expression"):
+        return
+    expression = next(iter(original_phrases))
+    period, offset = expression.split()
+    unit = {"tuan": "week", "thang": "month", "quy": "quarter", "nam": "year"}[period]
+    boundary = calendar.get(f"{'this' if offset == 'nay' else 'previous'}_{unit}")
+    if boundary is None:
+        return
+    scope.update(boundary, expression=expression)
+
+
 def _interpreted_plan(
     raw: str, question: str, pending: QueryPlan | None, *, financial_request: bool,
+    calendar: Mapping[str, Any] | None = None,
 ) -> QueryPlan:
     error = FinancialPlanCorrection if financial_request else InterpretationError
     try:
@@ -4410,6 +4454,15 @@ def _interpreted_plan(
     if "original_question" in payload or "normalizations" in payload:
         raise InterpretationError("Original question and normalization trace are server-owned")
     tasks = payload.get("tasks")
+    if isinstance(tasks, list) and any(
+        isinstance(task, dict) and (
+            task.get("entity_dependency") is not None
+            or isinstance(constraints := task.get("constraints"), dict)
+            and constraints.get("news_scope") is not None
+        )
+        for task in tasks
+    ):
+        raise InterpretationError("Source or result bindings must be assigned by the server")
     if isinstance(tasks, list) and any(
         isinstance(task, dict) and task.get("service") == "financial" for task in tasks
     ):
@@ -4424,6 +4477,7 @@ def _interpreted_plan(
     try:
         if pending is not None and relation == "clarification_reply":
             return merge_clarification_reply(pending, payload, question)
+        _restore_news_calendar_expression(payload, question, calendar or {})
         _compact_financial_calculations(payload, question)
         _compact_reported_comparison(payload, question)
         if isinstance(tasks, list) and not _note_sections(question):
@@ -4445,6 +4499,8 @@ def _interpreted_plan(
         return plan if relation is None else plan.model_copy(update={"request_relation": relation})
     except ValidationError as exc:
         summary = _schema_error_summary(exc)
+        if "Relative/calendar scope needs its requested expression" in summary:
+            error = QueryPlanCorrection
         raise error(f"Interpreter returned an invalid request: plan schema: {summary}") from None
     except ValueError:
         raise error("Interpreter supplied an invalid clarification update") from None
@@ -4456,7 +4512,7 @@ async def interpret_question(
     user_id: str,
     gateway: InterpreterGateway,
 ) -> QueryPlan:
-    """Interpret with the injected transport and correct a grounded financial error once."""
+    """Interpret with the injected transport and correct a repairable plan once."""
     if not isinstance(question, str) or not question.strip() or len(question) > 4000:
         raise InterpretationError("A nonempty question up to 4000 characters is required")
     public_context = interpreter_context(context, question)
@@ -4552,7 +4608,10 @@ trả lời làm rõ. Lịch sử và catalog không được thay cho một l�
             finally:
                 if len(attempts) > 1:
                     logger.info("Market question planner model attempts: %s", attempts)
-        plan = _interpreted_plan(raw, question, pending, financial_request=financial_request)
+        plan = _interpreted_plan(
+            raw, question, pending, financial_request=financial_request,
+            calendar=_calendar_reference(context),
+        )
         try:
             grounded = _ground_plan(plan, context)
             _require_financial_expression_result(grounded)
@@ -4563,7 +4622,7 @@ trả lời làm rõ. Lịch sử và catalog không được thay cho một l�
 
     try:
         return await generate_plan()
-    except FinancialPlanCorrection as exc:
+    except QueryPlanCorrection as exc:
         inputs["plan_correction"] = str(exc)
-        logger.info("Correcting financial query plan once: %s", exc)
+        logger.info("Correcting query plan once: %s", exc)
     return await generate_plan(correction)

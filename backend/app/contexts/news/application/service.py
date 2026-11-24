@@ -393,13 +393,16 @@ def _select_quotes(
     focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
     requirements = _answer_evidence_targets(coverage_requirements(query.question))
     details = requested_excerpt_details(query.question) if not focused else ()
-    live_issuer_digest = (
-        len(query.tickers) == 1 and query.mode == "live" and query.explicit_window
+    publication_digest = (
+        len(query.tickers) == 1 and query.explicit_window
         and query.window_basis == "publication"
         and query.request_operation in {None, "latest"}
         and not (requirements or details or focused or focus.require_topic_passage or focus.event_anchors)
     )
-    issuer_digest = live_issuer_digest and document.source_type == "media"
+    live_issuer_digest = publication_digest and query.mode == "live"
+    issuer_digest = document.source_type == "media" and publication_digest and (
+        query.mode == "live" or not query.include_background
+    )
     if issuer_digest:
         # A market roundup can mention several issuers. Only use its sentences
         # that identify the issuer requested in a current single-company digest.
@@ -1187,7 +1190,15 @@ def _build_answer(
             f"đúng {query.requested_day:%d/%m/%Y}."
         )
     by_id = {document.id: document for document in documents}
-    if vietnamese:
+    prior_cutoff = query.prior_publication_cutoff
+    if prior_cutoff is not None:
+        if vietnamese:
+            lines = ["### Sự kiện cũ có bằng chứng về tình trạng hiện tại" if has_news
+                     else "### Chưa đủ bằng chứng về sự kiện cũ"]
+        else:
+            lines = ["### Earlier events with current-status evidence" if has_news
+                     else "### No current evidence for earlier events"]
+    elif vietnamese:
         lines = [
             "### Tin có nguồn trong phạm vi đã chọn" if has_news else "### Chưa đủ tin có nguồn"
         ]
@@ -1212,7 +1223,14 @@ def _build_answer(
     )
     end_label = displayed_end.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
     requested_after_cutoff = bool(query.requested_day and query.requested_day > cutoff_day)
-    if vietnamese:
+    if prior_cutoff is not None:
+        before = prior_cutoff.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+        current = query.as_of.astimezone(VIETNAM_TZ).strftime("%d/%m/%Y")
+        lines.append(
+            f"Xét sự kiện đã công bố trước ngày {before}, đối chiếu trạng thái đến ngày {current}."
+            if vietnamese else f"Checked events published before {before}, with status as of {current}."
+        )
+    elif vietnamese:
         if requested_after_cutoff:
             lines.append(
                 f"Ngày được hỏi {query.requested_day:%d/%m/%Y} nằm sau mốc dữ liệu đã chọn "
@@ -1279,6 +1297,12 @@ def _build_answer(
                 "Thông tin bị rút lại hoặc mâu thuẫn"
                 if vietnamese
                 else "Retracted or contradicted report"
+            )
+        if document and prior_cutoff is not None:
+            old_article = document.published_at < prior_cutoff
+            label = (
+                ("Nguồn trước mốc" if old_article else "Nguồn cập nhật trạng thái")
+                if vietnamese else ("Earlier source" if old_article else "Status update")
             )
         elif document and event_status == "cancelled":
             label = (
@@ -1350,7 +1374,13 @@ def _build_answer(
             else "No article met the publication-time, date-window, and ticker/topic filters "
             "with a citable source span."
         )
-        if "historical_status_without_current_proof_excluded" in warnings:
+        if prior_cutoff is not None:
+            message = (
+                "Kho hiện có chưa đủ bằng chứng cho thấy sự kiện cũ vẫn còn hiệu lực "
+                "hoặc đang tiếp diễn tại thời điểm hỏi."
+                if vietnamese else "The saved corpus lacks evidence that an earlier event is still in effect."
+            )
+        elif "historical_status_without_current_proof_excluded" in warnings:
             message = (
                 "Không có nguồn liên kết trong phạm vi dữ liệu cho thấy thông tin cũ "
                 "vẫn còn hiệu lực tại thời điểm hỏi."
@@ -1493,9 +1523,14 @@ class NewsService:
         trace_id = f"tr_{uuid4().hex[:12]}"
         retrieval = retrieve_news(query, documents, self.ranker)
         all_warnings = list(warnings or []) + retrieval.warnings
+        prior_proofs = retrieval.prior_effective_proofs
+        proof_ids = set(prior_proofs.values()) if prior_proofs is not None else set()
         claims: list[NewsClaim] = []
         detail_claim_ids: set[str] = set()
-        requirements = () if query.compare_previous else coverage_requirements(query.question)
+        requirements = (
+            () if query.compare_previous or prior_proofs is not None
+            else coverage_requirements(query.question)
+        )
         quote_limit = max(3, len(requirements))
         for ordinal, document in enumerate(retrieval.documents):
             ticker = next(
@@ -1515,9 +1550,15 @@ class NewsService:
                 if len(text_verified) == 1:
                     ticker = text_verified[0]
             detail_offsets: set[int] = set()
-            selected_quotes = _select_quotes(
-                document, query, limit=quote_limit, requested_detail_offsets=detail_offsets,
-            )
+            if document.id in proof_ids:
+                status = _trusted_event_fields(document, query)
+                quote = status.get("event_status_quote")
+                span = status_quote_span(document.text, quote) if isinstance(quote, str) else None
+                selected_quotes = [(*span, quote)] if span and not _contains_prompt_injection(quote) else []
+            else:
+                selected_quotes = _select_quotes(
+                    document, query, limit=quote_limit, requested_detail_offsets=detail_offsets,
+                )
             for span_ordinal, selected in enumerate(selected_quotes):
                 claim = _make_claim(
                     trace_id=trace_id,
@@ -1539,6 +1580,8 @@ class NewsService:
             "mode": intent.mode, "compare_previous": intent.compare_previous,
             "include_impact": intent.include_impact,
         }
+        if prior_proofs is not None:
+            research_context["prior_effective"] = True
         disputed_ids = _claim_conflict_pairs(
             claims, source_map, chronological=intent.mode == "evolution",
         )
@@ -1558,6 +1601,23 @@ class NewsService:
                 else:
                     all_warnings.append("claim_validation_failed")
             claims = validated
+        if prior_proofs is not None:
+            supported = {
+                claim.evidence[0].source_document_id for claim in claims
+                if claim.status != "disputed"
+                and (claim.evidence[0].source_document_id not in proof_ids or claim.claim_type == "fact")
+            }
+            retained_ids = {
+                document_id for original, proof in prior_proofs.items()
+                if original in supported and proof in supported
+                for document_id in (original, proof)
+            }
+            if prior_proofs.keys() - retained_ids:
+                all_warnings.append("historical_status_without_current_proof_excluded")
+            claims = [
+                claim for claim in claims if claim.evidence[0].source_document_id in retained_ids
+                and claim.status != "disputed"
+            ]
         news_claims = list(claims)
         coverage = (
             _answer_coverage(requirements, news_claims, source_map, query, research_context)
@@ -1583,7 +1643,8 @@ class NewsService:
                         news_claims.append(claim)
                         coverage["ownership_condition"] = [claim.id]
                         all_warnings.append("news_archived_excerpt_gap_recovered")
-        claims.extend(_impact_hypotheses(query, trace_id))
+        if prior_proofs is None:
+            claims.extend(_impact_hypotheses(query, trace_id))
         if not news_claims:
             all_warnings.append("no_citable_news_evidence")
         if any(not claim.evidence and claim.claim_type == "hypothesis" for claim in claims):

@@ -2,7 +2,7 @@
 
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -91,6 +91,110 @@ class Gateway:
     async def _generate(self, prompt, **_kwargs):
         self.prompts.append(prompt)
         return json.dumps({"sql": self.sql})
+
+
+@pytest.mark.parametrize("scenario", ["ordinary", "already_verified", "repaired", "provider_error", "bad_repair"])
+async def test_observed_endpoint_columns_are_repaired_without_discarding_market_rows(database, scenario):
+    from app.contexts.market.application.data_catalog import build_data_catalog
+    from app.contexts.query.application.query_plan import MarketReturnWinnerDependency
+    from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+    from app.contexts.query.infrastructure.market_query_execution import execute_market_query
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    _, dsn, _ = database
+    engine = create_async_engine(dsn)
+    catalog = build_data_catalog()
+    catalog["tables"] = {name: catalog["tables"][name] for name in ("instruments", "price_bars")}
+    for name, columns in (("instruments", ("id", "ticker", "currency")),
+                          ("price_bars", ("instrument_id", "ts", "close", "adjustment_type", "timeframe"))):
+        table = catalog["tables"][name]
+        table["columns"] = {column: table["columns"][column] for column in columns}
+    projections = {
+        "instruments": "SELECT * FROM (VALUES (1, 'AAA', 'VND'), (2, 'BBB', 'VND')) AS src(id,ticker,currency)",
+        "price_bars": "SELECT * FROM (VALUES "
+                      "(1, TIMESTAMPTZ '2026-11-19 17:00Z', 10, 'unadjusted', '1D'), "
+                      "(1, TIMESTAMPTZ '2026-11-22 17:00Z', 11, 'unadjusted', '1D'), "
+                      "(2, TIMESTAMPTZ '2026-11-19 17:00Z', 20, 'unadjusted', '1D'), "
+                      "(2, TIMESTAMPTZ '2026-11-22 17:00Z', 21, 'unadjusted', '1D')"
+                      ") AS src(instrument_id,ts,close,adjustment_type,timeframe)",
+    }
+    base_projection = "i.ticker, p.ts::date AS day, p.close, i.currency, p.adjustment_type"
+    core_query = (" FROM instruments i JOIN price_bars p ON p.instrument_id = i.id "
+                  "WHERE p.timeframe = '1D' ORDER BY i.ticker, day")
+    columns = [("ticker", "text", ""), ("day", "date", ""), ("close", "number", "đồng/cổ phiếu"),
+               ("currency", "text", ""), ("adjustment_type", "text", "")]
+
+    def draft(verified):
+        projection = base_projection
+        output = columns
+        if verified:
+            projection += ", p.timeframe, 100 * (p.close / NULLIF(MIN(p.close) OVER (PARTITION BY i.ticker), 0) - 1) AS pct"
+            output = [*columns, ("timeframe", "text", ""), ("pct", "number", "%")]
+        return {
+            "sql": "SELECT " + projection + core_query, "interpretation": "Giá đóng cửa theo phiên.",
+            "assumptions": [], "columns": [
+                {"name": name, "description": name, "kind": kind, "unit": unit}
+                for name, kind, unit in output
+            ],
+        }
+
+    class EndpointGateway(Gateway):
+        async def _generate(self, prompt, **_kwargs):
+            self.prompts.append(prompt)
+            inputs = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1])
+            phase = len(self.prompts)
+            if scenario == "ordinary":
+                assert "observed_endpoints" not in inputs
+            else:
+                assert inputs["observed_endpoints"] == {
+                    "tickers": ["AAA", "BBB"], "start_session": "2026-11-20", "end_session": "2026-11-23",
+                }
+            if phase == 1:
+                return json.dumps(draft(scenario == "already_verified"))
+            if phase == 2:
+                if scenario in {"ordinary", "already_verified"}:
+                    assert "execution_feedback" not in inputs
+                    return json.dumps({"action": "accept"})
+                assert "timeframe" in inputs["execution_feedback"]["message"]
+                return json.dumps({"action": "replace", "draft": draft(False)})
+            assert phase == 3 and "timeframe" in inputs["execution_feedback"]["message"]
+            if scenario == "provider_error":
+                raise GeminiUnavailable("Gemini provider unavailable")
+            if scenario == "bad_repair":
+                invalid = draft(True)
+                invalid["sql"] = invalid["sql"].replace("p.close,", "p.unknown,")
+                return json.dumps(invalid)
+            assert scenario == "repaired"
+            return json.dumps(draft(True))
+
+    gateway = EndpointGateway("")
+    endpoint = None if scenario == "ordinary" else MarketReturnWinnerDependency(
+        source_task_id="market", candidates=["AAA", "BBB"],
+        start_date=date(2026, 11, 20), end_date=date(2026, 11, 23),
+    )
+    audit = {}
+    try:
+        result = await execute_market_query(
+            question="Lấy giá đóng cửa AAA và BBB ở hai phiên 20/11 và 23/11/2026.",
+            engine=engine, projections=projections, catalog=catalog,
+            calendar_anchor=datetime(2026, 11, 24, tzinfo=UTC), gateway=gateway, user_id="owner",
+            trace=audit, endpoint_contract=endpoint,
+        )
+    finally:
+        await engine.dispose()
+    assert audit["status"] == "COMPLETED" and audit["sql_origin"] == "model"
+    assert [row["close"] for row in result["rows"]] == [10, 11, 20, 21]
+    if scenario in {"already_verified", "repaired"}:
+        assert audit["endpoint_columns_verified"] is True
+        assert audit["same_session_columns"]["timeframe"] == "timeframe"
+        assert "pct" in result["rows"][0]
+    elif scenario == "ordinary":
+        assert "endpoint_columns_verified" not in audit
+    else:
+        assert audit["endpoint_columns_verified"] is False
+        assert audit["endpoint_repair_preserved_market"] is True
+        assert "timeframe" not in result["rows"][0] and "unknown" not in audit["raw_sql"]
+    assert len(gateway.prompts) == (2 if scenario in {"ordinary", "already_verified"} else 3)
 
 
 @pytest.mark.parametrize("aggregate", [False, True], ids=["timeline", "aggregate"])

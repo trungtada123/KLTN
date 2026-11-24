@@ -1,8 +1,17 @@
 import { describe, expect, it } from "vitest";
 
-import { deriveAgentStatuses } from "../../src/features/chat/ChatConversationPage";
+import { deriveAgentStatuses, queryOutcomeLabel } from "../../src/features/chat/ChatConversationPage";
 import { queryProgressLabel } from "../../src/features/chat/queryProgress";
-import type { QueryProgressEvent } from "../../src/types/api";
+import type { QueryProgressEvent, QueryResponse, QuerySection } from "../../src/types/api";
+
+const newsSection: QuerySection = {
+  task_id: "news-a", service: "news", status: "source_limited", source_status: "insufficient",
+  answer: "Không tìm thấy bài phù hợp.", claims: [], warnings: [],
+};
+
+function response(sections: QuerySection[], status = "partial"): QueryResponse {
+  return { trace_id: "trace", status, dataset_snapshot_id: "not_queried", answer: "", claims: [], warnings: [], sections };
+}
 
 function event(
   sequence: number,
@@ -82,6 +91,34 @@ describe("chat agent statuses", () => {
       { agent: "market", state: "completed" },
       { agent: "synthesis", state: "running" },
     ]);
+  });
+
+  it("bases a completed agent on all its sections, regardless of the last event", () => {
+    const progress = [
+      event(1, "routing", "completed", ["news"]),
+      event(2, "news_verification", "completed"),
+    ];
+    const verified = { ...newsSection, task_id: "news-b", status: "complete", source_status: "verified" as const };
+    expect(deriveAgentStatuses(progress, "partial", false, [newsSection, verified]))
+      .toEqual([{ agent: "news", state: "warning" }]);
+    expect(deriveAgentStatuses(progress, "partial", false, [newsSection]))
+      .toEqual([{ agent: "news", state: "no-result" }]);
+    expect(deriveAgentStatuses([], "partial", false, [{ ...newsSection, source_status: "not_queried" }]))
+      .toEqual([{ agent: "news", state: "not-queried" }]);
+  });
+
+  it("reserves the partial result label for answers that actually contain results", () => {
+    expect(queryOutcomeLabel("partial", response([newsSection]))).toBe("Chưa đủ dữ liệu");
+    expect(queryOutcomeLabel("partial", response([{ ...newsSection, source_status: "not_queried" }])))
+      .toBe("Chưa truy vấn");
+    expect(queryOutcomeLabel("partial", response([{ ...newsSection, status: "unavailable", source_status: "not_queried" }])))
+      .toBe("Dịch vụ tạm gián đoạn");
+    expect(queryOutcomeLabel("partial", response([{ ...newsSection, status: "unavailable",
+      source_status: "not_queried", reason: "planning_incomplete" }]))).toBe("Chưa truy vấn");
+    const verified = { ...newsSection, task_id: "news-b", status: "complete", source_status: "verified" as const };
+    expect(queryOutcomeLabel("partial", response([newsSection, verified]))).toBe("Hoàn tất một phần");
+    expect(queryOutcomeLabel("success", response([{ ...newsSection, status: "complete" }], "success")))
+      .toBe("Chưa đủ dữ liệu");
   });
 
 });

@@ -902,11 +902,15 @@ def _is_effective_background(document: NewsDocument, query: NewsQuery) -> bool:
         query.explicit_window and not _is_historical_current_status_query(query)
     ) or not query.include_background:
         return False
+    return _has_explicit_effectiveness(document, query.as_of)
+
+
+def _has_explicit_effectiveness(document: NewsDocument, as_of: datetime) -> bool:
     if document.event_status not in {"announced", "active"}:
         return False
     if document.effective_from is None or document.effective_to is None:
         return False
-    if not document.effective_from <= query.as_of <= document.effective_to:
+    if not document.effective_from <= as_of <= document.effective_to:
         return False
     if not _exact_status_quote(document):
         return False
@@ -914,6 +918,73 @@ def _is_effective_background(document: NewsDocument, query: NewsQuery) -> bool:
     return _date_is_quoted(document.effective_from, quote) and _date_is_quoted(
         document.effective_to, quote
     )
+
+
+def _prior_effective_documents(
+    query: NewsQuery, documents: Sequence[NewsDocument],
+) -> tuple[list[NewsDocument], list[str], dict[str, str]]:
+    cutoff = query.prior_publication_cutoff
+    if cutoff is None:
+        return [], [], {}
+    latest = _deduplicate_versions(_as_of_documents(query, documents))
+    superseded = {doc.id for doc in latest} - {doc.id for doc in _apply_supersession(latest)}
+    stale, conflicts, terminal = _event_status_resolution(latest)
+    provenance_groups: list[tuple[NewsDocument, NewsDocument]] = []
+    saw_original = False
+    for group in _event_components(latest):
+        originals = [
+            doc for doc in group
+            if doc.published_at is not None and doc.published_at < cutoff and _matches_query(doc, query)
+        ]
+        if not originals:
+            continue
+        saw_original = True
+        if any(doc.id in terminal or doc.id in conflicts for doc in group):
+            continue
+        confirmed: list[tuple[NewsDocument, NewsDocument]] = []
+        for doc in group:
+            if doc.id in stale or doc.id in superseded or not _exact_status_quote(doc):
+                continue
+            proof_tickers = {
+                ticker for ticker in query.tickers
+                if _ticker_match(doc, ticker, query.question)
+                and passage_matches_ticker(doc, doc.event_status_quote or "", ticker, query.question)
+            }
+            matching_originals = [
+                original for original in originals
+                if any(_ticker_match(original, ticker, query.question) for ticker in proof_tickers)
+            ]
+            if not matching_originals:
+                continue
+            exact_effectiveness = _has_explicit_effectiveness(doc, query.as_of)
+            status_updated = (
+                doc.event_status == "active"
+                and _assertion_time(doc) >= max(cutoff, query.as_of - timedelta(days=30))
+                and (doc.effective_from is None or doc.effective_from <= query.as_of)
+                and (doc.effective_to is None or query.as_of <= doc.effective_to)
+            )
+            if exact_effectiveness or status_updated:
+                original = doc if doc in matching_originals else max(
+                    matching_originals, key=lambda original: (original.published_at, original.id),
+                )
+                confirmed.append((original, doc))
+        if not confirmed:
+            continue
+        provenance_groups.append(max(
+            confirmed, key=lambda pair: (_assertion_time(pair[1]), pair[1].id),
+        ))
+    selected: list[NewsDocument] = []
+    proofs: dict[str, str] = {}
+    for original, proof in sorted(
+        provenance_groups, key=lambda pair: (_assertion_time(pair[1]), pair[1].id), reverse=True,
+    ):
+        # Keep the earlier publication and the status proof together in the evidence budget.
+        group = [original] if original.id == proof.id else [original, proof]
+        if len(selected) + len(group) <= query.top_k:
+            selected.extend(group)
+            proofs[original.id] = proof.id
+    warnings = [] if selected or not saw_original else ["historical_status_without_current_proof_excluded"]
+    return selected, warnings, proofs
 
 
 def _is_historical_current_status_query(query: NewsQuery) -> bool:
@@ -1048,9 +1119,11 @@ def _as_of_documents(query: NewsQuery, documents: Sequence[NewsDocument]) -> lis
                     "related_document_ids": [],
                 }
             )
-        if (
-            focus.require_topic_passage and document.event_status_quote
-            and not scoped_topic_passages(focus, document.title, [document.event_status_quote])
+        quote = document.event_status_quote
+        if quote and (
+            focus.require_topic_passage and not scoped_topic_passages(focus, document.title, [quote])
+            or not query.include_background and len(query.tickers) == 1
+            and not passage_matches_ticker(document, quote, query.tickers[0], query.question)
         ):
             document = document.model_copy(update={
                 "event_status": "unknown",
@@ -1413,6 +1486,7 @@ class NewsRetrievalResult:
     warnings: list[str]
     scores: dict[str, float]
     research_context: dict | None = None
+    prior_effective_proofs: dict[str, str] | None = None
 
 
 def _source_reference(document: NewsDocument, issuer: str | None = None) -> tuple[str, str] | None:
@@ -1910,6 +1984,11 @@ def retrieve_news(
     ranker: NewsRanker | None = None,
 ) -> NewsRetrievalResult:
     """Filter as-of candidates, rank them, then enforce event/source limits."""
+    if query.prior_publication_cutoff is not None:
+        selected, warnings, proofs = _prior_effective_documents(query, documents)
+        return NewsRetrievalResult(
+            selected, warnings, _bm25_scores(query, selected), prior_effective_proofs=proofs,
+        )
     active_ranker = ranker or BM25Retriever()
     if (
         query_news_intent(query).mode == "evolution"

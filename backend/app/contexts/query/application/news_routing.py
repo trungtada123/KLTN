@@ -20,6 +20,7 @@ from app.contexts.news.application.evidence_coverage import (
 )
 from app.contexts.news.application.planner import (
     VIETNAM_TZ,
+    explicit_web_news_requested,
     infer_news_mode,
     news_rolling_hours,
     plan_news_query,
@@ -56,6 +57,19 @@ _UNRESOLVED_DATE = re.compile(
 )
 _CROSS_EVENT = re.compile(
     r"\b(?:va|dong thoi|kem theo) (?:so sanh|tra cuu|xem|cho biet|thu them)\b"
+)
+_NEWS_BOUNDARY = re.compile(r"[,;.?!]\s*|\b(?:và|rồi|đồng thời|còn)\s+", re.I)
+_RECENT_PUBLICATIONS = re.compile(r"\b(?:tin(?: tuc)?|bai(?: viet| bao)?)\b")
+_OLD_EVENT = re.compile(
+    r"\b(?:su kien|tin(?: tuc)?|cong bo|thong tin|viec|chuong trinh|du an) "
+    r"(?:cu|truoc do|tu truoc)\b|\b(?:cac|nhung) su kien da cong bo truoc\b"
+)
+_CURRENT_EFFECT = re.compile(
+    r"\b(?:con|van|dang) (?:con )?(?:hieu luc|anh huong|tac dong|tiep dien|"
+    r"trien khai|duoc trien khai)\b"
+)
+_DEPENDENT_NEWS = re.compile(
+    r"\b(?:tin|bai|su kien) (?:nay|do|vua neu|vua tim)|\b(?:dua vao|dua tren|tie[p] theo cua)\b"
 )
 
 
@@ -115,6 +129,94 @@ def _fallback_time(question: str, parsed) -> TimeScope | None:
     return TimeScope(kind="date_range", start=start.date(), end=last_day)
 
 
+def _news_subjects(clause: str, context: Mapping) -> set[str]:
+    wording = fold_text(clause)
+    symbols = set(resolve_tickers(clause, user_query=True))
+    literal_symbols = set(re.findall(r"(?<!\w)[A-Z][A-Z0-9&]{1,7}(?!\w)", clause))
+    for item in context.get("entities", ()):
+        ticker = item.get("ticker")
+        if ticker and (ticker in literal_symbols or any(
+            phrase != fold_text(ticker) and f" {phrase} " in f" {wording} "
+            for alias in item.get("aliases", ()) if (phrase := fold_text(alias))
+        )):
+            symbols.add(ticker)
+    return symbols
+
+
+def split_news_time_scopes(
+    question: str, context: Mapping, *, as_of: datetime, default_mode: str,
+    ticker: str | None = None,
+) -> QueryPlan | None:
+    """Split a literal publication window from an independent status check."""
+    if (len(question) > 2000 or context.get("selected_report") or requires_market(question)
+            or classify_financial_intent(question) != "ordinary"):
+        return None
+    folded = fold_text(question)
+    if (_SENSITIVE_OR_DEPENDENT.search(folded) or _DEPENDENT_NEWS.search(folded)
+            or not _OLD_EVENT.search(folded) or not _CURRENT_EFFECT.search(folded)):
+        return None
+    for boundary in _NEWS_BOUNDARY.finditer(question):
+        left = question[:boundary.start()].strip()
+        right = question[boundary.end():].strip()
+        for recent, prior in ((left, right), (right, left)):
+            old_text, new_text = fold_text(prior), fold_text(recent)
+            if not (
+                _OLD_EVENT.search(old_text) and _CURRENT_EFFECT.search(old_text)
+                and _RECENT_PUBLICATIONS.search(new_text) and not _OLD_EVENT.search(new_text)
+                and not _CURRENT_EFFECT.search(new_text)
+            ):
+                continue
+            recent_symbols, prior_symbols = _news_subjects(recent, context), _news_subjects(prior, context)
+            if recent_symbols and prior_symbols and recent_symbols != prior_symbols:
+                continue
+            symbols = recent_symbols | prior_symbols
+            if not symbols and ticker:
+                symbols.add(ticker.upper())
+            if not 1 <= len(symbols) <= 4 or (ticker and ticker.upper() not in symbols):
+                continue
+            try:
+                parsed = plan_news_query(recent, context_as_of=as_of)
+                scope = _fallback_time(recent, parsed)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not parsed.explicit_window or scope is None:
+                continue
+            if not timedelta() < parsed.window_end - parsed.window_start <= timedelta(days=31):
+                continue
+            configured = context.get("source_mode")
+            requested = infer_news_mode(question, assume_news=True)
+            pinned = bool(context.get("as_of") or context.get("snapshot_id"))
+            if not pinned and configured not in {"saved", "snapshot"} and (
+                explicit_web_news_requested(prior)
+                or (saved_only_news_requested(prior) and explicit_web_news_requested(recent))
+            ):
+                # The specialized status lookup works over a saved corpus.
+                # Leave incompatible per-clause source requests to the full planner.
+                continue
+            recent_mode = (
+                "snapshot" if pinned or saved_only_news_requested(question)
+                else configured if configured in {"saved", "snapshot", "live"}
+                else requested or default_mode
+            )
+            entities = [
+                EntityReference(mention=symbol, entity_id=symbol, ticker=symbol, provenance="verified_catalog")
+                for symbol in sorted(symbols)
+            ]
+            return QueryPlan(action="execute", original_question=question, tasks=[
+                QueryTask(
+                    task_id="news_publications", service="news", operation="latest",
+                    interpreted_question=recent, entities=entities, time_scope=scope,
+                    constraints={"source_mode": recent_mode, "news_scope": "publication"},
+                ),
+                QueryTask(
+                    task_id="news_prior_effective", service="news", operation="impact",
+                    interpreted_question=prior, entities=entities, time_scope=scope,
+                    constraints={"source_mode": "snapshot", "news_scope": "prior_effective"},
+                ),
+            ])
+    return None
+
+
 def bounded_news_plan(
     question: str,
     context: Mapping,
@@ -140,15 +242,7 @@ def bounded_news_plan(
     intent = news_research_intent(question)
     if intent.compare_previous or intent.include_impact:
         return None
-    symbols = set(resolve_tickers(question, user_query=True))
-    literal_symbols = set(re.findall(r"(?<!\w)[A-Z][A-Z0-9&]{1,7}(?!\w)", question))
-    for item in context.get("entities", ()):
-        symbol = item.get("ticker")
-        if symbol and (symbol in literal_symbols or any(
-            phrase and phrase != fold_text(symbol) and f" {phrase} " in f" {folded} "
-            for name in item.get("aliases", ()) if (phrase := fold_text(name))
-        )):
-            symbols.add(symbol)
+    symbols = _news_subjects(question, context)
     declared = set(_EXPLICIT_NEWS_SYMBOL.findall(question)) if (
         saved_only_news_requested(question) or infer_news_mode(question) == "snapshot"
     ) else set()

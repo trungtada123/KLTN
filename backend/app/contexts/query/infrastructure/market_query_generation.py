@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.contexts.market.application.price_request import fold_price_text, parse_price_request
+from app.contexts.query.application.query_plan import MarketReturnWinnerDependency
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
 
 
@@ -177,6 +178,13 @@ distinguish those meanings explicitly. Never call an older close today's price.
 For today's daily close, explicitly filter the target data date to today's local
 calendar date. MAX(ts) or ORDER BY ts DESC alone does not satisfy 'today'. If that
 date is absent, return no matching row or a NULL result, never an older close.
+When observed endpoint prices are requested for another task to consume, return
+one daily close row per requested ticker and exact session. Use a direct
+instruments-to-price_bars join by instrument ID and select the source ticker,
+local session date, closing price, instrument currency, timeframe and price
+adjustment basis. Filter timeframe = '1D' and keep it in the output for source
+verification. Missing observations remain missing. Keep the endpoint prices separate
+from any ranking, not collapsed to only the winning ticker or a percentage.
 For N trading sessions use per-instrument windows, not N calendar days or a
 global LIMIT.
 For a calculation requiring N sessions, count the actual inputs. If fewer than
@@ -201,7 +209,8 @@ def _sample_value(value):
 def build_market_query_prompt(*, market_question: str, catalog: Mapping,
                               calendar_anchor: datetime, market_samples: Mapping | None = None,
                               previous_draft: MarketQueryDraft | None = None,
-                              repair_feedback: Mapping | None = None, review: bool = False) -> str:
+                              repair_feedback: Mapping | None = None, review: bool = False,
+                              endpoint_contract: MarketReturnWinnerDependency | None = None) -> str:
     if not market_question.strip() or len(market_question) > 8000:
         raise ValueError("Market question must be nonempty and bounded")
     if calendar_anchor.utcoffset() is None:
@@ -222,6 +231,21 @@ def build_market_query_prompt(*, market_question: str, catalog: Mapping,
                "timezone": "Asia/Ho_Chi_Minh",
                "catalog": public, "market_samples": samples}
     instructions = _INSTRUCTIONS
+    if endpoint_contract is not None:
+        payload["observed_endpoints"] = {
+            "tickers": endpoint_contract.candidates,
+            "start_session": endpoint_contract.start_date.isoformat(),
+            "end_session": endpoint_contract.end_date.isoformat(),
+        }
+        instructions += """\nThe server verifies the observed_endpoints output before resolving a
+downstream task. Use one flat SELECT with only instruments and price_bars joined
+by ON instruments.id = price_bars.instrument_id. Project the source ticker, local
+date of price_bars.ts, close, currency, adjustment_type, and timeframe. Do not
+use a CTE, derived table, aggregated price, synthetic timestamp, or constant in
+place of a source field. Return only these exact tickers and dates with 1D bars
+and the same adjustment basis, omitting missing bars. A derived percentage can
+be additional to the direct observations, never a replacement for them.
+"""
     if period := market_calendar_month(market_question, calendar_anchor):
         payload["requested_calendar_window"] = {
             "start_inclusive": period[0].isoformat(), "end_inclusive": period[1].isoformat(),
@@ -286,13 +310,14 @@ SQL and metadata. Any execution_feedback requires a replacement, never acceptanc
 
 async def generate_market_query(*, market_question, catalog, calendar_anchor, gateway,
                                 user_id, market_samples=None, previous_draft=None,
-                                repair_feedback=None, audit=None, review: bool = False) -> MarketQueryDraft:
+                                repair_feedback=None, audit=None, review: bool = False,
+                                endpoint_contract: MarketReturnWinnerDependency | None = None) -> MarketQueryDraft:
     if review and previous_draft is None:
         raise ValueError("Market review requires a candidate")
     prompt = build_market_query_prompt(market_question=market_question, catalog=catalog,
                                        calendar_anchor=calendar_anchor, market_samples=market_samples,
                                        previous_draft=previous_draft, repair_feedback=repair_feedback,
-                                       review=review)
+                                       review=review, endpoint_contract=endpoint_contract)
     response_schema = _REVIEW_RESPONSE_SCHEMA if review else _RESPONSE_SCHEMA
     gateway._allow(user_id, calls=1)
     market_generate = getattr(gateway, "generate_for_market", None)

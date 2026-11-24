@@ -778,6 +778,12 @@ def saved_only_news_requested(question: str) -> bool:
     return bool(_SAVED_NEWS_ONLY.search(_news_source_intent_text(question)))
 
 
+def explicit_web_news_requested(question: str) -> bool:
+    """Recognize a direct web request apart from words about recency."""
+    source_text = _news_source_intent_text(question)
+    return bool(_EXPLICIT_WEB_NEWS.search(source_text) and not _SAVED_NEWS_ONLY.search(source_text))
+
+
 def resolve_news_mode(
     question: str,
     requested_mode: str | None = None,
