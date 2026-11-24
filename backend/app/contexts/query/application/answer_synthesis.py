@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from decimal import Decimal, localcontext
 from time import monotonic
 
+from app.contexts.market.application.price_request import fold_price_text
 from app.contexts.query.application.answer_synthesis_evidence import (
     summary_is_limited,
     synthesis_evidence,
@@ -71,6 +73,7 @@ _MARKET_LABELS = {
     "close": "giá đóng cửa", "volume": "khối lượng giao dịch", "value": "giá trị giao dịch",
     "opening_gap_pct": "mức thay đổi lúc mở cửa so với giá đóng cửa phiên trước",
 }
+_DIFFERENCE_LABEL = re.compile(r"\b(?:chenh lech|muc chenh|difference|diff|delta|spread)\b")
 _AGGREGATE_LABELS = {"mean": "bình quân", "min": "thấp nhất", "max": "cao nhất", "sum": "tổng"}
 _FORMULA_LABELS = {
     "subtract": "Chênh lệch", "add": "Tổng", "multiply": "Tích", "mean": "Bình quân",
@@ -318,6 +321,35 @@ def market_intraday_conclusion(evidence: list[dict]) -> str | None:
         return _market_open_close_conclusion(*(part[0] for part in parts))
     except (ArithmeticError, ValueError):
         return None
+
+
+def market_row_difference_conclusion(evidence: list[dict]) -> str | None:
+    """Describe an unambiguous wide comparison already calculated by SQL."""
+    facts = [fact for fact in evidence if fact.get("service") == "market"
+             and fact.get("operation") == "query" and fact.get("kind") == "number"]
+    if len(facts) != 3 or any(fact.get("result_row") != 0 for fact in facts):
+        return None
+    gaps = [fact for fact in facts if _DIFFERENCE_LABEL.search(fold_price_text(
+        f"{fact.get('metric') or ''} {fact.get('result_column') or ''}".replace("_", " ")
+    ))]
+    if len(gaps) != 1:
+        return None
+    gap = gaps[0]
+    first, second = (fact for fact in facts if fact is not gap)
+    left, right = (Decimal(fact["value"]) for fact in (first, second))
+    difference = abs(Decimal(gap["value"]))
+    if (gap.get("column_sources") != first.get("column_sources")
+            or gap.get("unit") != first.get("unit") or difference != abs(left - right)):
+        return None
+    try:
+        _market_row_compare(first, second)
+    except ValueError:
+        return None
+    if left == right:
+        return "Hai giá trị bằng nhau."
+    high, low = (first, second) if left > right else (second, first)
+    shown = _display_amount(difference, _display_unit(gap["unit"]))
+    return f"{high['metric']} cao hơn {low['metric']} {shown}."
 
 
 def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:

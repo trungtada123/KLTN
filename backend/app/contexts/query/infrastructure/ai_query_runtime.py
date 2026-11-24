@@ -15,7 +15,9 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
-from app.contexts.query.application.answer_synthesis import market_intraday_conclusion, synthesize_answer
+from app.contexts.query.application.answer_synthesis import (
+    market_intraday_conclusion, market_row_difference_conclusion, synthesize_answer,
+)
 from app.contexts.query.application.answer_synthesis_evidence import (
     market_empty_message, summary_is_limited, synthesis_evidence,
 )
@@ -1704,8 +1706,10 @@ async def execute_owned_ai_query(
                 and sections[0]["status"] == "complete"
                 and (sections[0].get("market_query") or {}).get("rows") == []
             )
-            if market_rows_ready and (conclusion := market_intraday_conclusion(synthesis_evidence(synthesis_sections))):
-                base["answer"] += "\n\n" + conclusion
+            market_evidence = synthesis_evidence(synthesis_sections) if market_rows_ready else []
+            market_conclusion = (
+                market_intraday_conclusion(market_evidence) or market_row_difference_conclusion(market_evidence)
+            )
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
             report_progress(
@@ -1737,8 +1741,10 @@ async def execute_owned_ai_query(
                 else:
                     base["synthesis"] = synthesis
                     if market_rows_ready and not summary_is_limited(
-                        synthesis_sections, synthesis_evidence(synthesis_sections)
+                        synthesis_sections, market_evidence
                     ):
+                        if market_conclusion and market_conclusion not in synthesis["answer"]:
+                            synthesis["answer"] += "\n\n" + market_conclusion
                         base["answer"] = synthesis["answer"]
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
@@ -1750,6 +1756,10 @@ async def execute_owned_ai_query(
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):
                     base["status"] = "partial"
+            if synthesis is None and market_conclusion:
+                message = "\n\nĐã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất."
+                sections[0]["market_query"]["conclusion"] = market_conclusion
+                base["answer"] = base["answer"].removesuffix(message) + "\n\n" + market_conclusion + message
         return json_values(base)
     except HTTPException:
         raise

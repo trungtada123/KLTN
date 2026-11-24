@@ -96,6 +96,7 @@ export type QuerySection = {
     rows: Array<Record<string, unknown>>;
     row_count: number;
     interpretation: string;
+    conclusion?: string;
     assumptions: string[];
     verification: string;
     source_context?: { history_snapshot_id?: string; history_as_of: string; observation_as_of: string; observations_immutable: boolean };
