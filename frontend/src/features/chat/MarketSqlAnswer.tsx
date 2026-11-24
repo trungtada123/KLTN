@@ -59,6 +59,14 @@ function marketDate(value: unknown): string | null {
   return time === "00:00:00" && stamp.getUTCMilliseconds() === 0 ? day : `${day} ${time}`;
 }
 
+function columnDate(column: Column): string | null {
+  const label = column.description;
+  const iso = label.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];
+  if (iso) return marketDate(iso);
+  const local = label.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+  return local ? `${local[1]?.padStart(2, "0")}/${local[2]?.padStart(2, "0")}/${local[3]}` : null;
+}
+
 function displayCell(value: unknown, column: Column, percentIsChange = false): string {
   if (value == null) return "—";
   const raw = String(value);
@@ -182,7 +190,12 @@ export function marketCloseComparison(section?: QuerySection): Comparison | null
   }
   const shownUnit = currencyCode && currencyCode !== "VND" && !unit.includes(String(currencyCode))
     ? `${unit} · ${String(currencyCode)}` : unit;
-  return { days: firstDay && lastDay ? [firstDay, lastDay] : null, rows, unit: shownUnit, prices: [start, end], delta };
+  // Some verified results name their two dated prices in the column descriptions
+  // instead of returning the dates in extra result columns.
+  const startLabel = firstDay ?? columnDate(start);
+  const endLabel = lastDay ?? columnDate(end);
+  const days = startLabel && endLabel && startLabel !== endLabel ? [startLabel, endLabel] as [string, string] : null;
+  return { days, rows, unit: shownUnit, prices: [start, end], delta };
 }
 
 function comparisonHeadline(rows: ComparisonRow[]): string {
@@ -251,8 +264,9 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
       })}
     </dl> : query.rows.length > 0 && <div className="market-answer-table" tabIndex={0} aria-label="Bảng số liệu thị trường">
       {comparison ? <table className="market-answer-comparison">
-        <thead><tr><th scope="col">Mã</th><th scope="col">{comparison.days?.[0] ?? "Đầu kỳ"}</th>
-          <th scope="col">{comparison.days?.[1] ?? "Cuối kỳ"}</th>
+        <thead><tr><th scope="col">Mã</th>
+          <th scope="col" title={comparison.prices[0].description}>{comparison.days?.[0] ?? "Đầu kỳ"}</th>
+          <th scope="col" title={comparison.prices[1].description}>{comparison.days?.[1] ?? "Cuối kỳ"}</th>
           {comparison.delta && <th scope="col">Chênh lệch</th>}<th scope="col">Thay đổi (%)</th></tr></thead>
         <tbody>{comparison.rows.map(row => <tr key={row.ticker}>
           <th scope="row">{row.ticker}</th>

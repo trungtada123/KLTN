@@ -207,6 +207,19 @@ describe("plan results", () => {
     expect(html).not.toContain("20/11/2026");
   });
 
+  it("keeps the two dates when they appear in the price column titles", () => {
+    const query = priceComparison.market_query!;
+    const columns = query.columns.filter(column => column.kind !== "date").map(column => {
+      if (column.name === "close_start") return { ...column, description: "Giá đóng cửa ngày 20/10/2026" };
+      if (column.name === "close_end") return { ...column, description: "Giá đóng cửa ngày 2026-11-20" };
+      return column;
+    });
+    const section = { ...priceComparison, market_query: { ...query, columns } };
+    const html = renderResult({ ...base, sections: [section] });
+    expect(html).toContain(">20/10/2026</th>");
+    expect(html).toContain(">20/11/2026</th>");
+  });
+
   it("keeps market, news and original PDF sources visible in one answer", () => {
     const html = renderResult({ ...base, sections: [
       { task_id: "market-a", service: "market", status: "complete", answer: "Giá thị trường: 40 đồng.", claims: [], warnings: [] },
