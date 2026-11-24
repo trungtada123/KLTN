@@ -146,8 +146,8 @@ describe("plan results", () => {
     const query = priceComparison.market_query!;
     const section: QuerySection = { ...priceComparison, market_query: { ...query,
       columns: [...query.columns,
-        { name: "price_delta", description: "Mức thay đổi giá bằng đồng", kind: "number", unit: "đồng/cổ phiếu" }],
-      rows: query.rows.map((row, index) => ({ ...row, price_delta: index === 0 ? -12400 : -5600 })),
+        { name: "delta", description: "Mức thay đổi giá bằng đồng", kind: "number", unit: "đồng" }],
+      rows: query.rows.map((row, index) => ({ ...row, delta: index === 0 ? -12400 : -5600 })),
     } };
     const html = renderResult({ ...base, status: "success", sections: [section] });
     expect(html).toContain('class="market-answer-comparison"');

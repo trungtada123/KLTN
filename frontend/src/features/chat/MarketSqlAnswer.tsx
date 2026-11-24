@@ -24,7 +24,10 @@ function marketUnit(column: Column): string {
   if (column.kind !== "number" || /^(?:none|không đơn vị)$/i.test(unit)) return "";
   if (/^(?:%|percent|phần trăm)$/i.test(unit)) return "%";
   if (/^(?:vnd|vnđ|đồng)(?:\s*(?:\/|mỗi|trên)\s*(?:một\s+)?cổ phiếu)$/i.test(unit)) return "đồng/cổ phiếu";
-  if (/^cổ phiếu\s*(?:\/|mỗi|trên)\s*(?:một\s+)?phiên$/i.test(unit)) return "cổ phiếu/phiên";
+  if (/^cổ phiếu\s*(?:\/|mỗi|trên)\s*(?:một\s+)?phiên$/i.test(unit) ||
+      /^shares?\s*(?:\/|per)\s*(?:bar|session)$/i.test(unit)) return "cổ phiếu/phiên";
+  if (/^shares?$/i.test(unit)) return "cổ phiếu";
+  if (/^sessions?$/i.test(unit)) return "phiên";
   return unit;
 }
 
@@ -95,9 +98,9 @@ function displayLabel(column: Column): string {
     [/^khối lượng giao dịch của phiên (?:cao|lớn) nhất(?:\b|$)/i, "Khối lượng phiên cao nhất"],
     [/^ngày có mức giá đóng cửa cao nhất(?:\b|$)/i, "Ngày đạt đỉnh"],
     [/^(?:mức )?giá đóng cửa cao nhất(?:\b|$)/i, "Giá đóng cửa cao nhất"],
-    [/^ngày giao dịch cuối kỳ(?:\b|$)/i, "Ngày cuối kỳ"],
-    [/^mức thay đổi (?:tuyệt đối )?(?:về )?giá(?:\b|$)/i, "Chênh lệch giá"],
-    [/^tỷ lệ phần trăm (?:thay đổi giá|giá thay đổi)(?:\b|$)/i, "Thay đổi (%)"],
+    [/^ngày giao dịch cuối kỳ(?=\s|$)/i, "Ngày cuối kỳ"],
+    [/^mức thay đổi (?:tuyệt đối )?(?:về )?giá(?=\s|$)/i, "Chênh lệch giá"],
+    [/^tỷ lệ phần trăm (?:thay đổi giá|giá thay đổi)(?=\s|$)/i, "Thay đổi (%)"],
     [/^tỷ lệ phần trăm giá cuối kỳ thấp hơn(?:\b|$)/i, "Thấp hơn đỉnh"],
   ];
   return compactLabels.find(([pattern]) => pattern.test(label))?.[1] ?? label;
@@ -124,7 +127,7 @@ export function marketCloseComparison(section?: QuerySection): Comparison | null
   ));
   const dates = query.columns.filter(column => column.kind === "date");
   const deltaColumns = query.columns.filter(column => column.kind === "number" && marketUnit(column) !== "%"
-    && (/^(?:mức )?(?:thay đổi|chênh lệch) (?:tuyệt đối )?(?:về )?giá(?:\b|$)/i.test(column.description)
+    && (/^(?:mức )?(?:thay đổi|chênh lệch) (?:tuyệt đối )?(?:về )?giá(?=\s|$)/i.test(column.description)
       || /(?:^|_)(?:price_delta|price_change|change_amount|chenh_lech_gia|thay_doi_gia)(?:_|$)/i.test(column.name)));
   const prices = query.columns.filter(column => column.kind === "number" && marketUnit(column) !== "%"
     && !deltaColumns.includes(column) && (
@@ -141,9 +144,15 @@ export function marketCloseComparison(section?: QuerySection): Comparison | null
   const first = query.rows[0];
   if (!start || !end || !change || !first) return null;
   const unit = marketUnit(start);
-  if (!unit || unit !== marketUnit(end) || (delta && unit !== marketUnit(delta))) return null;
+  if (!unit || unit !== marketUnit(end)) return null;
   const currencyCode = currency ? first[currency.name] : null;
   if (currency && (typeof currencyCode !== "string" || !/^[A-Z]{3}$/.test(currencyCode))) return null;
+  if (delta) {
+    const deltaUnit = marketUnit(delta);
+    const sameCurrency = unit === "đồng/cổ phiếu" && /^(?:đồng|vnd|vnđ)$/i.test(deltaUnit)
+      && (!currencyCode || currencyCode === "VND");
+    if (unit !== deltaUnit && !sameCurrency) return null;
+  }
   const firstDay = from ? marketDate(first[from.name]) : null;
   const lastDay = to ? marketDate(first[to.name]) : null;
   if (from && to && (!firstDay || !lastDay || firstDay.includes(" ") || lastDay.includes(" ") ||
