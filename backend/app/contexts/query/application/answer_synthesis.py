@@ -123,13 +123,13 @@ def _display_unit(value: str) -> str:
 
 def _market_sql_unit(value: str) -> str:
     unit = fold_price_text(value)
-    if re.fullmatch(r"(?:vnd|dong)\s*(?:/|moi|tren)\s*(?:mot\s+)?co phieu", unit):
+    if re.fullmatch(r"(?:vnd|dong)\s*(?:/|moi|tren)\s*(?:(?:mot|moi)\s+)?co phieu", unit):
         return "đồng/cổ phiếu"
     if re.fullmatch(r"co phieu\s*(?:/|moi|tren)\s*(?:mot\s+)?phien", unit):
         return "cổ phiếu/phiên"
     if re.fullmatch(r"shares?\s*(?:/|per)\s*(?:bar|session)", unit):
         return "cổ phiếu/phiên"
-    if unit in {"vnd", "dong", "vnd per unit"}:
+    if unit in {"vnd", "dong"}:
         return "đồng"
     return _display_unit(value)
 

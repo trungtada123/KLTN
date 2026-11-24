@@ -38,7 +38,7 @@ from app.contexts.query.application.financial_scope import (
     require_financial_scope_choice,
     unproven_financial_component_scope,
 )
-from app.contexts.query.application.market_narrative import market_narrative
+from app.contexts.query.application.market_narrative import annotate_news_price_context, market_narrative
 from app.contexts.query.application.market_sql_results import (
     is_exact_close_comparison,
     is_opening_gap,
@@ -1565,8 +1565,11 @@ async def execute_owned_ai_query(
             )
             section.setdefault("claims", [])
             section.setdefault("warnings", [])
-            if section["service"] == "market" and (narrative := market_narrative(section, plan.original_question)):
+            if section["service"] == "market" and (narrative := market_narrative(
+                section, plan.original_question, instruments=market_instruments
+            )):
                 section["market_query"]["narrative"] = narrative
+        annotate_news_price_context(sections, plan.original_question)
         clarification = outcome.get("clarification")
         if clarification:
             clarification["supported_option_indices"] = supported_choice_indices(plan, context)
@@ -1769,6 +1772,12 @@ async def execute_owned_ai_query(
             if synthesis is None and market_conclusion:
                 sections[0]["market_query"]["conclusion"] = market_conclusion
                 base["answer"] = base["answer"].removesuffix(market_note) + "\n\n" + market_conclusion + market_note
+            checked_conclusion = (synthesis or {}).get("market_conclusion") or market_conclusion
+            if verified_narrative and checked_conclusion:
+                verified_narrative = market_narrative(
+                    sections[0], synthesis_question, checked_conclusion, instruments=market_instruments,
+                )
+                sections[0]["market_query"]["narrative"] = verified_narrative
             if verified_narrative and synthesis is None:
                 base["answer"] = verified_narrative
         return json_values(base)
