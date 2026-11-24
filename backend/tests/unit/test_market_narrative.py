@@ -115,6 +115,18 @@ def test_closing_peak_handles_a_signed_change_and_does_not_need_a_second_label_f
     assert "thấp hơn đỉnh 20,00%" in answer
 
 
+def test_closing_peak_can_describe_an_undated_extreme_without_inventing_the_date():
+    close = "price_bars.close"
+    market = section([
+        ("day", "Ngày giao dịch", "date", "", "price_bars.ts"),
+        ("peak", "Đỉnh đóng cửa", "number", "đồng/cổ phiếu", close),
+        ("last", "Giá đóng cửa", "number", "đồng/cổ phiếu", close),
+    ], [{"day": "2026-10-15", "peak": 7500, "last": 6000}])
+    answer = market_narrative(market, "Giải thích giá thấp hơn đỉnh đóng cửa.")
+    assert "7.500 đồng/cổ phiếu trong giai đoạn" in answer
+    assert "thấp hơn đỉnh 20,00%" in answer
+
+
 def test_market_news_causes_have_an_explicit_limit_without_changing_source_claims():
     news = {"service": "news", "answer": "Đã tìm thấy một bài.", "claims": [{"source_url": "https://example.test/a"}]}
     data = [{"service": "market", "answer": "Có giá đóng cửa."}, news]

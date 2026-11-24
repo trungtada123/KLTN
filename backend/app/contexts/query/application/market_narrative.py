@@ -152,17 +152,22 @@ def _single_row(question: str, ticker: str, cells: list[Cell]) -> str | None:
     peak, last = _pick(closing_prices, _PEAK), _pick(closing_prices, _END)
     if peak and not last and len(closing_prices) == 2 and _PEAK.search(question):
         last = next(cell for cell in closing_prices if cell != peak)
-    if len(dates) == 2 and len(cells) <= 5 and peak and last and peak != last and peak.unit == last.unit:
+    if 1 <= len(dates) <= 2 and len(cells) <= 5 and peak and last and peak != last and peak.unit == last.unit:
         peak_day = _pick(dates, _PEAK)
-        last_day = next((cell for cell in dates if cell != peak_day), None) if peak_day else None
+        last_day = (
+            next((cell for cell in dates if cell != peak_day), None)
+            if peak_day else _pick(dates, _END)
+        )
         extra = [cell for cell in cells if cell not in (peak, last, *dates)]
-        if (peak_day and last_day and peak_day != last_day and Decimal(peak.value) >= Decimal(last.value) > 0
+        if ((last_day or len(dates) == 1) and Decimal(peak.value) >= Decimal(last.value) > 0
                 and all(cell.sources - _GROUP_KEYS == {"price_bars.close"}
                         and (cell.unit == "%" or cell.kind == "boolean") for cell in extra)):
+            peak_when = f" vào ngày {peak_day.value}" if peak_day else " trong giai đoạn"
+            end_when = f" ngày {last_day.value}" if last_day else ""
             subject = f"{ticker} đạt mức đóng cửa cao nhất" if ticker else "Mức đóng cửa cao nhất là"
             return (
-                f"{subject} {peak.amount} vào ngày {peak_day.value}. "
-                f"Cuối kỳ ngày {last_day.value}, giá đóng cửa ở {last.amount}, "
+                f"{subject} {peak.amount}{peak_when}. "
+                f"Cuối kỳ{end_when}, giá đóng cửa ở {last.amount}, "
                 f"{_direction(_relative_change(last, peak), '%', 'đỉnh')}."
             )
     return None
