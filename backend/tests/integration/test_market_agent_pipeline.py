@@ -271,7 +271,7 @@ async def test_explicit_dated_close_falls_back_to_read_only_pinned_history(datab
 
     engine, dsn, snapshot_id = database
     with engine.connect() as db:
-        session = db.scalar(text("SELECT CAST(MIN(ts) AS date) FROM price_bars"))
+        session = db.scalar(text("SELECT MIN(ts AT TIME ZONE 'Asia/Ho_Chi_Minh')::date FROM price_bars"))
     day = session if has_session else session - timedelta(days=1)
 
     class UnavailableGateway(Gateway):
