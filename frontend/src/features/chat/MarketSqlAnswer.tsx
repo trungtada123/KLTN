@@ -20,17 +20,24 @@ const TICKER_NAMES = ["ticker", "symbol", "ma_chung_khoan", "ma_co_phieu"];
 const CURRENCY_NAMES = ["currency", "currency_code", "dong_tien", "tien_te", "don_vi_tien_te"];
 const PARAGRAPH_FORMAT = /\b(?:(?:viet|ke|tra loi|dien giai|trinh bay)(?: lai)? (?:bang |thanh |duoi dang |duoi hinh thuc )?(?:mot |moi )?(?:doan|vai cau|\d+\s*(?:[-–]\s*\d+\s*)?cau)|(?:nhu|kieu) (?:mot )?ban tin|(?:khong can|dung|khong duoc|khong muon) (?:dung |lap |tao |hien |trinh bay )?(?:dang |thanh )?bang)\b/u;
 const TABLE_FORMAT = /\b(?:(?:dang|thanh|bang) (?:mot )?bang|(?:lap|tao|ve|cho|hien) (?:tui |toi |minh |em )?(?:xem |mot )?bang|bang (?:so sanh|doi chieu|liet ke|thong ke|chi tiet|so lieu))\b/u;
+const BY_SESSION = /\b(?:tung phien(?: giao dich)?|tung ngay giao dich|chi tiet theo phien)\b/u;
 
-function marketPresentation(question: string, query: MarketQuery): "paragraph" | "table" | "auto" {
+function marketPresentation(question: string): "paragraph" | "table" | "auto" {
   const folded = question.toLocaleLowerCase("vi-VN").normalize("NFD")
     .replace(/\p{M}/gu, "").replaceAll("đ", "d");
   if (PARAGRAPH_FORMAT.test(folded)) return "paragraph";
-  if (TABLE_FORMAT.test(folded)) return "table";
+  if (TABLE_FORMAT.test(folded) || BY_SESSION.test(folded)) return "table";
   if (/\b(?:tom tat|nhan xet)\b/u.test(folded)) return "paragraph";
   if (/\bliet ke\b/u.test(folded)) return "table";
-  const rows = Math.max(query.row_count, query.rows.length);
-  const measures = query.columns.filter(column => column.kind === "number").length;
-  return rows > 4 || rows * measures > 10 ? "table" : "auto";
+  return "auto";
+}
+
+function isLongSessionSeries(query: MarketQuery): boolean {
+  if (query.rows.length <= 4) return false;
+  const [date, otherDate] = query.columns.filter(column => column.kind === "date");
+  if (!date || otherDate || !query.columns.some(column => column.kind === "number")) return false;
+  const days = query.rows.map(row => marketDate(row[date.name]));
+  return days.every(day => day?.length === 10) && new Set(days).size > 1;
 }
 
 function marketUnit(column: Column): string {
@@ -247,11 +254,15 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
     const label = labels[index];
     return label && labels.indexOf(label) === labels.lastIndexOf(label) ? label : (column.description || column.name);
   };
-  const presentation = marketPresentation(question, query);
+  const presentation = marketPresentation(question);
+  const rowCount = Math.max(query.row_count, query.rows.length);
+  const hasLargeTable = rowCount > 4 || rowCount * columns.filter(column => column.kind === "number").length > 10;
+  const longSessionSeries = isLongSessionSeries(query);
   const narrative = section.status === "complete" && query.rows.length > 0 ? query.narrative?.trim() : undefined;
-  const collapseData = Boolean(narrative) && presentation !== "table";
+  const preferTable = presentation === "table" || (presentation === "auto" && hasLargeTable && !longSessionSeries);
+  const collapseData = Boolean(narrative) && !preferTable;
   const showNarrative = collapseData && !coveredBySynthesis;
-  const firstRow = presentation !== "table" && query.rows.length === 1 && columns.length > 1
+  const firstRow = !preferTable && query.rows.length === 1 && columns.length > 1
     ? query.rows[0] : undefined;
   const hasMissingData = query.rows.some(row => columns.some(column => row[column.name] == null));
   const source = query.source_context;
@@ -315,7 +326,8 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
       Dữ liệu đã được xác minh. Diễn giải tự động chưa hoàn tất.
     </p>}
     {collapseData ? <details className="chat-trace-details market-answer-data">
-      <summary><span>Xem số liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
+      <summary><span>{longSessionSeries ? `Xem số liệu theo phiên · ${query.rows.length} dòng` : "Xem số liệu"}</span>
+        <ChevronDown size={15} aria-hidden="true" /></summary>
       {comparison && <p className="market-answer-note">Giá đóng cửa · {comparison.unit}</p>}
       {figures}
       {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
@@ -325,7 +337,7 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
     </>}
     <details className="chat-trace-details market-answer-sources">
       <summary><span>Cách tính và nguồn dữ liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
-      {savedExplanation && !narrative && !comparison && <div className="market-answer-explanation">
+      {savedExplanation && !narrative && !comparison && !longSessionSeries && <div className="market-answer-explanation">
         {savedExplanation.trim().split(/\r?\n\s*\r?\n/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}
       </div>}
       {query.interpretation && <p>{query.interpretation}</p>}

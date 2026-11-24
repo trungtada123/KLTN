@@ -6,6 +6,8 @@ database execution are separate; a generated draft is never a verified answer.
 from __future__ import annotations
 
 import json
+import re
+from calendar import monthrange
 from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
@@ -14,7 +16,39 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.contexts.market.application.price_request import fold_price_text, parse_price_request
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
+
+
+_ROLLING_MONTH = re.compile(
+    r"\b(?:(?:trong|suot|vong) (?:(?:mot|1) )?thang (?:qua|gan day)"
+    r"|(?:mot|1) thang (?:qua|gan day)|(?:the )?past (?:one )?month)\b"
+)
+_MARKET_MEASURES = re.compile(
+    r"\b(?:gia|khoi luong|thanh khoan|bien dong|dong cua|mo cua|price|volume|liquidity|return)\b"
+)
+_ADDITIONAL_WINDOW = re.compile(
+    r"\b(?:(?:thang|tuan|quy) (?:nay|truoc|sau|\d{1,2})|ky truoc|cung ky|phien truoc|"
+    r"truoc va sau|sau va truoc|ngay truoc|ngay sau|truoc khi|sau khi|previous|prior|before|after|"
+    r"(?:sma|ema|rsi|macd|atr|vwap)\d*|bollinger|chi bao|trung binh (?:dong|truot)|moving average)\b"
+    r"|(?<!\d)(?:\d{1,2}/\d{4}|\d{4}-\d{1,2})(?!\d)"
+)
+_VN_MARKET_ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def market_calendar_month(question: str, calendar_anchor: datetime) -> tuple[date, date] | None:
+    """Recognize an unambiguous one-month window without additional lookback."""
+    original = question.split("\n\nNgữ cảnh yêu cầu Market:", 1)[0]
+    folded = fold_price_text(original)
+    if (
+        calendar_anchor.utcoffset() is None or not _ROLLING_MONTH.search(folded)
+        or not _MARKET_MEASURES.search(folded)
+        or _ADDITIONAL_WINDOW.search(folded) or parse_price_request(original).date_tokens
+    ):
+        return None
+    end = calendar_anchor.astimezone(_VN_MARKET_ZONE).date()
+    year, month = (end.year, end.month - 1) if end.month > 1 else (end.year - 1, 12)
+    return date(year, month, min(end.day, monthrange(year, month)[1])), end
 
 
 class MarketQueryColumn(BaseModel):
@@ -82,6 +116,8 @@ Return JSON with sql, interpretation, assumptions and columns. Each column has
 name, description, unit and kind (number/date/text/boolean). Describe exactly the
 SQL result columns, in order, with explicit unique aliases. interpretation and
 assumptions explain choices, never assert numeric results before execution.
+Keep explanations about the method and data basis. Put dates in the result
+columns and keep internal names like calendar_anchor out of the explanation.
 Every value explicitly requested for display must appear as a result column.
 Using that value only in WHERE/HAVING/ORDER BY does not return it to the user,
 even when it can be inferred from another displayed value. Do not convert a
@@ -90,6 +126,12 @@ For a comparison, return the comparable numeric values and the requested
 differences or rates. Include the observed session or range and source ticker
 when applicable. For the same metric over multiple tickers, keep one row per
 ticker with a shared numeric column instead of one value column per ticker.
+For an open-ended closing-price comparison across stocks over a time period,
+show how each stock moved from its first to its last observed session in that
+period. Return both session dates, both closing prices and the signed percent
+change per ticker. Honor requested statistics and use the daily series when
+the user requests prices for each session. Do not substitute min/max/average
+for the first and last closes unless the user asks for those statistics.
 Keep conclusions in the answer layer: do not return prose
 about which row won, invented explanation columns or text telling the user that
 values are equal. Use data categories only when they are part of the question.
@@ -176,10 +218,22 @@ def build_market_query_prompt(*, market_question: str, catalog: Mapping,
             for row in rows[:3] if isinstance(row, Mapping)
         ]
     payload = {"market_question": market_question,
-               "calendar_anchor": calendar_anchor.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).isoformat(),
+               "calendar_anchor": calendar_anchor.astimezone(_VN_MARKET_ZONE).isoformat(),
                "timezone": "Asia/Ho_Chi_Minh",
                "catalog": public, "market_samples": samples}
     instructions = _INSTRUCTIONS
+    if period := market_calendar_month(market_question, calendar_anchor):
+        payload["requested_calendar_window"] = {
+            "start_inclusive": period[0].isoformat(), "end_inclusive": period[1].isoformat(),
+        }
+        instructions += """\nThe server restricts public market observations to
+requested_calendar_window when it is present. It gives the inclusive local trading
+dates for a rolling calendar month, not the previous named month or a window
+relative to the latest available row. Use the full supplied window and preserve
+the actual first/last observed sessions in the output when used as price baselines.
+If today's close is absent, use the latest observed session within the window
+for a period comparison. Do not invent a session on either calendar boundary.
+"""
     if previous_draft is not None:
         payload["candidate_to_review"] = previous_draft.model_dump()
         instructions += """\nREVIEW PHASE: Independently compare the candidate SQL with the original

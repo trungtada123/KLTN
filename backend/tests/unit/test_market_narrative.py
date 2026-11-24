@@ -1,6 +1,10 @@
 from copy import deepcopy
 
-from app.contexts.query.application.market_narrative import annotate_news_price_context, market_narrative
+from app.contexts.query.application.market_narrative import (
+    annotate_news_price_context,
+    market_narrative,
+    market_period_comparison,
+)
 
 
 def section(fields, rows):
@@ -134,3 +138,26 @@ def test_market_news_causes_have_an_explicit_limit_without_changing_source_claim
     annotate_news_price_context(data, "Có tin nào giúp giải thích diễn biến giá cổ phiếu không?")
     assert news["answer"].count("Chưa đủ căn cứ để kết luận nguyên nhân biến động giá.") == 1
     assert news["claims"] == [{"source_url": "https://example.test/a"}]
+
+
+def test_model_sql_comparison_of_grouped_endpoints_uses_observed_prices():
+    market = section([
+        ("ticker", "Mã", "text", "", "instruments.ticker"),
+        ("b", "Giá đóng cửa tại ngày cuối kỳ", "number", "đồng/cổ phiếu", "price_bars.close"),
+        ("x", "Ngày giao dịch đầu tiên", "date", "", "price_bars.ts"),
+        ("a", "Giá đóng cửa tại ngày đầu kỳ", "number", "đồng/cổ phiếu", "price_bars.close"),
+        ("y", "Ngày giao dịch cuối cùng", "date", "", "price_bars.ts"),
+        ("p", "Tỷ lệ thay đổi giá", "number", "%", "price_bars.close"),
+    ], [
+        {"ticker": "AAA", "x": "2026-10-01", "y": "2026-10-30", "a": 15000, "b": 13000, "p": -13.33},
+        {"ticker": "BBB", "x": "2026-10-01", "y": "2026-10-30", "a": 10000, "b": 12800, "p": 28},
+    ])
+    market["task"]["entities"].append({"ticker": "BBB"})
+    market["sql_trace"].update(sql_origin="model", model_review={"performed": True})
+    question = "So sánh giá đóng cửa AAA và BBB trong tháng 10/2026."
+    answer = market_period_comparison(market, question)
+    assert "01/10/2026 đến phiên 30/10/2026" in answer
+    assert "AAA giảm 13,33%" in answer and "BBB tăng 28,00%" in answer
+
+    market["market_query"]["rows"][1]["y"] = "2026-10-29"
+    assert market_period_comparison(market, question) is None

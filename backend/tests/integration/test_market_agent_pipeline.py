@@ -93,6 +93,64 @@ class Gateway:
         return json.dumps({"sql": self.sql})
 
 
+@pytest.mark.parametrize("aggregate", [False, True], ids=["timeline", "aggregate"])
+async def test_rolling_month_scopes_model_sql_even_when_dates_are_not_projected(database, aggregate):
+    from app.contexts.market.application.data_catalog import build_data_catalog
+    from app.contexts.query.infrastructure.market_query_execution import execute_market_query
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    _, dsn, _ = database
+    engine = create_async_engine(dsn)
+    catalog = build_data_catalog()
+    catalog["tables"] = {name: catalog["tables"][name] for name in ("instruments", "price_bars")}
+    for relation, columns in (("instruments", ("ticker",)), ("price_bars", ("ts", "close"))):
+        table = catalog["tables"][relation]
+        table["columns"] = {name: table["columns"][name] for name in columns}
+    projections = {
+        "instruments": "SELECT 'AAA' AS ticker",
+        "price_bars": "SELECT * FROM (VALUES "
+                      "    (TIMESTAMPTZ '2026-10-23 16:59:59+00', 1000), "
+                      "    (TIMESTAMPTZ '2026-10-23 17:00:00+00', 50), "
+                      "    (TIMESTAMPTZ '2026-11-24 16:59:59+00', 70), "
+                      "    (TIMESTAMPTZ '2026-11-24 17:00:00+00', 2000)"
+                      ") AS source(ts, close)",
+    }
+    sql = ("SELECT AVG(close) AS value FROM price_bars" if aggregate
+           else "SELECT CAST(ts AS DATE) AS day, close AS value FROM price_bars ORDER BY ts")
+    columns = [{"name": "value", "description": "Giá", "unit": "đồng/cổ phiếu", "kind": "number"}]
+    if not aggregate:
+        columns.insert(0, {"name": "day", "description": "Phiên", "unit": "", "kind": "date"})
+
+    class DraftGateway(Gateway):
+        async def _generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            if len(self.prompts) == 2:
+                input_data = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1])
+                assert input_data["execution_feedback"]["stage"] == "sql_validation"
+                assert "requested_calendar_window" in input_data["execution_feedback"]["message"]
+                return json.dumps({"action": "replace", "draft": {
+                    "sql": sql, "interpretation": "Theo phiên.", "assumptions": [], "columns": columns,
+                }})
+            mistaken = sql.replace("FROM price_bars", "FROM price_bars WHERE ts >= '2026-10-01'")
+            return json.dumps({"sql": mistaken, "interpretation": "Từ đầu tháng 10.",
+                               "assumptions": [], "columns": columns})
+
+    gateway = DraftGateway(sql)
+    try:
+        answer = await execute_market_query(
+            question="Cho giá đóng cửa của AAA trong tháng qua.", engine=engine, projections=projections,
+            catalog=catalog, calendar_anchor=datetime(2026, 11, 23, 18, tzinfo=UTC),
+            gateway=gateway, user_id="owner",
+        )
+    finally:
+        await engine.dispose()
+    assert [row["value"] for row in answer["rows"]] == ([60] if aggregate else [50, 70])
+    assert answer["requested_calendar_window"] == {
+        "start_inclusive": "2026-10-24", "end_inclusive": "2026-11-24",
+    }
+    assert len(gateway.prompts) == 2
+
+
 def test_live_auto_readiness_checks_published_history_without_trade_events(database, monkeypatch):
     from app.api.v1 import admin_services, credentials, health
     from app.main import app

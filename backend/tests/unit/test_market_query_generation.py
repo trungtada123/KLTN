@@ -1,12 +1,15 @@
 """Question-led SQL contract; no predefined metric or source-result template."""
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
 from app.contexts.market.application.data_catalog import build_data_catalog
+from app.contexts.query.infrastructure.market_query_execution import (
+    _calendar_market_projections, _check_calendar_result, _public_market_notes,
+)
 from app.contexts.query.infrastructure.market_query_generation import (
-    build_market_query_prompt, generate_market_query,
+    MarketQueryDraft, build_market_query_prompt, generate_market_query, market_calendar_month,
 )
 
 NOW = datetime(2026, 11, 17, 12, tzinfo=UTC)
@@ -59,6 +62,76 @@ def test_today_anchor_uses_vietnam_date_across_utc_midnight_boundary():
     body = json.loads(prompt.split("INPUT_DATA_JSON:\n")[1])
     assert body["calendar_anchor"] == "2026-11-18T02:00:00+07:00"
     assert body["timezone"] == "Asia/Ho_Chi_Minh"
+
+
+def test_unambiguous_rolling_month_uses_local_most_recent_calendar_window():
+    anchor = datetime(2026, 11, 23, 18, tzinfo=UTC)
+    question = "So sánh diễn biến giá FPT và VCB trong tháng qua."
+    window = market_calendar_month(question, anchor)
+    assert window == (date(2026, 10, 24), date(2026, 11, 24))
+    prompt = build_market_query_prompt(
+        market_question=question, catalog=build_data_catalog(), calendar_anchor=anchor,
+    )
+    body = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1])
+    assert body["requested_calendar_window"] == {
+        "start_inclusive": "2026-10-24", "end_inclusive": "2026-11-24",
+    }
+    projections = _calendar_market_projections(
+        {"price_bars": "SELECT ts, close FROM public_bars", "instruments": "SELECT id FROM public_assets"},
+        window,
+    )
+    assert "observed.ts >= TIMESTAMPTZ '2026-10-24T00:00:00+07:00'" in projections["price_bars"]
+    assert "observed.ts < TIMESTAMPTZ '2026-11-25T00:00:00+07:00'" in projections["price_bars"]
+    assert projections["instruments"] == "SELECT id FROM public_assets"
+
+
+@pytest.mark.parametrize("question", [
+    "So sánh giá FPT và VCB trong tháng 10/2026.",
+    "So sánh giá HPG trước và sau chia cổ tức trong tháng qua.",
+    "So sánh giá FPT trong tháng qua với tháng trước.",
+    "So sánh giá FPT trong tháng qua với phiên 20/11/2025.",
+    "Tính giá và SMA50 trong tháng qua.",
+    "So sánh giá FPT trong 3 tháng qua.",
+])
+def test_explicit_calendar_windows_and_indicator_lookbacks_keep_existing_query_scope(question):
+    assert market_calendar_month(question, NOW) is None
+
+
+def test_rolling_month_handles_month_end_and_rejects_out_of_window_result_date():
+    anchor = datetime(2024, 3, 30, 18, tzinfo=UTC)
+    window = market_calendar_month("Giá đóng cửa một tháng qua", anchor)
+    assert window == (date(2024, 2, 29), date(2024, 3, 31))
+    draft = MarketQueryDraft.model_validate({
+        "sql": "SELECT ts AS day FROM price_bars",
+        "interpretation": "Thống kê phiên.",
+        "assumptions": [],
+        "columns": [{"name": "day", "description": "Phiên giao dịch", "unit": "", "kind": "date"}],
+    })
+    _check_calendar_result(draft, [{"day": "2024-02-28T18:00:00Z"}], window)
+    with pytest.raises(ValueError, match="within the requested calendar window"):
+        _check_calendar_result(draft, [{"day": "2024-02-28"}], window)
+
+
+def test_market_source_notes_keep_supported_dates_and_omit_unverified_calendar_anchor():
+    draft = MarketQueryDraft.model_validate({
+        "sql": "SELECT ts AS day FROM price_bars WHERE ts >= '2024-02-16'",
+        "interpretation": "So sánh với mốc calendar_anchor 2024-11-24.",
+        "assumptions": [
+            "Giữ giá chưa điều chỉnh.",
+            "Cửa sổ bắt đầu từ 16/02/2024.",
+            "Ngày người dùng chọn là 20/11/2026.",
+            "Kết quả có phiên 21/11/2026.",
+            "Ngày tham chiếu là 24/11/2024.",
+        ],
+        "columns": [{"name": "day", "description": "Phiên giao dịch", "unit": "", "kind": "date"}],
+    })
+    note, assumptions = _public_market_notes(
+        draft, "So sánh với ngày 20/11/2026.", datetime(2026, 11, 24, 1, tzinfo=UTC),
+        [{"day": "2026-11-21"}],
+    )
+    assert note == ""
+    assert assumptions == draft.assumptions[:4]
+    assert "2024-11-24" in draft.interpretation
 
 
 async def test_generator_retains_model_sql_and_multiple_arbitrary_result_columns():

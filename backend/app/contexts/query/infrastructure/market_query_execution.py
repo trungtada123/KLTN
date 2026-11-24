@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 
 from app.contexts.market.application.price_request import fold_price_text
-from app.contexts.query.application.market_sql_results import VN
+from app.contexts.query.application.market_sql_results import VN, source_day
 from app.contexts.query.application.query_plan import QueryTask
-from app.contexts.query.infrastructure.market_query_generation import generate_market_query
+from app.contexts.query.infrastructure.market_query_generation import (
+    MarketQueryDraft, generate_market_query, market_calendar_month,
+)
 from app.contexts.query.infrastructure.market_sql_ast import prepare_market_sql
 from app.contexts.query.infrastructure.market_sql_execution import _bounded_rows, _hash
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
@@ -30,6 +32,77 @@ _CLOSE_EXTREME = re.compile(
 _INTRADAY_EXTREME = re.compile(
     r"\b(?:gia (?:cao|thap) nhat|trong phien|intraday|high of the session|low of the session)\b"
 )
+_PUBLIC_NOTE_DATE = re.compile(
+    r"(?<!\d)(?:(\d{4})-(\d{1,2})-(\d{1,2})|(\d{1,2})/(\d{1,2})/(\d{4}))(?!\d)"
+)
+_INTERNAL_ANCHOR_LABEL = re.compile(r"\bcalendar[ _-]+anchor\b", re.IGNORECASE)
+_MARKET_OBSERVATION_TIME = {"price_bars": "ts", "market_features": "ts", "quote_events": "event_time"}
+
+
+def _note_dates(text: str) -> set[date]:
+    dates = set()
+    for year, month, day, day_first, month_first, year_last in _PUBLIC_NOTE_DATE.findall(text):
+        try:
+            dates.add(date(int(year or year_last), int(month or month_first), int(day or day_first)))
+        except ValueError:
+            continue
+    return dates
+
+
+def _public_market_notes(
+    draft: MarketQueryDraft, question: str, calendar_anchor: datetime, rows: list[dict],
+    calendar_window: tuple[date, date] | None = None,
+) -> tuple[str, list[str]]:
+    """Model-generated source notes cannot introduce unsupported calendar dates."""
+    allowed_dates = _note_dates(question) | _note_dates(draft.sql) | {calendar_anchor.astimezone(VN).date()}
+    for column in draft.columns:
+        if column.kind == "date":
+            for row in rows:
+                allowed_dates.update(_note_dates(str(row.get(column.name, ""))))
+
+    def is_grounded(note: str) -> bool:
+        note_dates = _note_dates(note)
+        return (
+            not _INTERNAL_ANCHOR_LABEL.search(note) and note_dates <= allowed_dates
+            and (calendar_window is None
+                 or all(calendar_window[0] <= day <= calendar_window[1] for day in note_dates))
+        )
+
+    return (
+        draft.interpretation if is_grounded(draft.interpretation) else "",
+        [note for note in draft.assumptions if is_grounded(note)],
+    )
+
+
+def _calendar_market_projections(
+    projections: dict[str, str], window: tuple[date, date]
+) -> dict[str, str]:
+    start = datetime.combine(window[0], time.min, VN).isoformat()
+    stop = datetime.combine(window[1] + timedelta(days=1), time.min, VN).isoformat()
+    bounded = dict(projections)
+    for relation, timestamp in _MARKET_OBSERVATION_TIME.items():
+        if relation not in projections:
+            continue
+        bounded[relation] = (
+            f"SELECT * FROM ({projections[relation]}) AS observed "
+            f"WHERE observed.{timestamp} >= TIMESTAMPTZ '{start}' "
+            f"AND observed.{timestamp} < TIMESTAMPTZ '{stop}'"
+        )
+    return bounded
+
+
+def _check_calendar_result(draft: MarketQueryDraft, rows: list[dict], window: tuple[date, date]) -> None:
+    start, stop = window
+    for column in draft.columns:
+        if column.kind != "date":
+            continue
+        for row in rows:
+            value = row[column.name]
+            if isinstance(value, str) and len(value) > 10:
+                timestamp = datetime.fromisoformat(value)
+                value = timestamp if timestamp.tzinfo else timestamp.date()
+            if value is not None and not start <= source_day(value) <= stop:
+                raise ValueError("Market result dates must stay within the requested calendar window.")
 
 
 def _check_closing_extreme(question: str, sources: tuple[str, ...]) -> None:
@@ -136,6 +209,14 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
     if not schema.keys() <= projections.keys():
         raise ValueError("All public Market relations must be available")
     public_projections = {name: projections[name] for name in schema}
+    calendar_window = None if session_range is not None else market_calendar_month(question, calendar_anchor)
+    calendar_metadata = None
+    permitted_literals = set()
+    if calendar_window:
+        public_projections = _calendar_market_projections(public_projections, calendar_window)
+        calendar_metadata = {"start_inclusive": calendar_window[0].isoformat(),
+                             "end_inclusive": calendar_window[1].isoformat()}
+        permitted_literals = {*calendar_window, calendar_window[1] + timedelta(days=1)}
 
     def prepare(draft):
         prepared = prepare_market_sql(
@@ -144,9 +225,16 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         )
         if prepared.output_columns != tuple(column.name for column in draft.columns):
             raise ValueError("SQL columns disagree with the declared result schema")
+        if calendar_window and _note_dates(draft.sql) - permitted_literals:
+            raise ValueError(
+                "Use the full requested_calendar_window. The server already restricts observations to that "
+                "window. Do not replace its start or end with another calendar date."
+            )
         return prepared
 
     audit.update(status="STARTED", mode="question_led_text_to_sql", sql_origin="model")
+    if calendar_metadata:
+        audit["requested_calendar_window"] = calendar_metadata
     model_attempts = {}
     audit["model_attempts"] = model_attempts
 
@@ -195,7 +283,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 for table, columns in schema.items():
                     selected = ", ".join('"' + column.replace('"', '""') + '"' for column in columns)
                     samples[table] = await _bounded_rows(
-                        connection, f"SELECT {selected} FROM ({projections[table]}) AS sample LIMIT 3",
+                        connection, f"SELECT {selected} FROM ({public_projections[table]}) AS sample LIMIT 3",
                         cap=3, byte_cap=100000)
                 audit["phase"] = "generating_sql"
                 report_progress("market", "running", "AI đang sinh SQL từ câu hỏi và schema")
@@ -238,6 +326,8 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                             try:
                                 rows = await _bounded_rows(connection, prepared.executed_sql,
                                                            cap=max_rows, byte_cap=1000000)
+                                if calendar_window:
+                                    _check_calendar_result(draft, rows, calendar_window)
                             except ValueError as exc:
                                 if "budget" in str(exc):
                                     raise MarketQueryResultLimit("Market SQL result exceeds this turn's display budget") from None
@@ -252,11 +342,16 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
                         draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
                         prepared = None
+                interpretation, assumptions = _public_market_notes(
+                    draft, question, calendar_anchor, rows, calendar_window
+                )
                 result = {"columns": [column.model_dump() for column in draft.columns],
                           "rows": rows, "row_count": len(rows),
-                          "interpretation": draft.interpretation,
-                          "assumptions": draft.assumptions,
+                          "interpretation": interpretation,
+                          "assumptions": assumptions,
                           "verification": "read_only_sql_execution"}
+                if calendar_metadata:
+                    result["requested_calendar_window"] = calendar_metadata
                 audit.update(status="COMPLETED", phase="completed", rows=rows, rows_sha256=_hash(rows))
                 return result
     except Exception as exc:

@@ -38,7 +38,11 @@ from app.contexts.query.application.financial_scope import (
     require_financial_scope_choice,
     unproven_financial_component_scope,
 )
-from app.contexts.query.application.market_narrative import annotate_news_price_context, market_narrative
+from app.contexts.query.application.market_narrative import (
+    annotate_news_price_context,
+    market_narrative,
+    market_period_comparison,
+)
 from app.contexts.query.application.market_sql_results import (
     is_exact_close_comparison,
     is_opening_gap,
@@ -1553,6 +1557,7 @@ async def execute_owned_ai_query(
             if section.get("market_query") and market_instruments:
                 section = {**section, "_market_session_instruments": market_instruments}
             synthesis_sections.append(section)
+        standalone_period_comparison = False
         for section in sections:
             if failure := _SECTION_FAILURES.get(section.get("reason")):
                 code, message = failure
@@ -1573,10 +1578,16 @@ async def execute_owned_ai_query(
             )
             section.setdefault("claims", [])
             section.setdefault("warnings", [])
-            if section["service"] == "market" and (narrative := market_narrative(
-                section, plan.original_question, instruments=market_instruments
-            )):
-                section["market_query"]["narrative"] = narrative
+            if section["service"] == "market":
+                period_comparison = market_period_comparison(section, plan.original_question)
+                if period_comparison:
+                    section["answer"] = period_comparison
+                    standalone_period_comparison = len(sections) == 1
+                narrative = period_comparison or market_narrative(
+                    section, plan.original_question, instruments=market_instruments,
+                )
+                if narrative:
+                    section["market_query"]["narrative"] = narrative
         annotate_news_price_context(sections, plan.original_question)
         clarification = outcome.get("clarification")
         if clarification:
@@ -1700,7 +1711,8 @@ async def execute_owned_ai_query(
         # The News executor has already synthesized and checked this answer.
         # The cross-section editor is useful when combining independent tasks.
         if ((settings.query_synthesis_enabled or financial_context) and not recovered_news
-                and not verified_close_comparison and not scoped_session_range and dated_close_plan is None
+                and not verified_close_comparison and not standalone_period_comparison
+                and not scoped_session_range and dated_close_plan is None
                 and not standalone_news
                 and not verified_financial_breakdown
                 and not clarification and not financial_summary

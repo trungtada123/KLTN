@@ -56,6 +56,26 @@ const priceComparison: QuerySection = {
   },
 };
 
+const dailySeries: QuerySection = {
+  ...priceComparison,
+  market_query: {
+    ...priceComparison.market_query!,
+    columns: [
+      { name: "ticker", description: "Mã", kind: "text", unit: "" },
+      { name: "trading_day", description: "Ngày giao dịch", kind: "date", unit: "" },
+      { name: "close", description: "Giá đóng cửa", kind: "number", unit: "đồng/cổ phiếu" },
+    ],
+    rows: Array.from({ length: 42 }, (_, index) => ({
+      ticker: index % 2 === 0 ? "AAA" : "BBB",
+      trading_day: `2026-11-${String(Math.floor(index / 2) + 1).padStart(2, "0")}`,
+      close: 10000 + index,
+    })),
+    row_count: 42,
+    narrative: "AAA tăng trong kỳ. BBB giảm.",
+    interpretation: "Giá đóng cửa theo phiên",
+  },
+};
+
 describe("plan results", () => {
   it("labels simulated market data without marking cached SSI as simulated", () => {
     const market: QuerySection = {
@@ -124,6 +144,40 @@ describe("plan results", () => {
     expect(renderResult(result)).not.toContain("Xem số liệu");
     expect(renderResult(result, true, false, "Viết thành một đoạn dù số liệu có nhiều mã")).toContain("Xem số liệu");
     expect(renderResult(result, true, false, "Cho biết diễn biến, không cần trình bày dạng bảng")).toContain("Xem số liệu");
+  });
+
+  it.each([true, false])("leads a long series with its verified summary (%s current)", (current) => {
+    const html = renderResult({ ...base, status: "success", sections: [dailySeries],
+      synthesis: { answer: "Số liệu cũ liệt kê lại từng dòng.", source_refs: [] },
+    }, current, false, "So sánh giá đóng cửa AAA và BBB trong tháng qua");
+    expect(html).toContain('<div class="market-answer-narrative"><p>AAA tăng trong kỳ. BBB giảm.');
+    expect(html).toContain('<details class="chat-trace-details market-answer-data"><summary><span>Xem số liệu theo phiên · 42 dòng');
+    expect(html.match(/<tr>/g)).toHaveLength(43);
+    expect(html).toContain("10.041");
+    expect(html).not.toContain("Số liệu cũ liệt kê");
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
+    expect(html).toContain("snapshot-prices");
+  });
+
+  it.each([
+    "So sánh dưới dạng bảng giá đóng cửa",
+    "Cho tôi giá đóng cửa từng phiên giao dịch",
+  ])("keeps a long series visible when requested (%s)", (question) => {
+    const html = renderResult({ ...base, status: "success", sections: [dailySeries] }, true, false, question);
+    expect(html).not.toContain("Xem số liệu theo phiên");
+    expect(html.match(/<tr>/g)).toHaveLength(43);
+    expect(html).toContain("10.041");
+  });
+
+  it("keeps all series data visible when no verified summary exists", () => {
+    const market = { ...dailySeries, market_query: { ...dailySeries.market_query!, narrative: undefined } };
+    const html = renderResult({ ...base, status: "success", sections: [market],
+      synthesis: { answer: "Số liệu cũ liệt kê lại từng dòng.", source_refs: [] },
+    }, false, false, "So sánh giá đóng cửa AAA và BBB trong tháng qua");
+    expect(html).not.toContain("Số liệu cũ liệt kê");
+    expect(html).not.toContain("Xem số liệu theo phiên");
+    expect(html.match(/<tr>/g)).toHaveLength(43);
+    expect(html).toContain("Cách tính và nguồn dữ liệu");
   });
 
   it("uses the Market paragraph with the independent News caveat", () => {

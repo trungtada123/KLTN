@@ -1161,6 +1161,79 @@ def test_market_sql_rows_remain_visible_and_channels_use_validated_comparison(
 
 
 @pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("show_each_session", [False, True])
+def test_long_close_series_answers_comparison_without_losing_rows(
+    client, monkeypatch, show_each_session,
+):
+    from app.integrations.telegram.presentation import render_answer
+
+    browser, market, _ = client
+    rows = [
+        {"symbol": ticker, "session": f"2026-10-{i:02}", "closing": first + step * (i - 1)}
+        for ticker, first, step in (("AAA", 15000, -200), ("BBB", 10000, -50))
+        for i in range(1, 22)
+    ]
+
+    async def execute(task, **kwargs):
+        return {
+            "status": "complete",
+            "sql_trace": {
+                "status": "COMPLETED", "sql_origin": "model", "model_review": {"performed": True},
+                "same_session_columns": {
+                    "ticker": "symbol", "day": "session", "metric": "closing",
+                    "measure": "price_bars.close",
+                },
+                "column_lineage": {
+                    "symbol": ["instruments.ticker"], "session": ["price_bars.ts"],
+                    "closing": ["price_bars.close"],
+                },
+            },
+            "market_query": {
+                "columns": [
+                    {"name": "symbol", "kind": "text"}, {"name": "session", "kind": "date"},
+                    {"name": "closing", "kind": "number", "unit": "đồng/cổ phiếu"},
+                ],
+                "rows": rows, "row_count": len(rows), "verification": "read_only_sql_execution",
+            },
+        }
+
+    synthesis_calls = []
+
+    async def synthesize(*args, **kwargs):
+        synthesis_calls.append(True)
+        return None, None
+
+    async def interpret(question, *args, **kwargs):
+        task = market_task()
+        task["entities"] += market_task("BBB")["entities"]
+        return QueryPlan.model_validate({
+            "original_question": question, "action": "execute", "tasks": [task],
+        })
+
+    monkeypatch.setattr(runtime, "interpret_question", interpret)
+    monkeypatch.setattr(market, "execute", execute)
+    monkeypatch.setattr(runtime, "synthesize_answer", synthesize)
+    question = "So sánh giá đóng cửa AAA và BBB trong tháng qua"
+    if show_each_session:
+        question += ", liệt kê từng phiên."
+    result = ask(browser, new_conversation(browser), question).json()
+    assert result["status"] == "success", result
+    table = result["sections"][0]["market_query"]
+    assert table["rows"] == rows
+    if show_each_session:
+        assert "narrative" not in table
+        assert synthesis_calls == [True]
+    else:
+        assert synthesis_calls == []
+        answer = table["narrative"]
+        assert answer == result["answer"]
+        assert "AAA giảm 26,67%" in answer and "BBB giảm 10,00%" in answer
+        assert "AAA giảm mạnh hơn BBB" in answer
+        assert "01/10/2026" in answer and "21/10/2026" in answer
+        assert answer in "\n".join(render_answer(result).parts)
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
 def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):
     browser, market, _ = client

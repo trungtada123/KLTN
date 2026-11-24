@@ -1,24 +1,38 @@
-"""Describe small, verified Market SQL results with their observed values."""
+"""Describe verified Market SQL results with their observed values."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, time
 from decimal import Decimal, InvalidOperation, localcontext
 
 from app.contexts.market.application.price_request import fold_price_text
 from app.contexts.query.application.answer_synthesis import _display_amount, _market_sql_unit
-from app.contexts.query.application.answer_synthesis_evidence import _market_dimension, _symbol
-
+from app.contexts.query.application.answer_synthesis_evidence import (
+    _MARKET_TZ,
+    _iso,
+    _market_dimension,
+    _number,
+    _symbol,
+)
 
 _GROUP_KEYS = {"instruments.ticker", "instruments.id", "price_bars.instrument_id", "price_bars.ts"}
 _PEAK = re.compile(r"\b(?:cao nhat|lon nhat|soi dong nhat|dinh|peak|max|busiest)\b")
 _AVERAGE = re.compile(r"\b(?:binh quan|trung binh|average|avg|mean)\b")
 _CURRENT = re.compile(r"\b(?:thuc te|phien hien tai|phien muc tieu|current|target|actual)\b")
+_START = re.compile(r"\b(?:dau ky|dau tien|dau khoang|start|first)\b")
 _END = re.compile(r"\b(?:cuoi ky|moc cuoi|cuoi khoang|cuoi cung|end|last|final)\b")
 _CHANGE = re.compile(r"\b(?:thay doi|chenh lech|tang truong|sinh loi|change|return|pct|percent)\b")
 _HIGHER_RETURN = re.compile(r"\btang (?:manh|nhieu) hon\b")
 _SESSION_DIRECTION = re.compile(r"\b(?:tang|giam|dung gia|bien dong|thay doi|chenh lech|direction|change|delta)\b")
+_PRICE_COMPARISON = re.compile(r"\b(?:so sanh|doi chieu|compare)\b")
+_DETAILED_PRICE_REQUEST = re.compile(
+    r"\b(?:(?:tung|moi|hang) (?:ngay|phien|gio|phut)|(?:dang|thanh|lap) bang|"
+    r"bang (?:so lieu|gia)|liet ke|danh sach|bieu do|"
+    r"cao nhat|thap nhat|binh quan|trung binh|vi sao|tai sao|"
+    r"each (?:day|session)|daily table|average|maximum|minimum|intraday)\b"
+)
 _PRICE_EXPLANATION = re.compile(
     r"\b(?:vi sao|tai sao|giai thich|nguyen nhan)\b.{0,75}\b"
     r"(?:gia|dien bien|bien dong|tang|giam)\b|\b(?:nguyen nhan|do tin nao)\b"
@@ -215,6 +229,146 @@ def _two_rows(question: str, rows: list[tuple[str, list[Cell]]]) -> str | None:
         comparison = "tăng mạnh hơn" if changes[winner] > 0 else "có tỷ lệ thay đổi cao hơn"
         return f"{summary} {rows[winner][0]} {comparison} {rows[other][0]}."
     return summary
+
+
+def _session_date(value: object) -> str | None:
+    if day := _iso(value, day=True):
+        return day
+    if stamp := _iso(value):
+        local = datetime.fromisoformat(stamp).astimezone(_MARKET_TZ)
+        if local.time() == time.min:
+            return local.date().isoformat()
+    return None
+
+
+def _period_session_columns(table: dict, trace: dict, lineage: dict) -> tuple | None:
+    """Identify comparable dates and closing values in series or grouped SQL output."""
+    roles = trace.get("same_session_columns") or {}
+    columns = table["columns"]
+    if roles.get("measure") == "price_bars.close" and {"ticker", "day", "metric"} <= roles.keys():
+        ticker, day, close = (roles[role] for role in ("ticker", "day", "metric"))
+        currency = roles.get("currency")
+        if (
+            set(lineage.get(day) or ()) == {"price_bars.ts"}
+            and set(lineage.get(close) or ()) == {"price_bars.close"}
+            and all(column["name"] in {ticker, day, close, currency} for column in columns)
+        ):
+            return ticker, currency, [(day, close)]
+        return None
+
+    if len(table["rows"]) != 2:
+        return None
+    ticker = next((name for name, sources in lineage.items()
+                   if set(sources) == {"instruments.ticker"}), None)
+    currency = next((name for name, sources in lineage.items()
+                     if set(sources) == {"instruments.currency"}), None)
+    dates, closes = [], []
+    for column in columns:
+        name = column["name"]
+        sources = set(lineage.get(name) or ())
+        label = fold_price_text(f"{column.get('description', '')} {name.replace('_', ' ')}")
+        start, end = bool(_START.search(label)), bool(_END.search(label))
+        if name in (ticker, currency):
+            continue
+        if column.get("kind") == "date" and sources == {"price_bars.ts"}:
+            dates.append((name, start, end))
+        elif column.get("kind") == "number" and sources - _GROUP_KEYS == {"price_bars.close"}:
+            if _CHANGE.search(label) or _market_sql_unit(column.get("unit") or "") == "%":
+                continue
+            closes.append((name, start, end))
+        else:
+            return None
+    if not ticker or len(dates) != 2 or len(closes) != 2:
+        return None
+    if any({(start, end) for _, start, end in pair} != {(True, False), (False, True)}
+           for pair in (dates, closes)):
+        return None
+    dates.sort(key=lambda column: column[2])
+    closes.sort(key=lambda column: column[2])
+    return ticker, currency, [(day[0], close[0]) for day, close in zip(dates, closes, strict=True)]
+
+
+def market_period_comparison(section: dict, question: str) -> str | None:
+    """Compare changes between shared observed sessions, using the full SQL result."""
+    intent = fold_price_text(question)
+    if (not _PRICE_COMPARISON.search(intent) or "dong cua" not in intent
+            or _DETAILED_PRICE_REQUEST.search(intent)):
+        return None
+    table, trace = section.get("market_query") or {}, section.get("sql_trace") or {}
+    rows, columns = table.get("rows") or [], table.get("columns") or []
+    lineage = trace.get("column_lineage") or {}
+    if (
+        section.get("status") != "complete"
+        or table.get("verification") != "read_only_sql_execution"
+        or trace.get("status") != "COMPLETED"
+        or trace.get("sql_origin") != "model"
+        or (trace.get("model_review") or {}).get("performed") is not True
+        or len(rows) < 2 or not columns
+        or table.get("row_count", len(rows)) != len(rows)
+    ):
+        return None
+    roles = _period_session_columns(table, trace, lineage)
+    if not roles:
+        return None
+    ticker_column, currency_column, sessions_columns = roles
+    if set(lineage.get(ticker_column) or ()) != {"instruments.ticker"}:
+        return None
+    if currency_column and (
+        len({row.get(currency_column) for row in rows}) != 1 or not rows[0].get(currency_column)
+    ):
+        return None
+    close_columns = {close for _, close in sessions_columns}
+    units = {_market_sql_unit(column.get("unit") or "") for column in columns
+             if column["name"] in close_columns}
+    if len(units) != 1 or not (unit := units.pop()) or unit == "%":
+        return None
+    prices: dict[str, dict[str, Decimal]] = {}
+    for row in rows:
+        ticker = _symbol(row.get(ticker_column))
+        if not ticker:
+            return None
+        sessions = prices.setdefault(ticker, {})
+        for day_column, value_column in sessions_columns:
+            day = _session_date(row.get(day_column))
+            value = _number(row.get(value_column))
+            if not day or day in sessions or value is None or Decimal(value) <= 0:
+                return None
+            sessions[day] = Decimal(value)
+    if len(prices) != 2 or any(len(sessions) < 2 for sessions in prices.values()):
+        return None
+    expected = {entity.get("ticker") for entity in (section.get("task") or {}).get("entities", [])}
+    if expected and expected != prices.keys():
+        return None
+    (first, second) = prices.values()
+    start, end = min(first), max(first)
+    if (min(second), max(second)) != (start, end):
+        return None
+    movements: dict[str, Decimal] = {}
+    facts = []
+    for ticker, sessions in prices.items():
+        with localcontext() as context:
+            context.prec = 40
+            change = (sessions[end] - sessions[start]) / sessions[start] * 100
+        movements[ticker] = change
+        closing = _display_amount(sessions[end], unit)
+        if change:
+            direction, bridge = ("tăng", "lên") if change > 0 else ("giảm", "xuống")
+            opening = _display_amount(sessions[start], unit)
+            facts.append(f"{ticker} {direction} {_display_amount(abs(change), '%')} "
+                         f"từ {opening} {bridge} {closing}")
+        else:
+            facts.append(f"{ticker} đi ngang ở {closing}")
+    low, high = sorted(movements, key=movements.__getitem__)
+    comparison = ""
+    if movements[low] == movements[high]:
+        comparison = " Hai mã có cùng tỷ lệ thay đổi."
+    elif movements[high] <= 0:
+        comparison = f" {low} giảm mạnh hơn {high}."
+    elif movements[low] >= 0:
+        comparison = f" {high} tăng mạnh hơn {low}."
+    start_label = _market_dimension(start, "date")
+    end_label = _market_dimension(end, "date")
+    return f"Từ phiên {start_label} đến phiên {end_label}, {facts[0]}, còn {facts[1]}.{comparison}"
 
 
 def market_narrative(
