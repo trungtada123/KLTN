@@ -46,7 +46,7 @@ def test_empty_sql_result_still_provides_grounded_final_answer_evidence():
         market_query={"columns": [], "rows": []})])
     assert len(evidence) == 1
     assert evidence[0]["kind"] == "passage" and evidence[0]["required"] is True
-    assert "không tìm thấy" in evidence[0]["text"]
+    assert "không tìm thấy" in evidence[0]["text"].casefold()
 
 
 def test_missing_sql_column_is_not_dropped_when_another_column_has_a_value():
