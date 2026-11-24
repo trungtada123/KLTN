@@ -595,6 +595,119 @@ async def test_listing_changes_are_automatic_and_partial_discovery_cannot_remove
 
 
 @pytest.mark.parametrize(
+    "daily_available,mixed_types", [(True, False), (False, False), (True, True)]
+)
+async def test_untyped_boards_update_known_prices_without_publishing_partial_universe(
+    engine, daily_available, mixed_types,
+):
+    from app.api.v1.market_full import full_history, read_market_status
+    from app.contexts.market.infrastructure.full_market_client import FullMarketSourceError
+    from app.core.config import Settings
+    from app.db.models import MarketEtlRunRecord, MarketFullSnapshotRecord, MarketSymbolSyncRecord
+    from app.workers.full_market import FullMarketCollector
+
+    class Source:
+        typed = True
+        close = 100
+
+        async def securities_by_board(self, board):
+            initial = {"HOSE": ["AAA", "GONE", "MOVED", "OTHER"], "HNX": ["BBB"], "UPCOM": ["CCC"]}
+            current = {"HOSE": ["AAA", "NEW", "OTHER"], "HNX": ["BBB", "MOVED"], "UPCOM": ["CCC"]}
+            rows = []
+            for ticker in (initial if self.close == 100 else current)[board]:
+                row = {"symbol": ticker, "board": board}
+                if ticker == "OTHER" and self.close == 104:
+                    row["stockType"] = "CW Product"
+                elif self.typed or (mixed_types and ticker in {"AAA", "BBB", "CCC"}):
+                    row["stockType"] = "Stock"
+                rows.append(row)
+            return rows
+
+        async def daily_master(self, day):
+            if not daily_available and not self.typed:
+                raise FullMarketSourceError("daily_master_unavailable")
+            return {
+                ("HOSE", "AAA"), ("HOSE", "NEW"), ("HOSE", "OTHER"),
+                ("HNX", "BBB"), ("HNX", "MOVED"), ("UPCOM", "CCC"),
+            }
+
+        async def ohlc(self, ticker, start, end, timeframe):
+            return [{
+                "symbol": ticker,
+                "timestamp": end.replace(hour=0, minute=0, second=0).isoformat(),
+                "open": 100, "high": 110, "low": 90, "close": self.close, "volume": 1000,
+            }]
+
+    source = Source()
+    settings = Settings(market_concurrency=1)
+    original = FullMarketCollector(engine, settings, client=source)
+    await original.discovery()
+    await original.cycle()
+    original_snapshot = original.status["snapshot_id"]
+    original_universe = original.universe_id
+    with Session(engine) as db:
+        for state in db.scalars(select(MarketSymbolSyncRecord)):
+            state.last_history_end = "2000-01-01"
+        db.commit()
+
+    source.typed = False
+    source.close = 104
+    collector = FullMarketCollector(engine, settings, client=source)
+    await collector.discovery()
+    assert collector.status["discovery_state"] == "limited"
+    expected_basis = "daily_master" if daily_available else "board_list"
+    assert collector.status["discovery_basis"] == expected_basis
+    assert set(collector.mapping) == {"AAA", "BBB", "CCC"}
+    assert collector.universe_id == original_universe
+    await collector.cycle()
+    await collector.on_event(quote_event(datetime.now(UTC), 106))
+    await collector.flush_pending()
+    store.runtime(engine, collector.status)
+    with Session(engine) as db:
+        status = read_market_status(db)
+        assert status["discovery_state"] == "limited"
+        assert status["universe_published_at"]
+        assert status["snapshot_id"] == original_snapshot
+        assert len(db.scalars(select(MarketFullSnapshotRecord)).all()) == 1
+        active_tickers = db.scalars(select(InstrumentRecord.ticker).where(InstrumentRecord.active))
+        assert set(active_tickers) == set(original.mapping)
+        history = full_history("AAA", db)
+        archived = db.get(MarketFullSnapshotRecord, original_snapshot).manifest
+        assert history["bars"][-1]["close"] == 104
+        assert history["quote"]["price"] == 106
+        previous_revision = archived["symbols"]["AAA"]["revision_id"]
+        previous_history = store.old_history(engine, "AAA", previous_revision)
+        assert previous_history[-1].close == 100
+        receipt = db.get(MarketEtlRunRecord, collector.status["run_id"])
+        assert receipt.status == "partial" and receipt.snapshot_id is None
+
+    source.typed = True
+    await collector.discovery()
+    await collector.cycle()
+    assert collector.status["discovery_state"] == "verified"
+    assert collector.status["snapshot_id"] != original_snapshot
+    assert set(collector.mapping) == {"AAA", "NEW", "MOVED", "BBB", "CCC"}
+    assert collector.master["MOVED"]["exchange"] == "HNX"
+
+
+async def test_untyped_board_with_no_published_universe_waits_for_classification(engine):
+    from app.contexts.market.infrastructure.full_market_client import FullMarketSourceError
+    from app.core.config import Settings
+    from app.workers.full_market import FullMarketCollector
+
+    class Source:
+        async def securities_by_board(self, board):
+            return [{"symbol": board, "board": board}]
+
+    collector = FullMarketCollector(engine, Settings(), client=Source())
+    with pytest.raises(FullMarketSourceError, match="incomplete_stock_master_HOSE"):
+        await collector.discovery()
+    assert not collector.mapping
+    with Session(engine) as db:
+        assert db.scalar(select(InstrumentRecord)) is None
+
+
+@pytest.mark.parametrize(
     "active,history_age,matching_board,listed_type,prior_type,recovered",
     [
         (False, 0, "HOSE", None, "Stock", True),

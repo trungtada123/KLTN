@@ -17,6 +17,8 @@ export type FullMarketStatus = {
   stream_state?: string;
   last_trade_at?: string; snapshot_id?: string; reason?: string;
   error_code?: string; boards?: Record<string,number>; heartbeat_at?: string;
+  discovery_state?: "verified" | "limited";
+  discovery_basis?: "daily_master" | "board_list"; universe_published_at?: string;
   quote_sampling?: string; stream_gaps?: number; rest?: Record<string,number>;
   last_trade_age_seconds?:number|null;quote_queue_to_db_max_ms?:number;quote_flush_duration_ms?:number;
 };

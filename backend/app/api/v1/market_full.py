@@ -42,6 +42,10 @@ def read_market_status(db, *, operational=False):
         "history_rows",
         "snapshot_id",
         "boards",
+        "discovery_state",
+        "discovery_untyped_boards",
+        "discovery_basis",
+        "universe_published_at",
         "last_trade_at",
         "last_trade_age_seconds",
     }
