@@ -1143,10 +1143,7 @@ async def execute_owned_ai_query(
                 if independent:
                     clause, archive_task = independent
                     # Leave a share of the request deadline for the archived News lookup.
-                    async with asyncio.timeout(min(
-                        settings.gemini_pool_request_timeout_seconds,
-                        max(0.0, deadline - time.monotonic()) * 0.5,
-                    )):
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic()) * 0.5):
                         financial_plan = await plan_financial_expression(clause, context, gateway, user_id)
                     if financial_plan:
                         financial_plan = require_financial_scope_choice(financial_plan, context)
@@ -1157,9 +1154,9 @@ async def execute_owned_ai_query(
                         financial_clause = clause
                     independent = None
                 if plan is None:
-                    async with asyncio.timeout(min(
-                        settings.gemini_pool_request_timeout_seconds, max(0, deadline - time.monotonic()),
-                    )):
+                    # Routing can use more than one call. Each call has its own
+                    # transport limit and all of them share the turn deadline.
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                         if financial_addendum:
                             primary, addition = financial_addendum
                             extra = await interpret_question(addition, context, user_id, gateway)

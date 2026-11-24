@@ -1,5 +1,6 @@
 """Actual HTTP/SQLite state and ACL tests; planner/Market are simulated here."""
 
+import asyncio
 import json
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
@@ -733,6 +734,34 @@ def test_mixed_question_timeout_does_not_guess_a_price_task(
     assert not result.get("sections") and not result["claims"]
     assert result["warnings"] == ["ai_query_planner_timeout"]
     assert not market.calls
+
+
+@pytest.mark.parametrize("turn_limit, expected", [(5, "success"), (1, "partial")])
+def test_query_planner_uses_the_turn_deadline(client, monkeypatch, turn_limit, expected):
+    browser, market, _ = client
+    settings = query.get_settings().model_copy(update={
+        "gemini_pool_request_timeout_seconds": 1,
+        "gemini_pool_turn_timeout_seconds": turn_limit,
+    })
+    monkeypatch.setattr(query, "get_settings", lambda: settings)
+
+    async def analyze_after_two_calls(question, *_args):
+        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.6)
+        return plan(question)
+
+    monkeypatch.setattr(runtime, "interpret_question", analyze_after_two_calls)
+    response = ask(browser, new_conversation(browser), "Giá đóng cửa AAA là bao nhiêu?")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == expected
+    if expected == "success":
+        assert len(market.calls) == 1
+        assert "ai_query_planner_timeout" not in result["warnings"]
+    else:
+        assert not market.calls
+        assert result["dataset_snapshot_id"] == "not_queried"
+        assert result["warnings"] == ["ai_query_planner_timeout"]
 
 
 @pytest.mark.parametrize(
