@@ -15,7 +15,12 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
-from app.contexts.query.application.answer_synthesis import synthesize_answer
+from app.contexts.query.application.answer_synthesis import (
+    market_difference_conclusion, market_intraday_conclusion, synthesize_answer,
+)
+from app.contexts.query.application.answer_synthesis_evidence import (
+    market_empty_message, summary_is_limited, synthesis_evidence,
+)
 from app.contexts.query.application.clarification_reply import pending_clarification
 from app.contexts.query.application.domain_requests import news_request_from_task
 from app.contexts.query.application.financial_accounting_intent import bind_explicit_accounting_question
@@ -33,6 +38,7 @@ from app.contexts.query.application.financial_scope import (
     require_financial_scope_choice,
     unproven_financial_component_scope,
 )
+from app.contexts.query.application.market_narrative import annotate_news_price_context, market_narrative
 from app.contexts.query.application.market_sql_results import (
     is_exact_close_comparison,
     is_opening_gap,
@@ -508,7 +514,8 @@ def question_led_market_plan(plan: QueryPlan, *, scoped_close: bool = False) -> 
 
 
 def render_market_section(
-    task, section: dict, currencies: dict | None = None, asset_types: dict | None = None
+    task, section: dict, currencies: dict | None = None, asset_types: dict | None = None,
+    *, original_question: str | None = None,
 ) -> dict:
     if "market_query" in section:
         table = section["market_query"]
@@ -527,41 +534,50 @@ def render_market_section(
             if used < requested:
                 answer += f" Nguồn SSI chỉ có {used}/{requested} phiên đủ dữ liệu để tính."
             return {**section, "answer": answer, "claims": []}
-        answer = "Không tìm thấy dữ liệu thị trường phù hợp."
+        may_be_empty = not rows
+        answer = market_empty_message(task.model_dump(mode="json"), original_question) if may_be_empty else ""
+        empty_evidence = {"market_empty_message": answer} if may_be_empty else {}
         if rows:
             answer = f"Tìm thấy {len(rows)} dòng dữ liệu thị trường."
-        # Secondary channels only receive the answer text. Keep a compact
-        # single-row result readable even if the final model editor fails.
-        if len(rows) == 1 and 0 < len(columns) <= 8:
-            lines = []
-            for column in columns:
-                value = rows[0].get(column["name"])
-                label = column.get("description") or column["name"]
-                unit = column.get("unit") or ""
-                if value is None:
-                    shown = "chưa có dữ liệu"
-                elif column.get("kind") == "number":
-                    try:
-                        number = Decimal(str(value))
-                    except InvalidOperation:
-                        number = None
-                    shown = "chưa có dữ liệu"
-                    if number is not None and number.is_finite():
-                        shown = _format_market_money(number)
-                        if unit and unit != "none":
-                            shown += unit if unit == "%" else f" {unit}"
-                else:
-                    shown = str(value)
-                    if len(shown) > 160:
-                        shown = shown[:159] + "…"
-                lines.append(f"{label.strip()}: {shown}")
-            answer = "\n".join(lines)
+        # Keep verified cells visible to clients without a table renderer.
+        if rows and 0 < len(columns) <= 8:
+            multiple_rows = len(rows) > 1
+            rows_preview = []
+            for row in rows[:4]:
+                cells = []
+                for column in columns:
+                    value = row.get(column["name"])
+                    label = (column.get("description") or column["name"]).strip()
+                    unit = column.get("unit") or ""
+                    if value is None:
+                        shown = "chưa có dữ liệu"
+                    elif column.get("kind") == "number":
+                        try:
+                            number = Decimal(str(value))
+                        except InvalidOperation:
+                            number = None
+                        shown = "chưa có dữ liệu"
+                        if number is not None and number.is_finite():
+                            shown = _format_market_money(number)
+                            if unit and unit != "none":
+                                shown += unit if unit == "%" else f" {unit}"
+                    else:
+                        shown = str(value)
+                        if len(shown) > 160:
+                            shown = shown[:159] + "…"
+                    if multiple_rows and len(label) > 80:
+                        label = label[:79] + "…"
+                    cells.append(f"{label}: {shown}")
+                rows_preview.append("• " + " · ".join(cells) if multiple_rows else "\n".join(cells))
+            answer = "\n".join(rows_preview)
+            if len(rows) > len(rows_preview):
+                answer += f"\nHiển thị {len(rows_preview)}/{len(rows)} dòng dữ liệu thị trường."
         update = section.get("source_update", {})
         if update.get("mode") == "refresh_failed":
             answer += " Lượt này chưa cập nhật được SSI. Kết quả dựa trên dữ liệu đã công bố."
         elif update.get("refresh_queued"):
             answer += " Đã xếp hàng cập nhật SSI. Kết quả hiện dùng dữ liệu đã công bố."
-        return {**section, "answer": answer, "claims": []}
+        return {**section, **empty_evidence, "answer": answer, "claims": []}
     result = section.get("market", {})
     update = section.get("source_update", {})
     entities = result.get("entities", {})
@@ -1263,8 +1279,12 @@ async def execute_owned_ai_query(
         # Keep a bounded part of the shared turn for the final AI. A slow
         # unrelated branch must not consume all time after another has evidence.
         available = max(0.0, deadline - time.monotonic())
+        standalone_market_query = (
+            len(plan.tasks) == 1 and plan.services == ["market"]
+            and plan.tasks[0].operation == "query" and not scoped_session_range
+        )
         reserve = min(settings.gemini_pool_request_timeout_seconds, available * 0.3) if (
-            settings.query_synthesis_enabled and "market" in plan.services
+            settings.query_synthesis_enabled and "market" in plan.services and not standalone_market_query
         ) else 0.0
         execution_deadline = deadline - reserve
         market_traces = {}
@@ -1309,6 +1329,7 @@ async def execute_owned_ai_query(
                     for entity in context["entities"]
                     if entity.get("ticker")
                 },
+                original_question=plan.original_question if standalone_market_query else None,
             )
             report_progress(
                 "market",
@@ -1505,6 +1526,10 @@ async def execute_owned_ai_query(
                     section["sql_trace"] = {**interrupted, "status": "INTERRUPTED"}
         financial_context = {}
         synthesis_sections = []
+        market_instruments = {
+            entity["ticker"]: {"currency": entity.get("currency"), "asset_type": entity.get("asset_type")}
+            for entity in context["entities"] if entity.get("ticker") and "market" in entity.get("services", ())
+        }
         for section in sections:
             lookup = section.pop("_financial_lookup_context", None)
             if lookup:
@@ -1517,6 +1542,8 @@ async def execute_owned_ai_query(
                         "unit": lookup["unit"],
                     },
                 }
+            if section.get("market_query") and market_instruments:
+                section = {**section, "_market_session_instruments": market_instruments}
             synthesis_sections.append(section)
         for section in sections:
             if failure := _SECTION_FAILURES.get(section.get("reason")):
@@ -1538,6 +1565,11 @@ async def execute_owned_ai_query(
             )
             section.setdefault("claims", [])
             section.setdefault("warnings", [])
+            if section["service"] == "market" and (narrative := market_narrative(
+                section, plan.original_question, instruments=market_instruments
+            )):
+                section["market_query"]["narrative"] = narrative
+        annotate_news_price_context(sections, plan.original_question)
         clarification = outcome.get("clarification")
         if clarification:
             clarification["supported_option_indices"] = supported_choice_indices(plan, context)
@@ -1669,6 +1701,25 @@ async def execute_owned_ai_query(
             if plan.request_relation == "clarification_reply":
                 synthesis_question = "\n".join(task.interpreted_question for task in plan.tasks)
             standalone_lookup = len(sections) == 1 and bool(financial_context)
+            market_rows_ready = (
+                standalone_market_query and len(sections) == 1
+                and sections[0]["status"] == "complete"
+                and (sections[0].get("sql_trace") or {}).get("sql_origin") == "model"
+                and bool((sections[0].get("market_query") or {}).get("rows"))
+            )
+            market_empty_verified = (
+                standalone_market_query and len(sections) == 1
+                and sections[0]["status"] == "complete"
+                and (sections[0].get("market_query") or {}).get("rows") == []
+            )
+            market_evidence = synthesis_evidence(synthesis_sections) if market_rows_ready else []
+            verified_narrative = (
+                sections[0]["market_query"].get("narrative") if market_rows_ready else None
+            )
+            market_conclusion = (
+                market_intraday_conclusion(market_evidence) or market_difference_conclusion(market_evidence)
+            )
+            market_note = "\n\nCó số liệu. Phần nhận xét chưa hoàn tất."
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
             report_progress(
@@ -1684,8 +1735,9 @@ async def execute_owned_ai_query(
                 **({"financial_context": financial_context} if financial_context else {}),
             )
             report_progress(
-                "synthesis", "completed" if synthesis is not None else "warning",
+                "synthesis", "completed" if synthesis is not None or verified_narrative else "warning",
                 "Đã tổng hợp câu trả lời" if synthesis is not None
+                else "Đã trình bày dữ liệu đã xác minh" if verified_narrative
                 else "Giữ kết quả nguồn; chưa có bản tổng hợp đã kiểm",
                 agents=["synthesis"],
             )
@@ -1699,13 +1751,35 @@ async def execute_owned_ai_query(
                     request_context["answer_path"] = "top5_and_verified_cell"
                 else:
                     base["synthesis"] = synthesis
+                    if market_rows_ready and not summary_is_limited(
+                        synthesis_sections, market_evidence
+                    ):
+                        if market_conclusion and not synthesis.get("market_conclusion"):
+                            synthesis["market_conclusion"] = market_conclusion
+                            if market_conclusion not in synthesis["answer"]:
+                                synthesis["answer"] += "\n\n" + market_conclusion
+                        base["answer"] = synthesis["answer"]
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)
-                if (
-                    synthesis is None and close_fallback is None
+                if synthesis is None and market_rows_ready and not verified_narrative:
+                    sections[0]["warnings"].append("market_interpretation_unavailable")
+                    base["answer"] += market_note
+                elif (
+                    synthesis is None and not verified_narrative and close_fallback is None and not market_empty_verified
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):
                     base["status"] = "partial"
+            if synthesis is None and market_conclusion:
+                sections[0]["market_query"]["conclusion"] = market_conclusion
+                base["answer"] = base["answer"].removesuffix(market_note) + "\n\n" + market_conclusion + market_note
+            checked_conclusion = (synthesis or {}).get("market_conclusion") or market_conclusion
+            if verified_narrative and checked_conclusion:
+                verified_narrative = market_narrative(
+                    sections[0], synthesis_question, checked_conclusion, instruments=market_instruments,
+                )
+                sections[0]["market_query"]["narrative"] = verified_narrative
+            if verified_narrative and synthesis is None:
+                base["answer"] = verified_narrative
         return json_values(base)
     except HTTPException:
         raise

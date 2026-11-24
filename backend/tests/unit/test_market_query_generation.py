@@ -74,6 +74,25 @@ async def test_generator_retains_model_sql_and_multiple_arbitrary_result_columns
     assert schema["type"] == "OBJECT" and "$defs" not in schema
 
 
+async def test_compact_review_keeps_the_same_draft_and_cannot_accept_invalid_sql(monkeypatch):
+    gateway = Gateway()
+    request = dict(market_question=QUESTION, catalog=build_data_catalog(), calendar_anchor=NOW,
+                   gateway=gateway, user_id="owner")
+    draft = await generate_market_query(**request)
+
+    async def accept(prompt, *, response_schema, **_kwargs):
+        payload = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1])
+        assert payload["candidate_to_review"]["sql"] == draft.sql
+        assert response_schema["properties"]["action"]["enum"] == ["accept", "replace"]
+        return '{"action":"accept"}'
+
+    monkeypatch.setattr(gateway, "_generate", accept)
+    assert await generate_market_query(**request, previous_draft=draft, review=True) is draft
+    with pytest.raises(ValueError, match="requiring correction"):
+        await generate_market_query(**request, previous_draft=draft, review=True,
+                                    repair_feedback={"stage": "sql_validation", "message": "Unknown column"})
+
+
 @pytest.mark.parametrize("question,anchor", [("", NOW), ("x"*8001, NOW),
                                              (QUESTION, NOW.replace(tzinfo=None))])
 def test_invalid_prompt_boundary_does_not_generate(question, anchor):
@@ -96,3 +115,20 @@ def test_postgres_repair_feedback_does_not_include_raw_internal_error_or_paramet
     assert "PRIVATE_SENTINEL" not in json.dumps(feedback)
     assert "private_accounts" not in json.dumps(feedback)
     assert "internal_schema" not in json.dumps(feedback)
+
+
+@pytest.mark.parametrize("question,sources,valid", [
+    ("XYZ đóng cửa cao nhất vào ngày nào?", ("price_bars.close", "price_bars.ts"), True),
+    ("Giá đóng cửa cao nhất trong kỳ của XYZ là bao nhiêu?", ("price_bars.high", "price_bars.close"), False),
+    ("Phiên nào XYZ đóng cửa thấp nhất?", ("price_bars.low",), False),
+    ("Tìm giá cao nhất trong phiên của XYZ", ("price_bars.high",), True),
+    ("So đỉnh đóng cửa với giá cao nhất trong phiên", ("price_bars.close", "price_bars.high"), True),
+])
+def test_explicit_close_extremes_cannot_use_intraday_values_as_closes(question, sources, valid):
+    from app.contexts.query.infrastructure.market_query_execution import _check_closing_extreme
+
+    if valid:
+        _check_closing_extreme(question, sources)
+    else:
+        with pytest.raises(ValueError, match="price_bars.close"):
+            _check_closing_extreme(question, sources)

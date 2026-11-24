@@ -97,8 +97,11 @@ cửa sổ 24 giờ bảo thủ; cooldown từ lỗi Google theo mốc reset pro
 động dùng key ở ứng dụng khác không được bộ đếm local quan sát; 429 từ Google
 vẫn là tín hiệu quyết định. Giới hạn theo người dùng hiện có vẫn được giữ.
 
-Model đang dùng phải được phép chạy ở các project được khai. Hệ thống không
-đổi model để né lỗi. Một deployment trên máy này dùng chung state; nhiều máy
+Model đang dùng phải được phép chạy ở các project được khai. Pool xoay key
+trong phạm vi model được gọi. Có thể đặt `GEMINI_MARKET_FALLBACK_MODEL` để
+luồng Thị trường thử một model thứ hai khi gặp lỗi dịch vụ tạm thời, trong
+cùng ngân sách thời gian. Khi gặp giới hạn lượt gọi, hệ thống giữ quy tắc quota.
+Một deployment trên máy này dùng chung state; nhiều máy
 cần một hệ thống điều phối quota riêng.
 
 Để quay lại đường cũ: đặt `GEMINI_POOL_ENABLED=false`, rồi Stop/Start như trên.

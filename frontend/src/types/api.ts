@@ -54,7 +54,7 @@ export type QueryResponse = {
   owner_scoped?: boolean;
   query_plan?: Record<string, unknown>;
   sections?: QuerySection[];
-  synthesis?: { answer: string; source_refs: string[] } | null;
+  synthesis?: { answer: string; source_refs: string[]; market_conclusion?: string | null } | null;
   financial_summary?: { answer: string; mode: "ai" | "fallback"; elapsed_ms: number; task_ids?: string[] } | null;
   clarification?: PlanClarification | null;
 };
@@ -96,6 +96,8 @@ export type QuerySection = {
     rows: Array<Record<string, unknown>>;
     row_count: number;
     interpretation: string;
+    conclusion?: string;
+    narrative?: string | null;
     assumptions: string[];
     verification: string;
     source_context?: { history_snapshot_id?: string; history_as_of: string; observation_as_of: string; observations_immutable: boolean };

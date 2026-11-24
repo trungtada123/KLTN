@@ -106,6 +106,7 @@ class PreparedMarketSql:
     column_lineage: dict[str, tuple[str, ...]]
     source_columns: tuple[str, ...]
     qualified_sql: str
+    same_session_columns: dict[str, str]
 
 
 def _default_schema() -> dict[str, dict[str, str]]:
@@ -365,6 +366,69 @@ def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[
     return tuple(outputs), columns
 
 
+def _same_session_columns(query: exp.Expr) -> dict[str, str]:
+    """Recognize source columns that identify a single daily bar per output row."""
+    if not isinstance(query, exp.Select) or query.args.get("with_"):
+        return {}
+    source = query.args.get("from_")
+    joins = query.args.get("joins") or []
+    if source is None or len(joins) != 1:
+        return {}
+    join = joins[0]
+    relations = [source.this, join.this]
+    if not all(isinstance(table, exp.Table) for table in relations):
+        return {}
+    aliases = {table.name: table.alias_or_name for table in relations}
+    if (aliases.keys() != {"instruments", "price_bars"}
+            or join.side or join.kind not in ("", "INNER")):
+        return {}
+    instruments, bars = aliases["instruments"], aliases["price_bars"]
+    on = join.args.get("on")
+    conditions = on.flatten() if isinstance(on, exp.And) else (on,)
+    identity = {(instruments, "id"), (bars, "instrument_id")}
+    for condition in conditions:
+        if not isinstance(condition, exp.EQ):
+            continue
+        operands = (condition.this, condition.expression)
+        if (all(isinstance(operand, exp.Column) for operand in operands)
+                and {(operand.table, operand.name) for operand in operands} == identity):
+            break
+    else:
+        return {}
+
+    roles = {
+        (instruments, "ticker"): "ticker",
+        (instruments, "currency"): "currency",
+        (bars, "ts"): "day",
+    }
+    columns = {}
+    for selected in query.selects:
+        column = selected.unalias().unnest()
+        is_date_cast = isinstance(column, exp.Cast) and column.to.this == exp.DataType.Type.DATE
+        is_date_function = (isinstance(column, exp.Date) and not column.expressions
+                            and not column.args.get("zone"))
+        if is_date_cast or is_date_function:
+            column = column.this.unnest()
+            if isinstance(column, exp.AtTimeZone):
+                zone = column.args.get("zone")
+                if not isinstance(zone, exp.Literal) or zone.this != "Asia/Ho_Chi_Minh":
+                    continue
+                column = column.this.unnest()
+            if not isinstance(column, exp.Column) or (column.table, column.name) != (bars, "ts"):
+                continue
+        if not isinstance(column, exp.Column):
+            continue
+        role = roles.get((column.table, column.name))
+        if column.table == bars and column.name in {"open", "high", "low", "close"}:
+            role = "metric"
+            columns["measure"] = f"price_bars.{column.name}"
+        if role is not None:
+            if role in columns:
+                return {}
+            columns[role] = selected.alias_or_name
+    return columns if {"ticker", "day", "metric"} <= columns.keys() else {}
+
+
 def prepare_market_sql(
     sql: str,
     projections: Mapping[str, str],
@@ -451,4 +515,5 @@ def prepare_market_sql(
             sorted({column for columns in column_lineage.values() for column in columns})
         ),
         qualified_sql=qualified_sql,
+        same_session_columns=_same_session_columns(qualified),
     )

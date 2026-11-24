@@ -1,8 +1,10 @@
 """Execute question-led SQL without selecting operands or replacing model SQL."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
+from app.contexts.market.application.price_request import fold_price_text
 from app.contexts.query.application.market_sql_results import VN
 from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.infrastructure.market_query_generation import generate_market_query
@@ -17,6 +19,27 @@ from sqlalchemy.exc import DBAPIError
 
 class MarketQueryResultLimit(ValueError):
     """Do not let repair silently shrink a requested complete result."""
+
+
+_CLOSE_EXTREME = re.compile(
+    r"\b(?:dong cua (?:cao|thap) nhat|(?:dinh|day) (?:gia )?dong cua|"
+    r"(?:highest|lowest|peak) clos(?:e|ing price)|closing (?:high|low))\b"
+)
+_INTRADAY_EXTREME = re.compile(
+    r"\b(?:gia (?:cao|thap) nhat|trong phien|intraday|high of the session|low of the session)\b"
+)
+
+
+def _check_closing_extreme(question: str, sources: tuple[str, ...]) -> None:
+    """Check lineage when the question explicitly asks for a closing-price extreme."""
+    normalized = fold_price_text(question)
+    if not _CLOSE_EXTREME.search(normalized) or _INTRADAY_EXTREME.search(normalized):
+        return
+    if "price_bars.close" not in sources or {"price_bars.high", "price_bars.low"}.intersection(sources):
+        raise ValueError(
+            "The requested highest or lowest closing price must use price_bars.close for the extreme "
+            "price, its trading date and all derived changes. Do not substitute the intraday high or low."
+        )
 
 
 def _repair_feedback(error):
@@ -122,6 +145,19 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         return prepared
 
     audit.update(status="STARTED", mode="question_led_text_to_sql", sql_origin="model")
+    model_attempts = {}
+    audit["model_attempts"] = model_attempts
+
+    async def generate(phase, *, samples, previous_draft=None, feedback=None):
+        attempts = []
+        model_attempts[phase] = attempts
+        return await generate_market_query(
+            market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
+            market_samples=samples, gateway=gateway, user_id=user_id,
+            previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
+            review=phase == "review",
+        )
+
     try:
         async with engine.connect() as connection:
             async with connection.begin():
@@ -149,9 +185,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         cap=3, byte_cap=100000)
                 audit["phase"] = "generating_sql"
                 report_progress("market", "running", "AI đang sinh SQL từ câu hỏi và schema")
-                draft = await generate_market_query(
-                    market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id)
+                draft = await generate("generation", samples=samples)
                 audit["initial_sql"] = draft.sql
                 try:
                     prepared = prepare(draft)
@@ -162,10 +196,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
-                reviewed = await generate_market_query(
-                    market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                    market_samples=samples, gateway=gateway, user_id=user_id, previous_draft=draft,
-                    repair_feedback=feedback)
+                reviewed = await generate("review", samples=samples, previous_draft=draft, feedback=feedback)
                 audit["model_review"] = {"performed": True, "sql_changed": reviewed.sql != draft.sql}
                 if reviewed != draft:
                     prepared = None
@@ -178,9 +209,13 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         audit["phase"] = "validating_sql"
                         if prepared is None:
                             prepared = prepare(draft)
+                        _check_closing_extreme(question, prepared.source_columns)
                         audit.update(executed_sql=prepared.executed_sql,
                                      column_lineage=prepared.column_lineage,
                                      source_columns=prepared.source_columns)
+                        audit.pop("same_session_columns", None)
+                        if prepared.same_session_columns:
+                            audit["same_session_columns"] = prepared.same_session_columns
                         # A failed PG statement must be rolled back before model
                         # repair; the outer read-only snapshot remains unchanged.
                         async with connection.begin_nested():
@@ -201,10 +236,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                         audit["repairs"].append({"failed_sql": draft.sql, "feedback": feedback})
                         audit["phase"] = "repairing_sql"
                         report_progress("market", "running", "AI đang sửa SQL theo lỗi kiểm tra")
-                        draft = await generate_market_query(
-                            market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                            market_samples=samples, gateway=gateway, user_id=user_id,
-                            previous_draft=draft, repair_feedback=feedback)
+                        draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
                         prepared = None
                 result = {"columns": [column.model_dump() for column in draft.columns],
                           "rows": rows, "row_count": len(rows),

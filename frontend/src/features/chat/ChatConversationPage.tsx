@@ -259,6 +259,7 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
     ? queryProgressLabel(readableAnswer)
     : readableAnswer;
   const sourceTotal = sourceCount(claims);
+  const marketNotQueried = service === "market" && result.dataset_snapshot_id === "not_queried";
 
   useEffect(() => {
     if (!evidenceOpen || selectedClaimIndex === undefined) return;
@@ -366,7 +367,7 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
         </div>
       )}
 
-      <div className="chat-answer-actions">
+      {!marketNotQueried && <div className="chat-answer-actions">
         <span className="muted">{service === "market"
           ? "Kết quả thị trường được đối chiếu với dữ liệu nguồn và ngày giao dịch."
           : "Bằng chứng giữ ngày công bố, đoạn trích và mức xác minh của từng nhận định."}</span>
@@ -376,9 +377,9 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
             {sourceTotal > 0 && <small>{sourceTotal} tài liệu</small>}
           </button>
         )}
-      </div>
+      </div>}
 
-      {claims.length === 0 && <p className="muted chat-no-claims">{service === "market"
+      {!marketNotQueried && claims.length === 0 && <p className="muted chat-no-claims">{service === "market"
         ? "Chưa có kết quả thị trường đã xác minh."
         : "Chưa có nhận định đủ điều kiện để hiển thị."}</p>}
 
@@ -386,7 +387,9 @@ function AssistantAnswer({ result, service, question }: { result: QueryResponse;
         <summary><span><Layers size={15} /> Chi tiết truy vết</span><ChevronDown size={15} /></summary>
         <dl>
           <div><dt>Mã truy vết</dt><dd><code>{result.trace_id}</code></dd></div>
-          {result.dataset_snapshot_id && <div><dt>Bộ dữ liệu đã chốt</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>}
+          {marketNotQueried
+            ? <div><dt>Dữ liệu thị trường</dt><dd>Chưa truy vấn</dd></div>
+            : result.dataset_snapshot_id && <div><dt>Bộ dữ liệu đã chốt</dt><dd><code>{result.dataset_snapshot_id}</code></dd></div>}
         </dl>
         <Link to={`/evidence/${encodeURIComponent(result.trace_id)}`}>Mở trang truy vết đầy đủ <ArrowRight size={14} /></Link>
       </details>
@@ -702,10 +705,17 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
     <MarkdownAnswer text={queryProgressLabel(result.answer.trim() || planningIssue.detail)} />
     {result.trace_id && <Link className="chat-history-button" to={`/evidence/${result.trace_id}`}>Mở trang truy vết đầy đủ</Link>}
   </section>;
-  const comparison = result.sections?.length === 1 ? marketCloseComparison(result.sections[0]) : null;
+  const standaloneSection = result.sections?.length === 1 ? result.sections[0] : undefined;
+  const comparison = marketCloseComparison(standaloneSection);
+  const compactMarket = standaloneSection?.service === "market" && standaloneSection.status === "complete"
+    && Boolean(standaloneSection.market_query?.rows.length);
   const hasOnlyFinancialDetails = !!result.sections?.length && !!result.conversation_id
     && result.sections.every((section) => section.service === "financial");
-  const synthesisAnswer = comparison || (hasOnlyFinancialDetails && result.status === "partial")
+  const marketNewsNarrative = !result.clarification && !!result.sections?.some((section) => section.service === "news")
+    && result.sections.every((section) => section.service === "market" || section.service === "news")
+    && result.sections.some((section) => section.service === "market" && section.status === "complete"
+      && !!section.market_query?.narrative?.trim());
+  const synthesisAnswer = compactMarket || marketNewsNarrative || (hasOnlyFinancialDetails && result.status === "partial")
     ? undefined : result.synthesis?.answer.trim();
   const summarizedTasks = result.financial_summary?.task_ids;
   const isSummarizedCalculation = (section: QuerySection) =>
@@ -741,7 +751,10 @@ export function PlanQueryResult({ result, current, question, disabled = false, d
       const section = sections[0];
       const warnings = sectionWarnings(section);
       if (section.service === "market" && section.market_query) {
-        return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison} />;
+        return <MarketSqlAnswer key={section.task_id} section={section} traceId={result.trace_id} comparison={comparison}
+          question={question} coveredBySynthesis={Boolean(synthesisAnswer)}
+          conclusion={compactMarket ? result.synthesis?.market_conclusion : undefined}
+          savedExplanation={compactMarket && !result.synthesis?.market_conclusion ? result.synthesis?.answer : undefined} />;
       }
       if (section.service === "general") {
         const explanation = <>

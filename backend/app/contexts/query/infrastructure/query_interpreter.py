@@ -44,6 +44,7 @@ from app.contexts.query.application.query_plan import (
     TimeInterval,
     TimeScope,
 )
+from app.contexts.query.application.query_recovery import explicit_market_data_request
 from app.integrations.financial_capital_contributions import is_capital_contribution_request
 from app.integrations.financial_explicit_intent import (
     disclosure_subjects,
@@ -4519,6 +4520,12 @@ trả lời làm rõ. Lịch sử và catalog không được thay cho một l�
             _fold(question),
         )
     )
+    market_generate = (
+        getattr(gateway, "generate_for_market", None)
+        if not (financial_request or separate_news_request or pending)
+        and explicit_market_data_request(question)
+        else None
+    )
     correction = (
         "\nKẾ HOẠCH TRƯỚC CHƯA HỢP LỆ. Dựa lại vào câu gốc, ngữ cảnh đã xác nhận "
         "và trường được nêu trong plan_correction để trả lại kế hoạch đầy đủ. "
@@ -4534,7 +4541,17 @@ trả lời làm rõ. Lịch sử và catalog không được thay cho một l�
             + json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), default=str)
         )
         gateway._allow(user_id, calls=1)
-        raw = await gateway._generate(prompt, response_schema=response_schema, max_output_tokens=6000)
+        if market_generate is None:
+            raw = await gateway._generate(prompt, response_schema=response_schema, max_output_tokens=6000)
+        else:
+            attempts = []
+            try:
+                raw = await market_generate(
+                    prompt, response_schema=response_schema, max_output_tokens=6000, audit=attempts,
+                )
+            finally:
+                if len(attempts) > 1:
+                    logger.info("Market question planner model attempts: %s", attempts)
         plan = _interpreted_plan(raw, question, pending, financial_request=financial_request)
         try:
             grounded = _ground_plan(plan, context)

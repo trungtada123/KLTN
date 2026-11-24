@@ -1060,6 +1060,83 @@ def test_exact_past_close_uses_verified_source_without_a_model_call(client, monk
     assert ("45.000" in body["answer"]) is available
 
 
+@pytest.mark.parametrize("provider_down", [False, True])
+def test_multiple_closes_on_one_date_require_model_sql(client, monkeypatch, provider_down):
+    browser, market, calls = client
+    browser.app.state.ai_calendar_clock = lambda: datetime(2026, 11, 24, 12, tzinfo=UTC)
+    with closing(browser.app.dependency_overrides[get_db]()) as sessions:
+        db = next(sessions)
+        db.add(InstrumentRecord(id="instrument-b", ticker="BBB", exchange="HOSE",
+                                company_name="Beta", currency="VND", sector="General"))
+        db.commit()
+
+    question = "So sánh giá đóng cửa AAA và BBB trong phiên 23/11/2026. Mỗi mã đóng cửa bao nhiêu?"
+
+    async def execute(task, **kwargs):
+        assert task.operation == "query" and task.interpreted_question.startswith(question)
+        assert not kwargs.get("prefer_scoped_sql") and not kwargs.get("fallback_close")
+        trace = {"sql_origin": "model", "phase": "generating_sql"}
+        if provider_down:
+            return {"status": "unavailable", "reason": "market_ai_unavailable",
+                    "answer": "Dịch vụ AI chưa tạo được SQL.", "sql_trace": trace}
+        return {
+            "status": "complete", "sql_trace": trace,
+            "market_query": {
+                "columns": [{"name": "ticker", "kind": "text"}, {"name": "close", "kind": "number"}],
+                "rows": [{"ticker": "AAA", "close": "12300"}, {"ticker": "BBB", "close": "45600"}],
+            },
+        }
+
+    monkeypatch.setattr(market, "execute", execute)
+    result = ask(browser, new_conversation(browser), question).json()
+    assert [original for original, _ in calls] == [question]
+    assert result["sections"][0]["sql_trace"]["sql_origin"] == "model"
+    assert result["status"] == ("partial" if provider_down else "success")
+    assert ("market_query" in result["sections"][0]) is not provider_down
+
+
+@pytest.mark.parametrize("client", [True], indirect=True)
+@pytest.mark.parametrize("editor_available", [True, False])
+def test_market_sql_rows_remain_visible_and_channels_use_validated_comparison(
+    client, monkeypatch, editor_available,
+):
+    from app.integrations.telegram.presentation import render_answer
+
+    browser, market, _ = client
+    prices = [{"ticker": "AAA", "close": "12300"}, {"ticker": "BBB", "close": "45600"}]
+    comparison = "BBB đóng cửa ở 45.600 đồng/cổ phiếu, cao hơn AAA ở 12.300 đồng/cổ phiếu."
+
+    async def execute(task, **kwargs):
+        assert task.operation == "query"
+        return {
+            "status": "complete", "sql_trace": {"sql_origin": "model", "phase": "completed"},
+            "market_query": {
+                "columns": [{"name": "ticker", "kind": "text"}, {"name": "close", "kind": "number"}],
+                "rows": prices,
+            },
+        }
+
+    async def synthesize(question, sections, *args, **kwargs):
+        assert sections[0]["market_query"]["rows"] == prices
+        if not editor_available:
+            return None, "query_synthesis_unavailable"
+        return {"answer": comparison, "source_refs": ["E1", "E2"], "market_session_comparison": True}, None
+
+    monkeypatch.setattr(market, "execute", execute)
+    monkeypatch.setattr(runtime, "synthesize_answer", synthesize)
+    result = ask(browser, new_conversation(browser), "So sánh giá đóng cửa AAA và BBB").json()
+    assert result["status"] == "success", result
+    assert result["sections"][0]["market_query"]["rows"] == prices
+    telegram_text = "\n".join(render_answer(result).parts)
+    assert "12.300" in telegram_text and "45.600" in telegram_text
+    if editor_available:
+        assert result["synthesis"]["answer"] == comparison
+        assert result["answer"] == comparison and comparison in telegram_text
+    else:
+        assert "market_interpretation_unavailable" in result["sections"][0]["warnings"]
+        assert "Phần nhận xét chưa hoàn tất" in telegram_text
+
+
 @pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("failure", ["planner", "model", "missing_session"])
 def test_compare_two_closes_survives_provider_failure(client, monkeypatch, failure):

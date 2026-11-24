@@ -403,13 +403,22 @@ class MarketTaskService:
             trace.update(status="FAILED", error_type=type(exc).__name__)
             if isinstance(exc, (GeminiUnavailable, GeminiRateLimitError)):
                 limited = isinstance(exc, GeminiRateLimitError)
+                phase = trace.get("phase")
+                if phase == "reviewing_sql" and trace.get("initial_sql"):
+                    message = "AI đã tạo truy vấn SQL. Dịch vụ rà soát chưa phản hồi thành công, nên truy vấn chưa chạy. "
+                elif phase == "repairing_sql":
+                    message = "AI chưa hoàn tất việc sửa truy vấn sau khi kiểm tra SQL. "
+                elif phase == "generating_sql":
+                    message = "Dịch vụ AI chưa hoàn tất bước tạo SQL. "
+                else:
+                    message = "Dịch vụ AI chưa hoàn tất bước tạo hoặc kiểm tra SQL. "
+                if limited:
+                    message += "Dịch vụ AI đã chạm giới hạn lượt gọi. "
                 return {
                     "status": "unavailable",
                     "reason": "market_ai_rate_limited" if limited else "market_ai_unavailable",
                     "error_type": type(exc).__name__,
-                    "answer": ("Dịch vụ AI đã chạm giới hạn lượt gọi. " if limited else
-                               "Dịch vụ AI chưa hoàn tất bước tạo hoặc kiểm tra SQL. ")
-                              + "Chưa có kết quả thị trường cho yêu cầu này; vui lòng thử lại sau.",
+                    "answer": message + "Chưa có kết quả thị trường cho yêu cầu này; vui lòng thử lại sau.",
                     "source_update": refresh, "sql_trace": trace,
                 }
             if isinstance(exc, MarketQueryResultLimit):

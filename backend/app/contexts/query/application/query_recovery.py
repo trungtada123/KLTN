@@ -357,6 +357,11 @@ def _kind(text: str) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
+def explicit_market_data_request(question: str) -> bool:
+    """Identify an explicit Market request for provider selection only."""
+    return _kind(fold_price_text(question)) == "market"
+
+
 def _parts(question: str, *, strict_guidance: bool = False) -> list[str]:
     # Commas and conjunctions split only across independently named domains.
     # Keep arithmetic, amount punctuation, company groups and report constraints together.

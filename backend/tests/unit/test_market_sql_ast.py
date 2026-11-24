@@ -55,6 +55,26 @@ def test_model_cte_averages_last_n_scoped_rows_before_outer_limit():
     assert "LIMIT 5" in result.executed_sql
 
 
+@pytest.mark.parametrize(("price", "day", "join", "proven"), [
+    ("p.close", "p.ts::date", "i.id = p.instrument_id", True),
+    ("p.close", "DATE(p.ts)", "i.id = p.instrument_id AND p.close > 0", True),
+    ("p.close", "p.ts", "i.id = p.instrument_id", True),
+    ("p.close", "(p.ts AT TIME ZONE 'Asia/Ho_Chi_Minh')::date", "i.id = p.instrument_id", True),
+    ("p.close * 1000", "p.ts::date", "i.id = p.instrument_id", False),
+    ("p.close", "p.ts + interval '1 day'", "i.id = p.instrument_id", False),
+    ("p.close", "(p.ts AT TIME ZONE 'UTC')::date", "i.id = p.instrument_id", False),
+    ("p.close", "p.ts::date", "i.id = p.instrument_id OR p.close > 0", False),
+])
+def test_same_session_proof_requires_direct_columns_and_identity_join(price, day, join, proven):
+    query = f"""SELECT i.ticker AS ma, {day} AS observed_day, {price} AS gia
+              FROM instruments i JOIN price_bars p ON {join}"""
+    result = prepare(query)
+    expected = {
+        "ticker": "ma", "day": "observed_day", "metric": "gia", "measure": "price_bars.close",
+    }
+    assert result.same_session_columns == (expected if proven else {})
+
+
 @pytest.mark.parametrize(
     "predicate,expected",
     [

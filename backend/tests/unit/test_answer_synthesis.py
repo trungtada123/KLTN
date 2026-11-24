@@ -19,6 +19,118 @@ def _draft(*blocks):
     return json.dumps({"paragraphs": blocks})
 
 
+@pytest.mark.parametrize("kind,unit,expected", [
+    ("market_column_compare", "cổ phiếu", "BBB cao hơn AAA 15 cổ phiếu"),
+    ("market_magnitude_compare", "%", "AAA có mức biến động lớn hơn BBB"),
+])
+def test_sql_comparison_uses_numbers_from_the_same_result_column(kind, unit, expected):
+    fields = dict(operation="query", result_column="observed", metric="Chỉ tiêu", unit=unit, row_context="Phiên 2026-10-21")
+    evidence = [_number("E1", "AAA", value="-12", **fields), _number("E2", "BBB", value="3", **fields)]
+    draft = _draft({"kind": kind, "refs": ["E1", "E2"]})
+    result = synthesis._render_draft(draft, evidence)
+    assert expected in result["answer"]
+    assert expected in result["market_conclusion"]
+    evidence[1]["row_context"] = "Phiên 2026-10-20"
+    with pytest.raises(ValueError, match="comparable"):
+        synthesis._render_draft(draft, evidence)
+
+
+@pytest.mark.parametrize("question,conclusion", [
+    ("Mã nào tăng mạnh hơn so với bình quân?", "BBB cao hơn AAA 15,00 điểm phần trăm"),
+    ("Which had the largest increase?", "BBB cao hơn AAA 15,00 điểm phần trăm"),
+    ("Mã nào biến động mạnh hơn bất kể chiều?", "AAA có mức biến động lớn hơn BBB"),
+    ("Mã nào tăng mạnh hơn nếu dùng trị tuyệt đối?", "AAA có mức biến động lớn hơn BBB"),
+])
+def test_model_magnitude_comparison_preserves_an_explicit_directional_ranking(question, conclusion):
+    fields = dict(operation="query", result_column="change", metric="Mức thay đổi", unit="%")
+    evidence = [_number("E1", "AAA", value="-12", **fields), _number("E2", "BBB", value="3", **fields)]
+    draft = _draft({"kind": "market_magnitude_compare", "refs": ["E1", "E2"]})
+    assert conclusion in synthesis._render_draft(draft, evidence, question=question)["answer"]
+
+
+def test_intraday_direction_checks_both_source_fields_and_the_difference():
+    fields = dict(operation="query", result_row=0, unit="đồng/cổ phiếu")
+    evidence = [
+        _number("E1", "ZZZ", value="1200", metric="Mở cửa", column_sources=["price_bars.open"], **fields),
+        _number("E2", "ZZZ", value="1150", metric="Đóng cửa", column_sources=["price_bars.close"], **fields),
+        _number("E3", "ZZZ", value="-50", metric="Chênh lệch", column_sources=["price_bars.open", "price_bars.close"], **fields),
+    ]
+    draft = _draft({"kind": "number", "refs": ["E2"]},
+                   {"kind": "market_open_close_change", "refs": ["E1", "E2", "E3"]})
+    answer = synthesis._render_draft(draft, evidence)["answer"]
+    assert "ZZZ đóng cửa giảm 50 đồng/cổ phiếu" in answer
+    assert answer.count("1.150 đồng/cổ phiếu") == 1
+    assert synthesis.market_intraday_conclusion(evidence) == "ZZZ đóng cửa giảm 50 đồng/cổ phiếu so với lúc mở cửa."
+    evidence[2]["value"] = "50"
+    assert synthesis.market_intraday_conclusion(evidence) is None
+    with pytest.raises(ValueError, match="disagrees"):
+        synthesis._render_draft(draft, evidence)
+
+
+def test_same_row_market_comparison_rejects_incommensurate_source_fields():
+    fields = dict(operation="query", result_row=0, unit="cổ phiếu", column_sources=["price_bars.volume"])
+    evidence = [
+        _number("E1", None, value="1200", metric="Khối lượng AAA", result_column="aaa_volume", **fields),
+        _number("E2", None, value="1550", metric="Khối lượng BBB", result_column="bbb_volume", **fields),
+    ]
+    draft = _draft({"kind": "market_row_compare", "refs": ["E1", "E2"]})
+    assert "Khối lượng BBB cao hơn Khối lượng AAA" in synthesis._render_draft(draft, evidence)["answer"]
+    gap = _number("E3", None, value="350", metric="Chênh lệch", result_column="volume_diff", **fields)
+    assert synthesis.market_difference_conclusion([*evidence, gap]) == (
+        "Khối lượng BBB cao hơn Khối lượng AAA 350 cổ phiếu."
+    )
+    assert synthesis.market_difference_conclusion([*evidence, {**gap, "value": "351"}]) is None
+    rows = [{**fact, "ticker": ticker, "result_row": row, "metric": "Khối lượng", "result_column": "volume"}
+            for row, (ticker, fact) in enumerate(zip(("AAA", "BBB"), evidence, strict=True))]
+    gap = {**gap, "column_sources": ["instruments.ticker", "price_bars.volume"]}
+    assert synthesis.market_difference_conclusion([*rows, gap, {**gap, "result_row": 1}]) == "BBB cao hơn AAA 350 cổ phiếu."
+    pivot = [{**fact, "column_sources": gap["column_sources"]} for fact in evidence]
+    assert "BBB cao hơn Khối lượng AAA" in synthesis.market_difference_conclusion([*pivot, gap])
+    evidence[1]["column_sources"] = ["price_bars.value"]
+    with pytest.raises(ValueError, match="same source field"):
+        synthesis._render_draft(draft, evidence)
+
+
+def test_empty_market_result_remembers_literal_exact_date_without_selecting_another_day():
+    from app.contexts.query.application.answer_synthesis_evidence import market_empty_message
+
+    task = {"entities": [{"ticker": "XYZ"}], "time_scope": {"kind": "unspecified"},
+            "interpreted_question": "Có giá đóng cửa của XYZ vào đúng ngày 01/11/2026 không?"}
+    assert "cho XYZ trong phiên 01/11/2026" in market_empty_message(task)
+    task["interpreted_question"] = "Giá từ ngày 01/11/2026 của XYZ"
+    assert "01/11/2026" not in market_empty_message(task)
+
+
+def test_market_sql_summary_groups_verified_values_and_keeps_the_observed_date_once():
+    section = {
+        "service": "market", "task_id": "statistics", "status": "complete",
+        "market_query": {
+            "columns": [
+                {"name": "ticker", "kind": "text"},
+                {"name": "currency", "kind": "text", "description": "Đơn vị tiền tệ"},
+                {"name": "sessions", "kind": "number", "description": "Số phiên của cổ phiếu ZZQ",
+                 "unit": "phiên"},
+                {"name": "volume", "kind": "number", "description": "Tổng khối lượng",
+                 "unit": "cổ phiếu"},
+                {"name": "peak_day", "kind": "date", "description": "Ngày giao dịch nhiều nhất"},
+            ],
+            "rows": [{"ticker": "ZZQ", "currency": "VND", "sessions": 4, "volume": 123456,
+                      "peak_day": "2026-11-18T17:00:00+00:00"}],
+        },
+    }
+    evidence = synthesis.synthesis_evidence([section])
+    result = synthesis._render_draft(
+        _draft({"kind": "number", "refs": ["E1"]}, {"kind": "number", "refs": ["E2"]}), evidence
+    )
+    assert result["answer"] == (
+        "ZZQ\n"
+        "• Số phiên · 4 phiên\n"
+        "• Tổng khối lượng · 123.456 cổ phiếu\n"
+        "• Ngày giao dịch nhiều nhất · 19/11/2026"
+    )
+    assert result["source_refs"] == ["E1", "E2"]
+
+
 def test_comparison_uses_the_verified_sessions_and_computes_the_gap():
     evidence = [_number("E1"), _number("E2", "FPT", value="125")]
     draft = _draft({"kind": "compare", "refs": ["E2", "E1"]})
@@ -28,6 +140,106 @@ def test_comparison_uses_the_verified_sessions_and_computes_the_gap():
     evidence[1]["session_dates"] = ["2026-11-05"]
     with pytest.raises(ValueError, match="comparable"):
         synthesis._render_draft(draft, evidence)
+
+
+def _same_session_section(rows):
+    columns = {"ticker": "symbol", "day": "session", "metric": "observed", "currency": "currency",
+               "measure": "price_bars.close"}
+    kinds = {"symbol": "text", "session": "date", "observed": "number", "currency": "text"}
+    return {
+        "service": "market", "task_id": "prices", "status": "complete", "claims": [],
+        "_market_session_instruments": {
+            "AAA": {"currency": "VND", "asset_type": "Stock"},
+            "BBB": {"currency": "VND", "asset_type": "Stock"},
+        },
+        "sql_trace": {
+            "sql_origin": "model", "status": "COMPLETED", "model_review": {"performed": True},
+            "same_session_columns": columns,
+            "column_lineage": {
+                "symbol": ["instruments.ticker"], "session": ["price_bars.ts"],
+                "observed": ["price_bars.close"], "currency": ["instruments.currency"],
+            },
+        },
+        "market_query": {
+            "verification": "read_only_sql_execution",
+            "columns": [
+                {"name": name, "kind": kind, "unit": "VND/cổ phiếu" if kind == "number" else ""}
+                for name, kind in kinds.items()
+            ],
+            "rows": rows,
+        },
+    }
+
+
+@pytest.mark.parametrize("second_value,conclusion", [
+    ("16750", "BBB có giá cao hơn AAA."), ("15300", "Các mã có cùng mức giá"),
+])
+@pytest.mark.parametrize("market_editor", [True, False])
+async def test_model_can_group_checked_same_session_prices(second_value, conclusion, market_editor):
+    section = _same_session_section([
+        {"symbol": "AAA", "session": "2026-11-23T17:00:00+00:00",
+         "observed": "15300", "currency": "VND"},
+        {"symbol": "BBB", "session": "2026-11-24", "observed": second_value, "currency": "VND"},
+    ])
+
+    def compare(prompt):
+        evidence = json.loads(prompt.rsplit("\n", 1)[1])["evidence"]
+        assert [row["same_session_price"]["day"] for row in evidence] == ["2026-11-24"] * 2
+        return _draft({"kind": "market_session_compare", "refs": ["E1", "E2"]})
+
+    class Gateway:
+        def _allow(self, user_id, *, calls):
+            assert calls == 1
+
+        async def _generate(self, prompt, **kwargs):
+            assert not market_editor
+            return compare(prompt)
+
+    class MarketGateway(Gateway):
+        async def generate_for_market(self, prompt, *, timeout_seconds, **kwargs):
+            assert 0 < timeout_seconds <= 2 and kwargs["response_schema"] is synthesis._SCHEMA
+            return compare(prompt)
+
+    gateway = MarketGateway() if market_editor else Gateway()
+    result, warning = await synthesis.synthesize_answer(
+        "So sánh giá đóng cửa AAA và BBB", [section], gateway,
+        user_id="owner", deadline=monotonic() + 2,
+    )
+    assert warning is None and result["market_session_comparison"] is True
+    answer = result["answer"]
+    assert answer.count("24/11/2026") == 1 and "+00:00" not in answer
+    assert "AAA 15.300 đồng/cổ phiếu" in answer
+    assert f"BBB {int(second_value):,}".replace(",", ".") in answer
+    assert conclusion in answer and "SSI FCData" in answer and "1.450" not in answer
+    assert result["source_refs"] == ["E1", "E2"]
+
+
+@pytest.mark.parametrize(
+    "problem", ["date", "currency", "lineage", "review", "ticker", "missing", "duplicate"],
+)
+def test_same_session_editor_rejects_noncomparable_or_incomplete_prices(problem):
+    rows = [{"symbol": symbol, "session": "2026-11-23", "observed": "100", "currency": "VND"}
+            for symbol in ("AAA", "BBB")]
+    section = _same_session_section(rows)
+    if problem == "date":
+        rows[1]["session"] = "2026-11-24"
+    elif problem == "currency":
+        rows[1]["currency"] = "USD"
+        section["_market_session_instruments"]["BBB"]["currency"] = "USD"
+    elif problem == "lineage":
+        section["sql_trace"]["column_lineage"]["session"] = ["quote_events.event_time"]
+    elif problem == "review":
+        section["sql_trace"]["model_review"]["performed"] = False
+    elif problem == "ticker":
+        rows[1]["symbol"] = "AAA"
+    elif problem == "missing":
+        rows.append({"symbol": "CCC", "session": "2026-11-23", "observed": None, "currency": "VND"})
+    evidence = synthesis.synthesis_evidence([section])
+    blocks = [{"kind": "market_session_compare", "refs": ["E1", "E2"]}]
+    if problem == "duplicate":
+        blocks.append({"kind": "number", "refs": ["E1"]})
+    with pytest.raises(ValueError):
+        synthesis._render_draft(_draft(*blocks), evidence)
 
 
 def test_sign_change_uses_ordered_proofs_across_financial_tasks():

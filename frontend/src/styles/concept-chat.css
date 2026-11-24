@@ -485,6 +485,56 @@
   color: var(--text-secondary);
   font: 400 13px/1.55 var(--chat-ui);
 }
+.market-answer-conclusion {
+  margin: 8px 0 0;
+  color: var(--text-main);
+  font: 600 16px/1.5 var(--chat-ui);
+}
+.market-answer-narrative {
+  margin-top: 8px;
+  color: var(--text-main);
+  font: 400 15px/1.65 var(--chat-ui);
+}
+.market-answer-narrative p { margin: 0; }
+.market-answer-narrative p + p { margin-top: 9px; }
+.market-answer-data > .market-answer-facts,
+.market-answer-data > .market-answer-table { margin: 4px 0 12px; }
+.market-answer-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px;
+  margin: 14px 0 0;
+  overflow: hidden;
+  border: 1px solid var(--border-main);
+  border-radius: 10px;
+  background: var(--border-subtle);
+}
+.market-answer-facts > div {
+  flex: 1 1 min(100%, 140px);
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--bg-canvas);
+}
+.market-answer-facts:has(> :nth-child(5):last-child) > div { flex-basis: max(min(100%, 140px), 30%); }
+.market-answer-facts dt {
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font: 500 12px/1.4 var(--chat-ui);
+}
+.market-answer-facts dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 5px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: 600 18px/1.35 var(--chat-ui);
+  font-variant-numeric: tabular-nums;
+}
+.market-answer-facts dd small {
+  color: var(--text-secondary);
+  font: 400 12px/1.4 var(--chat-ui);
+}
 .market-answer-table {
   max-width: 100%;
   margin: 14px 0 0;
@@ -515,7 +565,7 @@
 .market-answer-comparison tbody td:last-child { font-weight: 650; }
 .market-answer-up { color: var(--price-up); }
 .market-answer-down { color: var(--price-down); }
-.market-answer-sources > p, .market-answer-sources > ul { font: 400 13px/1.55 var(--chat-ui); }
+.market-answer-sources > p, .market-answer-sources > ul, .market-answer-explanation { font: 400 13px/1.55 var(--chat-ui); }
 .market-answer-sources > ul { padding-left: 20px; }
 
 @media (max-width: 560px) {
