@@ -9,6 +9,8 @@ export type AdminCheckpoint = {ticker:string;exchange:string;status:string;rows:
 export type AdminAudit = {id:string;created_at:string;actor:string|null;action:string;outcome:string;targets:string[]};
 type Observation = { status: string; observed_at: string | null };
 type FinancialWorker = Observation & { startup_status: string | null };
+export type AdminNewsObservation = Observation & { last_status: string | null; last_success_at: string | null;
+  checked_count: number | null; success_count: number | null; error_code: string | null };
 export type AdminFinancialScope = "" | "separate" | "consolidated" | "combined" | "unknown";
 export type AdminFinancialCatalog = {
   observed_at: string;
@@ -27,12 +29,14 @@ export type AdminFinancialCatalog = {
 export type AdminNewsSources = {
   observed_at: string;
   sources: { source_id: string; name: string; article_count: number;
-    latest_ingested_at: string | null; latest_published_at: string | null }[];
+    latest_ingested_at: string | null; latest_published_at: string | null;
+    rss_configured?: boolean; rss_worker?: AdminNewsObservation; live_rss?: AdminNewsObservation }[];
   total: number;
   rss: Observation & { cycle_id: string | null; completed_at: string | null; next_due_at: string | null;
     new_urls: number | null; new_versions: number | null; ingested_count: number | null;
     rejected_articles: number | null; warning_codes: string[]; dataset_snapshot_id: string | null };
   web_search: Observation;
+  web_search_providers?: (AdminNewsObservation & { provider: string })[];
 };
 export type AdminServiceStatus = {
   checked_at: string;

@@ -1,4 +1,4 @@
-"""Read-only inventory of saved news and the most recent completed RSS cycle."""
+"""Read-only inventory and passive observations of real News operations."""
 
 import json
 import re
@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Query
-from sqlalchemy import distinct, func, select
+from sqlalchemy import distinct, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
 from app.contexts.news.infrastructure.models import (
@@ -14,6 +14,12 @@ from app.contexts.news.infrastructure.models import (
     NewsSourceRecord,
     SourceDocumentRecord,
 )
+from app.contexts.news.infrastructure.operations_observations import (
+    WEB_PROVIDERS,
+    news_observation,
+    read_news_observations,
+)
+from app.contexts.news.infrastructure.sources import NEWS_SOURCES, SOURCE_BY_ID
 from app.core.admin_security import Admin, Database, utc
 from app.core.config import get_settings
 from app.db.models import DatasetSnapshotRecord
@@ -123,6 +129,19 @@ def news_sources(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=10000),
 ):
+    settings = get_settings()
+    now = datetime.now(UTC)
+    operations = settings.operations_status_dir
+    observed = read_news_observations(operations)
+    publishers = select(NewsSourceRecord.id.label("source_id"), NewsSourceRecord.name)
+    if operations is not None:
+        publishers = union_all(publishers, *(
+            select(literal(source.id), literal(source.name)).where(
+                ~select(NewsSourceRecord.id).where(NewsSourceRecord.id == source.id).exists()
+            )
+            for source in NEWS_SOURCES
+        ))
+    publishers = publishers.subquery()
     saved = (
         select(
             SourceDocumentRecord.source_id,
@@ -136,14 +155,14 @@ def news_sources(
     )
     rows = db.execute(
         select(
-            NewsSourceRecord.id.label("source_id"),
-            NewsSourceRecord.name,
+            publishers.c.source_id,
+            publishers.c.name,
             func.coalesce(saved.c.article_count, 0).label("article_count"),
             saved.c.latest_ingested_at,
             saved.c.latest_published_at,
         )
-        .outerjoin(saved, saved.c.source_id == NewsSourceRecord.id)
-        .order_by(NewsSourceRecord.name, NewsSourceRecord.id)
+        .outerjoin(saved, saved.c.source_id == publishers.c.source_id)
+        .order_by(publishers.c.name, publishers.c.source_id)
         .limit(limit)
         .offset(offset)
     ).mappings()
@@ -157,10 +176,37 @@ def news_sources(
         }
         for row in rows
     ]
-    return {
-        "observed_at": datetime.now(UTC),
+    response = {
+        "observed_at": now,
         "sources": sources,
-        "total": db.scalar(select(func.count()).select_from(NewsSourceRecord)),
-        "rss": _rss_status(get_settings().news_worker_state_dir, db),
+        "total": db.scalar(select(func.count()).select_from(publishers)),
+        "rss": _rss_status(settings.news_worker_state_dir, db),
         "web_search": {"status": "unknown", "observed_at": None},
     }
+    if operations is not None:
+        for row in sources:
+            source_id = row["source_id"]
+            source = SOURCE_BY_ID.get(source_id)
+            row["rss_configured"] = bool(source and source.feed_urls)
+            for channel in ("rss_worker", "live_rss"):
+                row[channel] = news_observation(observed.get((channel, source_id)), now=now)
+        search_providers = [
+            {"provider": provider, **news_observation(observed.get(("web", provider)), now=now)}
+            for provider in WEB_PROVIDERS
+        ]
+        fresh = [item for item in search_providers if item["status"] != "unknown"]
+        last_check = max(
+            (item["observed_at"] for item in search_providers if item["observed_at"]), default=None
+        )
+        statuses = {item["status"] for item in fresh}
+        if "partial" in statuses or ("ok" in statuses and len(statuses) > 1):
+            status = "partial"
+        elif "failed" in statuses:
+            status = "failed"
+        elif statuses == {"ok"} and len(fresh) < len(search_providers):
+            status = "observed"
+        else:
+            status = next(iter(statuses), "unknown")
+        response["web_search"] = {"status": status, "observed_at": last_check}
+        response["web_search_providers"] = search_providers
+    return response

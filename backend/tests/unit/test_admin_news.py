@@ -7,7 +7,13 @@ import pytest
 from app.api.v1 import admin_news
 from app.contexts.news.domain.models import NewsDocument
 from app.contexts.news.infrastructure.models import NewsSourceRecord
+from app.contexts.news.infrastructure.operations_observations import (
+    NewsObservationBatch,
+    observe_rss,
+    observe_web,
+)
 from app.contexts.news.infrastructure.repository import SqlAlchemyNewsRepository
+from app.contexts.news.infrastructure.sources import NEWS_SOURCES
 from app.core.admin_security import require_admin
 from app.core.config import Settings
 from app.db.models import Base
@@ -167,3 +173,38 @@ def test_receipt_from_unrelated_news_database_is_unknown(news_admin):
     assert report["rss"]["status"] == "unknown"
     assert report["rss"]["warning_codes"] == []
     assert report["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_news_admin_reads_configured_sources_and_separate_observations(news_admin, monkeypatch):
+    client, _, directory = news_admin
+    operations = directory / "operations"
+    settings = Settings(
+        news_worker_state_dir=directory, operations_status_dir=operations, _env_file=None,
+    )
+    monkeypatch.setattr(admin_news, "get_settings", lambda: settings)
+
+    async with NewsObservationBatch(operations, "rss_worker"):
+        observe_rss("vnexpress", "ok")
+        observe_web("searxng", "ok")  # Scheduled RSS observations cannot update web searches.
+    async with NewsObservationBatch(operations, "live_rss"):
+        observe_rss("vnexpress", "timeout", "provider_timeout")
+        observe_web("public_web", "ok")
+        observe_web("searxng", "failed", "provider_failed")
+
+    response = client.get("/api/v1/admin/news/sources")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == len(NEWS_SOURCES)
+    rows = {source["source_id"]: source for source in body["sources"]}
+    assert rows["cafef"]["article_count"] == 2
+    assert rows["cafef"]["rss_worker"]["status"] == "unknown"
+    assert rows["fpt"]["rss_configured"] is False
+    assert rows["vnexpress"]["article_count"] == 0
+    assert rows["vnexpress"]["rss_configured"] is True
+    assert rows["vnexpress"]["rss_worker"]["status"] == "ok"
+    assert rows["vnexpress"]["live_rss"]["status"] == "timeout"
+    assert body["web_search"]["status"] == "partial"
+    providers = {provider["provider"]: provider for provider in body["web_search_providers"]}
+    assert providers["searxng"]["last_success_at"] is None
+    assert providers["public_web"]["checked_count"] == providers["public_web"]["success_count"] == 1
