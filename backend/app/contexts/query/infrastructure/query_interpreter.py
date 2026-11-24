@@ -33,6 +33,7 @@ from app.contexts.query.application.inventory_collateral_intent import (
     is_inventory_collateral_difference,
 )
 from app.contexts.query.application.metric_binding import bind_explicit_catalog_metrics
+from app.contexts.query.application.news_routing import dated_archived_article_requested
 from app.contexts.query.application.query_plan import (
     FINANCIAL_TWO_PERIOD_FORMULAS,
     PLAN_VERSION,
@@ -1574,7 +1575,7 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         proposed = task.constraints.source_mode
         if context.get("snapshot_id") or context.get("as_of"):
             mode = "snapshot"
-        elif saved_only_news_requested(question):
+        elif saved_only_news_requested(question) or dated_archived_article_requested(question):
             mode = "saved"
         elif configured in {"live", "saved", "snapshot"}:
             mode = configured

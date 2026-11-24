@@ -22,6 +22,7 @@ from app.contexts.news.application.planner import (
     VIETNAM_TZ,
     explicit_web_news_requested,
     infer_news_mode,
+    news_requested_day,
     news_rolling_hours,
     plan_news_query,
     requires_market,
@@ -42,6 +43,12 @@ _NEWS_REQUEST = re.compile(
     r"(?:^tin\b|\b(?:tin tuc|tin moi|tin kinh doanh|tin doanh nghiep|"
     r"tim (?:them )?tren web|tra tren web|chi xem kho|kho tin|(?:bai|tin) da luu|"
     r"cong bo nao|bao chi|news)\b)"
+)
+_ARCHIVED_ARTICLE_REQUEST = re.compile(
+    r"^(?:(?:trong kho(?: tin)?|trong thu vien tin)(?: da luu)? )?"
+    r"(?:(?:hay|vui long|ban) )?"
+    r"(?:tim(?: kiem)?|tra(?: cuu)?|doc|xem|mo|tom tat)"
+    r"(?: giup)?(?: (?:toi|tui|minh))? (?:cac |nhung )?bai\b(?! (?:toan|tap|giang)\b)"
 )
 _EXPLICIT_NEWS_SYMBOL = re.compile(
     r"(?i:\b(?:cổ phiếu|mã(?: chứng khoán)?|ticker)\s+)([A-Z][A-Z0-9]{2,5})(?!\w)"
@@ -79,6 +86,15 @@ def archived_evidence_lookup(question: str) -> bool:
         infer_news_mode(question, assume_news=True) == "snapshot"
         and coverage_requirements(question)
         and not _CROSS_EVENT.search(fold_text(question))
+    )
+
+
+def dated_archived_article_requested(question: str) -> bool:
+    """Recognize an explicit dated article lookup scoped to the saved corpus."""
+    return bool(
+        _ARCHIVED_ARTICLE_REQUEST.match(fold_text(question))
+        and news_requested_day(question)
+        and infer_news_mode(question, assume_news=True) == "snapshot"
     )
 
 
@@ -229,13 +245,14 @@ def bounded_news_plan(
     folded = fold_text(question)
     explicit_project = saved_project_history(question)
     disclosure = corporate_disclosure_requested(question)
+    dated_article = dated_archived_article_requested(question)
     if (
         len(question) > 2000
         or context.get("selected_report")
         or requires_market(question)
         or classify_financial_intent(question) != "ordinary"
         or _SENSITIVE_OR_DEPENDENT.search(folded)
-        or not (explicit_project or disclosure or _NEWS_REQUEST.search(folded)
+        or not (explicit_project or disclosure or dated_article or _NEWS_REQUEST.search(folded)
                 or saved_only_news_requested(question))
     ):
         return None
@@ -255,6 +272,7 @@ def bounded_news_plan(
     mode = (
         "snapshot" if context.get("as_of") or context.get("snapshot_id")
         or saved_only_news_requested(question)
+        or dated_article
         or archived_evidence_lookup(question)
         else configured if configured in {"saved", "snapshot", "live"}
         else requested_mode or default_mode

@@ -15,7 +15,7 @@ from app.contexts.news.application.planner import (
     saved_only_news_requested,
 )
 from app.contexts.news.application.search_focus import SearchFocus, bind_named_event
-from app.contexts.query.application.news_routing import bounded_news_plan
+from app.contexts.query.application.news_routing import bounded_news_plan, dated_archived_article_requested
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.integrations.financial_explicit_intent import disclosure_subjects, report_calendar_matches
@@ -356,6 +356,8 @@ def _kind(text: str) -> str | None:
         for service, pattern in (("market", _PRICE), ("news", _NEWS), ("financial", _REPORT))
         if re.search(pattern, text)
     ]
+    if "news" not in found and dated_archived_article_requested(text):
+        found.append("news")
     return found[0] if len(found) == 1 else None
 
 

@@ -1087,17 +1087,27 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
         assert "Phần Thị trường chưa được truy vấn" in result["answer"]
 
 
-@pytest.mark.parametrize("services, failure", [
-    (("market", "news"), "none"),
-    (("financial", "market"), "none"),
-    (("news", "financial"), "none"),
-    (("market", "news", "financial"), "none"),
-    (("financial", "news", "market"), "planner_503"),
-    (("news", "market", "financial"), "news_outage"),
-    (("market", "financial", "news"), "finance_missing"),
-    (("financial", "market", "news"), "finance_unplanned"),
+@pytest.mark.parametrize("services, failure, archive_form", [
+    (("market", "news"), "none", None),
+    (("financial", "market"), "none", None),
+    (("news", "financial"), "none", None),
+    (("market", "news", "financial"), "none", None),
+    (("financial", "news", "market"), "planner_503", None),
+    (("news", "market", "financial"), "news_outage", None),
+    (("market", "financial", "news"), "finance_missing", None),
+    (("financial", "market", "news"), "finance_unplanned", None),
+    (
+        ("market", "news", "financial"), "planner_503",
+        "Tìm bài cổ tức AAA đăng ngày 08/04/2025 trong kho.",
+    ),
+    (
+        ("news", "financial", "market"), "none",
+        "Đọc giúp tui bài viết về cổ tức AAA xuất bản ngày 08/04/2025 trong thư viện tin.",
+    ),
 ])
-def test_mixed_sources_preserve_dates_sources_and_independent_results(client, monkeypatch, services, failure):
+def test_mixed_sources_preserve_dates_sources_and_independent_results(
+    client, monkeypatch, services, failure, archive_form,
+):
     from types import SimpleNamespace
 
     from app.contexts.query.application.query_recovery import recover_independent_sources
@@ -1118,6 +1128,12 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(client, mo
         "news": "Chỉ dùng kho tin đã lưu, tìm bài về phương án cổ tức AAA đăng đúng ngày 08/04/2025.",
         "financial": "Tiền và tương đương tiền của AAA tại 30/06/2025 trong BCTC riêng là bao nhiêu?",
     }
+    if archive_form:
+        clauses["market"] = "AAA đóng cửa phiên 06/11/2026 bao nhiêu?"
+        clauses["news"] = archive_form
+        clauses["financial"] = (
+            "Cho tui thêm tiền và tương đương tiền trong BCTC riêng của AAA tại 30/06/2025, kèm ô PDF."
+        )
     if failure == "finance_unplanned":
         clauses["financial"] = clauses["financial"].replace("BCTC riêng", "BCTC")
     question = " ".join(clauses[service] for service in services)
