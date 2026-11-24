@@ -27,6 +27,8 @@ def settings():
     current.news_artifact_dir = linux_artifacts(
         current.news_artifact_dir, cfg["distro"]
     )
+    if current.operations_status_dir is None:
+        current.operations_status_dir = REPO / ".runtime/operations-status"
     return current, cfg
 
 

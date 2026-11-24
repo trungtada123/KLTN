@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.contexts.market.infrastructure.full_market_store import PROVIDER as FULL_MARKET_PROVIDER
 from app.core.config import get_settings
@@ -26,60 +27,69 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def read_ssi_history(session: Session, now: datetime):
+    """Return the latest published snapshot and whether its SSI history is queryable."""
+    snapshot = session.execute(
+        select(
+            DatasetSnapshotRecord.id,
+            DatasetSnapshotRecord.as_of,
+            DatasetSnapshotRecord.created_at,
+            MarketFullSnapshotRecord.universe_id,
+        )
+        .join(
+            MarketFullSnapshotRecord,
+            MarketFullSnapshotRecord.snapshot_id == DatasetSnapshotRecord.id,
+        )
+        .where(
+            DatasetSnapshotRecord.slug == "market-full-v3",
+            DatasetSnapshotRecord.status == "published",
+            DatasetSnapshotRecord.as_of <= now,
+        )
+        .order_by(DatasetSnapshotRecord.as_of.desc(), DatasetSnapshotRecord.version.desc())
+        .limit(1)
+    ).one_or_none()
+    if snapshot is None:
+        return None, False
+
+    history_id = session.scalar(
+        select(PriceBarRecord.id)
+        .join(
+            MarketDataRevisionRecord,
+            PriceBarRecord.revision_id == MarketDataRevisionRecord.id,
+        )
+        .join(
+            SnapshotMarketRevisionRecord,
+            SnapshotMarketRevisionRecord.revision_id == MarketDataRevisionRecord.id,
+        )
+        .join(
+            UniverseMembershipRecord,
+            UniverseMembershipRecord.instrument_id == PriceBarRecord.instrument_id,
+        )
+        .join(UniverseVersionRecord)
+        .where(
+            SnapshotMarketRevisionRecord.snapshot_id == snapshot.id,
+            UniverseVersionRecord.id == snapshot.universe_id,
+            UniverseVersionRecord.status == "published",
+            UniverseVersionRecord.effective_at <= snapshot.as_of,
+            MarketDataRevisionRecord.provider == FULL_MARKET_PROVIDER,
+            MarketDataRevisionRecord.status == "published",
+            MarketDataRevisionRecord.retrieved_at <= snapshot.as_of,
+            PriceBarRecord.timeframe == "1D",
+            PriceBarRecord.available_at <= snapshot.as_of,
+            PriceBarRecord.ts <= snapshot.as_of,
+        )
+        .limit(1)
+    )
+    return snapshot, history_id is not None
+
+
 def _full_market_ready(database_url: str) -> dict[str, str]:
     try:
         with _session_factory(database_url)() as session:
-            snapshot = session.execute(
-                select(
-                    DatasetSnapshotRecord.id,
-                    DatasetSnapshotRecord.as_of,
-                    MarketFullSnapshotRecord.universe_id,
-                )
-                .join(
-                    MarketFullSnapshotRecord,
-                    MarketFullSnapshotRecord.snapshot_id == DatasetSnapshotRecord.id,
-                )
-                .where(
-                    DatasetSnapshotRecord.slug == "market-full-v3",
-                    DatasetSnapshotRecord.status == "published",
-                    DatasetSnapshotRecord.as_of <= datetime.now(UTC),
-                )
-                .order_by(DatasetSnapshotRecord.as_of.desc(), DatasetSnapshotRecord.version.desc())
-                .limit(1)
-            ).one_or_none()
+            snapshot, history_ready = read_ssi_history(session, datetime.now(UTC))
             if snapshot is None:
                 raise LookupError("Published Full Market snapshot is missing")
-            snapshot_id, as_of, universe_id = snapshot
-            history_id = session.scalar(
-                select(PriceBarRecord.id)
-                .join(
-                    MarketDataRevisionRecord,
-                    PriceBarRecord.revision_id == MarketDataRevisionRecord.id,
-                )
-                .join(
-                    SnapshotMarketRevisionRecord,
-                    SnapshotMarketRevisionRecord.revision_id == MarketDataRevisionRecord.id,
-                )
-                .join(
-                    UniverseMembershipRecord,
-                    UniverseMembershipRecord.instrument_id == PriceBarRecord.instrument_id,
-                )
-                .join(UniverseVersionRecord)
-                .where(
-                    SnapshotMarketRevisionRecord.snapshot_id == snapshot_id,
-                    UniverseVersionRecord.id == universe_id,
-                    UniverseVersionRecord.status == "published",
-                    UniverseVersionRecord.effective_at <= as_of,
-                    MarketDataRevisionRecord.provider == FULL_MARKET_PROVIDER,
-                    MarketDataRevisionRecord.status == "published",
-                    MarketDataRevisionRecord.retrieved_at <= as_of,
-                    PriceBarRecord.timeframe == "1D",
-                    PriceBarRecord.available_at <= as_of,
-                    PriceBarRecord.ts <= as_of,
-                )
-                .limit(1)
-            )
-            if history_id is None:
+            if not history_ready:
                 raise LookupError("Published Full Market snapshot has no queryable SSI history")
     except LookupError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -89,7 +99,7 @@ def _full_market_ready(database_url: str) -> dict[str, str]:
         "status": "ready",
         "mode": "live",
         "provider": "ssi-fcdata",
-        "dataset_snapshot_id": snapshot_id,
+        "dataset_snapshot_id": snapshot.id,
         "market_data": "published_history",
     }
 

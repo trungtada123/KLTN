@@ -1,12 +1,21 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Database, History, ShieldCheck, LogOut, RefreshCw, LockKeyhole, ListChecks } from "lucide-react";
+import { Activity, Database, FileText, History, Newspaper, Server, ShieldCheck, LogOut, RefreshCw, LockKeyhole, ListChecks } from "lucide-react";
 import { adminApi, AdminApiError, type AdminSession } from "../api/adminApi";
 import { AccessibleDialog } from "../../../frontend/src/components/AccessibleDialog";
 import { marketNumber, marketTime } from "../../../frontend/src/features/market/marketPresentation";
 import { AdminSnapshotPanel } from "./AdminSnapshotPanel";
+import { AdminFinancialPanel, AdminNewsPanel, AdminServicesPanel } from "./AdminSourcesPanels";
 
-const tabs = [{id:"overview",label:"Tổng quan",icon:Activity},{id:"checkpoints",label:"Chất lượng & thử lại",icon:ListChecks},{id:"snapshots",label:"Snapshot & ETL",icon:Database},{id:"audit",label:"Nhật ký quản trị",icon:History}];
+const tabs = [
+  { id: "overview", label: "Tổng quan", icon: Activity },
+  { id: "checkpoints", label: "Chất lượng & thử lại", icon: ListChecks },
+  { id: "snapshots", label: "Snapshot & ETL", icon: Database },
+  { id: "financial", label: "Kho BCTC", icon: FileText },
+  { id: "news", label: "Nguồn Tin tức", icon: Newspaper },
+  { id: "services", label: "Tình trạng dịch vụ", icon: Server },
+  { id: "audit", label: "Nhật ký quản trị", icon: History },
+];
 const phases:Record<string,string> = {ready:"Đã thu thập xong phạm vi",partial:"Còn mã cần thử lại",starting:"Đang khởi động",discovering:"Đang khám phá mã",backfilling:"Đang nạp lịch sử",checking:"Đang kiểm tra",retrying:"Đang chờ thử lại",waiting_configuration:"Cần cấu hình nguồn",stopped:"Đã dừng",not_started:"Chưa khởi động"};
 const outcomes:Record<string,string> = {success:"Thành công",denied:"Từ chối",queued:"Đã xếp lượt",no_change:"Không thay đổi"};
 const actions:Record<string,string> = {login:"Đăng nhập",logout:"Đăng xuất",retry_failed_symbols:"Yêu cầu thử lại mã lỗi"};
@@ -27,7 +36,7 @@ export function AdminPage() {
   }
   if(session.data) return <AdminWorkspace session={session.data}/>;
   return <main className="page-shell concept-page admin-page">
-    <header className="concept-page-heading"><div><p className="concept-eyebrow">Khu vực riêng cho người vận hành</p><h1>Quản trị hệ thống</h1><p className="concept-page-subtitle">Quản lý dữ liệu thị trường và theo dõi thu thập tập trung.</p></div><span className="concept-source-state"><ShieldCheck size={16}/> Xác thực độc lập</span></header>
+    <header className="concept-page-heading"><div><p className="concept-eyebrow">Khu vực riêng cho người vận hành</p><h1>Quản trị hệ thống</h1><p className="concept-page-subtitle">Theo dõi kho dữ liệu và tình trạng dịch vụ Astro Fi.</p></div><span className="concept-source-state"><ShieldCheck size={16}/> Xác thực độc lập</span></header>
     <div className="admin-access-layout"><section className="panel admin-login-panel"><LockKeyhole size={26}/><h2>Đăng nhập quản trị</h2>
       {access.isPending||session.isPending?<p role="status">Đang kiểm tra quyền truy cập…</p>:access.isError||session.isError?<div className="notice error" role="alert"><p>Chưa kiểm tra được khu quản trị.</p><button className="secondary-button" onClick={()=>{void access.refetch();void session.refetch();}}>Thử lại</button></div>:!access.data?.configured?<div className="notice warning"><h3>Chưa thiết lập quản trị</h3><p>Người sở hữu máy chủ cần chạy <code>Admin.ps1 -Local</code> để tự đặt mật khẩu, rồi khởi động lại ứng dụng.</p><p>Hệ thống không có mật khẩu mặc định và không dùng khóa SSI để đăng nhập.</p></div>:<form onSubmit={login}>
         <label htmlFor="admin-username">Tên đăng nhập<input id="admin-username" value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" maxLength={64} required disabled={busy}/></label>
@@ -50,7 +59,7 @@ function AdminWorkspace({session}:{session:AdminSession}) {
   async function logout(){setBusy(true);setError("");try{await adminApi.logout(session.csrf_token);cache.setQueryData(["admin","session"],null);cache.removeQueries({predicate:q=>q.queryKey[0]==="admin"&&q.queryKey[1]!=="session"});}catch(cause){setError(cause instanceof Error?cause.message:"Chưa đăng xuất được.");}finally{setBusy(false);}}
   const state=status.data?.market;
   return <main className="page-shell concept-page admin-page">
-    <header className="concept-page-heading"><div><p className="concept-eyebrow">Bảng điều khiển vận hành</p><h1>Quản trị hệ thống</h1><p className="concept-page-subtitle">Dữ liệu thị trường chung · cổ phiếu HOSE / HNX / UPCOM</p></div><div className="admin-header-actions"><span className="admin-principal"><ShieldCheck size={15}/>{session.username}</span><button className="secondary-button" onClick={logout} disabled={busy}><LogOut size={16}/>{busy?"Đang đăng xuất…":"Đăng xuất"}</button></div></header>
+    <header className="concept-page-heading"><div><p className="concept-eyebrow">Bảng điều khiển vận hành</p><h1>Quản trị hệ thống</h1><p className="concept-page-subtitle">Dữ liệu thị trường, báo cáo tài chính và tin tức</p></div><div className="admin-header-actions"><span className="admin-principal"><ShieldCheck size={15}/>{session.username}</span><button className="secondary-button" onClick={logout} disabled={busy}><LogOut size={16}/>{busy?"Đang đăng xuất…":"Đăng xuất"}</button></div></header>
     <div className="admin-session-note"><LockKeyhole size={15}/><span>Phiên tối đa đến {marketTime(session.expires_at)}; tự khóa sau {session.idle_minutes} phút không có thao tác thay đổi. Polling không kéo dài phiên.</span></div>
     <nav className="admin-section-nav" aria-label="Các phần quản trị">{tabs.map(({id,label,icon:Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>setTab(id)}><Icon size={17}/>{label}</button>)}</nav>
     {error&&<p className="notice error" role="alert">{error}</p>}
@@ -63,6 +72,9 @@ function AdminWorkspace({session}:{session:AdminSession}) {
     </>}
     {tab==="checkpoints"&&<Checkpoints session={session}/>}
     {tab==="snapshots"&&<div className="market-research-section admin-snapshots"><AdminSnapshotPanel/></div>}
+    {tab==="financial"&&<AdminFinancialPanel/>}
+    {tab==="news"&&<AdminNewsPanel/>}
+    {tab==="services"&&<AdminServicesPanel/>}
     {tab==="audit"&&<AuditLog/>}
   </main>;
 }

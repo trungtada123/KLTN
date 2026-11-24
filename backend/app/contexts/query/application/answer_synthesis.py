@@ -13,6 +13,9 @@ from app.contexts.query.application.answer_synthesis_evidence import (
     summary_is_limited,
     synthesis_evidence,
 )
+from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiRateLimitError
+from app.core.config import get_settings
+from app.core.operations_status import record_gemini_stage
 
 _KINDS = ["number", "excerpt", "compare", "market_session_compare", "market_column_compare",
           "market_magnitude_compare", "market_row_compare", "market_open_close_change", "sign_change", "explanation"]
@@ -582,6 +585,13 @@ async def synthesize_answer(
     request_timeout_seconds: float = 24.0,
 ) -> tuple[dict | None, str | None]:
     """Make one bounded call. Preserve the verified branch output on failure."""
+    attempted = False
+    models = []
+
+    def record(status: str, error: Exception | None = None) -> None:
+        model = models[-1]["model"] if models else get_settings().gemini_model
+        record_gemini_stage("synthesis", status, error=error, model=model)
+
     try:
         evidence = synthesis_evidence(sections)
         if not evidence:
@@ -611,12 +621,13 @@ async def synthesize_answer(
                     and trace.get("sql_origin") == "model" and trace.get("status") == "COMPLETED"):
                 market_editor = getattr(gateway, "generate_for_market", None)
         async with asyncio.timeout(remaining):
+            attempted = True
             gateway._allow(user_id, calls=1)
             options = {"response_schema": _SCHEMA, "max_output_tokens": 1200}
             if market_editor is None:
                 draft = await gateway._generate(prompt, **options)
             else:
-                draft = await market_editor(prompt, timeout_seconds=remaining, **options)
+                draft = await market_editor(prompt, timeout_seconds=remaining, audit=models, **options)
         result = _render_draft(draft, evidence, question=payload["question"])
         if limited:
             result.pop("market_session_comparison", None)
@@ -629,12 +640,20 @@ async def synthesize_answer(
                for section in sections):
             result.pop("market_session_comparison", None)
             result["answer"] += "\n\nCác yêu cầu còn giới hạn và nguồn chi tiết nằm bên dưới."
+        record("ok")
         return result, None
     except asyncio.CancelledError:
         raise
-    except TimeoutError:
+    except TimeoutError as exc:
+        if attempted:
+            record("timeout", exc)
         return None, "query_synthesis_timeout"
-    except (ArithmeticError, KeyError, TypeError, ValueError):
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        if attempted:
+            record("rejected", exc)
         return None, "query_synthesis_rejected"
-    except Exception:
+    except Exception as exc:
+        if attempted:
+            status = "rate_limited" if isinstance(exc, GeminiRateLimitError) else "failed"
+            record(status, exc)
         return None, "query_synthesis_unavailable"

@@ -7,6 +7,49 @@ export class AdminApiError extends Error {
 export type AdminSession = {username:string;csrf_token:string;expires_at:string;idle_minutes:number};
 export type AdminCheckpoint = {ticker:string;exchange:string;status:string;rows:number;last_success_at:string|null;next_retry_at:string|null;error_code:string|null;rejected_count:number};
 export type AdminAudit = {id:string;created_at:string;actor:string|null;action:string;outcome:string;targets:string[]};
+type Observation = { status: string; observed_at: string | null };
+type FinancialWorker = Observation & { startup_status: string | null };
+export type AdminNewsObservation = Observation & { last_status: string | null; last_success_at: string | null;
+  checked_count: number | null; success_count: number | null; error_code: string | null };
+export type AdminFinancialScope = "" | "separate" | "consolidated" | "combined" | "unknown";
+export type AdminFinancialCatalog = {
+  observed_at: string;
+  catalog_status: string;
+  worker: FinancialWorker;
+  release: { manifest_sha256: string; exact_index_sha256: string | null; index_state: string; document_count: number } | null;
+  update: { observed_at: string; status: string; verified_count: number | null; error_count: number | null;
+    served_manifest?: string | null } | null;
+  items: {
+    document_id: string; ticker: string | null; title: string; period: string | null;
+    period_end: string | null; scope: string | null; provenance: string; sha256: string;
+    current: boolean; index_state: string; pdf_url: string | null;
+  }[];
+  total: number; offset: number; limit: number;
+};
+export type AdminNewsSources = {
+  observed_at: string;
+  sources: { source_id: string; name: string; article_count: number;
+    latest_ingested_at: string | null; latest_published_at: string | null;
+    rss_configured?: boolean; rss_worker?: AdminNewsObservation; live_rss?: AdminNewsObservation }[];
+  total: number;
+  rss: Observation & { cycle_id: string | null; completed_at: string | null; next_due_at: string | null;
+    new_urls: number | null; new_versions: number | null; ingested_count: number | null;
+    rejected_articles: number | null; warning_codes: string[]; dataset_snapshot_id: string | null };
+  web_search: Observation;
+  web_search_providers?: (AdminNewsObservation & { provider: string })[];
+};
+export type AdminServiceStatus = {
+  checked_at: string;
+  ssi: {
+    history: Observation & { snapshot_id: string | null; as_of: string | null };
+    realtime: Observation & { stream_state: string | null; last_trade_at: string | null };
+  };
+  financial: FinancialWorker;
+  gemini: Observation & { configured: boolean | null; model: string | null; fallback_model: string | null;
+    config_observed_at: string | null;
+    stages: (Observation & { stage: string; last_status: string | null; error_code: string | null;
+      http_status: number | null; model: string | null })[] };
+};
 async function request<T>(path:string,init:RequestInit={}):Promise<T> {
   const response = await fetch(`${apiBase}/admin${path}`,{...init,credentials:"same-origin",cache:"no-store"});
   if(!response.ok) {
@@ -30,4 +73,11 @@ export const adminApi = {
   snapshots:()=>request<{mode:string;snapshots:MarketSnapshot[]}>("/market/snapshots"),
   etlRuns:()=>request<{scope:string;runs:MarketEtlRun[]}>("/market/etl-runs"),
   snapshotHistory:(id:string,ticker:string)=>request<{dataset_snapshot_id:string;ticker:string;snapshot:MarketSnapshot;bars:MarketBar[]}>(`/market/snapshots/${encodeURIComponent(id)}/history/${encodeURIComponent(ticker)}`),
+  financialCatalog: (filters: { ticker: string; period: string; scope: AdminFinancialScope }, offset: number) => {
+    const params = new URLSearchParams({ offset: String(offset), limit: "25" });
+    for (const [key, value] of Object.entries(filters)) if (value.trim()) params.set(key, value.trim());
+    return request<AdminFinancialCatalog>(`/financial/catalog?${params}`);
+  },
+  newsSources: (offset: number) => request<AdminNewsSources>(`/news/sources?offset=${offset}&limit=25`),
+  services: () => request<AdminServiceStatus>("/services/status"),
 };

@@ -1,0 +1,11 @@
+services:
+  admin-api:
+    environment:
+      ADMIN_FINANCIAL_RELEASE: /srv/financial/release/release.json
+    volumes:
+      - type: bind
+        source: ${BCTC_RELEASE_DIR:?Set BCTC_RELEASE_DIR to the extracted financial release}
+        target: /srv/financial/release
+        read_only: true
+        bind:
+          create_host_path: false

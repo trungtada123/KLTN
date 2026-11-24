@@ -43,6 +43,7 @@ from app.contexts.news.infrastructure.artifacts import (
     NewsArtifactStore,
     extract_event_annotations,
 )
+from app.contexts.news.infrastructure.operations_observations import observe_rss, observe_web
 from app.contexts.news.infrastructure.retrieval import (
     _exact_status_quote,
     _matches_query,
@@ -912,6 +913,7 @@ class SearxNGSearchProvider:
             or parts.query
             or parts.fragment
         ):
+            observe_web("searxng", "failed", "invalid_configuration")
             return [], ["SearxNG discovery configuration is invalid."]
         # This endpoint is operator-configured and may be a local Compose service.
         # Its returned article URLs still pass the strict publisher allowlist.
@@ -939,18 +941,32 @@ class SearxNGSearchProvider:
                     for search_query, group in task_specs
                 ]
                 outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-        except (httpx.HTTPError, TimeoutError, ValueError):
+        except asyncio.CancelledError:
+            observe_web("searxng", "timeout", "provider_timeout")
+            raise
+        except (httpx.TimeoutException, TimeoutError):
+            observe_web("searxng", "timeout", "provider_timeout")
+            return [], ["SearxNG discovery provider failed."]
+        except (httpx.HTTPError, ValueError):
+            observe_web("searxng", "failed", "provider_failed")
             return [], ["SearxNG discovery provider failed."]
         results: list[DiscoveryResult] = []
         warnings: list[str] = []
         for (_, group), outcome in zip(task_specs, outcomes, strict=True):
             group_name = "official sources" if group[0].source_type == "primary" else "publishers"
             if isinstance(outcome, BaseException):
+                if isinstance(outcome, (httpx.TimeoutException, TimeoutError, asyncio.CancelledError)):
+                    observe_web("searxng", "timeout", "provider_timeout")
+                else:
+                    observe_web("searxng", "failed", "provider_failed")
                 warnings.append(f"SearxNG discovery failed for {group_name}.")
             else:
                 results.extend(outcome)
                 if getattr(outcome, "search_incomplete", False):
+                    observe_web("searxng", "partial", "provider_incomplete")
                     warnings.append(f"SearxNG discovery incomplete for {group_name}.")
+                else:
+                    observe_web("searxng", "ok")
         return results, warnings
 
     async def _search_group(
@@ -1944,17 +1960,28 @@ class LiveNewsCollector:
             _RSS_CACHE[feed_url] = (now, results)
             return results
 
-        fetched = await fetcher.get(
-            feed_url,
-            source,
-            max_bytes=MAX_RSS_BYTES,
-            if_none_match=record.etag if record else None,
-            if_modified_since=record.last_modified if record else None,
-        )
+        try:
+            fetched = await fetcher.get(
+                feed_url,
+                source,
+                max_bytes=MAX_RSS_BYTES,
+                if_none_match=record.etag if record else None,
+                if_modified_since=record.last_modified if record else None,
+            )
+            if fetched.status_code == 304:
+                if record is None:
+                    raise NewsProviderError("publisher returned 304 without a saved RSS feed")
+                results = self._decode_discoveries(record.payload, source)
+            else:
+                results = _parse_rss_feed(fetched.body, source)
+        except (httpx.TimeoutException, TimeoutError, asyncio.CancelledError):
+            observe_rss(source.id, "timeout", "provider_timeout")
+            raise
+        except Exception:
+            observe_rss(source.id, "failed", "provider_failed")
+            raise
+        observe_rss(source.id, "ok")
         if fetched.status_code == 304:
-            if record is None:
-                raise NewsProviderError("publisher returned 304 without a saved RSS feed")
-            results = self._decode_discoveries(record.payload, source)
             self.fetch_cache.put(
                 "rss",
                 feed_url,
@@ -1964,7 +1991,6 @@ class LiveNewsCollector:
                 checked_at=self._now_utc(),
             )
         else:
-            results = _parse_rss_feed(fetched.body, source)
             payload = self._encode_discoveries(results)
             self.fetch_cache.put(
                 "rss",

@@ -13,6 +13,8 @@ from app.contexts.query.infrastructure.market_sql_execution import _bounded_rows
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable, GeminiRateLimitError
 from app.contexts.query.application.progress import report_progress
+from app.core.config import get_settings
+from app.core.operations_status import record_gemini_stage
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -151,12 +153,24 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
     async def generate(phase, *, samples, previous_draft=None, feedback=None):
         attempts = []
         model_attempts[phase] = attempts
-        return await generate_market_query(
-            market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-            market_samples=samples, gateway=gateway, user_id=user_id,
-            previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
-            review=phase == "review",
-        )
+        try:
+            draft = await generate_market_query(
+                market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
+                market_samples=samples, gateway=gateway, user_id=user_id,
+                previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
+                review=phase == "review",
+            )
+        except (TimeoutError, ValueError, GeminiRateLimitError, GeminiUnavailable) as exc:
+            status = {
+                TimeoutError: "timeout", GeminiRateLimitError: "rate_limited", ValueError: "rejected",
+            }
+            outcome = next((name for kind, name in status.items() if isinstance(exc, kind)), "failed")
+            model = attempts[-1]["model"] if attempts else get_settings().gemini_model
+            record_gemini_stage(f"sql_{phase}", outcome, error=exc, model=model)
+            raise
+        model = attempts[-1]["model"] if attempts else get_settings().gemini_model
+        record_gemini_stage(f"sql_{phase}", "ok", model=model)
+        return draft
 
     try:
         async with engine.connect() as connection:

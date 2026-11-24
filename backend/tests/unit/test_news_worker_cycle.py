@@ -8,6 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 from app.contexts.news.domain.models import NewsDocument, content_sha256
+from app.contexts.news.infrastructure.operations_observations import (
+    observe_rss,
+    read_news_observations,
+)
 from app.contexts.news.infrastructure.providers import (
     CollectionResult,
     LiveNewsCollector,
@@ -103,12 +107,14 @@ async def test_refresh_counts_reuse_and_rejected_from_collector_without_model(tm
 
     class Collector:
         async def collect(self, question, existing):
+            observe_rss("vnexpress", "ok")
             return CollectionResult(
                 [], [], {"reused_cached": 3, "rejected_articles": 2, "article_requests": 4}
             )
 
     result = await refresh_news(
-        settings=Settings(_env_file=None, news_artifact_dir=str(tmp_path)),
+        settings=Settings(_env_file=None, news_artifact_dir=str(tmp_path),
+                          operations_status_dir=tmp_path / "operations"),
         collector=Collector(),
         factory=sessionmaker(engine),
     )
@@ -117,6 +123,9 @@ async def test_refresh_counts_reuse_and_rejected_from_collector_without_model(tm
     assert result["new_urls"] == 0
     assert result["new_versions"] == 0
     assert result["gemini_calls"] == result["search_calls"] == 0
+    observed = read_news_observations(tmp_path / "operations")
+    assert list(observed) == [("rss_worker", "vnexpress")]
+    assert observed["rss_worker", "vnexpress"]["status"] == "ok"
 
 
 @pytest.mark.asyncio

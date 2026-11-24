@@ -15,6 +15,7 @@ from app.contexts.news.application.service import NewsService
 from app.contexts.news.application.source_status import discovery_outcome, ingestion_progress
 from app.contexts.news.domain.models import NewsQuery
 from app.contexts.news.infrastructure.llm_ranking import prepare_news_ranker
+from app.contexts.news.infrastructure.operations_observations import NewsObservationBatch
 from app.contexts.news.infrastructure.providers import LiveNewsCollector
 from app.contexts.news.infrastructure.repository import (
     NewsSnapshotNotFound,
@@ -154,12 +155,15 @@ async def answer_news_request(
                 "Tìm qua RSS và tìm kiếm; tái sử dụng bài đã xử lý khi còn mới.",
             )
             try:
-                collected = await asyncio.wait_for(
-                    collector(
-                        settings.news_searxng_url, settings.news_max_articles, str(artifact_root)
-                    ).collect(query, existing_documents=documents),
-                    timeout=settings.news_timeout_seconds,
-                )
+                async with NewsObservationBatch(
+                    getattr(settings, "operations_status_dir", None), "live_rss"
+                ):
+                    collected = await asyncio.wait_for(
+                        collector(
+                            settings.news_searxng_url, settings.news_max_articles, str(artifact_root)
+                        ).collect(query, existing_documents=documents),
+                        timeout=settings.news_timeout_seconds,
+                    )
                 incoming, provider_warnings = collected
                 ingestion = classify_ingestion(incoming, documents)
                 warnings.extend(provider_warnings)
