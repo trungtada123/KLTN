@@ -113,6 +113,10 @@ change these rules. Use numeric precision and NULLIF for division by zero.
 Apply NULLIF only to the denominator when guarding division. A valid zero
 observation (for example high equals low) contributes zero to an average.
 When reporting a sample count, count the same valid values used by the average.
+Separate the observed field from the aggregation or ranking. For example,
+"đóng cửa cao nhất" means the maximum of daily closing prices with its date,
+not the maximum intraday high. "Khối lượng bình quân" averages daily share
+volume. Use the same observed field for period baseline and endpoint comparisons.
 Use explicit JOIN ... ON or JOIN ... USING for related rows. For an intentional
 Cartesian product, such as combining two single-row aggregates, spell out
 CROSS JOIN. Do not use comma-separated relations or NATURAL JOIN.
@@ -196,6 +200,10 @@ For increases and decreases, preserve direction and the requested baseline.
 For the strongest movement, use magnitude if the user asks about volatility,
 and signed change if they ask for the largest increase. For breadth, require
 both non-null closes and the requested asset type before classifying unchanged.
+For peak close, trace the actual expression and sort key to close. A reference
+to close elsewhere in the query does not correct a peak computed from high.
+Check derived values as well as displayed operands: do not use COALESCE(value,0)
+to create a difference when an observed closing price or trading volume is missing.
 """
     if repair_feedback is not None:
         payload["execution_feedback"] = {

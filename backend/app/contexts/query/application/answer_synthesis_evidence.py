@@ -89,11 +89,11 @@ def _context(task):
     )
 
 
-def market_empty_message(task):
+def market_empty_message(task, question: str | None = None):
     window = _dict(task.get("time_scope"))
     day = _iso(window.get("date"), day=True) if window.get("kind") == "date" else None
-    if day is None and window.get("kind") in {None, "unspecified"}:
-        request = parse_price_request(_text(task.get("interpreted_question"), 8000) or "")
+    if day is None:
+        request = parse_price_request(question or _text(task.get("interpreted_question"), 8000) or "")
         day = request.requested_date.isoformat() if request.requested_date else None
     tickers = [_symbol(_dict(entity).get("ticker")) for entity in _items(task.get("entities"), 10)]
     tickers = list(dict.fromkeys(filter(None, tickers)))
@@ -119,7 +119,7 @@ def _market_query(section, task):
     session_columns = _dict(trace.get("same_session_columns"))
     if table.get("rows") == []:
         yield ("empty",), {"kind": "passage", "required": True,
-            "text": market_empty_message(task),
+            "text": _text(section.get("market_empty_message")) or market_empty_message(task),
             "source": {"name": "SSI FCData · SQL"}}
         return
     for index, row in enumerate(_items(table.get("rows"), 501)):

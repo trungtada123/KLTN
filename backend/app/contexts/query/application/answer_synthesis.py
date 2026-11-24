@@ -13,7 +13,7 @@ from app.contexts.query.application.answer_synthesis_evidence import (
 )
 
 _KINDS = ["number", "excerpt", "compare", "market_session_compare", "market_column_compare",
-          "market_magnitude_compare", "market_open_close_change", "sign_change", "explanation"]
+          "market_magnitude_compare", "market_row_compare", "market_open_close_change", "sign_change", "explanation"]
 _SCHEMA = {
     "type": "OBJECT",
     "required": ["paragraphs"],
@@ -53,7 +53,9 @@ Chỉ trả JSON theo schema. Mỗi đoạn cần dẫn ref của bằng chứng
   phạm vi phù hợp theo câu hỏi. Nếu hỏi mã nào biến động mạnh hơn bất kể chiều,
   dùng market_magnitude_compare cho cột tỷ lệ thay đổi có dấu. Hệ thống diễn đạt
   thứ tự theo số đã truy vấn. Không khẳng định các mã có cùng tập phiên chỉ vì
-  câu hỏi cùng nói N phiên. Với câu hỏi giá tăng hay giảm so với mở cửa,
+  câu hỏi cùng nói N phiên. Nếu hai giá trị cần so nằm ở hai cột trong cùng một
+  dòng, cùng đơn vị và cùng một cột nguồn, dùng market_row_compare với hai ref.
+  Với câu hỏi giá tăng hay giảm so với mở cửa,
   dùng market_open_close_change theo thứ tự ref giá mở cửa, giá đóng cửa,
   chênh lệch SQL của cùng một dòng. Bao phủ mọi ref số. Ref đã dùng trong một
   đoạn so sánh không cần lặp lại thành đoạn number riêng.
@@ -261,7 +263,25 @@ def _market_column_compare(first: dict, second: dict, *, magnitude: bool) -> str
     return " ".join((_number(first), _number(second), conclusion))
 
 
-def _market_open_close_change(opening: dict, closing: dict, difference: dict) -> str:
+def _market_row_compare(first: dict, second: dict) -> str:
+    if (
+        any(fact.get("kind") != "number" or fact.get("service") != "market"
+            or fact.get("operation") != "query" or fact.get("result_row") is None
+            or not fact.get("result_column") or not fact.get("metric") for fact in (first, second))
+        or first["result_column"] == second["result_column"]
+        or first["metric"] == second["metric"]
+        or any(first.get(key) != second.get(key) for key in ("task_id", "result_row", "unit", "column_sources"))
+        or len(first.get("column_sources") or ()) != 1
+    ):
+        raise ValueError("row comparison needs two observations of the same source field")
+    left, right = (Decimal(fact["value"]) for fact in (first, second))
+    if left == right:
+        return " ".join((_number(first), _number(second), "Hai giá trị bằng nhau."))
+    high, low = (first, second) if left > right else (second, first)
+    return " ".join((_number(first), _number(second), f"{high['metric']} cao hơn {low['metric']}."))
+
+
+def _market_open_close_conclusion(opening: dict, closing: dict, difference: dict) -> str:
     if (
         any(fact.get("kind") != "number" or fact.get("service") != "market"
             or fact.get("operation") != "query" or not fact.get("ticker")
@@ -279,8 +299,25 @@ def _market_open_close_change(opening: dict, closing: dict, difference: dict) ->
     direction = "không đổi" if not delta else (
         ("tăng " if delta > 0 else "giảm ") + _display_amount(abs(delta), _display_unit(difference["unit"]))
     )
-    conclusion = f"{opening['ticker']} đóng cửa {direction} so với lúc mở cửa."
-    return " ".join((_number(opening), _number(closing), conclusion))
+    return f"{opening['ticker']} đóng cửa {direction} so với lúc mở cửa."
+
+
+def market_intraday_conclusion(evidence: list[dict]) -> str | None:
+    """Describe a single source row when all three values independently agree."""
+    facts = [fact for fact in evidence if fact.get("service") == "market"
+             and fact.get("operation") == "query" and fact.get("kind") == "number"]
+    if not facts or any(fact.get("result_row") != 0 for fact in facts):
+        return None
+    sources = [set(fact.get("column_sources") or ()) for fact in facts]
+    required = ({"price_bars.open"}, {"price_bars.close"}, {"price_bars.open", "price_bars.close"})
+    parts = [[fact for fact, source in zip(facts, sources, strict=True) if source == expected]
+             for expected in required]
+    if any(len(part) != 1 for part in parts):
+        return None
+    try:
+        return _market_open_close_conclusion(*(part[0] for part in parts))
+    except (ArithmeticError, ValueError):
+        return None
 
 
 def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:
@@ -327,7 +364,8 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
             raise ValueError("invalid synthesis paragraph")
         kind, refs = block.get("kind"), block.get("refs")
         min_refs = {"compare": 2, "market_session_compare": 2, "market_column_compare": 2,
-                    "market_magnitude_compare": 2, "market_open_close_change": 3}.get(kind, 1)
+                    "market_magnitude_compare": 2, "market_row_compare": 2,
+                    "market_open_close_change": 3}.get(kind, 1)
         max_refs = 4 if kind == "market_session_compare" else min_refs
         if (
             kind not in _KINDS or not isinstance(refs, list)
@@ -377,8 +415,12 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
             line = _market_column_compare(*facts, magnitude=kind == "market_magnitude_compare")
             covered_numbers.update(refs)
             compared_market_refs.update(refs)
+        elif kind == "market_row_compare":
+            line = _market_row_compare(*facts)
+            covered_numbers.update(refs)
+            compared_market_refs.update(refs)
         elif kind == "market_open_close_change":
-            line = _market_open_close_change(*facts)
+            line = " ".join((_number(facts[0]), _number(facts[1]), _market_open_close_conclusion(*facts)))
             covered_numbers.update(refs)
             compared_market_refs.update(refs)
         elif kind == "sign_change":

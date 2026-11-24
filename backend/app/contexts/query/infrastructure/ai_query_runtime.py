@@ -15,7 +15,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
-from app.contexts.query.application.answer_synthesis import synthesize_answer
+from app.contexts.query.application.answer_synthesis import market_intraday_conclusion, synthesize_answer
 from app.contexts.query.application.answer_synthesis_evidence import (
     market_empty_message, summary_is_limited, synthesis_evidence,
 )
@@ -511,7 +511,8 @@ def question_led_market_plan(plan: QueryPlan, *, scoped_close: bool = False) -> 
 
 
 def render_market_section(
-    task, section: dict, currencies: dict | None = None, asset_types: dict | None = None
+    task, section: dict, currencies: dict | None = None, asset_types: dict | None = None,
+    *, original_question: str | None = None,
 ) -> dict:
     if "market_query" in section:
         table = section["market_query"]
@@ -530,7 +531,9 @@ def render_market_section(
             if used < requested:
                 answer += f" Nguồn SSI chỉ có {used}/{requested} phiên đủ dữ liệu để tính."
             return {**section, "answer": answer, "claims": []}
-        answer = market_empty_message(task.model_dump(mode="json"))
+        may_be_empty = not rows
+        answer = market_empty_message(task.model_dump(mode="json"), original_question) if may_be_empty else ""
+        empty_evidence = {"market_empty_message": answer} if may_be_empty else {}
         if rows:
             answer = f"Tìm thấy {len(rows)} dòng dữ liệu thị trường."
         # Keep verified cells visible to clients without a table renderer.
@@ -571,7 +574,7 @@ def render_market_section(
             answer += " Lượt này chưa cập nhật được SSI. Kết quả dựa trên dữ liệu đã công bố."
         elif update.get("refresh_queued"):
             answer += " Đã xếp hàng cập nhật SSI. Kết quả hiện dùng dữ liệu đã công bố."
-        return {**section, "answer": answer, "claims": []}
+        return {**section, **empty_evidence, "answer": answer, "claims": []}
     result = section.get("market", {})
     update = section.get("source_update", {})
     entities = result.get("entities", {})
@@ -1323,6 +1326,7 @@ async def execute_owned_ai_query(
                     for entity in context["entities"]
                     if entity.get("ticker")
                 },
+                original_question=plan.original_question if standalone_market_query else None,
             )
             report_progress(
                 "market",
@@ -1700,6 +1704,8 @@ async def execute_owned_ai_query(
                 and sections[0]["status"] == "complete"
                 and (sections[0].get("market_query") or {}).get("rows") == []
             )
+            if market_rows_ready and (conclusion := market_intraday_conclusion(synthesis_evidence(synthesis_sections))):
+                base["answer"] += "\n\n" + conclusion
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
             report_progress(

@@ -45,8 +45,23 @@ def test_intraday_direction_checks_both_source_fields_and_the_difference():
     answer = synthesis._render_draft(draft, evidence)["answer"]
     assert "ZZZ đóng cửa giảm 50 đồng/cổ phiếu" in answer
     assert answer.count("1.150 đồng/cổ phiếu") == 1
+    assert synthesis.market_intraday_conclusion(evidence) == "ZZZ đóng cửa giảm 50 đồng/cổ phiếu so với lúc mở cửa."
     evidence[2]["value"] = "50"
+    assert synthesis.market_intraday_conclusion(evidence) is None
     with pytest.raises(ValueError, match="disagrees"):
+        synthesis._render_draft(draft, evidence)
+
+
+def test_same_row_market_comparison_rejects_incommensurate_source_fields():
+    fields = dict(operation="query", result_row=0, unit="cổ phiếu", column_sources=["price_bars.volume"])
+    evidence = [
+        _number("E1", None, value="1200", metric="Khối lượng AAA", result_column="aaa_volume", **fields),
+        _number("E2", None, value="1550", metric="Khối lượng BBB", result_column="bbb_volume", **fields),
+    ]
+    draft = _draft({"kind": "market_row_compare", "refs": ["E1", "E2"]})
+    assert "Khối lượng BBB cao hơn Khối lượng AAA" in synthesis._render_draft(draft, evidence)["answer"]
+    evidence[1]["column_sources"] = ["price_bars.value"]
+    with pytest.raises(ValueError, match="same source field"):
         synthesis._render_draft(draft, evidence)
 
 
