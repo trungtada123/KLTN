@@ -55,7 +55,8 @@ Chỉ trả JSON theo schema. Mỗi đoạn cần dẫn ref của bằng chứng
   thứ tự theo số đã truy vấn. Không khẳng định các mã có cùng tập phiên chỉ vì
   câu hỏi cùng nói N phiên. Với câu hỏi giá tăng hay giảm so với mở cửa,
   dùng market_open_close_change theo thứ tự ref giá mở cửa, giá đóng cửa,
-  chênh lệch SQL của cùng một dòng. Bao phủ mọi ref số.
+  chênh lệch SQL của cùng một dòng. Bao phủ mọi ref số. Ref đã dùng trong một
+  đoạn so sánh không cần lặp lại thành đoạn number riêng.
 - Bằng chứng required=true mô tả dữ liệu thiếu hoặc kết quả rỗng: bắt buộc có
   đoạn excerpt trích đúng thông báo đó, không được bỏ qua để chỉ nêu số có sẵn.
 - sign_change: một ref kết quả trừ BCTC có hai operand_refs, chỉ dùng khi cần
@@ -319,6 +320,8 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
     used, paragraphs, seen = [], [], set()
     covered_numbers = set()
     session_comparison_refs = set()
+    compared_market_refs = set()
+    number_lines = {}
     for block in blocks:
         if not isinstance(block, dict) or set(block) - {"kind", "refs", "excerpt"}:
             raise ValueError("invalid synthesis paragraph")
@@ -373,9 +376,11 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         elif kind in {"market_column_compare", "market_magnitude_compare"}:
             line = _market_column_compare(*facts, magnitude=kind == "market_magnitude_compare")
             covered_numbers.update(refs)
+            compared_market_refs.update(refs)
         elif kind == "market_open_close_change":
             line = _market_open_close_change(*facts)
             covered_numbers.update(refs)
+            compared_market_refs.update(refs)
         elif kind == "sign_change":
             line, operands = _sign_change(first, by_ref)
             facts.extend(operands)
@@ -383,6 +388,8 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         else:
             raise ValueError("paragraph disagrees with referenced evidence")
         used.extend(fact["ref"] for fact in facts)
+        if kind == "number":
+            number_lines[len(paragraphs)] = first["ref"]
         paragraphs.append(line)
     if {by_ref[ref]["task_id"] for ref in used} != {row["task_id"] for row in evidence}:
         raise ValueError("synthesis omitted a task with verified evidence")
@@ -392,7 +399,8 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         raise ValueError("synthesis omitted a required data limitation")
     if any(used.count(ref) != 1 for ref in session_comparison_refs):
         raise ValueError("synthesis repeated a same-session price")
-    answer = "\n\n".join(paragraphs)
+    answer = "\n\n".join(line for index, line in enumerate(paragraphs)
+                         if number_lines.get(index) not in compared_market_refs)
     if len(answer) > 2200:
         raise ValueError("synthesis exceeds display budget")
     result = {"answer": answer, "source_refs": list(dict.fromkeys(used))}

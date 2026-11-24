@@ -88,7 +88,9 @@ even when it can be inferred from another displayed value. Do not convert a
 requested output calculation into an unrequested filter.
 For a comparison, return the comparable numeric values and the requested
 differences or rates. Include the observed session or range and source ticker
-when applicable. Keep conclusions in the answer layer: do not return prose
+when applicable. For the same metric over multiple tickers, keep one row per
+ticker with a shared numeric column instead of one value column per ticker.
+Keep conclusions in the answer layer: do not return prose
 about which row won, invented explanation columns or text telling the user that
 values are equal. Use data categories only when they are part of the question.
 Write interpretation, assumptions and column descriptions in Vietnamese. Keep

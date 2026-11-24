@@ -1695,6 +1695,11 @@ async def execute_owned_ai_query(
                 and (sections[0].get("sql_trace") or {}).get("sql_origin") == "model"
                 and bool((sections[0].get("market_query") or {}).get("rows"))
             )
+            market_empty_verified = (
+                standalone_market_query and len(sections) == 1
+                and sections[0]["status"] == "complete"
+                and (sections[0].get("market_query") or {}).get("rows") == []
+            )
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
             report_progress(
@@ -1735,7 +1740,7 @@ async def execute_owned_ai_query(
                     sections[0]["warnings"].append("market_interpretation_unavailable")
                     base["answer"] += "\n\nĐã có kết quả từ SQL. Phần diễn giải tự động chưa hoàn tất."
                 elif (
-                    synthesis is None and close_fallback is None
+                    synthesis is None and close_fallback is None and not market_empty_verified
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):
                     base["status"] = "partial"

@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import islice
 from zoneinfo import ZoneInfo
 
+from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.query.application.query_plan import FINANCIAL_FACTOR_PATTERN
 
 _USABLE = ("complete", "partial", "source_limited")
@@ -91,6 +92,9 @@ def _context(task):
 def market_empty_message(task):
     window = _dict(task.get("time_scope"))
     day = _iso(window.get("date"), day=True) if window.get("kind") == "date" else None
+    if day is None and window.get("kind") in {None, "unspecified"}:
+        request = parse_price_request(_text(task.get("interpreted_question"), 8000) or "")
+        day = request.requested_date.isoformat() if request.requested_date else None
     tickers = [_symbol(_dict(entity).get("ticker")) for entity in _items(task.get("entities"), 10)]
     tickers = list(dict.fromkeys(filter(None, tickers)))
     scope = f" cho {', '.join(tickers)}" if tickers else ""

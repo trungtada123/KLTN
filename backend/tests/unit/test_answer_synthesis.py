@@ -40,11 +40,24 @@ def test_intraday_direction_checks_both_source_fields_and_the_difference():
         _number("E2", "ZZZ", value="1150", metric="Đóng cửa", column_sources=["price_bars.close"], **fields),
         _number("E3", "ZZZ", value="-50", metric="Chênh lệch", column_sources=["price_bars.open", "price_bars.close"], **fields),
     ]
-    draft = _draft({"kind": "market_open_close_change", "refs": ["E1", "E2", "E3"]})
-    assert "ZZZ đóng cửa giảm 50 đồng/cổ phiếu" in synthesis._render_draft(draft, evidence)["answer"]
+    draft = _draft({"kind": "number", "refs": ["E2"]},
+                   {"kind": "market_open_close_change", "refs": ["E1", "E2", "E3"]})
+    answer = synthesis._render_draft(draft, evidence)["answer"]
+    assert "ZZZ đóng cửa giảm 50 đồng/cổ phiếu" in answer
+    assert answer.count("1.150 đồng/cổ phiếu") == 1
     evidence[2]["value"] = "50"
     with pytest.raises(ValueError, match="disagrees"):
         synthesis._render_draft(draft, evidence)
+
+
+def test_empty_market_result_remembers_literal_exact_date_without_selecting_another_day():
+    from app.contexts.query.application.answer_synthesis_evidence import market_empty_message
+
+    task = {"entities": [{"ticker": "XYZ"}], "time_scope": {"kind": "unspecified"},
+            "interpreted_question": "Có giá đóng cửa của XYZ vào đúng ngày 01/11/2026 không?"}
+    assert "cho XYZ trong phiên 01/11/2026" in market_empty_message(task)
+    task["interpreted_question"] = "Giá từ ngày 01/11/2026 của XYZ"
+    assert "01/11/2026" not in market_empty_message(task)
 
 
 def test_comparison_uses_the_verified_sessions_and_computes_the_gap():
