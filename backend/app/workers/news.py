@@ -14,6 +14,7 @@ from uuid import uuid4
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.contexts.news.infrastructure.operations_observations import NewsObservationBatch
 from app.contexts.news.infrastructure.providers import LiveNewsCollector
 from app.contexts.news.infrastructure.repository import SqlAlchemyNewsRepository
 from app.core.config import get_settings
@@ -78,12 +79,15 @@ async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
         with factory() as db:
             repo = SqlAlchemyNewsRepository(db, artifact_root=path)
             existing = repo.load_documents()
-            collected = await asyncio.wait_for(
-                collector.collect(
-                    "Tin tức chứng khoán doanh nghiệp ngân hàng và kinh tế Việt Nam", existing
-                ),
-                timeout=settings.news_worker_cycle_timeout_seconds,
-            )
+            async with NewsObservationBatch(
+                getattr(settings, "operations_status_dir", None), "rss_worker"
+            ):
+                collected = await asyncio.wait_for(
+                    collector.collect(
+                        "Tin tức chứng khoán doanh nghiệp ngân hàng và kinh tế Việt Nam", existing
+                    ),
+                    timeout=settings.news_worker_cycle_timeout_seconds,
+                )
             documents, warnings = collected
             stats = dict(getattr(collected, "stats", {}))
             repo.save_documents(documents)
@@ -123,6 +127,8 @@ async def refresh_process(settings, *, command=None) -> dict:
             "news_worker_cycle_timeout_seconds",
         )
     }
+    operations_dir = getattr(settings, "operations_status_dir", None)
+    payload["operations_status_dir"] = str(operations_dir) if operations_dir is not None else None
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
     process = await asyncio.create_subprocess_exec(

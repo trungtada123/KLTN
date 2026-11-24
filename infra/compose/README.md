@@ -38,6 +38,7 @@ Thêm các file `-f` sau cấu hình lõi trong cùng câu lệnh `docker compos
 | File Compose | Cấu hình cần có |
 | --- | --- |
 | `docker-compose.admin.yml` | `ASTROFI_ADMIN_ENV_FILE` trỏ tới file có `ADMIN_USERNAME` và `ADMIN_PASSWORD_HASH`. Admin mở tại `http://127.0.0.1:5174`, đổi cổng qua `ASTROFI_ADMIN_PORT`. |
+| `docker-compose.admin-financial.yml` | Thêm cùng overlay Admin và BCTC để Admin tra cứu PDF và chỉ mục từ `BCTC_RELEASE_DIR` qua mount chỉ đọc. |
 | `docker-compose.ssi.yml` | `ASTROFI_SSI_ENV_FILE` trỏ tới file có `SSI_FCDATA_API_KEY` và `SSI_FCDATA_API_SECRET`. API chuyển sang chế độ live và khởi động bộ thu SSI. Đặt `ASTROFI_SEED_MARKET=false` với kho giá đã khôi phục. |
 | `docker-compose.telegram.yml` | `ASTROFI_TELEGRAM_ENV_FILE` trỏ tới file có `TELEGRAM_BOT_TOKEN`. Đặt `ASTROFI_TELEGRAM_WEB_URL` bằng địa chỉ web HTTPS. Bot gọi API nội bộ qua `http://api:8000` và lưu SQLite trên volume riêng. Khi bật Cash, thêm `CREDENTIAL_ENCRYPTION_KEY` chung cho web và bot, cùng `SSI_LIVE_ENABLED=true` trong file của Telegram. |
 | `docker-compose.financial.yml` | `BCTC_RELEASE_DIR` trỏ tới thư mục có `release.json`, `bundle/` và `exact-lookup.json`. `BCTC_R2_WORKER_DIR` trỏ tới thư mục worker R2 đã chuẩn bị của bản phát hành. |

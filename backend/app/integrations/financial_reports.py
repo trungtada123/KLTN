@@ -82,6 +82,7 @@ from app.integrations.financial_source_history import FinancialSourceHistory
 
 IDENTITY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
+REPORT_CATALOG_MANIFEST = Path("workspace/finagent_v1_1/configs/pilot_source_manifest.json")
 TURN_TTL = 90 * 60
 MAX_TURNS = 256
 _SOURCE_ARTIFACT_LIMIT = 8 * 1024 * 1024
@@ -508,6 +509,52 @@ def _incomplete_explanation(result: dict, *, review: bool, candidates: list[dict
     return message
 
 
+def registered_catalog_documents(raw: bytes) -> list[dict]:
+    """Project registered report metadata without constructing a worker."""
+    entries = json.loads(raw)["documents"]
+    documents = []
+    for doc_id, entry in entries.items():
+        _identifier(doc_id)
+        digest, title = entry["pdf_sha256"], entry["display_name"]
+        if doc_id != entry["document_id"] or not SHA256.fullmatch(digest) or not title:
+            raise unavailable()
+        ticker, separator, period = title.partition(" · ")
+        disclosure = entry.get("disclosure") or {}
+        provenance = disclosure.get("source")
+        company_name = disclosure.get("company_name")
+        documents.append(
+            dict(
+                document_id=doc_id,
+                sha256=digest,
+                title=title,
+                ticker=ticker if separator else None,
+                period=period or None,
+                provenance=(
+                    provenance if provenance in {"ssc", "hnx", "cafef"}
+                    else "research_bundle"
+                ),
+                status="ready",
+            )
+        )
+        if isinstance(company_name, str) and company_name.strip():
+            documents[-1]["company_name"] = company_name.strip()
+        elif aliases := COMPANY_ALIASES.get(ticker):
+            documents[-1]["company_name"] = aliases[0]
+        if isinstance(period_end := disclosure.get("period_end"), str):
+            documents[-1]["period_end"] = period_end
+        if display_scope := catalog_report_scope(period or title, disclosure.get("report_scope")):
+            documents[-1]["catalog_scope"] = display_scope
+        if provenance == "cafef" and disclosure.get("report_scope") == "combined":
+            documents[-1]["report_scope"] = "combined"
+        previous = disclosure.get("replaces_sha256")
+        if provenance == "cafef" and isinstance(previous, str) and SHA256.fullmatch(previous):
+            documents[-1]["replaces_sha256"] = previous
+    current_ids = {doc["document_id"] for doc in current_report_documents(documents)}
+    for doc in documents:
+        doc["catalog_current"] = doc["document_id"] in current_ids
+    return documents
+
+
 class FinancialReports:
     def __init__(self, settings: Settings, factory: Callable[[], Any] | None = None):
         self.settings = settings
@@ -572,50 +619,8 @@ class FinancialReports:
         if not self.enabled:
             return dict(enabled=False, documents=[])
         try:
-            root = self._root()
-            path = root / "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
-            raw = path.read_bytes()
-            entries = json.loads(raw)["documents"]
-            documents = []
-            for doc_id, entry in entries.items():
-                _identifier(doc_id)
-                digest, title = entry["pdf_sha256"], entry["display_name"]
-                if doc_id != entry["document_id"] or not SHA256.fullmatch(digest) or not title:
-                    raise unavailable()
-                ticker, separator, period = title.partition(" · ")
-                disclosure = entry.get("disclosure") or {}
-                provenance = disclosure.get("source")
-                company_name = disclosure.get("company_name")
-                documents.append(
-                    dict(
-                        document_id=doc_id,
-                        sha256=digest,
-                        title=title,
-                        ticker=ticker if separator else None,
-                        period=period or None,
-                        provenance=(
-                            provenance if provenance in {"ssc", "hnx", "cafef"}
-                            else "research_bundle"
-                        ),
-                        status="ready",
-                    )
-                )
-                if isinstance(company_name, str) and company_name.strip():
-                    documents[-1]["company_name"] = company_name.strip()
-                elif aliases := COMPANY_ALIASES.get(ticker):
-                    documents[-1]["company_name"] = aliases[0]
-                if isinstance(period_end := disclosure.get("period_end"), str):
-                    documents[-1]["period_end"] = period_end
-                if display_scope := catalog_report_scope(period or title, disclosure.get("report_scope")):
-                    documents[-1]["catalog_scope"] = display_scope
-                if provenance == "cafef" and disclosure.get("report_scope") == "combined":
-                    documents[-1]["report_scope"] = "combined"
-                previous = disclosure.get("replaces_sha256")
-                if provenance == "cafef" and isinstance(previous, str) and SHA256.fullmatch(previous):
-                    documents[-1]["replaces_sha256"] = previous
-            current_ids = {doc["document_id"] for doc in current_report_documents(documents)}
-            for doc in documents:
-                doc["catalog_current"] = doc["document_id"] in current_ids
+            raw = (self._root() / REPORT_CATALOG_MANIFEST).read_bytes()
+            documents = registered_catalog_documents(raw)
             with self._state:
                 startup_state = self._startup_state
             result = dict(enabled=True, documents=documents, worker_startup=startup_state)
@@ -628,6 +633,22 @@ class FinancialReports:
             return result
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise unavailable() from None
+
+    def operations_catalog(self) -> dict:
+        """Read the catalog and reader liveness without opening a worker session."""
+        catalog = self.catalog()
+        startup = catalog.get("worker_startup")
+        status = startup
+        if startup == "ready":
+            # The pinned reader client exposes its child as a Popen handle.
+            process = getattr(self._client, "_process", None)
+            try:
+                status = None if process is None else (
+                    "ready" if process.poll() is None else "unavailable"
+                )
+            except (AttributeError, OSError):
+                status = None
+        return {**catalog, "worker_status": status}
 
     def _document(self, doc_id: str) -> dict:
         for doc in self.catalog()["documents"]:

@@ -48,6 +48,31 @@ def stop(record, repo):
         os.kill(record["pid"], signal.SIGKILL)
 
 
+def admin_environment(repo):
+    env = os.environ.copy()
+    runtime = repo / "scripts/financial-r2"
+    sys.path[:0] = [str(repo / "backend"), str(runtime)]
+    from app.core.config import Settings
+    from bootstrap import config
+    from releases import load_release
+
+    settings = Settings()
+    env.setdefault("OPERATIONS_STATUS_DIR", str(settings.operations_status_dir or repo / ".runtime/operations-status"))
+    if settings.admin_financial_release is None and settings.financial_reports_bundle is None:
+        try:
+            release = load_release(config(runtime)["home"])
+        except (OSError, ValueError):
+            # The Admin site can still render News and SSI without a local catalog.
+            pass
+        else:
+            env.update(
+                FINANCIAL_REPORTS_BUNDLE=release["bundle"],
+                FINANCIAL_REPORTS_EXACT_INDEX=release["exact_index"],
+                FINANCIAL_REPORTS_EXACT_INDEX_SHA256=release["exact_index_sha256"],
+            )
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["start", "stop", "status"])
@@ -80,6 +105,7 @@ def main():
                     "8001",
                 ],
                 cwd=repo / "backend",
+                env=admin_environment(repo),
                 stdout=log,
                 stderr=log,
                 start_new_session=True,

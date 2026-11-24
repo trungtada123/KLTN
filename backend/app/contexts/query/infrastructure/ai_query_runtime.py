@@ -88,6 +88,7 @@ from app.contexts.query.infrastructure.query_interpreter import (
     resolve_plan_news_source_modes,
 )
 from app.core.gemini_pool_budget import _deadline
+from app.core.operations_status import record_gemini_stage
 from app.db.models import ConversationTurnRecord, DatasetSnapshotRecord
 from app.integrations import financial_ai_dialogue
 from app.integrations.financial_query_tasks import FinancialTaskExecutor, lookup_composition_facts
@@ -1144,9 +1145,16 @@ async def execute_owned_ai_query(
                         else:
                             plan = await interpret_question(request.question, context, user_id, gateway)
                 interpreted_by_ai = True
+                record_gemini_stage("routing", "ok", model=settings.gemini_model)
             except tuple(_PLANNER_ERRORS) as exc:
                 code, message = next(value for kind, value in _PLANNER_ERRORS.items()
                                      if isinstance(exc, kind))
+                status = {
+                    "ai_query_planner_timeout": "timeout",
+                    "ai_query_planner_rate_limited": "rate_limited",
+                    "ai_query_plan_invalid": "rejected",
+                }.get(code, "failed")
+                record_gemini_stage("routing", status, error=exc, model=settings.gemini_model)
                 logger.warning(
                     "Query planner failed: trace=%s code=%s reason=%s http=%s statuses=%s transport=%s",
                     base["trace_id"], code,

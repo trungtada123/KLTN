@@ -15,6 +15,11 @@ from app.contexts.news.infrastructure.models import (
     NewsEventVersionRecord,
     SnapshotNewsDocumentRecord,
 )
+from app.contexts.news.infrastructure.operations_observations import (
+    NewsObservationBatch,
+    news_observation,
+    read_news_observations,
+)
 from app.contexts.news.infrastructure.providers import (
     _RSS_CACHE,
     DiscoveryResult,
@@ -457,6 +462,42 @@ async def test_searx_dates_are_discovery_only_and_failures_are_reported() -> Non
     assert warnings and "failed" in warnings[0]
 
 
+@pytest.mark.asyncio
+async def test_searx_records_partial_and_timeout_without_exposing_search_input(tmp_path):
+    sources = [SOURCE_BY_ID["vietstock"]]
+    secret = "PRIVATE-SEARCH-TEXT"
+    response = {
+        "results": [{"url": "https://vietstock.vn/fpt-update.htm", "title": secret}],
+        "unresponsive_engines": [["engine", secret]],
+    }
+    provider = SearxNGSearchProvider(
+        "http://searxng:8080", transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=response, request=request)
+        ),
+    )
+    async with NewsObservationBatch(tmp_path, "live_rss"):
+        results, warnings = await provider.search(secret, sources)
+    assert len(results) == 1 and "incomplete" in warnings[0]
+    original = read_news_observations(tmp_path)["web", "searxng"]
+    assert original["status"] == "partial"
+    assert original["last_success_at"] == original["observed_at"]
+
+    def timed_out(request):
+        raise httpx.ReadTimeout(secret, request=request)
+
+    provider.transport = httpx.MockTransport(timed_out)
+    async with NewsObservationBatch(tmp_path, "live_rss"):
+        results, warnings = await provider.search(secret, sources)
+    assert results == [] and "failed" in warnings[0]
+    observed = read_news_observations(tmp_path)["web", "searxng"]
+    assert observed["status"] == "timeout"
+    assert observed["error_code"] == "provider_timeout"
+    assert observed["last_success_at"] == original["last_success_at"]
+    expired = news_observation(observed, now=datetime.now(UTC) + timedelta(hours=2))
+    assert expired["status"] == "unknown" and expired["last_status"] == "timeout"
+    assert secret.encode() not in (tmp_path / "news-source-observations.sqlite3").read_bytes()
+
+
 def test_media_artifact_is_write_once_and_contains_only_the_retained_excerpt(
     tmp_path: Path,
 ) -> None:
@@ -625,7 +666,10 @@ async def test_parsed_rss_cache_survives_collector_restart_and_revalidates(monke
     async with _BoundedSourceFetcher(
         timeout_seconds=1, max_concurrent=1, transport=transport, dns_resolver=_public_dns
     ) as fetcher:
-        second_results = await second._feed_candidates(fetcher, source, feed_url)
+        async with NewsObservationBatch(tmp_path, "live_rss"):
+            second_results = await second._feed_candidates(fetcher, source, feed_url)
+    observation = read_news_observations(tmp_path)["live_rss", source.id]
+    assert observation["status"] == "ok" and observation["checked_count"] == 1
 
     assert first_results == second_results
     assert parse_calls == 1  # HTTP 304 reused parsed records; XML was not parsed again.
@@ -642,9 +686,11 @@ async def test_parsed_rss_cache_survives_collector_restart_and_revalidates(monke
     async with _BoundedSourceFetcher(
         timeout_seconds=1, max_concurrent=1, transport=transport, dns_resolver=_public_dns
     ) as fetcher:
-        third_results = await third._feed_candidates(fetcher, source, feed_url)
+        async with NewsObservationBatch(tmp_path, "live_rss"):
+            third_results = await third._feed_candidates(fetcher, source, feed_url)
     assert third_results == first_results
     assert requests == []  # Fresh parsed feed metadata is reused after a new collector starts.
+    assert read_news_observations(tmp_path)["live_rss", source.id] == observation
 
 
 @pytest.mark.asyncio

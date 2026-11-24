@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 import httpx
 from app.contexts.news.application.focus_matching import event_match, subject_match
 from app.contexts.news.application.search_focus import fold_text
+from app.contexts.news.infrastructure.operations_observations import observe_web
 from app.contexts.news.infrastructure.sources import (
     canonicalize_url,
     is_article_url,
@@ -156,13 +157,25 @@ class PublicNewsSearch:
             results = {}
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
+                    if isinstance(outcome, (httpx.TimeoutException, TimeoutError, asyncio.CancelledError)):
+                        observe_web("public_web", "timeout", "provider_timeout")
+                    else:
+                        observe_web("public_web", "failed", "provider_failed")
                     warnings.append("Public news discovery fallback unavailable.")
                 else:
+                    observe_web("public_web", "ok")
                     for item in outcome:
                         results.setdefault(item.url, item)
             items = list(results.values())
             direct = [item for item in items if subject_match(focus, item.title+" "+item.summary)]
             probes = [item for item in items if item.subject_requires_article_check][:2]
             return [*direct[:10], *probes], list(dict.fromkeys(warnings))
-        except (OSError, ValueError, httpx.HTTPError, TimeoutError, ElementTree.ParseError):
+        except asyncio.CancelledError:
+            observe_web("public_web", "timeout", "provider_timeout")
+            raise
+        except (httpx.TimeoutException, TimeoutError):
+            observe_web("public_web", "timeout", "provider_timeout")
+            return [], ["Public news discovery fallback unavailable."]
+        except (OSError, ValueError, httpx.HTTPError, ElementTree.ParseError):
+            observe_web("public_web", "failed", "provider_failed")
             return [], ["Public news discovery fallback unavailable."]

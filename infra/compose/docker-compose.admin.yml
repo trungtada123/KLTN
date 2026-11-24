@@ -1,4 +1,10 @@
 services:
+  api:
+    environment:
+      OPERATIONS_STATUS_DIR: /srv/astrofi/operations-status
+    volumes:
+      - admin_operations:/srv/astrofi/operations-status
+
   admin-api:
     image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
     pull_policy: never
@@ -9,6 +15,9 @@ services:
       ADMIN_ENABLED: "true"
       ADMIN_COOKIE_SECURE: "false"
       ADMIN_ORIGINS: http://localhost:${ASTROFI_ADMIN_PORT:-5174},http://127.0.0.1:${ASTROFI_ADMIN_PORT:-5174}
+      OPERATIONS_STATUS_DIR: /srv/astrofi/operations-status
+    volumes:
+      - admin_operations:/srv/astrofi/operations-status:ro
     depends_on:
       api:
         condition: service_healthy
@@ -22,3 +31,6 @@ services:
       - "127.0.0.1:${ASTROFI_ADMIN_PORT:-5174}:80"
     depends_on:
       - admin-api
+
+volumes:
+  admin_operations:

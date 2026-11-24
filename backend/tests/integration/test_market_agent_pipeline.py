@@ -94,10 +94,10 @@ class Gateway:
 
 
 def test_live_auto_readiness_checks_published_history_without_trade_events(database, monkeypatch):
-    from app.api.v1 import credentials, health
+    from app.api.v1 import admin_services, credentials, health
     from app.main import app
     from fastapi.testclient import TestClient
-    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.orm import Session, sessionmaker
 
     engine, _, snapshot_id = database
     monkeypatch.setenv("MARKET_DATA_MODE", "live")
@@ -122,6 +122,11 @@ def test_live_auto_readiness_checks_published_history_without_trade_events(datab
         "dataset_snapshot_id": snapshot_id,
         "market_data": "published_history",
     }
+    with Session(engine) as db:
+        observation = admin_services.ssi_observation(db, datetime.now(UTC))
+    assert observation["history"]["status"] == "published"
+    assert observation["history"]["snapshot_id"] == snapshot_id
+    assert observation["realtime"]["status"] == "unknown"
 
     with engine.begin() as db:
         db.execute(
@@ -131,6 +136,10 @@ def test_live_auto_readiness_checks_published_history_without_trade_events(datab
     result = client.get("/api/v1/ready")
     assert result.status_code == 503
     assert "no queryable SSI history" in result.json()["detail"]
+    with Session(engine) as db:
+        observation = admin_services.ssi_observation(db, datetime.now(UTC))
+    assert observation["history"]["status"] == "unknown"
+    assert observation["history"]["snapshot_id"] == snapshot_id
 
 
 @pytest.mark.parametrize("attack", [False, True])
@@ -292,22 +301,27 @@ async def test_closing_peak_requests_repair_instead_of_using_the_intraday_high(d
 
 @pytest.mark.parametrize("alternate_available", [True, False])
 async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
-    database, monkeypatch, alternate_available,
+    database, monkeypatch, alternate_available, tmp_path,
 ):
     from time import monotonic
 
     from app.contexts.query.application.answer_synthesis import synthesize_answer
     from app.contexts.query.infrastructure import gemini_text_to_sql as transport
+    from app.core import operations_status
 
     engine, dsn, snapshot_id = database
     with engine.connect() as db:
         day = db.scalar(text("SELECT MIN(ts AT TIME ZONE 'Asia/Ho_Chi_Minh')::date FROM price_bars"))
     settings = Settings(
         database_url=dsn.render_as_string(hide_password=False),
-        gemini_model="primary-test", gemini_market_fallback_model="alternate-test",
+        gemini_model="gemini-primary-test", gemini_market_fallback_model="gemini-alternate-test",
         gemini_pool_enabled=False,
+        operations_status_dir=tmp_path,
     )
     monkeypatch.setattr(transport, "get_settings", lambda: settings)
+    monkeypatch.setattr(operations_status, "get_settings", lambda: settings)
+    observations = {}
+    monkeypatch.setattr(operations_status, "_pending", observations)
     gateway = transport.GeminiTextToSql()
     source_sql = (
         "SELECT i.ticker AS ticker, CAST(p.ts AS date) AS session, p.close AS close "
@@ -331,7 +345,7 @@ async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
         candidate = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1]).get("candidate_to_review")
         if candidate:
             review_inputs.append((model_override, candidate["sql"]))
-            if model_override == "primary-test" or not alternate_available:
+            if model_override == "gemini-primary-test" or not alternate_available:
                 raise transport.GeminiUnavailable("Unavailable", reason="provider_unavailable", status_code=503)
             return '{"action":"accept"}'
         return json.dumps(draft)
@@ -345,8 +359,12 @@ async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
     finally:
         await service.close()
 
-    assert review_inputs == [("primary-test", source_sql), ("alternate-test", source_sql)]
+    assert review_inputs == [("gemini-primary-test", source_sql), ("gemini-alternate-test", source_sql)]
+    assert observations["sql_generation"]["model"] == "gemini-primary-test"
+    assert observations["sql_review"]["model"] == "gemini-alternate-test"
     if not alternate_available:
+        assert observations["sql_review"]["status"] == "failed"
+        assert observations["sql_review"]["http_status"] == 503
         assert result["status"] == "unavailable" and result["reason"] == "market_ai_unavailable"
         trace = result["sql_trace"]
         assert trace["phase"] == "reviewing_sql"
@@ -357,7 +375,10 @@ async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
     trace = result["sql_trace"]
     assert trace["sql_origin"] == "model" and trace["raw_sql"] == source_sql
     assert trace["database_boundary"]["read_only"] == "on"
-    assert [attempt["model"] for attempt in trace["model_attempts"]["review"]] == ["primary-test", "alternate-test"]
+    assert observations["sql_review"]["status"] == "ok"
+    assert [attempt["model"] for attempt in trace["model_attempts"]["review"]] == [
+        "gemini-primary-test", "gemini-alternate-test",
+    ]
     assert [(row["ticker"], row["close"]) for row in result["market_query"]["rows"]] == [("AAA", 100), ("BBB", 100)]
     instruments = {ticker: {"asset_type": "Stock", "currency": "VND"} for ticker in ("AAA", "BBB")}
     section = {**result, "task_id": "price", "service": "market", "_market_session_instruments": instruments}

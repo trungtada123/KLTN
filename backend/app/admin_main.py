@@ -10,6 +10,9 @@ from sqlalchemy.exc import OperationalError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.admin import router
+from app.api.v1.admin_financial import router as financial_router
+from app.api.v1.admin_news import router as news_router
+from app.api.v1.admin_services import router as services_router
 from app.core.admin_security import AdminBodyLimitMiddleware
 from app.core.config import get_settings, split_csv
 
@@ -24,7 +27,8 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-Admin-CSRF"],
 )
-app.include_router(router, prefix="/api/v1")
+for admin_router in (router, financial_router, news_router, services_router):
+    app.include_router(admin_router, prefix="/api/v1")
 
 
 @app.middleware("http")

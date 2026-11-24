@@ -13,6 +13,10 @@ from fastapi.testclient import TestClient
         "/api/v1/admin/session",
         "/api/v1/admin/market/status",
         "/api/v1/admin/audit",
+        "/api/v1/admin/financial/catalog",
+        "/api/v1/admin/financial/documents/example/pdf",
+        "/api/v1/admin/news/sources",
+        "/api/v1/admin/services/status",
         "/api/v1/market/etl-runs",
     ],
 )

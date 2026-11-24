@@ -5,6 +5,10 @@ import httpx
 import pytest
 from app.contexts.news.application.planner import news_search_focus
 from app.contexts.news.application.search_focus import SearchFocus
+from app.contexts.news.infrastructure.operations_observations import (
+    NewsObservationBatch,
+    read_news_observations,
+)
 from app.contexts.news.infrastructure.search_fallback import PublicNewsSearch
 from app.contexts.news.infrastructure.sources import SOURCE_BY_ID
 
@@ -34,7 +38,7 @@ def test_public_fallback_preserves_named_topic_with_or_without_issuer():
 
 
 @pytest.mark.asyncio
-async def test_public_index_decodes_only_registered_article_targets_without_fetching_wrapper():
+async def test_public_index_decodes_only_registered_article_targets_without_fetching_wrapper(tmp_path):
     requests = []
     target = "https://cafef.vn/nvidia-leader-loses-wealth-123.chn"
     body = ("<rss><channel>" + xml_item(target)
@@ -48,7 +52,8 @@ async def test_public_index_decodes_only_registered_article_targets_without_fetc
 
     provider = PublicNewsSearch(transport=httpx.MockTransport(handler), dns_resolver=public_dns)
     focus = news_search_focus("NVIDIA mất 15 tỷ đô có đúng không?")
-    results, warnings = await provider.search(focus, [SOURCE_BY_ID["cafef"]])
+    async with NewsObservationBatch(tmp_path, "live_rss"):
+        results, warnings = await provider.search(focus, [SOURCE_BY_ID["cafef"]])
     assert warnings == [] and [r.url for r in results] == [target]
     assert results[0].published_at is None
     assert len(requests) <= 2
@@ -56,6 +61,9 @@ async def test_public_index_decodes_only_registered_article_targets_without_fetc
     queries = [parse_qs(urlsplit(str(r.url)).query)["q"][0] for r in requests]
     assert all("site:cafef.vn" in q for q in queries)
     assert any("15" in q for q in queries)
+    observation = read_news_observations(tmp_path)["web", "public_web"]
+    assert observation["status"] == "ok"
+    assert observation["checked_count"] == observation["success_count"] == len(requests)
 
 
 @pytest.mark.parametrize("link", [

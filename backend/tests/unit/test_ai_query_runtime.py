@@ -12,6 +12,7 @@ from app.api.v1.credentials import request_vault
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
 from app.contexts.query.application.query_plan import QueryPlan
 from app.contexts.query.infrastructure import ai_query_runtime as runtime
+from app.core import operations_status
 from app.core.config import Settings
 from app.db.models import Base, DatasetSnapshotRecord, InstrumentRecord
 from app.db.session import get_db
@@ -153,6 +154,28 @@ def ask(browser, conversation, question, *, client_id=None, options=None, owner=
             "options": options or {},
         },
     )
+
+
+def test_planner_503_emits_only_operator_metadata(client, monkeypatch, tmp_path):
+    browser, _market, _calls = client
+    settings = Settings(_env_file=None, operations_status_dir=tmp_path)
+    monkeypatch.setattr(operations_status, "get_settings", lambda: settings)
+    monkeypatch.setattr(operations_status, "_pending", {})
+
+    async def failed_planner(*_args):
+        raise runtime.GeminiUnavailable(
+            "provider-body-not-for-admin", reason="provider_unavailable", status_code=503,
+        )
+
+    monkeypatch.setattr(runtime, "interpret_question", failed_planner)
+    result = ask(browser, new_conversation(browser), "QA-only private question")
+    assert result.status_code == 200
+    assert "ai_query_planner_unavailable" in result.json()["warnings"]
+    report = operations_status._pending["routing"]
+    assert report["status"] == "failed" and report["http_status"] == 503
+    assert report["error_code"] == "provider_unavailable"
+    assert report["model"].startswith("gemini-")
+    assert "private" not in str(report) and "provider-body" not in str(report)
 
 
 def test_http_runs_typed_market_once_and_preserves_private_history(client):
