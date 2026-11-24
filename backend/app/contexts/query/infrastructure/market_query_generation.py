@@ -39,6 +39,12 @@ class MarketQueryDraft(BaseModel):
     columns: list[MarketQueryColumn] = Field(min_length=1, max_length=32)
 
 
+class MarketQueryReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["accept", "replace"]
+    draft: MarketQueryDraft | None = None
+
+
 # The existing gateway uses Gemini responseSchema (OpenAPI subset), not
 # responseJsonSchema. Keep local Pydantic validation but send an inline schema.
 _RESPONSE_SCHEMA = {
@@ -54,6 +60,13 @@ _RESPONSE_SCHEMA = {
                 "kind": {"type": "STRING", "enum": ["number", "date", "text", "boolean"]},
             },
         }},
+    },
+}
+_REVIEW_RESPONSE_SCHEMA = {
+    "type": "OBJECT", "required": ["action"],
+    "properties": {
+        "action": {"type": "STRING", "enum": ["accept", "replace"]},
+        "draft": {**_RESPONSE_SCHEMA, "nullable": True},
     },
 }
 
@@ -73,6 +86,11 @@ Every value explicitly requested for display must appear as a result column.
 Using that value only in WHERE/HAVING/ORDER BY does not return it to the user,
 even when it can be inferred from another displayed value. Do not convert a
 requested output calculation into an unrequested filter.
+For a comparison, return the comparable numeric values and the requested
+differences or rates. Include the observed session or range and source ticker
+when applicable. Keep conclusions in the answer layer: do not return prose
+about which row won, invented explanation columns or text telling the user that
+values are equal. Use data categories only when they are part of the question.
 Write interpretation, assumptions and column descriptions in Vietnamese. Keep
 actual SQL identifiers unchanged; units must describe the resulting quantity.
 Apply dimensional analysis to calculated units: a per-share price multiplied
@@ -135,7 +153,7 @@ def _sample_value(value):
 def build_market_query_prompt(*, market_question: str, catalog: Mapping,
                               calendar_anchor: datetime, market_samples: Mapping | None = None,
                               previous_draft: MarketQueryDraft | None = None,
-                              repair_feedback: Mapping | None = None) -> str:
+                              repair_feedback: Mapping | None = None, review: bool = False) -> str:
     if not market_question.strip() or len(market_question) > 8000:
         raise ValueError("Market question must be nonempty and bounded")
     if calendar_anchor.utcoffset() is None:
@@ -172,6 +190,10 @@ a 'today' target must be restricted to today's local date.
 Check whether every claimed interpretation/assumption is enforced in the SQL.
 Do not silently redefine the question to make an easier SQL query acceptable.
 Keep all calculations in the model-generated SQL, not in hand-written fallback.
+For increases and decreases, preserve direction and the requested baseline.
+For the strongest movement, use magnitude if the user asks about volatility,
+and signed change if they ask for the largest increase. For breadth, require
+both non-null closes and the requested asset type before classifying unchanged.
 """
     if repair_feedback is not None:
         payload["execution_feedback"] = {
@@ -184,6 +206,14 @@ question. Return a complete SQL draft and matching column metadata. Do not hide
 an error by removing requested measures/filters or fabricating constants. There
 is no hand-written fallback. Do not inspect private schemas or system tables.
 """
+    if review:
+        instructions += """\nREVIEW RESPONSE CONTRACT (overrides only the JSON format above):
+After checking the question against the candidate, return {"action":"accept"}
+when the candidate completely answers it and there is no execution_feedback.
+Do not rewrite correct SQL or restate its metadata on acceptance. If the candidate
+has any issue, return {"action":"replace","draft":...} with the complete corrected
+SQL and metadata. Any execution_feedback requires a replacement, never acceptance.
+"""
     prompt = instructions + "\nINPUT_DATA_JSON:\n" + json.dumps(payload, ensure_ascii=False)
     if len(prompt) > 100000:
         raise ValueError("Public Market prompt exceeds its size budget")
@@ -192,21 +222,37 @@ is no hand-written fallback. Do not inspect private schemas or system tables.
 
 async def generate_market_query(*, market_question, catalog, calendar_anchor, gateway,
                                 user_id, market_samples=None, previous_draft=None,
-                                repair_feedback=None, audit=None) -> MarketQueryDraft:
+                                repair_feedback=None, audit=None, review: bool = False) -> MarketQueryDraft:
+    if review and previous_draft is None:
+        raise ValueError("Market review requires a candidate")
     prompt = build_market_query_prompt(market_question=market_question, catalog=catalog,
                                        calendar_anchor=calendar_anchor, market_samples=market_samples,
-                                       previous_draft=previous_draft, repair_feedback=repair_feedback)
+                                       previous_draft=previous_draft, repair_feedback=repair_feedback,
+                                       review=review)
+    response_schema = _REVIEW_RESPONSE_SCHEMA if review else _RESPONSE_SCHEMA
     gateway._allow(user_id, calls=1)
     market_generate = getattr(gateway, "generate_for_market", None)
     if market_generate is None:
-        raw = await gateway._generate(prompt, response_schema=_RESPONSE_SCHEMA, max_output_tokens=4096)
+        raw = await gateway._generate(prompt, response_schema=response_schema, max_output_tokens=4096)
     else:
         raw = await market_generate(
-            prompt, response_schema=_RESPONSE_SCHEMA, max_output_tokens=4096, audit=audit,
+            prompt, response_schema=response_schema, max_output_tokens=4096, audit=audit,
         )
     if not isinstance(raw, str) or len(raw) > 50000:
         raise ValueError("Market SQL draft must be bounded JSON")
-    draft = MarketQueryDraft.model_validate_json(raw)
+    payload = json.loads(raw)
+    if review and isinstance(payload, dict) and "action" in payload:
+        decision = MarketQueryReview.model_validate(payload)
+        if decision.action == "accept":
+            if repair_feedback is not None:
+                raise ValueError("Market review cannot accept a candidate requiring correction")
+            # An acceptance selects the original candidate. Any redundant draft
+            # from the model is ignored and never becomes the executed query.
+            return previous_draft
+        payload = decision.draft
+    # Older gateways may still return a whole draft for review. It goes through
+    # the same validation and execution checks as a proposed replacement.
+    draft = MarketQueryDraft.model_validate(payload)
     names = [column.name for column in draft.columns]
     if len(set(names)) != len(names):
         raise ValueError("Market SQL output column names must be unique")

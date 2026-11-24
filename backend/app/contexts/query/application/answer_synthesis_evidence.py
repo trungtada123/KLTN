@@ -88,7 +88,19 @@ def _context(task):
     )
 
 
-def _market_query(section):
+def market_empty_message(task):
+    window = _dict(task.get("time_scope"))
+    day = _iso(window.get("date"), day=True) if window.get("kind") == "date" else None
+    tickers = [_symbol(_dict(entity).get("ticker")) for entity in _items(task.get("entities"), 10)]
+    tickers = list(dict.fromkeys(filter(None, tickers)))
+    scope = f" cho {', '.join(tickers)}" if tickers else ""
+    if day:
+        year, month, date = day.split("-")
+        scope += f" trong phiên {date}/{month}/{year}"
+    return f"Truy vấn SQL đã thực thi nhưng không tìm thấy dữ liệu thị trường{scope}."
+
+
+def _market_query(section, task):
     table = _dict(section.get("market_query"))
     columns = [column for column in _items(table.get("columns"), 32) if isinstance(column, dict)]
     trace = _dict(section.get("sql_trace"))
@@ -103,7 +115,7 @@ def _market_query(section):
     session_columns = _dict(trace.get("same_session_columns"))
     if table.get("rows") == []:
         yield ("empty",), {"kind": "passage", "required": True,
-            "text": "Truy vấn SQL đã thực thi nhưng không tìm thấy dòng dữ liệu phù hợp với yêu cầu.",
+            "text": market_empty_message(task),
             "source": {"name": "SSI FCData · SQL"}}
         return
     for index, row in enumerate(_items(table.get("rows"), 501)):
@@ -137,6 +149,9 @@ def _market_query(section):
                 "kind": "number", "metric": _text(column.get("description") or name, 240),
                 "value": value, "unit": _text(column.get("unit"), 80) or "",
                 "ticker": _symbol(row.get(ticker_column)), "operation": "query",
+                "result_column": name,
+                "result_row": index,
+                "column_sources": list(lineage.get(name) or []),
                 "row_context": _text(context, 500),
                 "verification": table.get("verification"), "source": {"name": "SSI FCData · SQL"},
                 **({"same_session_price": session_price} if session_price else {}),
@@ -181,7 +196,7 @@ def _market_session_price(section, table, trace, columns, row, lineage):
 
 def _market(section, task):
     if "market_query" in section:
-        yield from _market_query(section)
+        yield from _market_query(section, task)
         return
     for claim in _items(section.get("claims"), _MAX_PER_TASK):
         if not isinstance(claim, dict) or claim.get("claim_type") != "market_metric":

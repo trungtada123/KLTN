@@ -256,7 +256,10 @@ async def test_question_led_provider_failure_never_returns_typed_sql_fallback(da
     assert "raw_sql" not in result["sql_trace"]
 
 
-async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(database, monkeypatch):
+@pytest.mark.parametrize("alternate_available", [True, False])
+async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
+    database, monkeypatch, alternate_available,
+):
     from time import monotonic
 
     from app.contexts.query.application.answer_synthesis import synthesize_answer
@@ -264,7 +267,7 @@ async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
 
     engine, dsn, snapshot_id = database
     with engine.connect() as db:
-        day = db.scalar(text("SELECT CAST(min(ts) AS date) FROM price_bars"))
+        day = db.scalar(text("SELECT MIN(ts AT TIME ZONE 'Asia/Ho_Chi_Minh')::date FROM price_bars"))
     settings = Settings(
         database_url=dsn.render_as_string(hide_password=False),
         gemini_model="primary-test", gemini_market_fallback_model="alternate-test",
@@ -294,8 +297,9 @@ async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
         candidate = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1]).get("candidate_to_review")
         if candidate:
             review_inputs.append((model_override, candidate["sql"]))
-            if model_override == "primary-test":
+            if model_override == "primary-test" or not alternate_available:
                 raise transport.GeminiUnavailable("Unavailable", reason="provider_unavailable", status_code=503)
+            return '{"action":"accept"}'
         return json.dumps(draft)
 
     monkeypatch.setattr(gateway, "_generate", provider)
@@ -308,6 +312,13 @@ async def test_market_review_failover_keeps_ai_sql_and_supplies_comparable_rows(
         await service.close()
 
     assert review_inputs == [("primary-test", source_sql), ("alternate-test", source_sql)]
+    if not alternate_available:
+        assert result["status"] == "unavailable" and result["reason"] == "market_ai_unavailable"
+        trace = result["sql_trace"]
+        assert trace["phase"] == "reviewing_sql"
+        assert "executed_sql" not in trace and "market_query" not in result
+        assert "truy vấn chưa chạy" in result["answer"]
+        return
     assert result["status"] == "complete"
     trace = result["sql_trace"]
     assert trace["sql_origin"] == "model" and trace["raw_sql"] == source_sql
@@ -329,7 +340,7 @@ async def test_explicit_dated_close_falls_back_to_read_only_pinned_history(datab
 
     engine, dsn, snapshot_id = database
     with engine.connect() as db:
-        session = db.scalar(text("SELECT CAST(MIN(ts) AS date) FROM price_bars"))
+        session = db.scalar(text("SELECT MIN(ts AT TIME ZONE 'Asia/Ho_Chi_Minh')::date FROM price_bars"))
     day = session if has_session else session - timedelta(days=1)
 
     class UnavailableGateway(Gateway):
@@ -352,7 +363,7 @@ async def test_explicit_dated_close_falls_back_to_read_only_pinned_history(datab
     finally:
         await service.close()
 
-    assert result["status"] == ("complete" if has_session else "source_limited")
+    assert result["status"] == ("complete" if has_session else "source_limited"), result.get("sql_trace")
     assert result["dataset_snapshot_id"] == snapshot_id
     output = result["market"]["entities"]["AAA"]
     assert output["value"] == (100 if has_session else None)

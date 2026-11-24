@@ -74,6 +74,25 @@ async def test_generator_retains_model_sql_and_multiple_arbitrary_result_columns
     assert schema["type"] == "OBJECT" and "$defs" not in schema
 
 
+async def test_compact_review_keeps_the_same_draft_and_cannot_accept_invalid_sql(monkeypatch):
+    gateway = Gateway()
+    request = dict(market_question=QUESTION, catalog=build_data_catalog(), calendar_anchor=NOW,
+                   gateway=gateway, user_id="owner")
+    draft = await generate_market_query(**request)
+
+    async def accept(prompt, *, response_schema, **_kwargs):
+        payload = json.loads(prompt.split("INPUT_DATA_JSON:\n", 1)[1])
+        assert payload["candidate_to_review"]["sql"] == draft.sql
+        assert response_schema["properties"]["action"]["enum"] == ["accept", "replace"]
+        return '{"action":"accept"}'
+
+    monkeypatch.setattr(gateway, "_generate", accept)
+    assert await generate_market_query(**request, previous_draft=draft, review=True) is draft
+    with pytest.raises(ValueError, match="requiring correction"):
+        await generate_market_query(**request, previous_draft=draft, review=True,
+                                    repair_feedback={"stage": "sql_validation", "message": "Unknown column"})
+
+
 @pytest.mark.parametrize("question,anchor", [("", NOW), ("x"*8001, NOW),
                                              (QUESTION, NOW.replace(tzinfo=None))])
 def test_invalid_prompt_boundary_does_not_generate(question, anchor):

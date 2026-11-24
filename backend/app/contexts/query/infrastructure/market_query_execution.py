@@ -132,6 +132,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
             market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
             market_samples=samples, gateway=gateway, user_id=user_id,
             previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
+            review=phase == "review",
         )
 
     try:

@@ -19,6 +19,34 @@ def _draft(*blocks):
     return json.dumps({"paragraphs": blocks})
 
 
+@pytest.mark.parametrize("kind,unit,expected", [
+    ("market_column_compare", "cổ phiếu", "BBB cao hơn AAA 15 cổ phiếu"),
+    ("market_magnitude_compare", "%", "AAA có mức biến động lớn hơn BBB"),
+])
+def test_sql_comparison_uses_numbers_from_the_same_result_column(kind, unit, expected):
+    fields = dict(operation="query", result_column="observed", metric="Chỉ tiêu", unit=unit, row_context="Phiên 2026-10-21")
+    evidence = [_number("E1", "AAA", value="-12", **fields), _number("E2", "BBB", value="3", **fields)]
+    draft = _draft({"kind": kind, "refs": ["E1", "E2"]})
+    assert expected in synthesis._render_draft(draft, evidence)["answer"]
+    evidence[1]["row_context"] = "Phiên 2026-10-20"
+    with pytest.raises(ValueError, match="comparable"):
+        synthesis._render_draft(draft, evidence)
+
+
+def test_intraday_direction_checks_both_source_fields_and_the_difference():
+    fields = dict(operation="query", result_row=0, unit="đồng/cổ phiếu")
+    evidence = [
+        _number("E1", "ZZZ", value="1200", metric="Mở cửa", column_sources=["price_bars.open"], **fields),
+        _number("E2", "ZZZ", value="1150", metric="Đóng cửa", column_sources=["price_bars.close"], **fields),
+        _number("E3", "ZZZ", value="-50", metric="Chênh lệch", column_sources=["price_bars.open", "price_bars.close"], **fields),
+    ]
+    draft = _draft({"kind": "market_open_close_change", "refs": ["E1", "E2", "E3"]})
+    assert "ZZZ đóng cửa giảm 50 đồng/cổ phiếu" in synthesis._render_draft(draft, evidence)["answer"]
+    evidence[2]["value"] = "50"
+    with pytest.raises(ValueError, match="disagrees"):
+        synthesis._render_draft(draft, evidence)
+
+
 def test_comparison_uses_the_verified_sessions_and_computes_the_gap():
     evidence = [_number("E1"), _number("E2", "FPT", value="125")]
     draft = _draft({"kind": "compare", "refs": ["E2", "E1"]})

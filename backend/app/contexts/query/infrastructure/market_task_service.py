@@ -404,8 +404,10 @@ class MarketTaskService:
             if isinstance(exc, (GeminiUnavailable, GeminiRateLimitError)):
                 limited = isinstance(exc, GeminiRateLimitError)
                 phase = trace.get("phase")
-                if phase in {"reviewing_sql", "repairing_sql"} and trace.get("initial_sql"):
-                    message = "AI đã tạo SQL. Bước xác minh truy vấn chưa hoàn tất. "
+                if phase == "reviewing_sql" and trace.get("initial_sql"):
+                    message = "AI đã tạo truy vấn SQL. Dịch vụ rà soát chưa phản hồi thành công, nên truy vấn chưa chạy. "
+                elif phase == "repairing_sql":
+                    message = "AI chưa hoàn tất việc sửa truy vấn sau khi kiểm tra SQL. "
                 elif phase == "generating_sql":
                     message = "Dịch vụ AI chưa hoàn tất bước tạo SQL. "
                 else:

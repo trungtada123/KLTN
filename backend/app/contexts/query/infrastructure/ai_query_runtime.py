@@ -16,6 +16,9 @@ from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.query.application.answer_synthesis import synthesize_answer
+from app.contexts.query.application.answer_synthesis_evidence import (
+    market_empty_message, summary_is_limited, synthesis_evidence,
+)
 from app.contexts.query.application.clarification_reply import pending_clarification
 from app.contexts.query.application.domain_requests import news_request_from_task
 from app.contexts.query.application.financial_accounting_intent import bind_explicit_accounting_question
@@ -527,7 +530,7 @@ def render_market_section(
             if used < requested:
                 answer += f" Nguồn SSI chỉ có {used}/{requested} phiên đủ dữ liệu để tính."
             return {**section, "answer": answer, "claims": []}
-        answer = "Không tìm thấy dữ liệu thị trường phù hợp."
+        answer = market_empty_message(task.model_dump(mode="json"))
         if rows:
             answer = f"Tìm thấy {len(rows)} dòng dữ liệu thị trường."
         # Keep verified cells visible to clients without a table renderer.
@@ -1722,7 +1725,9 @@ async def execute_owned_ai_query(
                     request_context["answer_path"] = "top5_and_verified_cell"
                 else:
                     base["synthesis"] = synthesis
-                    if market_rows_ready and synthesis.get("market_session_comparison"):
+                    if market_rows_ready and not summary_is_limited(
+                        synthesis_sections, synthesis_evidence(synthesis_sections)
+                    ):
                         base["answer"] = synthesis["answer"]
             if warning is not None and not standalone_lookup:
                 base["warnings"].append(warning)

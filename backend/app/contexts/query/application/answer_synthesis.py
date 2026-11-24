@@ -12,7 +12,8 @@ from app.contexts.query.application.answer_synthesis_evidence import (
     synthesis_evidence,
 )
 
-_KINDS = ["number", "excerpt", "compare", "market_session_compare", "sign_change", "explanation"]
+_KINDS = ["number", "excerpt", "compare", "market_session_compare", "market_column_compare",
+          "market_magnitude_compare", "market_open_close_change", "sign_change", "explanation"]
 _SCHEMA = {
     "type": "OBJECT",
     "required": ["paragraphs"],
@@ -47,8 +48,14 @@ Chỉ trả JSON theo schema. Mỗi đoạn cần dẫn ref của bằng chứng
   Gộp các ref đó vào một đoạn, không lặp lại ở đoạn khác. Hệ thống trình bày từng mức
   giá và giá nào cao hơn.
 - Với bằng chứng operation=query khác từ bảng SQL tổng quát: dùng number cho từng
-  ref số. Phép tính do SQL thực hiện; row_context xác định dòng kết quả. Không suy
-  ra các dòng có cùng tập phiên chỉ vì câu hỏi cùng nói N phiên. Bao phủ mọi ref số.
+  ref số. Nếu người dùng hỏi mã nào cao hơn hoặc tăng mạnh hơn, dùng
+  market_column_compare với hai ref khác mã cùng result_column, cùng đơn vị và
+  phạm vi phù hợp theo câu hỏi. Nếu hỏi mã nào biến động mạnh hơn bất kể chiều,
+  dùng market_magnitude_compare cho cột tỷ lệ thay đổi có dấu. Hệ thống diễn đạt
+  thứ tự theo số đã truy vấn. Không khẳng định các mã có cùng tập phiên chỉ vì
+  câu hỏi cùng nói N phiên. Với câu hỏi giá tăng hay giảm so với mở cửa,
+  dùng market_open_close_change theo thứ tự ref giá mở cửa, giá đóng cửa,
+  chênh lệch SQL của cùng một dòng. Bao phủ mọi ref số.
 - Bằng chứng required=true mô tả dữ liệu thiếu hoặc kết quả rỗng: bắt buộc có
   đoạn excerpt trích đúng thông báo đó, không được bỏ qua để chỉ nêu số có sẵn.
 - sign_change: một ref kết quả trừ BCTC có hai operand_refs, chỉ dùng khi cần
@@ -223,6 +230,58 @@ def _market_session_compare(facts: list[dict]) -> str:
     return "\n".join([heading, *entries, "", conclusion, "Nguồn SSI FCData."])
 
 
+def _market_column_compare(first: dict, second: dict, *, magnitude: bool) -> str:
+    if (
+        any(fact.get("kind") != "number" or fact.get("service") != "market"
+            or fact.get("operation") != "query" or not fact.get("ticker")
+            or not fact.get("result_column") for fact in (first, second))
+        or first["ticker"] == second["ticker"]
+        or any(first.get(key) != second.get(key) for key in (
+            "task_id", "result_column", "metric", "unit", "row_context",
+        ))
+        or (magnitude and first.get("unit", "").casefold() not in {"%", "phần trăm", "percent"})
+    ):
+        raise ValueError("column comparison needs comparable observations from one result column")
+    left, right = (Decimal(fact["value"]) for fact in (first, second))
+    if magnitude:
+        left, right = abs(left), abs(right)
+    if left == right:
+        conclusion = f"{first['ticker']} và {second['ticker']} có cùng độ lớn." if magnitude else (
+            f"{first['ticker']} và {second['ticker']} có cùng mức."
+        )
+    else:
+        high, low = (first, second) if left > right else (second, first)
+        quantity = " có mức biến động lớn hơn " if magnitude else " cao hơn "
+        conclusion = high["ticker"] + quantity + low["ticker"] + "."
+        if not magnitude:
+            unit = _display_unit(first["unit"])
+            unit = "điểm phần trăm" if unit.casefold() in {"%", "phần trăm"} else unit
+            conclusion = conclusion[:-1] + f" {_display_amount(abs(left - right), unit)}."
+    return " ".join((_number(first), _number(second), conclusion))
+
+
+def _market_open_close_change(opening: dict, closing: dict, difference: dict) -> str:
+    if (
+        any(fact.get("kind") != "number" or fact.get("service") != "market"
+            or fact.get("operation") != "query" or not fact.get("ticker")
+            or fact.get("result_row") is None for fact in (opening, closing, difference))
+        or any(opening.get(key) != fact.get(key) for fact in (closing, difference)
+               for key in ("task_id", "ticker", "result_row", "unit"))
+        or opening.get("column_sources") != ["price_bars.open"]
+        or closing.get("column_sources") != ["price_bars.close"]
+        or set(difference.get("column_sources") or ()) != {"price_bars.open", "price_bars.close"}
+    ):
+        raise ValueError("opening change needs one observed opening, closing, and signed difference")
+    delta = Decimal(closing["value"]) - Decimal(opening["value"])
+    if delta != Decimal(difference["value"]):
+        raise ValueError("the SQL difference disagrees with the observed prices")
+    direction = "không đổi" if not delta else (
+        ("tăng " if delta > 0 else "giảm ") + _display_amount(abs(delta), _display_unit(difference["unit"]))
+    )
+    conclusion = f"{opening['ticker']} đóng cửa {direction} so với lúc mở cửa."
+    return " ".join((_number(opening), _number(closing), conclusion))
+
+
 def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:
     refs = fact.get("operand_refs") or []
     if fact["service"] != "financial" or fact.get("formula") != "subtract" or len(refs) != 2:
@@ -264,7 +323,8 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
         if not isinstance(block, dict) or set(block) - {"kind", "refs", "excerpt"}:
             raise ValueError("invalid synthesis paragraph")
         kind, refs = block.get("kind"), block.get("refs")
-        min_refs = 2 if kind in ("compare", "market_session_compare") else 1
+        min_refs = {"compare": 2, "market_session_compare": 2, "market_column_compare": 2,
+                    "market_magnitude_compare": 2, "market_open_close_change": 3}.get(kind, 1)
         max_refs = 4 if kind == "market_session_compare" else min_refs
         if (
             kind not in _KINDS or not isinstance(refs, list)
@@ -310,6 +370,12 @@ def _render_draft(raw: str, evidence: list[dict]) -> dict:
             line = _market_session_compare(facts)
             covered_numbers.update(refs)
             session_comparison_refs.update(refs)
+        elif kind in {"market_column_compare", "market_magnitude_compare"}:
+            line = _market_column_compare(*facts, magnitude=kind == "market_magnitude_compare")
+            covered_numbers.update(refs)
+        elif kind == "market_open_close_change":
+            line = _market_open_close_change(*facts)
+            covered_numbers.update(refs)
         elif kind == "sign_change":
             line, operands = _sign_change(first, by_ref)
             facts.extend(operands)

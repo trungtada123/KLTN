@@ -52,6 +52,9 @@ ràng, sinh SQL, rà SQL và sửa SQL có thể thử một model khác nếu m
 gặp lỗi dịch vụ tạm thời. Bước rà dùng lại bản SQL ban đầu. Trace SQL ghi
 model và trạng thái của từng lần gọi theo bước. Trace cũng giữ
 `sql_origin=model`, `initial_sql`, `raw_sql`, `model_review`, SQL thực thi và lineage.
+Nếu SQL đã đáp ứng yêu cầu, model rà chỉ cần trả quyết định chấp nhận. Nếu còn
+lỗi, model phải trả truy vấn sửa đầy đủ. Khi cả hai model chưa rà được, lượt hỏi
+chung dừng trước bước thực thi và chỉ rõ bước đã gián đoạn.
 Lỗi AI có reason riêng `market_ai_unavailable` hoặc `market_ai_rate_limited`;
 không đánh đồng với thiếu dữ liệu thị trường hoặc lỗi snapshot.
 Thiếu dữ liệu không được điền 0 hoặc thay giá phiên cũ thành hôm nay.
