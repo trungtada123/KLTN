@@ -323,33 +323,39 @@ def market_intraday_conclusion(evidence: list[dict]) -> str | None:
         return None
 
 
-def market_row_difference_conclusion(evidence: list[dict]) -> str | None:
-    """Describe an unambiguous wide comparison already calculated by SQL."""
+def market_difference_conclusion(evidence: list[dict]) -> str | None:
+    """Describe a checked SQL difference in either row- or column-oriented results."""
     facts = [fact for fact in evidence if fact.get("service") == "market"
              and fact.get("operation") == "query" and fact.get("kind") == "number"]
-    if len(facts) != 3 or any(fact.get("result_row") != 0 for fact in facts):
-        return None
     gaps = [fact for fact in facts if _DIFFERENCE_LABEL.search(fold_price_text(
         f"{fact.get('metric') or ''} {fact.get('result_column') or ''}".replace("_", " ")
     ))]
-    if len(gaps) != 1:
+    amounts = [fact for fact in facts if fact not in gaps]
+    if not gaps or len(amounts) != 2 or len({fact.get("result_column") for fact in gaps}) != 1:
         return None
-    gap = gaps[0]
-    first, second = (fact for fact in facts if fact is not gap)
+    first, second = amounts
     left, right = (Decimal(fact["value"]) for fact in (first, second))
-    difference = abs(Decimal(gap["value"]))
-    if (gap.get("column_sources") != first.get("column_sources")
-            or gap.get("unit") != first.get("unit") or difference != abs(left - right)):
+    difference = abs(left - right)
+    if any(gap.get("column_sources") != first.get("column_sources")
+           or gap.get("unit") != first.get("unit") or abs(Decimal(gap["value"])) != difference
+           for gap in gaps):
         return None
+    wide = first.get("result_row") == second.get("result_row")
     try:
-        _market_row_compare(first, second)
+        if wide:
+            _market_row_compare(first, second)
+        else:
+            _market_column_compare(first, second, magnitude=False)
     except ValueError:
         return None
     if left == right:
         return "Hai giá trị bằng nhau."
     high, low = (first, second) if left > right else (second, first)
-    shown = _display_amount(difference, _display_unit(gap["unit"]))
-    return f"{high['metric']} cao hơn {low['metric']} {shown}."
+    unit = _display_unit(first["unit"])
+    unit = "điểm phần trăm" if unit.casefold() in {"%", "phần trăm"} else unit
+    shown = _display_amount(difference, unit)
+    label = "metric" if wide else "ticker"
+    return f"{high[label]} cao hơn {low[label]} {shown}."
 
 
 def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:

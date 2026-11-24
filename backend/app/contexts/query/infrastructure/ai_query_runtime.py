@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.query.application.answer_synthesis import (
-    market_intraday_conclusion, market_row_difference_conclusion, synthesize_answer,
+    market_difference_conclusion, market_intraday_conclusion, synthesize_answer,
 )
 from app.contexts.query.application.answer_synthesis_evidence import (
     market_empty_message, summary_is_limited, synthesis_evidence,
@@ -1708,7 +1708,7 @@ async def execute_owned_ai_query(
             )
             market_evidence = synthesis_evidence(synthesis_sections) if market_rows_ready else []
             market_conclusion = (
-                market_intraday_conclusion(market_evidence) or market_row_difference_conclusion(market_evidence)
+                market_intraday_conclusion(market_evidence) or market_difference_conclusion(market_evidence)
             )
             if standalone_lookup:
                 report_progress("financial", "running", "Đang diễn giải số liệu và đối chiếu nguồn")
