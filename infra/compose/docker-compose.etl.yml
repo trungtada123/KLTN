@@ -1,0 +1,80 @@
+x-etl-image: &etl-image
+  image: ${COMPOSE_PROJECT_NAME:-astrofi}-financial-etl
+  build:
+    context: ../..
+    dockerfile: infra/docker/api/Dockerfile
+    target: etl
+
+services:
+  prefect:
+    <<: *etl-image
+    command: ["/opt/prefect/bin/prefect", "server", "start", "--host", "0.0.0.0"]
+    environment:
+      PREFECT_HOME: /var/lib/astrofi/prefect
+      PREFECT_SERVER_ANALYTICS_ENABLED: "false"
+    volumes:
+      - prefect_data:/var/lib/astrofi/prefect
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:4200/api/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  financial-etl:
+    <<: *etl-image
+    init: true
+    command: ["/opt/prefect/bin/python", "/opt/astrofi-etl/runtime.py", "serve"]
+    env_file:
+      - path: ${ASTROFI_ETL_ENV_FILE:-./.env.docker-etl}
+        required: false
+    environment:
+      PREFECT_API_URL: http://prefect:4200/api
+      PREFECT_HOME: /var/lib/astrofi/financial-etl/prefect-client
+      ASTROFI_ETL_AUTO_SCHEDULE: ${ASTROFI_ETL_AUTO_SCHEDULE:-false}
+      ASTROFI_ETL_MAX_NEW_OCR: ${ASTROFI_ETL_MAX_NEW_OCR:-0}
+      SENTENCE_TRANSFORMERS_HOME: /var/lib/astrofi/financial-models/sentence_transformers
+      TIKTOKEN_CACHE_DIR: /var/lib/astrofi/financial-models/tiktoken
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: ${BCTC_WORKER_CPU_THREADS:-2}
+      MKL_NUM_THREADS: ${BCTC_WORKER_CPU_THREADS:-2}
+    volumes:
+      - financial_etl:/var/lib/astrofi/financial-etl
+      - financial_worker:/var/lib/astrofi/financial-worker:ro
+      - type: ${BCTC_MODEL_CACHE_TYPE:-volume}
+        source: ${BCTC_MODEL_CACHE_SOURCE:-financial_models}
+        target: /var/lib/astrofi/financial-models
+        read_only: true
+      - type: bind
+        source: ${BCTC_RELEASE_DIR:?Set BCTC_RELEASE_DIR to the extracted financial release}
+        target: /srv/financial/release
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "/opt/astrofi-etl/runtime.py", "health"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    depends_on:
+      prefect:
+        condition: service_healthy
+      financial-init:
+        condition: service_completed_successfully
+
+  admin-api:
+    command: ["python", "/opt/astrofi-etl/runtime.py", "admin"]
+    environment:
+      PREFECT_API_URL: http://prefect:4200/api
+      ADMIN_FINANCIAL_PREFECT_API_URL: http://prefect:4200/api
+      ADMIN_FINANCIAL_ETL_STATE_DIR: /var/lib/astrofi/financial-etl
+      ADMIN_FINANCIAL_ETL_ARCHIVE: /var/lib/astrofi/financial-etl/archive
+    volumes:
+      - ../docker/etl/runtime.py:/opt/astrofi-etl/runtime.py:ro
+      - financial_etl:/var/lib/astrofi/financial-etl:ro
+    depends_on:
+      financial-etl:
+        condition: service_healthy
+
+volumes:
+  prefect_data:
+  financial_etl:

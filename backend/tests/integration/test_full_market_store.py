@@ -791,7 +791,10 @@ async def test_daily_master_recovers_only_recent_known_stocks_without_changing_o
             }]}
 
     source = Source()
-    collector = FullMarketCollector(engine, Settings(), client=source)
+    # The in-memory SQLite fixture shares one connection across threads.
+    # Run this discovery regression with one writer on that fixture.
+    settings = Settings(market_concurrency=1) if engine.dialect.name == "sqlite" else Settings()
+    collector = FullMarketCollector(engine, settings, client=source)
     await collector.discovery()
 
     assert set(collector.mapping) == set(baseline) | ({"HPG"} if recovered else set())

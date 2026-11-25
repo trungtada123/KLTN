@@ -1,0 +1,8 @@
+# Copy outside the repository. Use the UUID and hostname of the existing tunnel.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/credentials.json
+
+ingress:
+  - hostname: app.example.com
+    service: http://frontend:80
+  - service: http_status:404

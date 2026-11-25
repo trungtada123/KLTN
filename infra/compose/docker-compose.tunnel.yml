@@ -1,0 +1,41 @@
+services:
+  frontend:
+    networks:
+      - default
+      - public_tunnel
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "--metrics", "127.0.0.1:20241", "run"]
+    volumes:
+      - type: bind
+        source: ${ASTROFI_TUNNEL_CONFIG_FILE:?Set ASTROFI_TUNNEL_CONFIG_FILE to the tunnel configuration}
+        target: /etc/cloudflared/config.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ASTROFI_TUNNEL_CREDENTIALS_FILE:?Set ASTROFI_TUNNEL_CREDENTIALS_FILE to the private tunnel JSON}
+        target: /etc/cloudflared/credentials.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - public_tunnel
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    depends_on:
+      - frontend
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  public_tunnel:
