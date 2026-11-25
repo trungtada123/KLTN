@@ -25,8 +25,14 @@ _QUARTER = re.compile(r"\bquy (iv|iii|ii|i|[1-4])(?: nam)? (20\d{2})\b")
 _OCR_QUARTER = re.compile(r"\bquy (ill|lll) nam (20\d{2})\b")
 _YEARS = re.compile(r"\b20\d{2}\b")
 LOCAL_OCR_METHOD = "local_ocr"
-IDENTITY_VERSION = 2
+IDENTITY_VERSION = 3
 _SCOPE_LABEL = r"hop nhat|tong hop|cong ty me|rieng"
+_HALF_YEAR_COVER_RANGE = re.compile(
+    rf"(?:{_SCOPE_LABEL}) (?:giua nien do|ban nien)(?: da duoc soat xet)?"
+    r"(?: tai ngay 30 (?:thang )?0?6 (?:nam )?(?P<closing>20\d{2}) va)?"
+    r" cho (?:giai doan|ky ke toan|ky) tu ngay 0?1 (?:thang )?0?1 (?:nam )?"
+    r"(?P<year>20\d{2}) den ngay 30 (?:thang )?0?6 (?:nam )?(?P=year)\b"
+)
 _POSITION_DATE = re.compile(
     rf"\b(?:bang can doi ke toan|bao cao tinh hinh tai chinh)"
     rf"(?: (?:{_SCOPE_LABEL}))?"
@@ -328,6 +334,8 @@ def _read_heading(heading, title, hints):
         re.sub(r"^(?:hop nhat|tong hop|cong ty me|rieng) ", "", heading),
     )
     half_year = re.search(r"\b(?:ban nien|6 thang|sau thang)\b", heading[:180])
+    cover_range = _HALF_YEAR_COVER_RANGE.match(heading[:220])
+    proven_half_year = bool(cover_range and cover_range["closing"] in (None, cover_range["year"]))
     if not half_year:
         # "Giữa niên độ" can also describe nine-month statements. Use it for
         # a half-year only when the same heading explicitly closes on June 30.
@@ -338,7 +346,9 @@ def _read_heading(heading, title, hints):
             heading[:180],
         )
     annual = re.search(r"\b(?:ket thuc ngay 31 (?:thang )?12|ca nam|nam tai chinh)\b", heading)
-    if quarter:
+    if cover_range and proven_half_year:
+        frequency, year = "semiannual", cover_range["year"]
+    elif quarter:
         frequency, year = "quarterly", quarter[2]
     elif scanned_quarter and year_hint == scanned_quarter[2]:
         frequency, year, report_quarter = "quarterly", scanned_quarter[2], 3
@@ -352,12 +362,15 @@ def _read_heading(heading, title, hints):
         frequency, year = "annual", observed_year
     else:
         return None
-    reviewed_half_year = (
+    # Some feeds group H1 attachments under Q2. With an explicit six-month
+    # reporting interval on the cover, keep the PDF's frequency and source hints.
+    compatible_h1 = (
         frequency == "semiannual" and frequency_hint == "quarterly" and quarter_hint == 2
-        and hints.get("reviewed") is True and half_year is not None and year_hint == year
+        and year_hint == year
+        and (proven_half_year or (hints.get("reviewed") is True and half_year is not None))
     )
     if (year_hint and year != year_hint) or (
-        frequency_hint and frequency != frequency_hint and not reviewed_half_year
+        frequency_hint and frequency != frequency_hint and not compatible_h1
     ):
         return "period or frequency disagrees with source"
     if quarter_hint and frequency == "quarterly" and report_quarter != quarter_hint:

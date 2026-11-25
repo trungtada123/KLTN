@@ -170,6 +170,24 @@ def _safe_title(value: object) -> str | None:
     return (" ".join(value.split())[:240] or None) if isinstance(value, str) else None
 
 
+def _verified_period(record: dict) -> dict | None:
+    if record.get("status") != "verified" or record.get("verification") != "verified":
+        return None
+    frequency, year = record.get("report_frequency"), record.get("fiscal_year")
+    if frequency not in ("quarterly", "semiannual", "annual") or (
+        type(year) is not int or not 1900 <= year <= 2100
+    ):
+        return None
+    quarter = record.get("fiscal_quarter")
+    if frequency == "quarterly" and (type(quarter) is not int or not 1 <= quarter <= 4):
+        return None
+    return {
+        "frequency": frequency,
+        "year": year,
+        "quarter": quarter if frequency == "quarterly" else None,
+    }
+
+
 def _queue_count(receipt: dict, stage: str, default: int | None = 0) -> int | None:
     queue = receipt.get("queue")
     count = queue.get(stage, default) if isinstance(queue, dict) else None
@@ -219,6 +237,8 @@ def _queued_reports(receipt: dict, settings: Settings, stage: str) -> dict:
                      if record and settings.admin_financial_etl_archive is not None else None),
             identity_evidence=_identity_evidence(record),
         )
+        if stage == "ready" and (period := _verified_period(record)) is not None:
+            item["verified_period"] = period
     return {"count": _queue_count(receipt, stage), "items": items}
 
 

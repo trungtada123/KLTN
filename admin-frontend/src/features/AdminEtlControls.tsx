@@ -40,6 +40,13 @@ export function useAdminFinancialEtl() {
   return useQuery({ queryKey: financialEtlKey, queryFn: adminApi.financialEtl, refetchInterval: 10_000, retry: false });
 }
 
+function verifiedPeriodLabel(period: AdminFinancialEtlReport["verified_period"]) {
+  if (!period) return null;
+  if (period.frequency === "quarterly") return `Quý ${period.quarter}/${period.year}`;
+  if (period.frequency === "semiannual") return `Bán niên ${period.year}`;
+  return `Năm ${period.year}`;
+}
+
 export function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) {
   return <dl className="admin-identity-evidence">
     {evidenceFields.map(([key, label]) => {
@@ -48,8 +55,9 @@ export function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) 
       if (value && key === "scope") value = scopeLabels[value];
       if (value && key === "period") {
         const [year, month, day] = value.split("-");
-        if (month?.startsWith("Q")) value = `Quý ${month.slice(1)}/${year}`;
-        else if (month && day) value = `Ngày chốt ${day}/${month}/${year}`;
+        const label = verifiedPeriodLabel(report.verified_period);
+        if (month?.startsWith("Q")) value = label ?? `Quý ${month.slice(1)}/${year}`;
+        else if (month && day) value = label ? `${label} · Chốt ${day}/${month}/${year}` : `Ngày chốt ${day}/${month}/${year}`;
       }
       const page = evidence?.page;
       return <div key={key}>
@@ -84,24 +92,30 @@ function FinancialReports({ review, ready, readyCount }: {
     <summary><strong>Hồ sơ cần xử lý</strong>{counts.length > 0 && <span className="admin-queue-counts">{counts.join(" · ")}</span>}</summary>
     {rows.length > 0 ? <div className="table-wrap" tabIndex={0} role="region" aria-label="Hồ sơ cần xử lý">
       <table><thead><tr><th scope="col">Báo cáo</th><th scope="col">Trạng thái</th><th scope="col">Tài liệu</th></tr></thead>
-        <tbody>{rows.map(({ report: item, pending }, index) => <tr key={`${item.ticker}-${item.sha256 ?? index}`}>
-          <td><strong>{item.ticker}</strong>{item.title && <div>{item.title}</div>}
-          </td>
-          <td><strong>{pending ? "Cần kiểm tra" : "Chờ đưa vào kho"}</strong>
-            {pending && <small>{reviewReasons[item.reason ?? ""] ?? "Cần đối chiếu với nguồn công bố."}</small>}
-          </td>
-          <td><div className="admin-review-links">
-            {item.pdf_url && <a href={item.pdf_url} className="admin-source-pdf" target="_blank" rel="noreferrer"
-              aria-label={`${pending ? "Mở PDF chờ duyệt" : "Mở PDF"} ${item.title ?? item.ticker}`}>Mở PDF</a>}
-          </div>
-            <details className="admin-report-evidence">
-              <summary>Xem bằng chứng</summary>
-              <ReportEvidence report={item} />
-              {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
-              {item.observed_at && <small>Phát hiện {marketTime(item.observed_at)}</small>}
-            </details>
-          </td>
-        </tr>)}</tbody>
+        <tbody>{rows.map(({ report: item, pending }, index) => {
+          const period = pending ? null : verifiedPeriodLabel(item.verified_period);
+          const scope = scopeLabels[item.identity_evidence?.scope?.value ?? ""]?.toLowerCase();
+          const title = period ? `BCTC${scope ? ` ${scope}` : ""} · ${period}` : item.title;
+          return <tr key={`${item.ticker}-${item.sha256 ?? index}`}>
+            <td><strong>{item.ticker}</strong>{title && <div>{title}</div>}
+            </td>
+            <td><strong>{pending ? "Cần kiểm tra" : "Chờ đưa vào kho"}</strong>
+              {pending && <small>{reviewReasons[item.reason ?? ""] ?? "Cần đối chiếu với nguồn công bố."}</small>}
+            </td>
+            <td><div className="admin-review-links">
+              {item.pdf_url && <a href={item.pdf_url} className="admin-source-pdf" target="_blank" rel="noreferrer"
+                aria-label={`${pending ? "Mở PDF chờ duyệt" : "Mở PDF"} ${title ?? item.ticker}`}>Mở PDF</a>}
+            </div>
+              <details className="admin-report-evidence">
+                <summary>Xem bằng chứng</summary>
+                <ReportEvidence report={item} />
+                {period && item.title && item.title !== title && <small>Nhãn từ nguồn · {item.title}</small>}
+                {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
+                {item.observed_at && <small>Phát hiện {marketTime(item.observed_at)}</small>}
+              </details>
+            </td>
+          </tr>;
+        })}</tbody>
       </table>
     </div> : <p className="muted">{total === 0 ? "Không có hồ sơ cần xử lý." : "Chưa có chi tiết hàng chờ."}</p>}
     {rows.length > 0 && total != null && total > rows.length &&

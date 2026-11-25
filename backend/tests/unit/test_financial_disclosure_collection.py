@@ -313,6 +313,49 @@ def test_reviewed_quarter_two_can_be_verified_as_half_year_only_with_pdf_period(
     assert _read_identity([(1, cover)], company, hints)["verification"] == "review"
 
 
+@pytest.mark.parametrize(("heading", "hints", "outcome"), [
+    ("hợp nhất giữa niên độ tại ngày 30 tháng 6 năm 2023 và cho giai đoạn "
+     "từ ngày 1 tháng 1 năm 2023 đến ngày 30 tháng 6 năm 2023", {}, "semiannual"),
+    ("riêng bán niên cho kỳ từ ngày 01/01/2025 đến ngày 30/06/2025",
+     {"year": 2025, "report_scope": "separate"}, "semiannual"),
+    ("hợp nhất quý II năm 2023 tại ngày 30/06/2023", {}, "quarterly"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2023 và cho giai đoạn "
+     "từ ngày 01/04/2023 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2022 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2022 và cho kỳ "
+     "từ ngày 01/01/2023 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2023 ghi chú kỳ so sánh "
+     "từ ngày 01/01/2023 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"year": 2024}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"quarter": 3}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"report_scope": "separate"}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"report_frequency": "annual", "quarter": None}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/09/2023", {}, "review"),
+])
+def test_quarter_two_source_and_pdf_cover_have_compatible_reporting_intervals(heading, hints, outcome):
+    company = "Công ty Cổ phần Doanh nghiệp Mẫu"
+    source = {
+        "year": 2023, "report_frequency": "quarterly", "quarter": 2,
+        "report_scope": "consolidated", "reviewed": False, **hints,
+    }
+    cover = f"{company}\nBáo cáo tài chính {heading}"
+    report = _read_identity([(1, cover)], company, source)
+    if outcome == "review":
+        assert report["verification"] == "review"
+    else:
+        assert report["verification"] == "verified"
+        assert report["report_frequency"] == outcome
+        assert report["period_end"] == f"{source['year']}-06-30"
+        assert report["fiscal_quarter"] == (2 if outcome == "quarterly" else None)
+        assert report["identity_evidence"]["period"]["page"] == 1
+    assert _read_identity([(1, cover)], "Công ty Cổ phần Khác", source)["verification"] == "review"
+
+
 @pytest.mark.parametrize(("scope_label", "hints"), [
     ("riêng", {"report_frequency": "semiannual", "report_scope": "separate"}),
     ("hợp nhất", {"report_frequency": "quarterly", "quarter": 2,

@@ -87,4 +87,27 @@ describe("ETL operator controls", () => {
     expect(html.match(/href="\/api\/v1\/admin\/financial\/documents\/ptx\/pdf#page=9"/g)).toHaveLength(1);
     expect(html).not.toContain("/other-reference/pdf");
   });
+
+  it("uses the verified reporting period in the queue and keeps the source title in the details", () => {
+    const sourceTitle = "Báo cáo tài chính hợp nhất quý 2 năm 2023";
+    const html = renderFinancial({
+      configured: true, runner: "ready", schedule: null, latest_run: null,
+      pending_review: { count: 1, items: [{ ticker: "ACB", observed_at: null, title: "Nguồn chưa xác minh" }] },
+      ready_reports: { count: 3, items: [
+        { ticker: "VCB", observed_at: null, title: sourceTitle,
+          verified_period: { frequency: "semiannual", year: 2023, quarter: null },
+          identity_evidence: { scope: { value: "consolidated", page: 1 }, period: { value: "2023-06-30", page: 1 } } },
+        { ticker: "BID", observed_at: null, verified_period: { frequency: "quarterly", year: 2023, quarter: 2 } },
+        { ticker: "FPT", observed_at: null, verified_period: { frequency: "annual", year: 2024, quarter: null } },
+      ] },
+      active_scan: null, can_scan: true, can_edit_schedule: false,
+    });
+    expect(html).toContain("<div>BCTC hợp nhất · Bán niên 2023</div>");
+    expect(html).toContain("Bán niên 2023 · Chốt 30/06/2023");
+    expect(html).toContain(`Nhãn từ nguồn · ${sourceTitle}`);
+    expect(html).not.toContain(`<div>${sourceTitle}</div>`);
+    expect(html).toContain("<div>BCTC · Quý 2/2023</div>");
+    expect(html).toContain("<div>BCTC · Năm 2024</div>");
+    expect(html).toContain("<div>Nguồn chưa xác minh</div>");
+  });
 });

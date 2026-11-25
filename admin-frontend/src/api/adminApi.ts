@@ -36,6 +36,7 @@ export type AdminFinancialEtlReport = {
   ticker: string; observed_at: string | null; sha256?: string | null;
   title?: string | null; reason?: string | null; source_url?: string | null; pdf_url?: string | null;
   identity_evidence?: AdminFinancialEvidence;
+  verified_period?: { frequency: "quarterly" | "semiannual" | "annual"; year: number; quarter: number | null };
 };
 type AdminEtlReports<Item = AdminFinancialEtlReport> = { count: number | null; items: Item[] };
 export type AdminFinancialEtl = {

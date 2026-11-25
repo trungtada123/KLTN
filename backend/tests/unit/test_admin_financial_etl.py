@@ -177,6 +177,7 @@ def test_admin_can_open_matching_pdf_for_its_current_queue_stage(environment, tm
         "ticker": "FPT", "sha256": digest, "current": True,
         "verification": "review", "status": "review",
         "title": "Báo cáo tài chính hợp nhất quý 3/2026",
+        "report_frequency": "quarterly", "fiscal_year": 2026, "fiscal_quarter": 3,
         "verification_reason": "company, period and scope could not be verified together",
         "source_page_url": "https://cafef.vn/du-lieu/fpt-1234/bao-cao-tai-chinh.chn",
         "local_path": "PRIVATE:/other/archive.pdf",
@@ -272,6 +273,9 @@ def test_admin_can_open_matching_pdf_for_its_current_queue_stage(environment, tm
     data = client.get(PATH).json()
     assert data["pending_review"] == {"count": 0, "items": []}
     assert data["ready_reports"]["items"][0]["pdf_url"] == ready_url
+    assert data["ready_reports"]["items"][0]["verified_period"] == {
+        "frequency": "quarterly", "year": 2026, "quarter": 3,
+    }
     assert data["ready_reports"]["items"][0]["identity_evidence"] == {
         "company": {"value": "Tập đoàn FPT", "page": 1},
         "period": {"value": "2026-09-30", "page": 2},
@@ -288,6 +292,13 @@ def test_admin_can_open_matching_pdf_for_its_current_queue_stage(environment, tm
         "period": {"value": "2026-Q3", "page": 3},
         "scope": {"value": "consolidated", "page": 3},
     }
+    for frequency in ("semiannual", "annual"):
+        with closing(sqlite3.connect(db_path)) as store, store:
+            review.update(report_frequency=frequency, fiscal_quarter=None)
+            store.execute("UPDATE job SET record=?", (json.dumps(review),))
+        ready = client.get(PATH).json()["ready_reports"]["items"][0]
+        assert ready["verified_period"] == {"frequency": frequency, "year": 2026, "quarter": None}
+        assert ready["title"] == "Báo cáo tài chính hợp nhất quý 3/2026"
 
 
 def test_reused_catalog_evidence_is_separate_from_queue_and_links_use_manifest_pin(
