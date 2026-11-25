@@ -199,7 +199,8 @@ def _queued_reports(receipt: dict, settings: Settings, stage: str) -> dict:
     items = []
     rows = receipt.get("pending_pdfs")
     if isinstance(rows, list):
-        for row in rows:
+        # Receipts sort oldest first. Show newer discoveries in the ready preview.
+        for row in reversed(rows) if stage == "ready" else rows:
             if not isinstance(row, dict) or row.get("stage") != stage:
                 continue
             ticker = row.get("ticker")

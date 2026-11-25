@@ -301,6 +301,25 @@ def test_admin_can_open_matching_pdf_for_its_current_queue_stage(environment, tm
         assert ready["title"] == "Báo cáo tài chính hợp nhất quý 3/2026"
 
 
+def test_ready_preview_shows_newer_reports_without_changing_review_order(environment, tmp_path):
+    client, _, _, now = environment
+    receipt_path = tmp_path / "latest.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["pending_pdfs"] = [
+        {"ticker": "FPT", "stage": stage, "sha256": f"{day:064x}",
+         "observed_at": (now + timedelta(days=day)).isoformat()}
+        for day in range(23)
+        for stage in ("ready", "waiting_review")
+    ]
+    receipt["queue"] = {"waiting_review": 23, "ready": 23}
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    sign_in(client)
+    data = client.get(PATH).json()
+    ready = [int(row["sha256"], 16) for row in data["ready_reports"]["items"]]
+    assert ready == list(range(22, 2, -1))
+    assert [int(row["sha256"], 16) for row in data["pending_review"]["items"]] == list(range(20))
+
+
 def test_reused_catalog_evidence_is_separate_from_queue_and_links_use_manifest_pin(
     environment, tmp_path,
 ):

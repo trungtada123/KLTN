@@ -25,13 +25,18 @@ _QUARTER = re.compile(r"\bquy (iv|iii|ii|i|[1-4])(?: nam)? (20\d{2})\b")
 _OCR_QUARTER = re.compile(r"\bquy (ill|lll) nam (20\d{2})\b")
 _YEARS = re.compile(r"\b20\d{2}\b")
 LOCAL_OCR_METHOD = "local_ocr"
-IDENTITY_VERSION = 3
+IDENTITY_VERSION = 4
 _SCOPE_LABEL = r"hop nhat|tong hop|cong ty me|rieng"
 _HALF_YEAR_COVER_RANGE = re.compile(
     rf"(?:{_SCOPE_LABEL}) (?:giua nien do|ban nien)(?: da duoc soat xet)?"
     r"(?: tai ngay 30 (?:thang )?0?6 (?:nam )?(?P<closing>20\d{2}) va)?"
     r" cho (?:giai doan|ky ke toan|ky) tu ngay 0?1 (?:thang )?0?1 (?:nam )?"
     r"(?P<year>20\d{2}) den ngay 30 (?:thang )?0?6 (?:nam )?(?P=year)\b"
+)
+_YEAR_AND_Q4_COVER = re.compile(
+    rf"(?:{_SCOPE_LABEL}) cho nam tai chinh ket thuc ngay 31 (?:thang )?12 (?:nam )?"
+    r"(?P<year>20\d{2}) va cho (?:giai doan|ky ke toan|ky) tu ngay 0?1 (?:thang )?10 "
+    r"(?:nam )?(?P=year) den ngay 31 (?:thang )?12 (?:nam )?(?P=year)\b"
 )
 _POSITION_DATE = re.compile(
     rf"\b(?:bang can doi ke toan|bao cao tinh hinh tai chinh)"
@@ -336,6 +341,7 @@ def _read_heading(heading, title, hints):
     half_year = re.search(r"\b(?:ban nien|6 thang|sau thang)\b", heading[:180])
     cover_range = _HALF_YEAR_COVER_RANGE.match(heading[:220])
     proven_half_year = bool(cover_range and cover_range["closing"] in (None, cover_range["year"]))
+    dual_cover = _YEAR_AND_Q4_COVER.match(heading[:220]) if title == "bao cao tai chinh" else None
     if not half_year:
         # "Giữa niên độ" can also describe nine-month statements. Use it for
         # a half-year only when the same heading explicitly closes on June 30.
@@ -348,6 +354,14 @@ def _read_heading(heading, title, hints):
     annual = re.search(r"\b(?:ket thuc ngay 31 (?:thang )?12|ca nam|nam tai chinh)\b", heading)
     if cover_range and proven_half_year:
         frequency, year = "semiannual", cover_range["year"]
+    elif dual_cover:
+        # A year-end filing can explicitly report Q4 alongside the full year.
+        # Use the source's Q4 edition only if the cover confirms that exact interval.
+        year = dual_cover["year"]
+        if frequency_hint == "quarterly" and quarter_hint == 4 and year == year_hint:
+            frequency, report_quarter = "quarterly", 4
+        else:
+            frequency = "annual"
     elif quarter:
         frequency, year = "quarterly", quarter[2]
     elif scanned_quarter and year_hint == scanned_quarter[2]:

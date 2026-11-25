@@ -356,6 +356,50 @@ def test_quarter_two_source_and_pdf_cover_have_compatible_reporting_intervals(he
     assert _read_identity([(1, cover)], "Công ty Cổ phần Khác", source)["verification"] == "review"
 
 
+@pytest.mark.parametrize(("cover", "hints", "expected"), [
+    ("năm tài chính kết thúc ngày 31 tháng 12 năm 2022 và cho giai đoạn "
+     "từ ngày 1 tháng 10 năm 2022 đến ngày 31 tháng 12 năm 2022", {}, "quarterly"),
+    ("năm tài chính kết thúc ngày 31/12/2025 và cho kỳ từ ngày 01/10/2025 đến ngày 31/12/2025",
+     {"year": 2025, "report_scope": "separate"}, "quarterly"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {"report_frequency": "annual", "quarter": None}, "annual"),
+    ("năm tài chính kết thúc ngày 31/12/2022", {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/01/2022 đến ngày 31/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2021 đến ngày 31/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 30/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022, cột so sánh cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {"quarter": 3}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {"year": 2023}, "review"),
+])
+def test_year_end_cover_can_support_q4_only_with_an_explicit_matching_interval(cover, hints, expected):
+    company = "Công ty Cổ phần Doanh nghiệp Mẫu"
+    source = {
+        "year": 2022, "report_frequency": "quarterly", "quarter": 4,
+        "report_scope": "consolidated", **hints,
+    }
+    scope = "riêng" if source["report_scope"] == "separate" else "hợp nhất"
+    page = f"{company}\nBáo cáo tài chính {scope} cho {cover}"
+    report = _read_identity([(1, page)], company, source)
+    if expected == "review":
+        assert report["verification"] == "review"
+    else:
+        assert report["verification"] == "verified"
+        assert report["report_frequency"] == expected
+        assert report["period_end"] == f"{source['year']}-12-31"
+        assert report["fiscal_quarter"] == (4 if expected == "quarterly" else None)
+        assert report["identity_evidence"]["period"]["page"] == 1
+    assert _read_identity([(1, page)], "Công ty Cổ phần Khác", source)["verification"] == "review"
+    different_scope = "consolidated" if scope == "riêng" else "separate"
+    mismatched = _read_identity([(1, page)], company, {**source, "report_scope": different_scope})
+    assert mismatched["verification"] == "review"
+
+
 @pytest.mark.parametrize(("scope_label", "hints"), [
     ("riêng", {"report_frequency": "semiannual", "report_scope": "separate"}),
     ("hợp nhất", {"report_frequency": "quarterly", "quarter": 2,
