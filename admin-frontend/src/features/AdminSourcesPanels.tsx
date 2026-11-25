@@ -116,12 +116,18 @@ export function AdminFinancialPanel({ csrf }: { csrf: string }) {
     {query.isPending && <p role="status">Đang đọc danh mục BCTC…</p>}
     {data && <>
       <div className="admin-source-summary">
-        <div><h3>Danh mục báo cáo</h3><Status value={data.catalog_status} /><Observed time={data.observed_at} />
-          {data.release && <small>{marketNumber(data.release.document_count)} báo cáo trong kho</small>}</div>
-        <div><h3>Chỉ mục ô số</h3><Status value={data.release?.index_state} /></div>
-        <div><h3>Bộ đọc BCTC</h3><WorkerStatus worker={data.worker} /></div>
-        <div><h3>Cập nhật kho gần nhất</h3><Status value={data.update?.status} /><Observed time={data.update?.observed_at} />
-          {data.update && <small>{marketNumber(data.update.verified_count)} mục đã kiểm · {marketNumber(data.update.error_count)} lỗi</small>}
+        <div><h3>Danh mục báo cáo</h3><Status value={data.catalog_status} />
+          {data.release ? <small>{marketNumber(data.release.document_count)} báo cáo trong kho</small>
+            : <small>Chưa đọc được phiên bản kho đã đăng ký.</small>}</div>
+        <div><h3>Chỉ mục ô số</h3><Status value={data.release?.index_state} />
+          <small>Dùng để đối chiếu số liệu với dòng, cột và trang PDF.</small></div>
+        <div><h3>{data.worker.source === "reference_main_api" ? "Bộ đọc BCTC bản công khai" : "Bộ đọc BCTC"}</h3>
+          <WorkerStatus worker={data.worker} /></div>
+        <div><h3>Cập nhật kho gần nhất</h3>
+          {data.update ? <>
+            <Status value={data.update.status} /><Observed time={data.update.observed_at} />
+            <small>{marketNumber(data.update.verified_count)} mục đã kiểm · {marketNumber(data.update.error_count)} lỗi</small>
+          </> : <small>Chưa có biên bản cập nhật kho.</small>}
         </div>
       </div>
       {data.release && <details className="admin-source-release"><summary>Phiên bản kho và chỉ mục</summary>

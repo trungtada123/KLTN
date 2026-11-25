@@ -92,9 +92,26 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
     </div>}
     {review.items.length > 0 && <details className="admin-source-release">
       <summary>Hồ sơ đang chờ duyệt</summary>
-      <ul>{review.items.map((item, index) => <li key={`${item.ticker}-${item.observed_at}-${index}`}>
-        {item.ticker} · {marketTime(item.observed_at)}
-      </li>)}</ul>
+      <p className="muted">Mở PDF và đối chiếu tên công ty, kỳ báo cáo và bản riêng hay hợp nhất trước khi duyệt.</p>
+      <div className="table-wrap" tabIndex={0} role="region" aria-label="Hồ sơ BCTC chờ duyệt">
+        <table><thead><tr><th scope="col">Hồ sơ</th><th scope="col">Cần kiểm tra</th><th scope="col">Tài liệu</th></tr></thead>
+          <tbody>{review.items.map((item, index) => <tr key={item.sha256 ? `${item.ticker}-${item.sha256}` : `${item.ticker}-${index}`}>
+            <td><strong>{item.ticker}</strong>{item.title && <div>{item.title}</div>}
+              {item.observed_at && <small className="muted">Phát hiện {marketTime(item.observed_at)}</small>}</td>
+            <td>{item.reason === "identity_unconfirmed"
+              ? "Cần xác minh công ty, kỳ và loại báo cáo."
+              : "Cần đối chiếu nội dung với nguồn công bố."}</td>
+            <td><div className="admin-review-links">
+              {item.pdf_url && <a href={item.pdf_url} className="admin-source-pdf" target="_blank" rel="noreferrer"
+                aria-label={`Mở PDF chờ duyệt ${item.title ?? item.ticker}`}>Mở PDF</a>}
+              {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
+              {!item.pdf_url && !item.source_url && <span>Chưa có liên kết</span>}
+            </div></td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      {review.count !== null && review.count > review.items.length &&
+        <p className="muted">Đang hiển thị {review.items.length}/{review.count} hồ sơ.</p>}
     </details>}
     <div className="admin-etl-actions">
       <button type="button" className="primary-button" disabled={saving || !data.can_scan || !!activeScan}

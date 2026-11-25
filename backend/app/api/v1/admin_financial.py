@@ -199,7 +199,16 @@ def catalog_status(
 ):
     settings = get_settings()
     observed_at = datetime.now(UTC)
-    worker = financial_observation(settings.operations_status_dir, now=observed_at)
+    reference_status_dir = settings.admin_financial_operations_status_dir
+    worker = financial_observation(
+        reference_status_dir or settings.operations_status_dir, now=observed_at,
+    )
+    if (
+        reference_status_dir
+        and reference_status_dir != settings.operations_status_dir
+        and worker["source"]
+    ):
+        worker["source"] = "reference_main_api"
     catalog = _installed_catalog(settings)
     payload = {
         "observed_at": observed_at,

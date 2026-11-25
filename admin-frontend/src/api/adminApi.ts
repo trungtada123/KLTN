@@ -8,7 +8,7 @@ export type AdminSession = {username:string;csrf_token:string;expires_at:string;
 export type AdminCheckpoint = {ticker:string;exchange:string;status:string;rows:number;last_success_at:string|null;next_retry_at:string|null;error_code:string|null;rejected_count:number};
 export type AdminAudit = {id:string;created_at:string;actor:string|null;action:string;outcome:string;targets:string[]};
 type Observation = { status: string; observed_at: string | null };
-type FinancialWorker = Observation & { startup_status: string | null };
+type FinancialWorker = Observation & { startup_status: string | null; source?: string | null };
 export type AdminNewsObservation = Observation & { last_status: string | null; last_success_at: string | null;
   checked_count: number | null; success_count: number | null; error_code: string | null };
 export type AdminFinancialScope = "" | "separate" | "consolidated" | "combined" | "unknown";
@@ -37,7 +37,10 @@ export type AdminFinancialEtl = {
   latest_result?: string | null;
   latest_result_at?: string | null;
   last_collection?: { tickers: string[]; complete: boolean | null; new_jobs: number | null; scan_only: boolean } | null;
-  pending_review: { count: number | null; items: { ticker: string; observed_at: string | null }[] };
+  pending_review: { count: number | null; items: {
+    ticker: string; observed_at: string | null; sha256?: string | null;
+    title?: string | null; reason?: string | null; source_url?: string | null; pdf_url?: string | null;
+  }[] };
   active_scan: { id: string; state: string } | null;
   can_scan: boolean;
   can_edit_schedule: boolean;

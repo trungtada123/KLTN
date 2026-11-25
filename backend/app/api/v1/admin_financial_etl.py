@@ -1,9 +1,11 @@
 """Admin operations for the configured Prefect financial ETL deployment."""
 
+import hashlib
 import json
 import re
+import sqlite3
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -11,7 +13,8 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
+from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
@@ -28,6 +31,10 @@ local_write_lock = Lock()
 TERMINAL = ("COMPLETED", "FAILED", "CRASHED", "CANCELLED")
 IN_FLIGHT = ("SCHEDULED", "PENDING", "RUNNING", "PAUSED", "CANCELLING")
 RECEIPT_STATES = {"verified", "incomplete", "work_pending", "no_new_reports", "coalesced"}
+TICKER_PATTERN = r"^[A-Z0-9]{2,10}$"
+SHA256_PATTERN = r"^[a-f0-9]{64}$"
+PDF_LIMIT = 32 * 1024 * 1024
+IDENTITY_UNCONFIRMED = "company, period and scope could not be verified together"
 
 
 class PrefectUnavailable(RuntimeError):
@@ -80,7 +87,46 @@ def _receipt(settings: Settings) -> dict:
     return {}
 
 
-def _review(receipt: dict) -> dict:
+def _pending_records(
+    settings: Settings, keys: list[tuple[str, str]],
+) -> dict[tuple[str, str], dict]:
+    root = settings.admin_financial_etl_state_dir
+    if root is None or not keys:
+        return {}
+    records = {}
+    with suppress(OSError, sqlite3.Error):
+        uri = (root / "recurring.sqlite3").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as store:
+            for ticker, digest in keys:
+                row = store.execute(
+                    """SELECT record FROM job WHERE ticker=? AND sha256=?
+                       AND stage='waiting_review' AND length(record)<=65536""",
+                    (ticker, digest),
+                ).fetchone()
+                if row is None or not isinstance(row[0], str):
+                    continue
+                with suppress(ValueError):
+                    record = json.loads(row[0])
+                    if (
+                        isinstance(record, dict) and record.get("ticker") == ticker
+                        and record.get("sha256") == digest and record.get("current") is True
+                        and record.get("verification") == record.get("status") == "review"
+                    ):
+                        records[(ticker, digest)] = record
+    return records
+
+
+def _review_source(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 2048 or any(c.isspace() for c in value):
+        return None
+    with suppress(ValueError):
+        url = urlsplit(value)
+        if url.scheme == "https" and url.netloc.lower() in {"cafef.vn", "www.cafef.vn"}:
+            return value
+    return None
+
+
+def _review(receipt: dict, settings: Settings) -> dict:
     queue = receipt.get("queue")
     count = queue.get("waiting_review", 0) if isinstance(queue, dict) else None
     items = []
@@ -90,10 +136,32 @@ def _review(receipt: dict) -> dict:
             if not isinstance(row, dict) or row.get("stage") != "waiting_review":
                 continue
             ticker = row.get("ticker")
-            if isinstance(ticker, str) and re.fullmatch(r"[A-Z0-9]{2,10}", ticker):
-                items.append({"ticker": ticker, "observed_at": _timestamp(row.get("observed_at"))})
+            if isinstance(ticker, str) and re.fullmatch(TICKER_PATTERN, ticker):
+                digest = row.get("sha256")
+                if not isinstance(digest, str) or not re.fullmatch(SHA256_PATTERN, digest):
+                    digest = None
+                items.append({
+                    "ticker": ticker, "sha256": digest,
+                    "observed_at": _timestamp(row.get("observed_at")),
+                })
                 if len(items) == 20:
                     break
+    records = _pending_records(settings, [
+        (item["ticker"], item["sha256"]) for item in items if item["sha256"] is not None
+    ])
+    for item in items:
+        ticker, digest = item["ticker"], item["sha256"]
+        record = records.get((ticker, digest), {})
+        title = record.get("title")
+        display_title = " ".join(title.split())[:240] if isinstance(title, str) else ""
+        reason = record.get("verification_reason")
+        item.update(
+            title=display_title or None,
+            reason="identity_unconfirmed" if reason == IDENTITY_UNCONFIRMED else None,
+            source_url=_review_source(record.get("source_page_url")),
+            pdf_url=(f"/api/v1/admin/financial/etl/review/{ticker}/{digest}/pdf"
+                     if record and settings.admin_financial_etl_archive is not None else None),
+        )
     return {"count": count if type(count) is int and count >= 0 else None, "items": items}
 
 
@@ -275,7 +343,7 @@ def financial_etl(current: Admin):
         "latest_result": receipt_status,
         "latest_result_at": receipt_at,
         "last_collection": _last_collection(receipt),
-        "pending_review": _review(receipt),
+        "pending_review": _review(receipt, settings),
         "active_scan": None,
         "can_scan": False,
         "can_edit_schedule": False,
@@ -303,6 +371,40 @@ def financial_etl(current: Admin):
     except PrefectUnavailable:
         pass
     return result
+
+
+@router.get("/review/{ticker}/{sha256}/pdf", response_class=Response)
+def pending_report_pdf(
+    current: Admin,
+    ticker: str = PathParam(pattern=TICKER_PATTERN),
+    sha256: str = PathParam(pattern=SHA256_PATTERN),
+) -> Response:
+    settings = get_settings()
+    archive = settings.admin_financial_etl_archive
+    if archive is None or (ticker, sha256) not in _pending_records(settings, [(ticker, sha256)]):
+        raise HTTPException(404, "PDF chờ duyệt hiện không khả dụng.")
+    try:
+        path = archive.resolve() / "pdfs" / sha256[:2] / f"{sha256}.pdf"
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise FileNotFoundError
+        with path.open("rb") as source:
+            data = source.read(PDF_LIMIT + 1)
+    except OSError:
+        raise HTTPException(404, "PDF chờ duyệt hiện không khả dụng.") from None
+    if (
+        len(data) > PDF_LIMIT or not data.startswith(b"%PDF-")
+        or hashlib.sha256(data).hexdigest() != sha256
+    ):
+        raise HTTPException(503, "PDF không khớp với hồ sơ chờ duyệt.")
+    return Response(
+        data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{ticker}-{sha256[:12]}.pdf"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @contextmanager

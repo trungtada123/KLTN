@@ -1,4 +1,7 @@
+import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -48,6 +51,7 @@ def environment(tmp_path, monkeypatch):
         admin_financial_prefect_api_url="http://127.0.0.1:14220/api",
         admin_financial_prefect_deployment_id=DEPLOYMENT,
         admin_financial_etl_state_dir=tmp_path,
+        admin_financial_etl_archive=tmp_path / "archive",
     )
     monkeypatch.setattr(admin_financial_etl, "get_settings", lambda: settings)
     monkeypatch.setattr(admin_security, "get_settings", lambda: settings)
@@ -148,12 +152,71 @@ def test_schedule_status_separates_worker_and_receipt_and_filters_secrets(enviro
         "complete": True, "new_jobs": 0, "scan_only": True,
     }
     assert data["pending_review"] == {
-        "count": 1, "items": [{"ticker": "FPT", "observed_at": now.isoformat()}],
+        "count": 1, "items": [{
+            "ticker": "FPT", "sha256": None, "observed_at": now.isoformat(),
+            "title": None, "reason": None, "source_url": None, "pdf_url": None,
+        }],
     }
     remote["deployment"]["last_polled"] = (now - timedelta(hours=1)).isoformat()
     offline = client.get(PATH).json()
     assert offline["runner"] == "offline"
     assert offline["schedule"]["enabled"] and not offline["can_scan"]
+
+
+def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
+    client, _, remote, now = environment
+    pdf = b"%PDF-1.7\n%%EOF\n"
+    digest = hashlib.sha256(pdf).hexdigest()
+    url = f"{PATH}/review/FPT/{digest}/pdf"
+    review = {
+        "ticker": "FPT", "sha256": digest, "current": True,
+        "verification": "review", "status": "review",
+        "title": "Báo cáo tài chính hợp nhất quý 3/2026",
+        "verification_reason": "company, period and scope could not be verified together",
+        "source_page_url": "https://cafef.vn/du-lieu/FPT-test.chn",
+        "local_path": "PRIVATE:/other/archive.pdf",
+    }
+    receipt_path = tmp_path / "latest.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["pending_pdfs"][0]["sha256"] = digest
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    db_path = tmp_path / "recurring.sqlite3"
+    with closing(sqlite3.connect(db_path)) as store, store:
+        store.execute("CREATE TABLE job (ticker, sha256, stage, record)")
+        store.execute("INSERT INTO job VALUES (?, ?, 'waiting_review', ?)", (
+            "FPT", digest, json.dumps(review),
+        ))
+    file = tmp_path / "archive" / "pdfs" / digest[:2] / f"{digest}.pdf"
+    file.parent.mkdir(parents=True)
+    file.write_bytes(pdf)
+
+    assert client.get(url).status_code == 401
+    sign_in(client)
+    assert client.get(url.replace("/FPT/", "/HPG/")).status_code == 404
+    assert client.get(url.replace(digest, "a" * 64)).status_code == 404
+    response = client.get(url)
+    assert response.status_code == 200 and response.content == pdf
+    assert response.headers["content-type"] == "application/pdf"
+    assert "no-store" in response.headers["cache-control"]
+    assert not remote["calls"]
+
+    status = client.get(PATH)
+    assert "PRIVATE" not in status.text
+    assert status.json()["pending_review"]["items"] == [{
+        "ticker": "FPT", "sha256": digest, "observed_at": now.isoformat(),
+        "title": review["title"], "reason": "identity_unconfirmed",
+        "source_url": review["source_page_url"], "pdf_url": url,
+    }]
+    file.write_bytes(pdf + b"different bytes")
+    assert client.get(url).status_code == 503
+
+    with closing(sqlite3.connect(db_path)) as store, store:
+        review["source_page_url"] = "https://cafef.vn@unexpected.example/path"
+        store.execute("UPDATE job SET record=?", (json.dumps(review),))
+    assert client.get(PATH).json()["pending_review"]["items"][0]["source_url"] is None
+    with closing(sqlite3.connect(db_path)) as store, store:
+        store.execute("UPDATE job SET stage='ready'")
+    assert client.get(url).status_code == 404
 
 
 def test_operator_scan_is_source_only_and_reuses_active_prefect_run(environment):

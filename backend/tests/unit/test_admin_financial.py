@@ -139,7 +139,8 @@ def test_catalog_filters_reports_and_exposes_only_safe_etl_metadata(installed):
     assert another["pdf_url"] is None and another["index_state"] == "unconfirmed"
 
 
-def test_catalog_requires_fresh_worker_and_matching_pins_to_confirm_service(installed):
+@pytest.mark.parametrize("use_reference", [False, True])
+def test_catalog_requires_fresh_worker_and_matching_pins(installed, use_reference):
     app, settings, _, _, manifest_sha, _, index_sha, _, _ = installed
     client = authorized(app)
     status = {
@@ -150,10 +151,24 @@ def test_catalog_requires_fresh_worker_and_matching_pins_to_confirm_service(inst
         "exact_index_sha256": index_sha,
     }
     heartbeat = settings.operations_status_dir / "main.json"
+    source = "main_api"
+    if use_reference:
+        write_json(heartbeat, status)
+        reference = settings.operations_status_dir.parent / "reference"
+        settings.admin_financial_operations_status_dir = reference
+        heartbeat = reference / "main.json"
+        source = "reference_main_api"
+        body = client.get(BASE + "/catalog").json()
+        assert body["catalog_status"] == "installed"
+        assert body["worker"]["source"] is None
+
     write_json(heartbeat, status)
-    assert client.get(BASE + "/catalog").json()["catalog_status"] == "serving"
-    write_json(heartbeat, {**status, "source_manifest_sha256": "f" * 64})
-    assert client.get(BASE + "/catalog").json()["catalog_status"] == "installed"
+    body = client.get(BASE + "/catalog").json()
+    assert body["catalog_status"] == "serving"
+    assert body["worker"]["source"] == source
+    for pin in ("source_manifest_sha256", "exact_index_sha256"):
+        write_json(heartbeat, {**status, pin: "f" * 64})
+        assert client.get(BASE + "/catalog").json()["catalog_status"] == "installed"
     write_json(heartbeat, {
         **status, "observed_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
     })
@@ -161,6 +176,7 @@ def test_catalog_requires_fresh_worker_and_matching_pins_to_confirm_service(inst
     assert body["catalog_status"] == "installed"
     assert body["worker"]["status"] == "unknown"
     assert body["worker"]["observed_at"] is not None
+    assert body["worker"]["source"] == source
 
 
 def test_bad_index_and_missing_receipt_leave_catalog_visible(installed):
