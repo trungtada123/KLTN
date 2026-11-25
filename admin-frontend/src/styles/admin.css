@@ -102,14 +102,20 @@
 }
 .admin-etl-controls h3 { margin: 0 0 14px; }
 .admin-etl-controls > p { margin: 12px 0 0; }
-.admin-etl-collection { margin: 12px 0; overflow-wrap: anywhere; }
-.admin-etl-collection p { margin: 4px 0; }
+.admin-catalog-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.admin-catalog-update-link { margin-inline-start: auto; }
+.admin-queue-activity, .admin-queue-counts { color: var(--text-secondary); font-size: 13px; }
+.admin-queue-counts { display: inline-block; margin-inline-start: 10px; }
+.admin-etl-settings { margin-bottom: 0; }
+.admin-etl-settings > dl { margin-top: 14px; }
 .admin-review-links { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.admin-report-evidence { margin-top: 7px; }
+.admin-report-evidence summary { color: var(--brand-primary); cursor: pointer; }
+.admin-report-evidence dl { margin: 8px 0; }
 .admin-identity-evidence { display: grid; gap: 5px; min-width: 190px; margin: 0; }
 .admin-identity-evidence > div { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 6px; }
 .admin-identity-evidence dt { color: var(--text-secondary); font-size: 12px; }
 .admin-identity-evidence dd { margin: 0; }
-.admin-page td .admin-identity-catalog { color: var(--brand-primary); }
 .admin-etl-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));

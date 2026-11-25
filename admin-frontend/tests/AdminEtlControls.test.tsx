@@ -1,14 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { AdminFinancialEtl, AdminRssWorker } from "../src/api/adminApi";
-import { AdminFinancialEtlControls, AdminRssControls } from "../src/features/AdminEtlControls";
+import type { AdminFinancialCatalog, AdminFinancialEtl, AdminRssWorker } from "../src/api/adminApi";
+import { AdminFinancialEtlControls, AdminRssControls, useAdminFinancialEtl } from "../src/features/AdminEtlControls";
+import { AdminFinancialPanel } from "../src/features/AdminSourcesPanels";
 
-function renderFinancial(data: AdminFinancialEtl) {
+function FinancialControls() {
+  const query = useAdminFinancialEtl();
+  return <AdminFinancialEtlControls csrf="test-csrf" query={query} />;
+}
+
+function renderFinancial(data: AdminFinancialEtl, catalog?: AdminFinancialCatalog) {
   const client = new QueryClient();
   client.setQueryData(["admin", "financial-etl"], data);
+  if (catalog) client.setQueryData(["admin", "financial", { ticker: "", period: "", scope: "" }, 0], catalog);
   return renderToStaticMarkup(<QueryClientProvider client={client}>
-    <AdminFinancialEtlControls csrf="test-csrf" />
+    {catalog ? <AdminFinancialPanel csrf="test-csrf" /> : <FinancialControls />}
   </QueryClientProvider>);
 }
 
@@ -50,23 +57,34 @@ describe("ETL operator controls", () => {
     expect(html).toMatch(/<button[^>]*disabled[^>]*>Thu RSS ngay<\/button>/);
   });
 
-  it("shows evidence page links and keeps catalog matches distinct from ready reports", () => {
+  it("puts reports into one queue and shows catalog evidence on the exact PDF row", () => {
+    const ptx = { document_id: "ptx", ticker: "PTX", title: "PTX · Quý III", period_end: "2026-09-30",
+      period: null, scope: "combined", provenance: "cafef", sha256: "a".repeat(64),
+      pdf_url: "/api/v1/admin/financial/documents/ptx/pdf", index_state: "confirmed", current: true };
     const html = renderFinancial({
       configured: true, runner: "ready", schedule: null, latest_run: null,
       pending_review: { count: 1, items: [{ ticker: "ACB", observed_at: null }] },
       ready_for_processing: 1,
       ready_reports: { count: 1, items: [{ ticker: "HPG", observed_at: null,
         identity_evidence: { period: { value: "2026-Q3", page: 2 } } }] },
-      already_in_catalog: { count: 1, items: [{ ticker: "PTX", observed_at: null,
-        matched_catalog: "serving", pdf_url: "/api/v1/admin/financial/documents/ptx/pdf",
+      already_in_catalog: { count: 1, items: [{ ticker: "PTX", observed_at: null, sha256: ptx.sha256,
+        matched_catalog: "serving", pdf_url: "/other-reference/pdf",
         identity_evidence: { scope: { value: "combined", page: 9 } } }] },
       active_scan: null, can_scan: true, can_edit_schedule: false,
+    }, {
+      observed_at: "2026-11-25T01:05:00Z", catalog_status: "serving", release: null,
+      worker: { status: "ready", observed_at: null, startup_status: "ready" }, update: null,
+      items: [ptx, { ...ptx, document_id: "ptx-other", title: "PTX · Quý II", sha256: "b".repeat(64) }],
+      total: 2, offset: 0, limit: 25,
     });
-    expect(html).toContain("Đã có trong kho");
-    expect(html).toContain("Kho chat đang phục vụ");
-    expect(html).toContain("Tổng hợp");
-    expect(html).toContain("Chưa xác nhận");
+    expect(html).toContain("1 hồ sơ quét được đã có trong kho.");
+    expect(html).toContain("1 cần kiểm tra · 1 chờ đưa vào kho");
+    expect(html).toContain("Cần kiểm tra");
+    expect(html).toContain("Chờ đưa vào kho");
+    expect(html).not.toContain("Hồ sơ đã xác minh PDF");
+    expect(html).not.toContain("Hồ sơ đã khớp với kho");
     expect(html).toContain("Quý 3/2026");
-    expect(html).toContain('href="/api/v1/admin/financial/documents/ptx/pdf#page=9"');
+    expect(html.match(/href="\/api\/v1\/admin\/financial\/documents\/ptx\/pdf#page=9"/g)).toHaveLength(1);
+    expect(html).not.toContain("/other-reference/pdf");
   });
 });

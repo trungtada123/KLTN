@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { marketNumber, marketTime } from "../../../frontend/src/features/market/marketPresentation";
 import { adminApi, type AdminFinancialCatalog, type AdminFinancialScope, type AdminNewsObservation } from "../api/adminApi";
-import { AdminFinancialEtlControls, AdminRssControls } from "./AdminEtlControls";
+import { AdminFinancialEtlControls, AdminRssControls, ReportEvidence, useAdminFinancialEtl } from "./AdminEtlControls";
 
 const scopes: Record<AdminFinancialScope, string> = {
   "": "Tất cả", separate: "Riêng", consolidated: "Hợp nhất", combined: "Tổng hợp", unknown: "Chưa xác nhận",
@@ -107,35 +107,20 @@ export function AdminFinancialPanel({ csrf }: { csrf: string }) {
   const [offset, setOffset] = useState(0);
   const query = useQuery({ queryKey: ["admin", "financial", filters, offset],
     queryFn: () => adminApi.financialCatalog(filters, offset), placeholderData: keepPreviousData, retry: false });
+  const etl = useAdminFinancialEtl();
+  const matched = etl.data?.already_in_catalog?.items ?? [];
   const data = query.data;
   return <section className="panel admin-source-panel" aria-label="Kho báo cáo tài chính">
-    <PanelHeader title="Kho báo cáo tài chính" description="Tra cứu báo cáo, phiên bản kho và PDF đã đăng ký."
-      busy={query.isFetching} refresh={() => void query.refetch()} />
-    <AdminFinancialEtlControls csrf={csrf} />
+    <PanelHeader title="Kho báo cáo tài chính" description="Tra cứu báo cáo và mở PDF mà Astro Fi dùng để trả lời."
+      busy={query.isFetching || etl.isFetching} refresh={() => { void query.refetch(); void etl.refetch(); }} />
     {query.isError && <ReadError label="kho báo cáo" />}
     {query.isPending && <p role="status">Đang đọc danh mục BCTC…</p>}
     {data && <>
-      <div className="admin-source-summary">
-        <div><h3>Danh mục báo cáo</h3><Status value={data.catalog_status} />
-          {data.release ? <small>{marketNumber(data.release.document_count)} báo cáo trong kho</small>
-            : <small>Chưa đọc được phiên bản kho đã đăng ký.</small>}</div>
-        <div><h3>Chỉ mục ô số</h3><Status value={data.release?.index_state} />
-          <small>Dùng để đối chiếu số liệu với dòng, cột và trang PDF.</small></div>
-        <div><h3>{data.worker.source === "reference_main_api" ? "Bộ đọc BCTC bản công khai" : "Bộ đọc BCTC"}</h3>
-          <WorkerStatus worker={data.worker} /></div>
-        <div><h3>Cập nhật kho gần nhất</h3>
-          {data.update ? <>
-            <Status value={data.update.status} /><Observed time={data.update.observed_at} />
-            <small>{marketNumber(data.update.verified_count)} mục đã kiểm · {marketNumber(data.update.error_count)} lỗi</small>
-          </> : <small>Chưa có biên bản cập nhật kho.</small>}
-        </div>
+      <div className="admin-catalog-heading">
+        {data.release && <strong>{marketNumber(data.release.document_count)} báo cáo trong kho</strong>}
+        <Status value={data.catalog_status} />
+        {etl.data && <a className="admin-catalog-update-link" href="#admin-financial-update">Đến phần cập nhật</a>}
       </div>
-      {data.release && <details className="admin-source-release"><summary>Phiên bản kho và chỉ mục</summary>
-        <dl className="admin-detail-list">
-          <div><dt>SHA-256 danh mục nguồn</dt><dd>{data.release.manifest_sha256}</dd></div>
-          <div><dt>SHA-256 chỉ mục</dt><dd>{data.release.exact_index_sha256 ?? "Chưa xác nhận"}</dd></div>
-        </dl>
-      </details>}
       <form className="admin-source-filters" onSubmit={event => { event.preventDefault(); setOffset(0); setFilters(draft); }}>
         <label>Mã doanh nghiệp<input value={draft.ticker} maxLength={16} placeholder="Ví dụ HPG"
           onChange={event => setDraft({ ...draft, ticker: event.target.value.toUpperCase() })} /></label>
@@ -150,21 +135,48 @@ export function AdminFinancialPanel({ csrf }: { csrf: string }) {
       {data.items.length ? <div className="table-wrap" tabIndex={0} role="region" aria-label="Danh mục BCTC">
         <table><thead><tr><th scope="col">Báo cáo</th><th scope="col">Kỳ và phạm vi</th>
           <th scope="col">Chỉ mục</th><th scope="col">Nguồn PDF</th></tr></thead>
-          <tbody>{data.items.map(item => <tr key={item.document_id}>
-            <td><strong>{item.title}</strong></td>
-            <td>{item.period_end?.split("-").reverse().join("/") ?? item.period ?? "Chưa xác nhận"}<small>
-              {scopes[(item.scope ?? "unknown") as AdminFinancialScope] ?? scopes.unknown}
-              {item.current ? " · Bản hiện hành" : " · Bản trong danh mục"}
-            </small></td>
-            <td><Status value={item.index_state} /></td>
-            <td>{item.pdf_url ? <a className="admin-source-pdf" href={item.pdf_url} target="_blank" rel="noreferrer"
+          <tbody>{data.items.map(item => {
+            const evidence = matched.find(report => report.ticker === item.ticker && report.sha256 === item.sha256);
+            return <tr key={item.document_id}>
+              <td><strong>{item.title}</strong></td>
+              <td>{item.period_end?.split("-").reverse().join("/") ?? item.period ?? "Chưa xác nhận"}<small>
+                {scopes[(item.scope ?? "unknown") as AdminFinancialScope] ?? scopes.unknown}
+                {item.current ? " · Bản hiện hành" : " · Bản trong danh mục"}
+              </small></td>
+              <td><Status value={item.index_state} /></td>
+              <td>{item.pdf_url ? <a className="admin-source-pdf" href={item.pdf_url} target="_blank" rel="noreferrer"
                 aria-label={"Mở PDF " + item.title}>Mở PDF <ExternalLink size={14} aria-hidden="true" /></a>
-              : "Chưa xác nhận"}</td>
-          </tr>)}</tbody>
+                : "Chưa xác nhận"}
+                {evidence?.identity_evidence && Object.keys(evidence.identity_evidence).length > 0 &&
+                  <details className="admin-report-evidence">
+                    <summary>Xem bằng chứng</summary>
+                    <ReportEvidence report={{ ...evidence, pdf_url: item.pdf_url }} />
+                    {evidence.source_url && <a href={evidence.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
+                  </details>}
+              </td>
+            </tr>;
+          })}</tbody>
         </table>
       </div> : <p>{data.catalog_status === "unconfirmed" ? "Chưa xác nhận được danh mục báo cáo." : "Không có báo cáo khớp bộ lọc."}</p>}
       <Pagination total={data.total} offset={offset} pending={query.isFetching} setOffset={setOffset} />
+      <details className="admin-source-release"><summary>Tình trạng kho</summary>
+        <div className="admin-source-summary">
+          <div><h3>Chỉ mục ô số</h3><Status value={data.release?.index_state} /></div>
+          <div><h3>{data.worker.source === "reference_main_api" ? "Bộ đọc BCTC bản công khai" : "Bộ đọc BCTC"}</h3>
+            <WorkerStatus worker={data.worker} /></div>
+          <div><h3>Cập nhật kho gần nhất</h3>
+            {data.update ? <><Status value={data.update.status} /><Observed time={data.update.observed_at} />
+              <small>{marketNumber(data.update.verified_count)} mục đã kiểm · {marketNumber(data.update.error_count)} lỗi</small>
+            </> : <small>Chưa có biên bản cập nhật kho.</small>}
+          </div>
+        </div>
+        {data.release && <dl className="admin-detail-list">
+          <div><dt>SHA-256 danh mục nguồn</dt><dd>{data.release.manifest_sha256}</dd></div>
+          <div><dt>SHA-256 chỉ mục</dt><dd>{data.release.exact_index_sha256 ?? "Chưa xác nhận"}</dd></div>
+        </dl>}
+      </details>
     </>}
+    <AdminFinancialEtlControls csrf={csrf} query={etl} />
   </section>;
 }
 

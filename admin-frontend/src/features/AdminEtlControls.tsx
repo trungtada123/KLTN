@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { marketTime } from "../../../frontend/src/features/market/marketPresentation";
-import { adminApi, type AdminFinancialEtlReport, type AdminFinancialSchedule } from "../api/adminApi";
+import { adminApi, type AdminFinancialEtl, type AdminFinancialEtlReport, type AdminFinancialSchedule } from "../api/adminApi";
 
 const runLabels: Record<string, string> = {
   scheduled: "Đã xếp lịch", pending: "Đang chờ", running: "Đang chạy",
@@ -34,9 +34,13 @@ function errorLabel(cause: unknown) {
 }
 
 type ControlsProps = { csrf: string };
-type CatalogReport = AdminFinancialEtlReport & { matched_catalog?: "serving" | "approved" };
+const financialEtlKey = ["admin", "financial-etl"];
 
-function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) {
+export function useAdminFinancialEtl() {
+  return useQuery({ queryKey: financialEtlKey, queryFn: adminApi.financialEtl, refetchInterval: 10_000, retry: false });
+}
+
+export function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) {
   return <dl className="admin-identity-evidence">
     {evidenceFields.map(([key, label]) => {
       const evidence = report.identity_evidence?.[key];
@@ -62,45 +66,55 @@ function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) {
   </dl>;
 }
 
-function FinancialReports({ reports, title, pending = false }: {
-  reports?: { count: number | null; items: CatalogReport[] }; title: string; pending?: boolean;
+function FinancialReports({ review, ready, readyCount }: {
+  review: AdminFinancialEtl["pending_review"];
+  ready?: AdminFinancialEtl["ready_reports"];
+  readyCount: number | null;
 }) {
-  if (!reports?.items.length) return null;
+  const rows = [
+    ...review.items.map(report => ({ report, pending: true })),
+    ...(ready?.items ?? []).map(report => ({ report, pending: false })),
+  ];
+  const counts = [
+    review.count != null && `${review.count} cần kiểm tra`,
+    readyCount != null && `${readyCount} chờ đưa vào kho`,
+  ].filter(Boolean);
+  const total = review.count != null && readyCount != null ? review.count + readyCount : null;
   return <details className="admin-source-release">
-    <summary>{title}</summary>
-    <div className="table-wrap" tabIndex={0} role="region" aria-label={title}>
-      <table><thead><tr><th scope="col">Hồ sơ</th><th scope="col">Bằng chứng</th><th scope="col">Tài liệu</th></tr></thead>
-        <tbody>{reports.items.map((item, index) => <tr key={`${item.ticker}-${item.sha256 ?? index}`}>
+    <summary><strong>Hồ sơ cần xử lý</strong>{counts.length > 0 && <span className="admin-queue-counts">{counts.join(" · ")}</span>}</summary>
+    {rows.length > 0 ? <div className="table-wrap" tabIndex={0} role="region" aria-label="Hồ sơ cần xử lý">
+      <table><thead><tr><th scope="col">Báo cáo</th><th scope="col">Trạng thái</th><th scope="col">Tài liệu</th></tr></thead>
+        <tbody>{rows.map(({ report: item, pending }, index) => <tr key={`${item.ticker}-${item.sha256 ?? index}`}>
           <td><strong>{item.ticker}</strong>{item.title && <div>{item.title}</div>}
-            {item.observed_at && <small>Phát hiện {marketTime(item.observed_at)}</small>}
-            {pending && <small>{reviewReasons[item.reason ?? ""] ?? "Cần đối chiếu nội dung với nguồn công bố."}</small>}
-            {item.matched_catalog && <small className="admin-identity-catalog">
-              {item.matched_catalog === "serving" ? "Kho chat đang phục vụ" : "Kho đã duyệt"}
-            </small>}
           </td>
-          <td><ReportEvidence report={item} /></td>
+          <td><strong>{pending ? "Cần kiểm tra" : "Chờ đưa vào kho"}</strong>
+            {pending && <small>{reviewReasons[item.reason ?? ""] ?? "Cần đối chiếu với nguồn công bố."}</small>}
+          </td>
           <td><div className="admin-review-links">
             {item.pdf_url && <a href={item.pdf_url} className="admin-source-pdf" target="_blank" rel="noreferrer"
               aria-label={`${pending ? "Mở PDF chờ duyệt" : "Mở PDF"} ${item.title ?? item.ticker}`}>Mở PDF</a>}
-            {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
-            {!item.source_url && <small className="muted">Chưa có trang công bố</small>}
-          </div></td>
+          </div>
+            <details className="admin-report-evidence">
+              <summary>Xem bằng chứng</summary>
+              <ReportEvidence report={item} />
+              {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
+              {item.observed_at && <small>Phát hiện {marketTime(item.observed_at)}</small>}
+            </details>
+          </td>
         </tr>)}</tbody>
       </table>
-    </div>
-    {reports.count !== null && reports.count > reports.items.length &&
-      <p className="muted">Đang hiển thị {reports.items.length}/{reports.count} hồ sơ.</p>}
+    </div> : <p className="muted">{total === 0 ? "Không có hồ sơ cần xử lý." : "Chưa có chi tiết hàng chờ."}</p>}
+    {rows.length > 0 && total != null && total > rows.length &&
+      <p className="muted">Đang hiển thị {rows.length}/{total} hồ sơ.</p>}
   </details>;
 }
 
-export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
+export function AdminFinancialEtlControls({ csrf, query }: ControlsProps & { query: UseQueryResult<AdminFinancialEtl> }) {
   const cache = useQueryClient();
-  const key = ["admin", "financial-etl"];
-  const query = useQuery({ queryKey: key, queryFn: adminApi.financialEtl, refetchInterval: 10_000, retry: false });
   const [draftTime, setDraftTime] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const refresh = () => {
-    void cache.invalidateQueries({ queryKey: key });
+    void cache.invalidateQueries({ queryKey: financialEtlKey });
     void cache.invalidateQueries({ queryKey: ["admin", "audit"] });
   };
   const scan = useMutation({
@@ -138,38 +152,38 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
     update.reset();
   }
 
-  return <section className="admin-etl-controls" aria-label="Vận hành ETL báo cáo tài chính">
-    <h3>Vận hành ETL báo cáo tài chính</h3>
-    <dl className="admin-etl-metrics">
-      <div><dt>Worker Prefect</dt><dd>{runnerLabel}</dd></div>
-      <div><dt>Lịch tự động</dt><dd>{schedule ? `${schedule.time} mỗi ngày · ${schedule.enabled ? "Đang bật" : "Đã tạm dừng"}` : "Chưa xác nhận lịch"}</dd></div>
-      <div><dt>Lượt theo lịch kế tiếp</dt><dd>{schedule?.enabled ? marketTime(schedule.next_run_at) : "—"}</dd></div>
-      <div><dt>Kết quả gần nhất</dt><dd>{latest ? `${stateLabel(latest.state)} · ${marketTime(latest.at)}` : "Chưa có kết quả"}</dd></div>
-      <div><dt>Hồ sơ chờ duyệt</dt><dd>{review.count ?? "Chưa xác nhận"}</dd></div>
-      {data.ready_for_processing != null && <div><dt>Đã xác minh PDF, chờ xử lý</dt><dd>{data.ready_for_processing}</dd></div>}
-      {data.already_in_catalog?.count != null && <div><dt>Đã có trong kho</dt><dd>{data.already_in_catalog.count}</dd></div>}
-    </dl>
-    {data.latest_result && <p>Biên bản gần nhất · {stateLabel(data.latest_result)}
-      {data.latest_result_at && ` · ${marketTime(data.latest_result_at)}`}
-    </p>}
-    {collection && <div className="admin-etl-collection">
-      {collection.tickers.length > 0 && <p>
-        Phạm vi lượt gần nhất ({collection.tickers.length} mã) · {collection.tickers.join(", ")}
-      </p>}
-      <p>{collection.complete === true ? "Đã quét xong nguồn"
-        : collection.complete === false ? "Chưa quét đủ nguồn" : "Chưa xác nhận kết quả quét"}
-        {collection.new_jobs !== null && ` · ${collection.new_jobs} hồ sơ mới`}
-        {collection.scan_only && " · Chỉ quét nguồn"}
-      </p>
-    </div>}
-    <FinancialReports reports={review} title="Hồ sơ đang chờ duyệt" pending />
-    <FinancialReports reports={data.ready_reports} title="Hồ sơ đã xác minh PDF" />
-    <FinancialReports reports={data.already_in_catalog} title="Hồ sơ đã khớp với kho" />
+  const receiptTime = data.latest_result_at;
+  const laterFailure = latest?.state !== "completed" && !!latest?.at && (
+    !receiptTime || Date.parse(latest.at) > Date.parse(receiptTime)
+  );
+  const runTime = laterFailure ? latest?.at : receiptTime ?? latest?.at;
+  const activity = laterFailure || !collection ? stateLabel(latest?.state ?? data.latest_result)
+    : data.latest_result === "incomplete" ? "Lượt quét chưa hoàn tất"
+      : collection.complete === true ? "Đã quét xong"
+      : collection.complete === false ? "Chưa quét đủ nguồn" : "Chưa xác nhận kết quả quét";
+
+  return <section id="admin-financial-update" className="admin-etl-controls" aria-label="Cập nhật báo cáo">
+    <h3>Cập nhật báo cáo</h3>
     <div className="admin-etl-actions">
       <button type="button" className="primary-button" disabled={saving || !data.can_scan || !!activeScan}
         onClick={() => { clearMessage(); scan.mutate(); }}>
         {activeScan ? `Lượt quét · ${stateLabel(activeScan.state)}` : "Quét nguồn ngay"}
       </button>
+    </div>
+    <p className="admin-queue-activity">{activity}{runTime && ` · ${marketTime(runTime)}`}
+      {!laterFailure && collection?.new_jobs != null && ` · ${collection.new_jobs} hồ sơ mới`}
+    </p>
+    <FinancialReports review={review} ready={data.ready_reports}
+      readyCount={data.ready_for_processing ?? data.ready_reports?.count ?? null} />
+    <details className="admin-source-release admin-etl-settings">
+      <summary>Lịch quét và lần chạy gần nhất</summary>
+      <dl className="admin-etl-metrics">
+        <div><dt>Tiến trình quét</dt><dd>{runnerLabel}</dd></div>
+        <div><dt>Lịch tự động</dt><dd>{schedule ? `${schedule.time} mỗi ngày · ${schedule.enabled ? "Đang bật" : "Đã tạm dừng"}` : "Chưa xác nhận lịch"}</dd></div>
+        <div><dt>Lượt kế tiếp</dt><dd>{schedule?.enabled ? marketTime(schedule.next_run_at) : "—"}</dd></div>
+      </dl>
+      {collection?.tickers.length ? <p>Phạm vi lượt gần nhất · {collection.tickers.join(", ")}</p> : null}
+      {data.already_in_catalog?.count != null && <p>{data.already_in_catalog.count} hồ sơ quét được đã có trong kho.</p>}
       {schedule && <form className="admin-etl-actions" onSubmit={event => {
         event.preventDefault();
         clearMessage();
@@ -186,8 +200,7 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
           {schedule.enabled ? "Tạm dừng lịch" : "Bật lại lịch"}
         </button>
       </form>}
-    </div>
-    <p className="muted">Quét nguồn và xác minh thông tin PDF. Lập chỉ mục và xuất bản kho được xử lý riêng.</p>
+    </details>
     {message && <p role="status">{message}</p>}
     {(scan.error || update.error) && <p role="alert" className="notice error">{errorLabel(scan.error ?? update.error)}</p>}
   </section>;
