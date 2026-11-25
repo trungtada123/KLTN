@@ -102,6 +102,8 @@
 }
 .admin-etl-controls h3 { margin: 0 0 14px; }
 .admin-etl-controls > p { margin: 12px 0 0; }
+.admin-etl-collection { margin: 12px 0; overflow-wrap: anywhere; }
+.admin-etl-collection p { margin: 4px 0; }
 .admin-etl-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));

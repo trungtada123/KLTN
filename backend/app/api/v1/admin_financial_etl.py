@@ -97,6 +97,26 @@ def _review(receipt: dict) -> dict:
     return {"count": count if type(count) is int and count >= 0 else None, "items": items}
 
 
+def _last_collection(receipt: dict) -> dict | None:
+    collection = receipt.get("collection")
+    if not isinstance(collection, dict):
+        return None
+    discovery = collection.get("discovery")
+    complete = discovery.get("complete") if isinstance(discovery, dict) else None
+    tickers = receipt.get("tickers")
+    tickers = [
+        ticker for ticker in tickers[:100]
+        if isinstance(ticker, str) and re.fullmatch(r"[A-Z0-9]{2,12}", ticker)
+    ] if isinstance(tickers, list) else []
+    new_jobs = receipt.get("new_jobs")
+    return {
+        "tickers": tickers,
+        "complete": complete if isinstance(complete, bool) else None,
+        "new_jobs": new_jobs if type(new_jobs) is int and new_jobs >= 0 else None,
+        "scan_only": receipt.get("scan_only") is True,
+    }
+
+
 class PrefectETL:
     def __init__(self, client: httpx.Client, deployment_id: UUID) -> None:
         self.client = client
@@ -254,6 +274,7 @@ def financial_etl(current: Admin):
         } if receipt_status is not None else None),
         "latest_result": receipt_status,
         "latest_result_at": receipt_at,
+        "last_collection": _last_collection(receipt),
         "pending_review": _review(receipt),
         "active_scan": None,
         "can_scan": False,

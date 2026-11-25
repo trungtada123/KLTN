@@ -26,12 +26,15 @@ describe("ETL operator controls", () => {
       configured: true, runner: "offline",
       schedule: { enabled: true, time: "20:00", timezone: "Asia/Ho_Chi_Minh", next_run_at: null },
       latest_run: { state: "crashed", at: null },
+      last_collection: { tickers: ["PMS", "FPT"], complete: true, new_jobs: 0, scan_only: true },
       pending_review: { count: 1, items: [{ ticker: "HPG", observed_at: null }] },
       active_scan: null, can_scan: false, can_edit_schedule: true,
     });
     expect(html).toContain("Worker chưa sẵn sàng");
     expect(html).toContain("20:00 mỗi ngày · Đang bật");
     expect(html).toContain("HPG");
+    expect(html).toContain("PMS, FPT");
+    expect(html).toContain("0 hồ sơ mới");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>Quét nguồn ngay<\/button>/);
     expect(html).toContain("Tạm dừng lịch");
   });

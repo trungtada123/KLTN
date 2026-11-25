@@ -76,7 +76,7 @@ class RecurringConfig(BaseModel):
     backend_python: Path
     research_python: Path
     web_case: Path
-    profile: Literal["demo", "pilot"] = "pilot"
+    profile: Literal["demo", "pilot", "pilot_extended"] = "pilot"
     credential_env: Path | None = None
     parser_packages: Path | None = None
     prepared_receipts: dict[str, Path] = {}

@@ -29,6 +29,10 @@ def environment(tmp_path, monkeypatch):
         "status": "work_pending",
         "run_started_at": now.isoformat(),
         "run_finished_at": now.isoformat(),
+        "scan_only": True,
+        "tickers": ["PMS", "FPT", "PTX", "HPG", "VCB", "SSI", "BID", "ACB", "PRIVATE:/path"],
+        "new_jobs": 0,
+        "collection": {"discovery": {"complete": True}},
         "queue": {"waiting_review": 1, "ready": 1},
         "pending_pdfs": [{
             "ticker": "FPT", "stage": "waiting_review", "observed_at": now.isoformat(),
@@ -139,6 +143,10 @@ def test_schedule_status_separates_worker_and_receipt_and_filters_secrets(enviro
     }
     assert data["latest_run"] == {"state": "failed", "at": now.isoformat()}
     assert data["latest_result"] == "work_pending" and data["latest_result_at"] == now.isoformat()
+    assert data["last_collection"] == {
+        "tickers": ["PMS", "FPT", "PTX", "HPG", "VCB", "SSI", "BID", "ACB"],
+        "complete": True, "new_jobs": 0, "scan_only": True,
+    }
     assert data["pending_review"] == {
         "count": 1, "items": [{"ticker": "FPT", "observed_at": now.isoformat()}],
     }

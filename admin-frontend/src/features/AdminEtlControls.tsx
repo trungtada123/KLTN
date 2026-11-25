@@ -54,6 +54,7 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
 
   const data = query.data;
   const { schedule, pending_review: review, active_scan: activeScan, latest_run: latest } = data;
+  const collection = data.last_collection;
   const saving = update.isPending || scan.isPending;
   const time = draftTime ?? schedule?.time ?? "";
   const runnerLabel = !data.configured ? "Chưa kết nối Prefect"
@@ -79,6 +80,16 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
     {data.latest_result && <p>Biên bản gần nhất · {stateLabel(data.latest_result)}
       {data.latest_result_at && ` · ${marketTime(data.latest_result_at)}`}
     </p>}
+    {collection && <div className="admin-etl-collection">
+      {collection.tickers.length > 0 && <p>
+        Phạm vi lượt gần nhất ({collection.tickers.length} mã) · {collection.tickers.join(", ")}
+      </p>}
+      <p>{collection.complete === true ? "Đã quét xong nguồn"
+        : collection.complete === false ? "Chưa quét đủ nguồn" : "Chưa xác nhận kết quả quét"}
+        {collection.new_jobs !== null && ` · ${collection.new_jobs} hồ sơ mới`}
+        {collection.scan_only && " · Chỉ quét nguồn"}
+      </p>
+    </div>}
     {review.items.length > 0 && <details className="admin-source-release">
       <summary>Hồ sơ đang chờ duyệt</summary>
       <ul>{review.items.map((item, index) => <li key={`${item.ticker}-${item.observed_at}-${index}`}>

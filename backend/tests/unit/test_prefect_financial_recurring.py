@@ -441,13 +441,16 @@ def test_failed_catchup_retries_same_run_without_losing_original_summary(tmp_pat
 
 
 def test_manual_scan_skips_ocr_publish_and_pipeline_checkpoint(tmp_path, monkeypatch):
-    config = config_for(tmp_path, ocr="landingai", activate_command=["/not-used"])
+    config = config_for(
+        tmp_path, profile="pilot_extended", ocr="landingai", activate_command=["/not-used"],
+    )
     now = datetime.now(recurring.VIETNAM)
     ctx = SimpleNamespace(id="manual-scan", scheduled_start_time=now)
     manifest(config, disclosure("a" * 64, status="review", verification="review"))
 
     def collect(scan_config, path, day, audit):
         assert scan_config.ocr is None
+        assert scan_config.tickers == ("PMS", "FPT", "PTX", "HPG", "VCB", "SSI", "BID", "ACB")
         return {"discovery": {"complete": True}}
 
     def forbidden(*args, **kwargs):

@@ -89,6 +89,8 @@ thuộc cấu hình máy chủ hiện có, không mở thành nút thực thi l�
 
 Admin hiển thị riêng giờ đã lưu, lượt theo lịch tiếp theo, trạng thái runner, lượt hoàn tất gần nhất và hàng chờ. **Tạm dừng lịch** áp dụng cho các lượt theo lịch chưa bắt đầu. **Quét nguồn ngay** gửi một lượt chỉ thu thập và cập nhật hàng chờ. OCR và xuất bản kho tuân theo quy trình ETL đã cấu hình. Kết quả đổi lịch được đọc lại từ Prefect và thao tác được ghi vào nhật ký.
 
+Phạm vi mặc định `pilot` gồm PMS, FPT và PTX. Đặt `"profile": "pilot_extended"` trong cấu hình runner để quét thêm HPG, VCB, SSI, BID và ACB. Mỗi biên bản ghi danh sách mã, trạng thái quét và số hồ sơ mới. Giới hạn `max_documents` áp dụng cho PDF tải mới mỗi lượt.
+
 **RSS.** Chạy migration `0023_news_worker_runtime` và khởi động lại worker định kỳ trên cùng PostgreSQL với Admin. Nút **Thu RSS ngay** xếp yêu cầu vào một ô chờ dùng chung. Worker định kỳ tiếp nhận yêu cầu và giữ khoảng cách tối thiểu giữa các lượt. Xem trạng thái nhận yêu cầu và kết quả lượt thu ở màn hình Nguồn Tin tức.
 
 **SSI.** Tổng quan hiển thị riêng giao dịch realtime gần nhất, phiên chốt dữ liệu lịch sử, thời điểm công bố snapshot và tình trạng đối chiếu danh sách mã. Dùng **Thử lại mã lỗi** trong mục Chất lượng để xếp lại mã gặp lỗi.
