@@ -156,19 +156,23 @@ def test_schedule_status_separates_worker_and_receipt_and_filters_secrets(enviro
         "count": 1, "items": [{
             "ticker": "FPT", "sha256": None, "observed_at": now.isoformat(),
             "title": None, "reason": None, "source_url": None, "pdf_url": None,
+            "identity_evidence": {},
         }],
     }
+    assert data["ready_reports"] == {"count": 1, "items": []}
+    assert data["already_in_catalog"] == {"count": None, "items": []}
     remote["deployment"]["last_polled"] = (now - timedelta(hours=1)).isoformat()
     offline = client.get(PATH).json()
     assert offline["runner"] == "offline"
     assert offline["schedule"]["enabled"] and not offline["can_scan"]
 
 
-def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
+def test_admin_can_open_matching_pdf_for_its_current_queue_stage(environment, tmp_path):
     client, _, remote, now = environment
     pdf = b"%PDF-1.7\n%%EOF\n"
     digest = hashlib.sha256(pdf).hexdigest()
     url = f"{PATH}/review/FPT/{digest}/pdf"
+    ready_url = f"{PATH}/ready/FPT/{digest}/pdf"
     review = {
         "ticker": "FPT", "sha256": digest, "current": True,
         "verification": "review", "status": "review",
@@ -176,6 +180,11 @@ def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
         "verification_reason": "company, period and scope could not be verified together",
         "source_page_url": "https://cafef.vn/du-lieu/fpt-1234/bao-cao-tai-chinh.chn",
         "local_path": "PRIVATE:/other/archive.pdf",
+        "identity_evidence": {
+            "company": {"value": "  Tập đoàn    FPT  ", "page": 1, "source": "PRIVATE"},
+            "period": {"value": "2026-09-31", "page": 2},
+            "scope": {"value": "invalid-scope", "page": 9},
+        },
     }
     receipt_path = tmp_path / "latest.json"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -192,7 +201,9 @@ def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
     file.write_bytes(pdf)
 
     assert client.get(url).status_code == 401
+    assert client.get(ready_url).status_code == 401
     sign_in(client)
+    assert client.get(ready_url).status_code == 404
     assert client.get(url.replace("/FPT/", "/HPG/")).status_code == 404
     assert client.get(url.replace(digest, "a" * 64)).status_code == 404
     response = client.get(url)
@@ -207,6 +218,7 @@ def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
         "ticker": "FPT", "sha256": digest, "observed_at": now.isoformat(),
         "title": review["title"], "reason": "identity_unconfirmed",
         "source_url": review["source_page_url"], "pdf_url": url,
+        "identity_evidence": {"company": {"value": "Tập đoàn FPT", "page": 1}},
     }]
     file.write_bytes(pdf + b"different bytes")
     assert client.get(url).status_code == 503
@@ -240,9 +252,82 @@ def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
     item = client.get(PATH).json()["pending_review"]["items"][0]
     assert item["source_url"] == review["disclosure_page_url"] and item["pdf_url"] == url
     assert item["reason"] == "identity_period_conflict"
+    receipt["pending_pdfs"][0]["stage"] = "ready"
+    receipt["queue"] = {"ready": 1}
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     with closing(sqlite3.connect(db_path)) as store, store:
-        store.execute("UPDATE job SET stage='ready'")
+        review.update(verification="verified", status="verified")
+        review["identity_evidence"].update(
+            scope={"value": "combined", "page": 9},
+            period={"value": "2026-09-30", "page": 2},
+        )
+        review.pop("verification_reason")
+        review.pop("observations")
+        store.execute("UPDATE job SET stage='ready',record=?", (json.dumps(review),))
     assert client.get(url).status_code == 404
+    assert client.get(ready_url).status_code == 503
+    file.write_bytes(pdf)
+    assert client.get(ready_url.replace("/FPT/", "/HPG/")).status_code == 404
+    assert client.get(ready_url).content == pdf
+    data = client.get(PATH).json()
+    assert data["pending_review"] == {"count": 0, "items": []}
+    assert data["ready_reports"]["items"][0]["pdf_url"] == ready_url
+    assert data["ready_reports"]["items"][0]["identity_evidence"] == {
+        "company": {"value": "Tập đoàn FPT", "page": 1},
+        "period": {"value": "2026-09-30", "page": 2},
+        "scope": {"value": "combined", "page": 9},
+    }
+    with closing(sqlite3.connect(db_path)) as store, store:
+        review.pop("identity_evidence")
+        review.update(issuer_name="Tập đoàn FPT", report_scope="consolidated", verification_page=3,
+                      fiscal_year=2026, fiscal_quarter=3, report_frequency="quarterly")
+        store.execute("UPDATE job SET record=?", (json.dumps(review),))
+    ready = client.get(PATH).json()["ready_reports"]["items"][0]
+    assert ready["identity_evidence"] == {
+        "company": {"value": "Tập đoàn FPT", "page": 3},
+        "period": {"value": "2026-Q3", "page": 3},
+        "scope": {"value": "consolidated", "page": 3},
+    }
+
+
+def test_reused_catalog_evidence_is_separate_from_queue_and_links_use_manifest_pin(
+    environment, tmp_path,
+):
+    client, _, _, now = environment
+    pin = "b" * 64
+    report = {
+        "ticker": "PTX", "sha256": "a" * 64, "title": "BCTC tổng hợp",
+        "observed_at": now.isoformat(), "matched_catalog": "serving", "document_id": "ptx_q3",
+        "source_page_url": "https://cafef.vn/du-lieu/ptx-3000000/bao-cao.chn",
+        "catalog_manifest_sha256": pin, "local_path": "PRIVATE:/workspace/archive.pdf",
+        "identity_evidence": {
+            "company": {"value": "Petrolimex Nghệ Tĩnh", "page": True},
+            "period": {"value": "2026-Q3", "page": 2},
+            "scope": {"value": "combined", "page": 9},
+        },
+    }
+    receipt_file = tmp_path / "latest.json"
+    receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+    receipt["existing_reports"] = [report, {**report, "ticker": "PRIVATE:/unrecognized"}]
+    receipt["queue"]["already_in_catalog"] = 1
+    receipt_file.write_text(json.dumps(receipt), encoding="utf-8")
+    sign_in(client)
+    response = client.get(PATH)
+    assert "PRIVATE" not in response.text
+    data = response.json()
+    assert data["ready_for_processing"] == 1
+    assert data["pending_review"]["count"] == 1
+    assert data["already_in_catalog"] == {"count": 1, "items": [{
+        "ticker": "PTX", "sha256": report["sha256"], "title": "BCTC tổng hợp",
+        "observed_at": now.isoformat(), "matched_catalog": "serving",
+        "source_url": report["source_page_url"],
+        "pdf_url": f"/api/v1/admin/financial/documents/ptx_q3/pdf?manifest_sha256={pin}",
+        "identity_evidence": {
+            "company": {"value": "Petrolimex Nghệ Tĩnh", "page": None},
+            "period": {"value": "2026-Q3", "page": 2},
+            "scope": {"value": "combined", "page": 9},
+        },
+    }]}
 
 
 def test_operator_scan_is_source_only_and_reuses_active_prefect_run(environment):

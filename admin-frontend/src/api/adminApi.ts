@@ -29,6 +29,15 @@ export type AdminFinancialCatalog = {
 export type AdminFinancialSchedule = {
   enabled: boolean; time: string; timezone: "Asia/Ho_Chi_Minh"; next_run_at: string | null;
 };
+export type AdminFinancialEvidence = Partial<Record<"company" | "period" | "scope", {
+  value: string; page: number | null;
+}>>;
+export type AdminFinancialEtlReport = {
+  ticker: string; observed_at: string | null; sha256?: string | null;
+  title?: string | null; reason?: string | null; source_url?: string | null; pdf_url?: string | null;
+  identity_evidence?: AdminFinancialEvidence;
+};
+type AdminEtlReports<Item = AdminFinancialEtlReport> = { count: number | null; items: Item[] };
 export type AdminFinancialEtl = {
   configured: boolean;
   runner: "ready" | "offline" | "unconfirmed";
@@ -38,10 +47,9 @@ export type AdminFinancialEtl = {
   latest_result_at?: string | null;
   last_collection?: { tickers: string[]; complete: boolean | null; new_jobs: number | null; scan_only: boolean } | null;
   ready_for_processing?: number | null;
-  pending_review: { count: number | null; items: {
-    ticker: string; observed_at: string | null; sha256?: string | null;
-    title?: string | null; reason?: string | null; source_url?: string | null; pdf_url?: string | null;
-  }[] };
+  pending_review: AdminEtlReports;
+  ready_reports?: AdminEtlReports;
+  already_in_catalog?: AdminEtlReports<AdminFinancialEtlReport & { matched_catalog: "serving" | "approved" }>;
   active_scan: { id: string; state: string } | null;
   can_scan: boolean;
   can_edit_schedule: boolean;

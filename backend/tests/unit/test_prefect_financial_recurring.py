@@ -110,6 +110,57 @@ def test_manifest_sync_links_only_one_current_disclosure_of_exact_pdf(tmp_path):
         assert json.loads(record) == verified
 
 
+def test_manifest_sync_reuses_only_exact_company_and_pdf_from_pinned_catalog(tmp_path):
+    reference = tmp_path / "reference.json"
+    config = config_for(tmp_path, reference_release=reference)
+    digest, different_pdf = "a" * 64, "b" * 64
+    catalog = {
+        "document_id": "ptx-existing",
+        "pdf_sha256": digest,
+        "disclosure": {
+            "ticker": "PTX", "report_scope": "combined", "fiscal_year": 2026,
+            "fiscal_quarter": 3, "report_frequency": "quarterly", "period_end": "2026-09-30",
+            "canonical_url": "https://cafef.vn/du-lieu/ptx-1234/cong-bo.chn",
+            "identity_evidence": {"scope": {"value": "combined", "page": 9}},
+        },
+    }
+    bundle = tmp_path / "reference"
+    source = bundle / recurring.SOURCE_MANIFEST
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({"documents": {"ptx-existing": catalog}}))
+    source_hash = recurring._hash(source)
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps({
+        "source_manifest_sha256": source_hash, "documents": {"ptx-existing": {"sha256": digest}},
+    }))
+    reference.write_text(json.dumps({
+        "bundle": "reference", "exact_index": "index.json",
+        "source_manifest_sha256": source_hash, "exact_index_sha256": recurring._hash(index),
+    }))
+    held = disclosure(digest, ticker="PTX", status="review", verification="review")
+    manifest(config, held, {**held, "ticker": "FPT"}, {**held, "sha256": different_pdf})
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        assert [tuple(row) for row in db.execute(
+            "SELECT ticker, sha256, stage FROM job ORDER BY ticker, sha256",
+        )] == [
+            ("FPT", digest, "waiting_review"), ("PTX", digest, "already_in_catalog"),
+            ("PTX", different_pdf, "waiting_review"),
+        ]
+        saved = db.execute("SELECT record FROM job WHERE stage='already_in_catalog'").fetchone()[0]
+        record = json.loads(saved)
+        assert record["identity_evidence"]["scope"] == {"value": "combined", "page": 9}
+        assert record["verification"] == "review"
+        assert record["matched_catalog"] == "approved"
+        assert record["catalog_manifest_sha256"] == source_hash
+        assert recurring.next_jobs(db, datetime.now(recurring.VIETNAM)) == []
+        index.write_text("{}")
+        with pytest.raises(ValueError, match="SHA-256 pins"):
+            recurring.sync_jobs(db, config)
+        recurring.sync_jobs(db, config.model_copy(update={"reference_release": None}))
+        assert db.execute("SELECT COUNT(*) FROM job WHERE stage='waiting_review'").fetchone()[0] == 3
+
+
 @pytest.mark.parametrize("first_fails", [False, True])
 def test_each_pdf_uses_the_last_verified_base(tmp_path, monkeypatch, first_fails):
     config = config_for(tmp_path, max_new_ocr=2)

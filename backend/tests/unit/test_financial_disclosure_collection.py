@@ -331,6 +331,11 @@ def test_interim_heading_with_june_close_verifies_as_half_year(scope_label, hint
         "fiscal_quarter": None,
         "period_end": "2026-06-30",
         "verification_page": 2,
+        "identity_evidence": {
+            "company": {"value": company, "page": 2},
+            "period": {"value": "2026-06-30", "page": 2},
+            "scope": {"value": hints["report_scope"], "page": 2},
+        },
     }
     for ending in (
         "cho kỳ kế toán kết thúc ngày 30/9/2026",
@@ -339,6 +344,96 @@ def test_interim_heading_with_june_close_verifies_as_half_year(scope_label, hint
     ):
         result = _read_identity([(2, f"{title} {ending}")], company, hints)
         assert result["verification"] == "review"
+
+
+@pytest.mark.parametrize(("company", "docket", "hints", "body", "expected"), [
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2027", {},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", True),
+    ("Cong ty Co phan Khac", "30 thang 09 nam 2027", {},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2026", {},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2027", {"report_scope": "separate"},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2027", {},
+     "Tham khao bao cao tai chinh tong hop tu cong ty me", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 06 nam 2027", {"quarter": 2},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+])
+def test_balance_sheet_date_and_own_basis_confirm_report_scope(company, docket, hints, body, expected):
+    known_company = "Cong ty Co phan Sao Mai"
+    with pymupdf.open() as pdf:
+        for index in range(9):
+            page = pdf.new_page()
+            if index == 0:
+                page.insert_text((30, 50), f"{company}\nBao cao tai chinh")
+            elif index == 1:
+                page.insert_text((30, 50), f"Bao cao tinh hinh tai chinh\nTai ngay {docket}")
+            elif index == 8:
+                page.insert_text((30, 50), f"Co so lap bao cao tai chinh tong hop\n{body}")
+        source = pdf.tobytes()
+    result = inspect_report(source, known_company, {
+        "year": 2027, "quarter": 3, "report_frequency": "quarterly", **hints,
+    })
+    assert (result["verification"] == "verified") is expected
+    if expected:
+        assert result["report_scope"] == "combined"
+        assert result["fiscal_quarter"] == 3
+        assert result["identity_evidence"] == {
+            "company": {"value": known_company, "page": 1},
+            "period": {"value": "2027-09-30", "page": 2},
+            "scope": {"value": "combined", "page": 9},
+        }
+
+
+@pytest.mark.parametrize("statement_issuer", ["", "Cong ty co phan Khac\n"])
+def test_second_quarter_needs_explicit_period_and_same_company(statement_issuer):
+    company = "Cong ty Co phan Sao Mai"
+    with pymupdf.open() as pdf:
+        cover = pdf.new_page()
+        cover.insert_text((30, 50), f"{company}\nBao cao tai chinh quy II nam 2027")
+        position = pdf.new_page()
+        position.insert_text((30, 50), f"{statement_issuer}Bao cao tinh hinh tai chinh\n"
+                             "Tai ngay 30 thang 06 nam 2027")
+        pdf.new_page()
+        notes = pdf.new_page()
+        notes.insert_text((30, 50), "Co so lap bao cao tai chinh tong hop\n"
+                          "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so don tich")
+        facts = inspect_report(pdf.tobytes(), company, {
+            "report_frequency": "quarterly", "quarter": 2, "year": 2027,
+        })
+    if statement_issuer:
+        assert facts["verification"] == "review"
+        assert facts["observations"] == ["page 2: company heading disagrees with source"]
+    else:
+        assert facts["verification"] == "verified"
+        assert facts["fiscal_quarter"] == 2
+        assert facts["identity_evidence"]["scope"] == {"value": "combined", "page": 4}
+
+
+def test_local_scope_search_stops_after_matching_basis_page(monkeypatch):
+    pages = []
+    company = "Cong ty Co phan Sao Mai"
+
+    def scan_page(page, _ocr, _dpi, _mode):
+        pages.append(page.number + 1)
+        return {
+            1: f"{company}\nBao cao tai chinh",
+            2: "Bao cao tinh hinh tai chinh\nTai ngay 30 thang 09 nam 2027",
+            9: "Co so lap bao cao tai chinh tong hop\n"
+               "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so don tich",
+        }.get(page.number + 1, "")
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._ocr_text", scan_page)
+    with pymupdf.open() as pdf:
+        for _ in range(25):
+            pdf.new_page()
+        facts = inspect_report(pdf.tobytes(), company, {
+            "report_frequency": "quarterly", "quarter": 3, "year": 2027,
+        }, ocr="/local/tesseract")
+    assert facts["verification"] == "verified"
+    assert facts["identity_evidence"]["scope"] == {"value": "combined", "page": 9}
+    assert pages == [1, 2, 3, 7, 8, 9]
 
 
 def test_recheck_keeps_previous_bytes_when_the_same_source_url_changes(tmp_path):

@@ -6,7 +6,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing, contextmanager, suppress
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
@@ -34,6 +34,7 @@ IN_FLIGHT = ("SCHEDULED", "PENDING", "RUNNING", "PAUSED", "CANCELLING")
 RECEIPT_STATES = {"verified", "incomplete", "work_pending", "no_new_reports", "coalesced"}
 TICKER_PATTERN = r"^[A-Z0-9]{2,10}$"
 SHA256_PATTERN = r"^[a-f0-9]{64}$"
+CATALOG_DOCUMENT_ID = r"^[a-zA-Z0-9_-]{1,100}$"
 PDF_LIMIT = 32 * 1024 * 1024
 REVIEW_REASONS = {
     "company, period and scope could not be verified together": "identity_unconfirmed",
@@ -93,21 +94,22 @@ def _receipt(settings: Settings) -> dict:
     return {}
 
 
-def _pending_records(
-    settings: Settings, keys: list[tuple[str, str]],
+def _queued_records(
+    settings: Settings, keys: list[tuple[str, str]], stage: str,
 ) -> dict[tuple[str, str], dict]:
     root = settings.admin_financial_etl_state_dir
     if root is None or not keys:
         return {}
     records = {}
+    expected_status = "review" if stage == "waiting_review" else "verified"
     with suppress(OSError, sqlite3.Error):
         uri = (root / "recurring.sqlite3").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as store:
             for ticker, digest in keys:
                 row = store.execute(
                     """SELECT record FROM job WHERE ticker=? AND sha256=?
-                       AND stage='waiting_review' AND length(record)<=65536""",
-                    (ticker, digest),
+                       AND stage=? AND length(record)<=65536""",
+                    (ticker, digest, stage),
                 ).fetchone()
                 if row is None or not isinstance(row[0], str):
                     continue
@@ -116,20 +118,71 @@ def _pending_records(
                     if (
                         isinstance(record, dict) and record.get("ticker") == ticker
                         and record.get("sha256") == digest and record.get("current") is True
-                        and record.get("verification") == record.get("status") == "review"
+                        and record.get("verification") == record.get("status") == expected_status
                     ):
                         records[(ticker, digest)] = record
     return records
 
 
-def _review(receipt: dict, settings: Settings) -> dict:
+def _period(value: str) -> bool:
+    if re.fullmatch(r"20\d{2}-Q[1-4]", value):
+        return True
+    if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", value):
+        with suppress(ValueError):
+            return date.fromisoformat(value).isoformat() == value
+    return False
+
+
+def _identity_evidence(record: dict) -> dict:
+    evidence = record.get("identity_evidence")
+    if not isinstance(evidence, dict):
+        if record.get("status") != "verified" or record.get("verification") != "verified":
+            return {}
+        period = record.get("period_end")
+        year, quarter = record.get("fiscal_year"), record.get("fiscal_quarter")
+        if not period and record.get("report_frequency") == "quarterly" and (
+            type(year) is int and type(quarter) is int
+        ):
+            period = f"{year}-Q{quarter}"
+        evidence = {key: {"value": value, "page": record.get("verification_page")}
+                    for key, value in (
+                        ("company", record.get("issuer_name")), ("period", period),
+                        ("scope", record.get("report_scope")),
+                    )}
+    result = {}
+    for key in ("company", "period", "scope"):
+        item = evidence.get(key)
+        if not isinstance(item, dict) or not isinstance(item.get("value"), str):
+            continue
+        value = " ".join(item["value"].split())
+        if not value or len(value) > 240:
+            continue
+        if key == "period" and not _period(value):
+            continue
+        if key == "scope" and value not in {"separate", "parent", "consolidated", "combined"}:
+            continue
+        page = item.get("page")
+        result[key] = {"value": value, "page": page if type(page) is int and page > 0 else None}
+    return result
+
+
+def _safe_title(value: object) -> str | None:
+    return (" ".join(value.split())[:240] or None) if isinstance(value, str) else None
+
+
+def _queue_count(receipt: dict, stage: str, default: int | None = 0) -> int | None:
     queue = receipt.get("queue")
-    count = queue.get("waiting_review", 0) if isinstance(queue, dict) else None
+    count = queue.get(stage, default) if isinstance(queue, dict) else None
+    return count if type(count) is int and count >= 0 else None
+
+
+def _queued_reports(receipt: dict, settings: Settings, stage: str) -> dict:
+    pdf_section = "review" if stage == "waiting_review" else "ready"
     items = []
     rows = receipt.get("pending_pdfs")
     if isinstance(rows, list):
         for row in rows:
-            if not isinstance(row, dict) or row.get("stage") != "waiting_review":
+            if not isinstance(row, dict) or row.get("stage") != stage:
                 continue
             ticker = row.get("ticker")
             if isinstance(ticker, str) and re.fullmatch(TICKER_PATTERN, ticker):
@@ -142,14 +195,12 @@ def _review(receipt: dict, settings: Settings) -> dict:
                 })
                 if len(items) == 20:
                     break
-    records = _pending_records(settings, [
+    records = _queued_records(settings, [
         (item["ticker"], item["sha256"]) for item in items if item["sha256"] is not None
-    ])
+    ], stage)
     for item in items:
         ticker, digest = item["ticker"], item["sha256"]
         record = records.get((ticker, digest), {})
-        title = record.get("title")
-        display_title = " ".join(title.split())[:240] if isinstance(title, str) else ""
         reason = record.get("verification_reason")
         reason_code = REVIEW_REASONS.get(reason) if isinstance(reason, str) else None
         observations = record.get("observations")
@@ -161,13 +212,51 @@ def _review(receipt: dict, settings: Settings) -> dict:
         if disclosure is None:
             disclosure = cafef_disclosure_reference(record.get("disclosure_page_url"), ticker)
         item.update(
-            title=display_title or None,
+            title=_safe_title(record.get("title")),
             reason=reason_code,
             source_url=disclosure[0] if disclosure else None,
-            pdf_url=(f"/api/v1/admin/financial/etl/review/{ticker}/{digest}/pdf"
+            pdf_url=(f"/api/v1/admin/financial/etl/{pdf_section}/{ticker}/{digest}/pdf"
                      if record and settings.admin_financial_etl_archive is not None else None),
+            identity_evidence=_identity_evidence(record),
         )
-    return {"count": count if type(count) is int and count >= 0 else None, "items": items}
+    return {"count": _queue_count(receipt, stage), "items": items}
+
+
+def _existing_reports(receipt: dict) -> dict:
+    rows = receipt.get("existing_reports")
+    if not isinstance(rows, list):
+        return {"count": None, "items": []}
+    items = []
+    for row in rows[:20]:
+        if not isinstance(row, dict):
+            continue
+        ticker, digest = row.get("ticker"), row.get("sha256")
+        if not isinstance(ticker, str) or not re.fullmatch(TICKER_PATTERN, ticker):
+            continue
+        if not isinstance(digest, str) or not re.fullmatch(SHA256_PATTERN, digest):
+            continue
+        matched_catalog = row.get("matched_catalog")
+        if matched_catalog not in ("serving", "approved"):
+            continue
+        disclosure = cafef_disclosure_reference(row.get("source_page_url"), ticker)
+        document_id, manifest = row.get("document_id"), row.get("catalog_manifest_sha256")
+        pdf_url = None
+        if (
+            isinstance(document_id, str) and re.fullmatch(CATALOG_DOCUMENT_ID, document_id)
+            and isinstance(manifest, str) and re.fullmatch(SHA256_PATTERN, manifest)
+        ):
+            pdf_url = (
+                f"/api/v1/admin/financial/documents/{document_id}/pdf"
+                f"?manifest_sha256={manifest}"
+            )
+        items.append({
+            "ticker": ticker, "sha256": digest, "matched_catalog": matched_catalog,
+            "observed_at": _timestamp(row.get("observed_at")),
+            "title": _safe_title(row.get("title")),
+            "source_url": disclosure[0] if disclosure else None, "pdf_url": pdf_url,
+            "identity_evidence": _identity_evidence(row),
+        })
+    return {"count": _queue_count(receipt, "already_in_catalog"), "items": items}
 
 
 def _last_collection(receipt: dict) -> dict | None:
@@ -336,8 +425,6 @@ def financial_etl(current: Admin):
     receipt_at = (
         _timestamp(receipt.get("run_finished_at")) or _timestamp(receipt.get("run_started_at"))
     )
-    queue = receipt.get("queue")
-    ready = queue.get("ready", 0) if isinstance(queue, dict) else None
     deployment_id = settings.admin_financial_prefect_deployment_id
     result = {
         "configured": bool(settings.admin_financial_prefect_api_url and deployment_id),
@@ -350,8 +437,10 @@ def financial_etl(current: Admin):
         "latest_result": receipt_status,
         "latest_result_at": receipt_at,
         "last_collection": _last_collection(receipt),
-        "pending_review": _review(receipt, settings),
-        "ready_for_processing": ready if type(ready) is int and ready >= 0 else None,
+        "pending_review": _queued_reports(receipt, settings, "waiting_review"),
+        "ready_for_processing": _queue_count(receipt, "ready"),
+        "ready_reports": _queued_reports(receipt, settings, "ready"),
+        "already_in_catalog": _existing_reports(receipt),
         "active_scan": None,
         "can_scan": False,
         "can_edit_schedule": False,
@@ -381,16 +470,12 @@ def financial_etl(current: Admin):
     return result
 
 
-@router.get("/review/{ticker}/{sha256}/pdf", response_class=Response)
-def pending_report_pdf(
-    current: Admin,
-    ticker: str = PathParam(pattern=TICKER_PATTERN),
-    sha256: str = PathParam(pattern=SHA256_PATTERN),
-) -> Response:
+def _archived_report_pdf(ticker: str, sha256: str, stage: str) -> Response:
     settings = get_settings()
     archive = settings.admin_financial_etl_archive
-    if archive is None or (ticker, sha256) not in _pending_records(settings, [(ticker, sha256)]):
-        raise HTTPException(404, "PDF chờ duyệt hiện không khả dụng.")
+    key = (ticker, sha256)
+    if archive is None or key not in _queued_records(settings, [key], stage):
+        raise HTTPException(404, "PDF của hồ sơ hiện không khả dụng.")
     try:
         path = archive.resolve() / "pdfs" / sha256[:2] / f"{sha256}.pdf"
         if path.resolve(strict=True) != path or not path.is_file():
@@ -398,12 +483,12 @@ def pending_report_pdf(
         with path.open("rb") as source:
             data = source.read(PDF_LIMIT + 1)
     except OSError:
-        raise HTTPException(404, "PDF chờ duyệt hiện không khả dụng.") from None
+        raise HTTPException(404, "PDF của hồ sơ hiện không khả dụng.") from None
     if (
         len(data) > PDF_LIMIT or not data.startswith(b"%PDF-")
         or hashlib.sha256(data).hexdigest() != sha256
     ):
-        raise HTTPException(503, "PDF không khớp với hồ sơ chờ duyệt.")
+        raise HTTPException(503, "PDF không khớp với hồ sơ đã lưu.")
     return Response(
         data,
         media_type="application/pdf",
@@ -413,6 +498,24 @@ def pending_report_pdf(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.get("/review/{ticker}/{sha256}/pdf", response_class=Response)
+def pending_report_pdf(
+    current: Admin,
+    ticker: str = PathParam(pattern=TICKER_PATTERN),
+    sha256: str = PathParam(pattern=SHA256_PATTERN),
+) -> Response:
+    return _archived_report_pdf(ticker, sha256, "waiting_review")
+
+
+@router.get("/ready/{ticker}/{sha256}/pdf", response_class=Response)
+def ready_report_pdf(
+    current: Admin,
+    ticker: str = PathParam(pattern=TICKER_PATTERN),
+    sha256: str = PathParam(pattern=SHA256_PATTERN),
+) -> Response:
+    return _archived_report_pdf(ticker, sha256, "ready")
 
 
 @contextmanager

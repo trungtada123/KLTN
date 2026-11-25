@@ -24,7 +24,11 @@ import httpx
 import pymupdf
 from app.contexts.ingestion.infrastructure.cafef_discovery import CafeFDiscovery, checked_pdf_url
 from app.contexts.ingestion.infrastructure.cafef_http import RequestPacing, retry_after, retry_get
-from app.contexts.ingestion.infrastructure.cafef_pdf import LOCAL_OCR_METHOD, inspect_report
+from app.contexts.ingestion.infrastructure.cafef_pdf import (
+    IDENTITY_VERSION,
+    LOCAL_OCR_METHOD,
+    inspect_report,
+)
 from scripts.financial_etl_scope import COLLECTION_PROFILES, load_issuers
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -347,7 +351,7 @@ def _verify_saved_candidate(db, path, row, issuer, ocr):
     )
     if row["status"] == "verified" and result["verification"] != "verified":
         return row
-    for key in ("verification_reason", "observations", "verification_method"):
+    for key in ("verification_reason", "observations", "verification_method", "identity_evidence"):
         facts.pop(key, None)
     facts.update(result)
     encoded = _encoded(facts)
@@ -588,7 +592,8 @@ def run_collection(
                             )
                             retry_scan = (
                                 max_identity_rechecks and ocr and row["status"] == "review"
-                                and facts.get("verification_method") != LOCAL_OCR_METHOD
+                                and (facts.get("verification_method") != LOCAL_OCR_METHOD
+                                     or facts.get("identity_version") != IDENTITY_VERSION)
                             )
                             budget = max_documents if reverify_local else max_identity_rechecks
                             remaining_budget = counts["reverified"] < budget

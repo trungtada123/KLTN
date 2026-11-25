@@ -105,6 +105,11 @@
 .admin-etl-collection { margin: 12px 0; overflow-wrap: anywhere; }
 .admin-etl-collection p { margin: 4px 0; }
 .admin-review-links { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.admin-identity-evidence { display: grid; gap: 5px; min-width: 190px; margin: 0; }
+.admin-identity-evidence > div { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 6px; }
+.admin-identity-evidence dt { color: var(--text-secondary); font-size: 12px; }
+.admin-identity-evidence dd { margin: 0; }
+.admin-page td .admin-identity-catalog { color: var(--brand-primary); }
 .admin-etl-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));

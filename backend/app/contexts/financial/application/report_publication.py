@@ -113,6 +113,8 @@ def _metadata(record: dict, *, source: str) -> dict:
                 "downloaded_at": record.get("downloaded_at"),
                 "verification_method": record.get("verification_method"),
                 "verification_page": record.get("verification_page"),
+                **({"identity_evidence": record["identity_evidence"]}
+                   if record.get("identity_evidence") else {}),
                 "evidence_urls": record.get("evidence_urls"),
                 **({"reviewed_at": record.get("reviewed_at"), "review_note": record["review_note"]}
                    if record.get("review_note") else {}),

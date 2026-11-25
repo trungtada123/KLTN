@@ -49,4 +49,24 @@ describe("ETL operator controls", () => {
     expect(html).toContain("30 phút");
     expect(html).toMatch(/<button[^>]*disabled[^>]*>Thu RSS ngay<\/button>/);
   });
+
+  it("shows evidence page links and keeps catalog matches distinct from ready reports", () => {
+    const html = renderFinancial({
+      configured: true, runner: "ready", schedule: null, latest_run: null,
+      pending_review: { count: 1, items: [{ ticker: "ACB", observed_at: null }] },
+      ready_for_processing: 1,
+      ready_reports: { count: 1, items: [{ ticker: "HPG", observed_at: null,
+        identity_evidence: { period: { value: "2026-Q3", page: 2 } } }] },
+      already_in_catalog: { count: 1, items: [{ ticker: "PTX", observed_at: null,
+        matched_catalog: "serving", pdf_url: "/api/v1/admin/financial/documents/ptx/pdf",
+        identity_evidence: { scope: { value: "combined", page: 9 } } }] },
+      active_scan: null, can_scan: true, can_edit_schedule: false,
+    });
+    expect(html).toContain("Đã có trong kho");
+    expect(html).toContain("Kho chat đang phục vụ");
+    expect(html).toContain("Tổng hợp");
+    expect(html).toContain("Chưa xác nhận");
+    expect(html).toContain("Quý 3/2026");
+    expect(html).toContain('href="/api/v1/admin/financial/documents/ptx/pdf#page=9"');
+  });
 });
