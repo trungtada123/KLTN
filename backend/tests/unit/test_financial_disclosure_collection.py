@@ -523,6 +523,54 @@ def test_local_scope_search_stops_after_matching_basis_page(monkeypatch):
     assert pages == [1, 2, 3, 7, 8, 9]
 
 
+def test_full_text_cover_completes_identity_without_reading_following_pages(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("A complete cover should not need additional pages or OCR")
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._pdf_pages", unexpected)
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._ocr_text", unexpected)
+    facts = inspect_report(_pdf(explicit_period=True), ISSUERS["AAA"]["company_name"], {},
+                           ocr="/local/tesseract")
+    assert facts["verification"] == "verified"
+    assert facts["period_end"] == "2026-09-30"
+    assert facts["verification_page"] == 1
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_scan_recovers_missing_date_digits_from_cover_before_reading_later_pages(
+    monkeypatch, recovered,
+):
+    company = "Cong ty co phan Sao Mai"
+    heading = (f"{company} Bao cao tai chinh hop nhat giua nien do tai ngay 30 thang 6 nam 2025 "
+               "va cho giai doan tu ngay {start} nam 2025 den ngay 30 thang 6 nam 2025")
+    calls = []
+
+    def scan_page(page, _ocr, _dpi, mode, *, clip=None, language="vie+eng"):
+        calls.append((page.number + 1, mode, clip is not None, language))
+        if page.number != 0:
+            return ""
+        start = "1 thang 1" if clip is not None and recovered else "| thang |"
+        return heading.format(start=start)
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._ocr_text", scan_page)
+    with pymupdf.open(stream=_pdf(explicit_period=True)) as source, pymupdf.open() as scan:
+        cover = scan.new_page()
+        cover.insert_image(cover.rect, pixmap=source[0].get_pixmap())
+        scan.new_page()
+        facts = inspect_report(scan.tobytes(), company, {
+            "report_frequency": "quarterly", "quarter": 2, "year": 2025,
+        }, ocr="/local/tesseract")
+    if recovered:
+        assert facts["verification"] == "verified"
+        assert facts["report_frequency"] == "semiannual"
+        assert facts["period_end"] == "2025-06-30"
+        assert all(item["page"] == 1 for item in facts["identity_evidence"].values())
+        assert calls == [(1, "11", False, "vie+eng"), (1, "6", True, "vie")]
+    else:
+        assert facts["verification"] == "review"
+        assert calls[:2] == [(1, "11", False, "vie+eng"), (1, "6", True, "vie")]
+
+
 def test_recheck_keeps_previous_bytes_when_the_same_source_url_changes(tmp_path):
     old = _pdf()
     with pymupdf.open(stream=old) as pdf:

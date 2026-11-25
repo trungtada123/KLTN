@@ -7,6 +7,7 @@ import re
 import subprocess
 import unicodedata
 from calendar import monthrange
+from contextlib import suppress
 from datetime import date
 from pathlib import Path
 
@@ -25,7 +26,7 @@ _QUARTER = re.compile(r"\bquy (iv|iii|ii|i|[1-4])(?: nam)? (20\d{2})\b")
 _OCR_QUARTER = re.compile(r"\bquy (ill|lll) nam (20\d{2})\b")
 _YEARS = re.compile(r"\b20\d{2}\b")
 LOCAL_OCR_METHOD = "local_ocr"
-IDENTITY_VERSION = 4
+IDENTITY_VERSION = 5
 _SCOPE_LABEL = r"hop nhat|tong hop|cong ty me|rieng"
 _HALF_YEAR_COVER_RANGE = re.compile(
     rf"(?:{_SCOPE_LABEL}) (?:giua nien do|ban nien)(?: da duoc soat xet)?"
@@ -47,6 +48,9 @@ _POSITION_DATE = re.compile(
 _BASIS_SCOPE = re.compile(rf"\bco so (?:lap|trinh bay) bao cao tai chinh ({_SCOPE_LABEL})\b")
 _NOTES_HEADING = re.compile(r"\bthuyet minh bao cao tai chinh\b")
 _LEGAL_ISSUER = re.compile(r"\b(?:cong ty (?:co phan|trach nhiem huu han)|ctcp)\b")
+_INCOMPLETE_START_DATE = re.compile(
+    r"\btu ngay (?:(?:\d{1,2} )?thang|thang \d{1,2}) nam (20\d{2})\b"
+)
 
 
 def fold(value: str) -> str:
@@ -68,7 +72,7 @@ def _matches_company(terms: tuple[str, ...], text: str) -> bool:
     return bool(terms) and re.search(rf"\b{' '.join(terms)}\b", text) is not None
 
 
-def _pdf_pages(pdf: pymupdf.Document, ocr: str | None, *, retry=False):
+def _pdf_pages(pdf: pymupdf.Document, ocr: str | None, *, retry=False, cover_scan=None):
     for index in range(min(3 if retry else 8, pdf.page_count)):
         page = pdf[index]
         extracted = page.get_text()
@@ -76,14 +80,18 @@ def _pdf_pages(pdf: pymupdf.Document, ocr: str | None, *, retry=False):
             yield index + 1, extracted
         if ocr and (retry or len(extracted.split()) < 45):
             dpi, mode = (220, "11") if retry else (140, "3")
-            yield index + 1, _ocr_text(page, ocr, dpi, mode)
+            text = cover_scan if retry and index == 0 else None
+            yield index + 1, text if text is not None else _ocr_text(page, ocr, dpi, mode)
 
 
-def _ocr_text(page, ocr: str, dpi: int, mode: str) -> str:
-    scale = min(dpi / 72, 3000 / max(page.rect.width, page.rect.height, 1))
-    pixels = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY)
+def _ocr_text(page, ocr: str, dpi: int, mode: str, *, clip=None, language="vie+eng") -> str:
+    region = page.rect if clip is None else clip
+    scale = min(dpi / 72, 3000 / max(region.width, region.height, 1))
+    pixels = page.get_pixmap(
+        matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, clip=clip,
+    )
     result = subprocess.run(
-        [ocr, "stdin", "stdout", "-l", "vie+eng", "--psm", mode],
+        [ocr, "stdin", "stdout", "-l", language, "--psm", mode],
         input=pixels.tobytes("png"),
         capture_output=True,
         timeout=15,
@@ -91,6 +99,24 @@ def _ocr_text(page, ocr: str, dpi: int, mode: str) -> str:
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     )
     return result.stdout.decode("utf-8")
+
+
+def _scan_cover(page, ocr: str, company: str, hints: dict) -> tuple[str, dict]:
+    text = _ocr_text(page, ocr, 220, "11")
+    proof = _read_identity([(1, text)], company, hints)
+    if proof["verification"] == "review" and "company" in proof["identity_evidence"]:
+        missing = _INCOMPLETE_START_DATE.search(fold(text))
+        if missing and str(hints.get("year")) == missing[1]:
+            # Try the cover's title block in a second layout. Require the OCR
+            # to actually read the date digits and revalidate all PDF evidence.
+            width, height = page.rect.width, page.rect.height
+            clip = pymupdf.Rect(0.08 * width, 0.22 * height, 0.92 * width, 0.76 * height)
+            with suppress(OSError, subprocess.SubprocessError):
+                focused = _ocr_text(page, ocr, 120, "6", clip=clip, language="vie")
+                corrected = _read_identity([(1, focused)], company, hints)
+                if corrected["verification"] == "verified" and corrected["period_end"]:
+                    return focused, corrected
+    return text, proof
 
 
 def inspect_report(
@@ -111,13 +137,27 @@ def inspect_report(
     with pymupdf.open(filetype="pdf", **options) as pdf:
         if not pdf.page_count or pdf.is_encrypted or pdf.is_repaired:
             raise ValueError("PDF cannot be opened intact")
+        document = {"page_count": pdf.page_count, "identity_version": IDENTITY_VERSION}
+        cover = pdf[0]
+        cover_facts = _read_identity([(1, cover.get_text())], company, hints)
+        if cover_facts["verification"] == "verified" and cover_facts["period_end"]:
+            return {**document, **cover_facts}
+        cover_scan = None
+        if ocr and not cover_facts.get("observations") and cover.get_image_info():
+            with suppress(OSError, subprocess.SubprocessError):
+                cover_scan, proof = _scan_cover(cover, ocr, company, hints)
+                if proof["verification"] == "verified" and proof["period_end"]:
+                    return {**document, **proof, "verification_method": LOCAL_OCR_METHOD}
         facts = _read_identity(_pdf_pages(pdf, None), company, hints)
         facts = _verify_notes_scope(pdf, facts, hints)
         if facts["verification"] == "review" and not facts["observations"]:
             if ocr:
                 try:
                     # Read the cover and introductory pages at higher resolution first.
-                    proof = _read_identity(_pdf_pages(pdf, ocr, retry=True), company, hints)
+                    if cover_scan is None:
+                        cover_scan, _ = _scan_cover(cover, ocr, company, hints)
+                    pages = _pdf_pages(pdf, ocr, retry=True, cover_scan=cover_scan)
+                    proof = _read_identity(pages, company, hints)
                     proof = _verify_notes_scope(pdf, proof, hints, ocr=ocr)
                     if proof["verification"] == "review" and not proof["observations"]:
                         standard = _read_identity(_pdf_pages(pdf, ocr), company, hints)
@@ -138,7 +178,7 @@ def inspect_report(
             ):
                 facts["verification_reason"] = "PDF needs local OCR for identity"
         facts.pop("_heading_period", None)
-        return {"page_count": pdf.page_count, "identity_version": IDENTITY_VERSION, **facts}
+        return {**document, **facts}
 
 
 def _read_identity(pages, company: str, hints: dict) -> dict:
