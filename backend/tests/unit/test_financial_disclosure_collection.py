@@ -4,13 +4,14 @@ import sqlite3
 import sys
 from dataclasses import replace
 from datetime import date, datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import httpx
 import pymupdf
 import pytest
 from app.contexts.ingestion.infrastructure.cafef_discovery import DiscoveryError, DiscoveryRecord
-from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity
+from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity, inspect_report
 from scripts import download_financial_disclosures
 from scripts.download_financial_disclosures import _download, run_collection
 
@@ -51,10 +52,10 @@ class Discovery:
         return []
 
 
-def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3, **settings):
+def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3, ocr=None, **settings):
     return run_collection(
         client, directory, ISSUERS, start=start, end=end, mode="incremental",
-        max_bytes=1024 * 1024, ocr=None, overlap=overlap, discovery=discovery,
+        max_bytes=1024 * 1024, ocr=ocr, overlap=overlap, discovery=discovery,
         **{"max_documents": 10, "retry_delay": 0, **settings},
     )
 
@@ -221,6 +222,53 @@ def test_other_company_or_scope_in_prose_does_not_verify_a_report():
           "Lien he bao cao hop nhat o tai lieu khac")],
     ):
         assert _read_identity(pages, company, hints)["verification"] == "review"
+
+
+def test_scanned_cover_is_rechecked_locally_once_on_exact_saved_pdf(tmp_path, monkeypatch):
+    with pymupdf.open(stream=_pdf(explicit_period=True)) as text_pdf, pymupdf.open() as scan:
+        cover = scan.new_page()
+        cover.insert_image(cover.rect, pixmap=text_pdf[0].get_pixmap())
+        body = scan.tobytes(deflate=True)
+
+    native = inspect_report(body, ISSUERS["AAA"]["company_name"], {})
+    assert native["verification_reason"] == "PDF needs local OCR for identity"
+    downloads = []
+    attempts = []
+
+    def transport(request):
+        downloads.append(str(request.url))
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/pdf"})
+
+    def mock_local_ocr(command, **_kwargs):
+        attempts.append(command)
+        text = b"Cong ty co phan Sao Mai\nBao cao tai chinh hop nhat quy III nam 2026\n"
+        return SimpleNamespace(stdout=text + b"Ket thuc ngay 30 thang 09 nam 2026")
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf.subprocess.run", mock_local_ocr)
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        discovery = Discovery()
+        assert _run(client, tmp_path, discovery)["inventory"] == {"review": 1}
+        assert attempts == []
+        options = {"ocr": "/local/tesseract", "max_identity_rechecks": 1}
+        confirmed = _run(client, tmp_path, discovery, **options)
+        assert confirmed["counts"]["reverified_verified"] == 1
+        assert _run(client, tmp_path, discovery, **options)["counts"].get("reverified", 0) == 0
+
+    assert len(downloads) == len(attempts) == 1
+    record = json.loads((tmp_path / "manifest.jsonl").read_text(encoding="utf-8"))
+    assert record["verification_method"] == "local_ocr"
+    assert record["sha256"] == hashlib.sha256(body).hexdigest()
+    assert record["period_end"] == "2026-09-30"
+
+
+def test_interim_cover_with_march_close_confirms_first_quarter_with_matching_source():
+    company = "Cong ty co phan Sao Mai"
+    cover = f"{company} Bao cao tai chinh hop nhat giua nien do tai ngay 31 thang 3 nam 2025"
+    hints = {"report_frequency": "quarterly", "quarter": 1, "year": 2025}
+    assert _read_identity([(1, cover)], company, hints)["period_end"] == "2025-03-31"
+    assert _read_identity([(1, cover)], company, {**hints, "quarter": 2})["verification"] == "review"
+    previous_period = cover.replace("tai ngay", "cho ky ke toan truoc tai ngay")
+    assert _read_identity([(1, previous_period)], company, hints)["verification"] == "review"
 
 
 def test_scan_quarter_and_financial_position_heading_use_specific_source_evidence():

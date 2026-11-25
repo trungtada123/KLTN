@@ -24,7 +24,7 @@ import httpx
 import pymupdf
 from app.contexts.ingestion.infrastructure.cafef_discovery import CafeFDiscovery, checked_pdf_url
 from app.contexts.ingestion.infrastructure.cafef_http import RequestPacing, retry_after, retry_get
-from app.contexts.ingestion.infrastructure.cafef_pdf import inspect_report
+from app.contexts.ingestion.infrastructure.cafef_pdf import LOCAL_OCR_METHOD, inspect_report
 from scripts.financial_etl_scope import COLLECTION_PROFILES, load_issuers
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -346,16 +346,17 @@ def _verify_saved_candidate(db, path, row, issuer, ocr):
         path, issuer["company_name"], record["metadata"], ocr=ocr,
     )
     if row["status"] == "verified" and result["verification"] != "verified":
-        return "verified"
+        return row
     for key in ("verification_reason", "observations", "verification_method"):
         facts.pop(key, None)
     facts.update(result)
+    encoded = _encoded(facts)
     with db:
         db.execute(
             "UPDATE candidate SET status=?,facts=? WHERE identity=?",
-            (facts["verification"], _encoded(facts), row["identity"]),
+            (facts["verification"], encoded, row["identity"]),
         )
-    return facts["verification"]
+    return {**dict(row), "status": facts["verification"], "facts": encoded}
 
 
 def _failure(exc):
@@ -463,6 +464,7 @@ def run_collection(
     discovery=None, delay: float = 0.0, max_issuer_scans: int = 100,
     retry_delay: int = 60, recheck: bool = False, reverify_local: bool = False,
     audit_start: date | None = None, recheck_budget: int = 0, recheck_interval_days: int = 7,
+    max_identity_rechecks: int = 0,
 ):
     import fcntl
 
@@ -580,22 +582,26 @@ def run_collection(
                         row = {**dict(row), "status": "pending"}
                     else:
                         if not recheck:
-                            if (
-                                reverify_local and (
-                                    row["status"] == "review"
-                                    or not json.loads(row["facts"] or "{}").get("period_end")
-                                )
-                                and counts["reverified"] < max_documents
-                            ):
+                            facts = json.loads(row["facts"] or "{}")
+                            manual_recheck = reverify_local and (
+                                row["status"] == "review" or not facts.get("period_end")
+                            )
+                            retry_scan = (
+                                max_identity_rechecks and ocr and row["status"] == "review"
+                                and facts.get("verification_method") != LOCAL_OCR_METHOD
+                            )
+                            budget = max_documents if reverify_local else max_identity_rechecks
+                            remaining_budget = counts["reverified"] < budget
+                            if remaining_budget and (manual_recheck or retry_scan):
                                 counts["reverified"] += 1
                                 try:
-                                    status = _verify_saved_candidate(
+                                    row = _verify_saved_candidate(
                                         db, path, row, issuers[row["ticker"]], ocr,
                                     )
                                 except (OSError, ValueError, RuntimeError) as exc:
                                     problems[row["identity"]] = _failure(exc)
                                 else:
-                                    counts[f"reverified_{status}"] += 1
+                                    counts[f"reverified_{row['status']}"] += 1
                             if recheck_budget:
                                 url = json.loads(row["provenance"])["attachment_url"]
                                 url_groups.setdefault(url, []).append(row)
@@ -760,6 +766,7 @@ def main():
     parser.add_argument("--recheck-interval-days", type=int, default=7)
     parser.add_argument("--audit-start", type=date.fromisoformat)
     parser.add_argument("--reverify-local", action="store_true")
+    parser.add_argument("--max-identity-rechecks", type=int, default=0)
     args = parser.parse_args()
     if args.apply_review:
         print(_encoded({"reviewed_disclosures": apply_review(
@@ -770,12 +777,14 @@ def main():
         parser.error("Collection requires --issuers and --start")
     if sum(bool(option) for option in (args.recheck, args.recheck_budget, args.reverify_local)) > 1:
         parser.error("Choose one of --recheck, --recheck-budget and --reverify-local")
+    if args.max_identity_rechecks and (not args.ocr or args.recheck or args.reverify_local):
+        parser.error("--max-identity-rechecks needs local --ocr and its own verification mode")
     if args.audit_start and (args.mode != "incremental" or args.audit_start > args.end):
         parser.error("--audit-start requires incremental collection and a start no later than --end")
     if (
         args.start > args.end
         or min(args.max_documents, args.max_issuer_scans) < 1
-        or min(args.delay, args.recheck_budget, args.recheck_interval_days) < 0
+        or min(args.delay, args.recheck_budget, args.recheck_interval_days, args.max_identity_rechecks) < 0
     ):
         parser.error("Invalid date range, document budget or request delay")
     tickers = COLLECTION_PROFILES[args.profile] if args.profile else args.ticker
@@ -791,6 +800,7 @@ def main():
             max_issuer_scans=args.max_issuer_scans, recheck=args.recheck,
             reverify_local=args.reverify_local, audit_start=args.audit_start,
             recheck_budget=args.recheck_budget, recheck_interval_days=args.recheck_interval_days,
+            max_identity_rechecks=args.max_identity_rechecks,
         )
     print(_encoded(result))
     return int(

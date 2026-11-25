@@ -147,6 +147,7 @@ def test_schedule_status_separates_worker_and_receipt_and_filters_secrets(enviro
     }
     assert data["latest_run"] == {"state": "failed", "at": now.isoformat()}
     assert data["latest_result"] == "work_pending" and data["latest_result_at"] == now.isoformat()
+    assert data["ready_for_processing"] == 1
     assert data["last_collection"] == {
         "tickers": ["PMS", "FPT", "PTX", "HPG", "VCB", "SSI", "BID", "ACB"],
         "complete": True, "new_jobs": 0, "scan_only": True,
@@ -173,7 +174,7 @@ def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
         "verification": "review", "status": "review",
         "title": "Báo cáo tài chính hợp nhất quý 3/2026",
         "verification_reason": "company, period and scope could not be verified together",
-        "source_page_url": "https://cafef.vn/du-lieu/FPT-test.chn",
+        "source_page_url": "https://cafef.vn/du-lieu/fpt-1234/bao-cao-tai-chinh.chn",
         "local_path": "PRIVATE:/other/archive.pdf",
     }
     receipt_path = tmp_path / "latest.json"
@@ -210,10 +211,35 @@ def test_admin_can_open_only_matching_pending_pdf(environment, tmp_path):
     file.write_bytes(pdf + b"different bytes")
     assert client.get(url).status_code == 503
 
+    for non_disclosure in (
+        "https://cafef.vn@unexpected.example/path",
+        "https://cafef.vn/du-lieu/ajax/ajaxcongbothongtin.ashx?symbol=FPT",
+        "https://cafef.vn/du-lieu/hpg-1234/bao-cao-tai-chinh.chn",
+    ):
+        with closing(sqlite3.connect(db_path)) as store, store:
+            review["source_page_url"] = non_disclosure
+            store.execute("UPDATE job SET record=?", (json.dumps(review),))
+        item = client.get(PATH).json()["pending_review"]["items"][0]
+        assert item["source_url"] is None and item["pdf_url"] == url
+    for reason, code in (
+        ("PDF needs local OCR for identity", "identity_needs_local_ocr"),
+        ("Local OCR did not confirm report identity", "identity_local_ocr_inconclusive"),
+        ("PRIVATE-CANARY", None),
+    ):
+        with closing(sqlite3.connect(db_path)) as store, store:
+            review["verification_reason"] = reason
+            store.execute("UPDATE job SET record=?", (json.dumps(review),))
+        result = client.get(PATH)
+        assert result.json()["pending_review"]["items"][0]["reason"] == code
+        assert "PRIVATE-CANARY" not in result.text
     with closing(sqlite3.connect(db_path)) as store, store:
-        review["source_page_url"] = "https://cafef.vn@unexpected.example/path"
+        review["verification_reason"] = "Local OCR did not confirm report identity"
+        review["observations"] = ["page 1: period or frequency disagrees with source"]
+        review["disclosure_page_url"] = "https://cafef.vn/du-lieu/fpt-5678/cong-bo.chn"
         store.execute("UPDATE job SET record=?", (json.dumps(review),))
-    assert client.get(PATH).json()["pending_review"]["items"][0]["source_url"] is None
+    item = client.get(PATH).json()["pending_review"]["items"][0]
+    assert item["source_url"] == review["disclosure_page_url"] and item["pdf_url"] == url
+    assert item["reason"] == "identity_period_conflict"
     with closing(sqlite3.connect(db_path)) as store, store:
         store.execute("UPDATE job SET stage='ready'")
     assert client.get(url).status_code == 404

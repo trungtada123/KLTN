@@ -18,6 +18,7 @@ from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
+from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 from app.core.admin_security import Admin, Database, audit
 from app.core.config import Settings, get_settings
 
@@ -34,7 +35,12 @@ RECEIPT_STATES = {"verified", "incomplete", "work_pending", "no_new_reports", "c
 TICKER_PATTERN = r"^[A-Z0-9]{2,10}$"
 SHA256_PATTERN = r"^[a-f0-9]{64}$"
 PDF_LIMIT = 32 * 1024 * 1024
-IDENTITY_UNCONFIRMED = "company, period and scope could not be verified together"
+REVIEW_REASONS = {
+    "company, period and scope could not be verified together": "identity_unconfirmed",
+    "PDF needs local OCR for identity": "identity_needs_local_ocr",
+    "Local OCR did not confirm report identity": "identity_local_ocr_inconclusive",
+}
+PERIOD_CONFLICT = ("period or frequency disagrees with source", "quarter disagrees with source")
 
 
 class PrefectUnavailable(RuntimeError):
@@ -116,16 +122,6 @@ def _pending_records(
     return records
 
 
-def _review_source(value: object) -> str | None:
-    if not isinstance(value, str) or len(value) > 2048 or any(c.isspace() for c in value):
-        return None
-    with suppress(ValueError):
-        url = urlsplit(value)
-        if url.scheme == "https" and url.netloc.lower() in {"cafef.vn", "www.cafef.vn"}:
-            return value
-    return None
-
-
 def _review(receipt: dict, settings: Settings) -> dict:
     queue = receipt.get("queue")
     count = queue.get("waiting_review", 0) if isinstance(queue, dict) else None
@@ -155,10 +151,19 @@ def _review(receipt: dict, settings: Settings) -> dict:
         title = record.get("title")
         display_title = " ".join(title.split())[:240] if isinstance(title, str) else ""
         reason = record.get("verification_reason")
+        reason_code = REVIEW_REASONS.get(reason) if isinstance(reason, str) else None
+        observations = record.get("observations")
+        if reason_code and isinstance(observations, list) and any(
+            isinstance(item, str) and item.endswith(PERIOD_CONFLICT) for item in observations[:8]
+        ):
+            reason_code = "identity_period_conflict"
+        disclosure = cafef_disclosure_reference(record.get("source_page_url"), ticker)
+        if disclosure is None:
+            disclosure = cafef_disclosure_reference(record.get("disclosure_page_url"), ticker)
         item.update(
             title=display_title or None,
-            reason="identity_unconfirmed" if reason == IDENTITY_UNCONFIRMED else None,
-            source_url=_review_source(record.get("source_page_url")),
+            reason=reason_code,
+            source_url=disclosure[0] if disclosure else None,
             pdf_url=(f"/api/v1/admin/financial/etl/review/{ticker}/{digest}/pdf"
                      if record and settings.admin_financial_etl_archive is not None else None),
         )
@@ -331,6 +336,8 @@ def financial_etl(current: Admin):
     receipt_at = (
         _timestamp(receipt.get("run_finished_at")) or _timestamp(receipt.get("run_started_at"))
     )
+    queue = receipt.get("queue")
+    ready = queue.get("ready", 0) if isinstance(queue, dict) else None
     deployment_id = settings.admin_financial_prefect_deployment_id
     result = {
         "configured": bool(settings.admin_financial_prefect_api_url and deployment_id),
@@ -344,6 +351,7 @@ def financial_etl(current: Admin):
         "latest_result_at": receipt_at,
         "last_collection": _last_collection(receipt),
         "pending_review": _review(receipt, settings),
+        "ready_for_processing": ready if type(ready) is int and ready >= 0 else None,
         "active_scan": None,
         "can_scan": False,
         "can_edit_schedule": False,

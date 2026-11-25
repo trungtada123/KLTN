@@ -8,13 +8,14 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 from lxml import etree, html
 
 from .cafef_http import retry_get
+from .cafef_reference import cafef_disclosure_reference
 
 CAFEF = "https://cafef.vn"
 CAFEF_CDN = "https://cafefnew.mediacdn.vn"
@@ -330,6 +331,7 @@ class CafeFDiscovery:
                 "channel": "aggregate",
                 "disclosure_id": key,
                 "discovery_page": page,
+                "discovery_url": url,
                 "exchange_id": row.get("TradeCenterId")
                 if type(row.get("TradeCenterId")) is int
                 else None,
@@ -401,15 +403,11 @@ class CafeFDiscovery:
         discovery_url: str,
         page: int,
     ) -> list[DiscoveryRecord]:
-        parts = urlsplit(urljoin(CAFEF, link))
-        identity = re.fullmatch(
-            rf"/du-lieu/{ticker.casefold()}-(\d+)/[a-z0-9-]+\.chn",
-            parts.path.casefold(),
-        )
-        if parts.scheme != "https" or parts.netloc != "cafef.vn" or identity is None:
+        reference = cafef_disclosure_reference(urljoin(CAFEF, link), ticker)
+        if reference is None:
             raise DiscoveryError(f"Unexpected financial disclosure URL for {ticker}")
         # The issuer list emits mixed-case paths which redirect to lowercase.
-        url = urlunsplit(("https", "cafef.vn", parts.path.casefold(), "", ""))
+        url, disclosure_id = reference
         disclosure = self._html(url)
         attachments = {}
         for anchor in disclosure.xpath('//div[contains(@class,"divLstFileAttach")]//a[@href]'):
@@ -457,7 +455,7 @@ class CafeFDiscovery:
             records.append(
                 DiscoveryRecord(
                     ticker=ticker,
-                    source_identity=f"cafef:issuer:{ticker}:{identity[1]}:{attachment_id}",
+                    source_identity=f"cafef:issuer:{ticker}:{disclosure_id}:{attachment_id}",
                     source_page_url=url,
                     attachment_url=href,
                     original_filename=filename,
@@ -466,7 +464,7 @@ class CafeFDiscovery:
                     metadata={
                         **_hints(title, filename),
                         "channel": "issuer",
-                        "disclosure_id": identity[1],
+                        "disclosure_id": disclosure_id,
                         "discovery_page": page,
                         "discovery_url": discovery_url,
                         "language": language,

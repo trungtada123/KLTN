@@ -12,6 +12,12 @@ const runLabels: Record<string, string> = {
   work_pending: "Còn hồ sơ chờ xử lý", no_new_reports: "Chưa có báo cáo mới",
   incomplete: "Chưa hoàn tất", coalesced: "Đã gộp lượt",
 };
+const reviewReasons: Record<string, string> = {
+  identity_unconfirmed: "Cần xác minh công ty, kỳ và loại báo cáo.",
+  identity_needs_local_ocr: "PDF dạng ảnh quét. Cần đọc chữ trên trang bìa.",
+  identity_local_ocr_inconclusive: "Đã thử đọc chữ trên PDF, còn thiếu căn cứ xác minh công ty, kỳ hoặc loại báo cáo.",
+  identity_period_conflict: "Kỳ báo cáo đọc từ PDF khác với thông tin nguồn.",
+};
 
 function stateLabel(status?: string | null) {
   return runLabels[status?.toLowerCase() ?? ""] ?? "Chưa có kết quả";
@@ -76,6 +82,7 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
       <div><dt>Lượt theo lịch kế tiếp</dt><dd>{schedule?.enabled ? marketTime(schedule.next_run_at) : "—"}</dd></div>
       <div><dt>Kết quả gần nhất</dt><dd>{latest ? `${stateLabel(latest.state)} · ${marketTime(latest.at)}` : "Chưa có kết quả"}</dd></div>
       <div><dt>Hồ sơ chờ duyệt</dt><dd>{review.count ?? "Chưa xác nhận"}</dd></div>
+      {data.ready_for_processing != null && <div><dt>Đã xác minh PDF, chờ xử lý</dt><dd>{data.ready_for_processing}</dd></div>}
     </dl>
     {data.latest_result && <p>Biên bản gần nhất · {stateLabel(data.latest_result)}
       {data.latest_result_at && ` · ${marketTime(data.latest_result_at)}`}
@@ -98,14 +105,12 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
           <tbody>{review.items.map((item, index) => <tr key={item.sha256 ? `${item.ticker}-${item.sha256}` : `${item.ticker}-${index}`}>
             <td><strong>{item.ticker}</strong>{item.title && <div>{item.title}</div>}
               {item.observed_at && <small className="muted">Phát hiện {marketTime(item.observed_at)}</small>}</td>
-            <td>{item.reason === "identity_unconfirmed"
-              ? "Cần xác minh công ty, kỳ và loại báo cáo."
-              : "Cần đối chiếu nội dung với nguồn công bố."}</td>
+            <td>{reviewReasons[item.reason ?? ""] ?? "Cần đối chiếu nội dung với nguồn công bố."}</td>
             <td><div className="admin-review-links">
               {item.pdf_url && <a href={item.pdf_url} className="admin-source-pdf" target="_blank" rel="noreferrer"
                 aria-label={`Mở PDF chờ duyệt ${item.title ?? item.ticker}`}>Mở PDF</a>}
               {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
-              {!item.pdf_url && !item.source_url && <span>Chưa có liên kết</span>}
+              {!item.source_url && <small className="muted">Chưa có trang công bố</small>}
             </div></td>
           </tr>)}</tbody>
         </table>
@@ -135,7 +140,7 @@ export function AdminFinancialEtlControls({ csrf }: ControlsProps) {
         </button>
       </form>}
     </div>
-    <p className="muted">Quét nguồn đưa PDF tìm được vào hàng chờ. OCR và xuất bản kho được xử lý riêng.</p>
+    <p className="muted">Quét nguồn và xác minh thông tin PDF. Lập chỉ mục và xuất bản kho được xử lý riêng.</p>
     {message && <p role="status">{message}</p>}
     {(scan.error || update.error) && <p role="alert" className="notice error">{errorLabel(scan.error ?? update.error)}</p>}
   </section>;

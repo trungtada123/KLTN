@@ -72,6 +72,44 @@ def test_manifest_sync_deduplicates_preserves_served_and_holds_review(tmp_path):
         }
 
 
+def test_manifest_sync_links_only_one_current_disclosure_of_exact_pdf(tmp_path):
+    config = config_for(tmp_path)
+    aggregate = "https://cafef.vn/du-lieu/ajax/ajaxcongbothongtin.ashx?symbol=FPT"
+    detail = "https://cafef.vn/du-lieu/fpt-1234/bao-cao-tai-chinh.chn"
+    other = "https://cafef.vn/du-lieu/fpt-5678/bao-cao-tai-chinh.chn"
+    verified = disclosure("a" * 64, source_page_url=aggregate, metadata={"channel": "aggregate"})
+    held = disclosure(
+        "a" * 64,
+        status="review",
+        verification="review",
+        source_page_url=detail,
+        metadata={"channel": "issuer", "disclosure_id": "1234"},
+    )
+    historical = {
+        **held, "source_page_url": other, "current": False,
+        "metadata": {"channel": "issuer", "disclosure_id": "5678"},
+    }
+    wrong_ticker = {
+        **held, "ticker": "PMS",
+        "source_page_url": "https://cafef.vn/du-lieu/pms-1234/bao-cao-tai-chinh.chn",
+    }
+    wrong_digest = {**held, "sha256": "b" * 64}
+    manifest(config, verified, historical, wrong_ticker, wrong_digest, held)
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        record, stage = db.execute(
+            "SELECT record, stage FROM job WHERE ticker=? AND sha256=?", ("FPT", "a" * 64)
+        ).fetchone()
+        assert stage == "ready"
+        assert json.loads(record) == {**verified, "disclosure_page_url": detail}
+        manifest(config, verified, {**historical, "current": True}, held)
+        recurring.sync_jobs(db, config)
+        record = db.execute(
+            "SELECT record FROM job WHERE ticker=? AND sha256=?", ("FPT", "a" * 64)
+        ).fetchone()[0]
+        assert json.loads(record) == verified
+
+
 @pytest.mark.parametrize("first_fails", [False, True])
 def test_each_pdf_uses_the_last_verified_base(tmp_path, monkeypatch, first_fails):
     config = config_for(tmp_path, max_new_ocr=2)
@@ -440,16 +478,19 @@ def test_failed_catchup_retries_same_run_without_losing_original_summary(tmp_pat
     assert recurring._read_json(scans[1] / "summary.json")["status"] == "no_new_reports"
 
 
-def test_manual_scan_skips_ocr_publish_and_pipeline_checkpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local_ocr", [False, True])
+def test_manual_scan_skips_paid_ocr_and_publication(tmp_path, monkeypatch, local_ocr):
     config = config_for(
-        tmp_path, profile="pilot_extended", ocr="landingai", activate_command=["/not-used"],
+        tmp_path, profile="pilot_extended", ocr="/usr/bin/tesseract",
+        scan_local_identity_ocr=local_ocr,
+        activate_command=["/not-used"],
     )
     now = datetime.now(recurring.VIETNAM)
     ctx = SimpleNamespace(id="manual-scan", scheduled_start_time=now)
     manifest(config, disclosure("a" * 64, status="review", verification="review"))
 
     def collect(scan_config, path, day, audit):
-        assert scan_config.ocr is None
+        assert scan_config.ocr == ("/usr/bin/tesseract" if local_ocr else None)
         assert scan_config.tickers == ("PMS", "FPT", "PTX", "HPG", "VCB", "SSI", "BID", "ACB")
         return {"discovery": {"complete": True}}
 

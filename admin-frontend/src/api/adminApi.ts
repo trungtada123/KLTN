@@ -37,6 +37,7 @@ export type AdminFinancialEtl = {
   latest_result?: string | null;
   latest_result_at?: string | null;
   last_collection?: { tickers: string[]; complete: boolean | null; new_jobs: number | null; scan_only: boolean } | null;
+  ready_for_processing?: number | null;
   pending_review: { count: number | null; items: {
     ticker: string; observed_at: string | null; sha256?: string | null;
     title?: string | null; reason?: string | null; source_url?: string | null; pdf_url?: string | null;

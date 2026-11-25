@@ -2,7 +2,11 @@ from datetime import date
 
 import httpx
 import pytest
-from app.contexts.ingestion.infrastructure.cafef_discovery import CafeFDiscovery, DiscoveryError
+from app.contexts.ingestion.infrastructure.cafef_discovery import (
+    CafeFDiscovery,
+    DiscoveryError,
+)
+from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 
 
 def _row(key, timestamp, *, ticker="FPT", report_type="H", filename="report.pdf"):
@@ -58,7 +62,19 @@ def test_aggregate_splits_at_ceiling_and_handles_unordered_pages_and_extensionle
     assert [record.metadata["disclosure_id"] for record in records] == ["h1", "early", "late"]
     assert records[0].metadata["report_frequency"] == "semiannual"
     assert records[0].metadata["quarter"] is None
+    assert records[0].metadata["discovery_url"] == records[0].source_page_url
+    assert cafef_disclosure_reference(records[0].source_page_url, "FPT") is None
     assert records[-1].attachment_url.endswith("/BCTC/report")
+
+
+def test_disclosure_source_uses_canonical_detail_url_for_exact_issuer():
+    given = "https://www.cafef.vn/du-lieu/PMS-2968421/Bao-Cao-Ban-Nien.chn?ref=test#attachment"
+    expected = "https://cafef.vn/du-lieu/pms-2968421/bao-cao-ban-nien.chn"
+    assert cafef_disclosure_reference(given, "PMS") == (expected, "2968421")
+    assert cafef_disclosure_reference(given, "FPT") is None
+    assert cafef_disclosure_reference(
+        "https://cafef.vn@unexpected.example/du-lieu/pms-2968421/bao-cao-ban-nien.chn", "PMS"
+    ) is None
 
 
 def test_aggregate_refuses_to_advance_on_repeated_page():

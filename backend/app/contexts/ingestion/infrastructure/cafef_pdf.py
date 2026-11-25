@@ -24,6 +24,7 @@ _QUARTER = re.compile(r"\bquy (iv|iii|ii|i|[1-4])(?: nam)? (20\d{2})\b")
 # Common scan error in Roman III. Accept only with compatible source metadata.
 _OCR_QUARTER = re.compile(r"\bquy (ill|lll) nam (20\d{2})\b")
 _YEARS = re.compile(r"\b20\d{2}\b")
+LOCAL_OCR_METHOD = "local_ocr"
 
 
 def fold(value: str) -> str:
@@ -83,17 +84,23 @@ def inspect_report(
     with pymupdf.open(filetype="pdf", **options) as pdf:
         if not pdf.page_count or pdf.is_encrypted or pdf.is_repaired:
             raise ValueError("PDF cannot be opened intact")
-        try:
-            facts = _read_identity(_pdf_pages(pdf, ocr), company, hints)
-            if facts["verification"] == "review" and ocr:
-                retry = _read_identity(_pdf_pages(pdf, ocr, retry=True), company, hints)
-                if retry["verification"] == "verified":
-                    facts = {**retry, "verification_method": "ocr_retry"}
-        except (OSError, subprocess.SubprocessError) as exc:
-            facts = {
-                "verification": "review",
-                "verification_reason": f"Local OCR unavailable: {type(exc).__name__}",
-            }
+        facts = _read_identity(_pdf_pages(pdf, None), company, hints)
+        if facts["verification"] == "review":
+            if ocr:
+                try:
+                    # Read the cover and introductory pages at higher resolution first.
+                    proof = _read_identity(_pdf_pages(pdf, ocr, retry=True), company, hints)
+                    if proof["verification"] == "review":
+                        proof = _read_identity(_pdf_pages(pdf, ocr), company, hints)
+                    facts = {**proof, "verification_method": LOCAL_OCR_METHOD}
+                    if facts["verification"] == "review":
+                        facts["verification_reason"] = "Local OCR did not confirm report identity"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    facts["verification_reason"] = f"Local OCR unavailable: {type(exc).__name__}"
+            elif not facts["observations"] and any(
+                pdf[index].get_image_info() for index in range(min(3, pdf.page_count))
+            ):
+                facts["verification_reason"] = "PDF needs local OCR for identity"
         return {"page_count": pdf.page_count, **facts}
 
 
@@ -167,6 +174,11 @@ def _read_heading(heading, title, hints):
         two_quarters[quarter[1]] if quarter else None
     )
     nine_months = re.search(r"\b30 (?:thang )?0?9 (?:nam )?(20\d{2})\b", heading)
+    first_quarter = re.match(
+        r"giua nien do(?: da duoc soat xet)?(?: cho ky ke toan)?"
+        r" (?:tai ngay|ket thuc ngay) 31 (?:thang )?0?3 (?:nam )?(20\d{2})\b",
+        re.sub(r"^(?:hop nhat|tong hop|cong ty me|rieng) ", "", heading),
+    )
     half_year = re.search(r"\b(?:ban nien|6 thang|sau thang)\b", heading[:180])
     if not half_year:
         # "Giữa niên độ" can also describe nine-month statements. Use it for
@@ -182,6 +194,8 @@ def _read_heading(heading, title, hints):
         frequency, year = "quarterly", quarter[2]
     elif scanned_quarter and year_hint == scanned_quarter[2]:
         frequency, year, report_quarter = "quarterly", scanned_quarter[2], 3
+    elif first_quarter and frequency_hint == "quarterly" and quarter_hint == 1:
+        frequency, year, report_quarter = "quarterly", first_quarter[1], 1
     elif nine_months and frequency_hint == "quarterly" and quarter_hint == 3:
         frequency, year, report_quarter = "quarterly", nine_months[1], 3
     elif half_year and observed_year:

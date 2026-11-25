@@ -18,6 +18,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 from prefect import flow, get_run_logger, task
 from prefect.cache_policies import NO_CACHE
 from prefect.client.orchestration import get_client
@@ -82,6 +83,8 @@ class RecurringConfig(BaseModel):
     prepared_receipts: dict[str, Path] = {}
     expected_reports: tuple[ExpectedReport, ...] = ()
     ocr: str | None = None
+    scan_local_identity_ocr: bool = False
+    max_identity_rechecks: NonNegativeInt = 6
     activate_command: list[str] | None = None
     main_start_command: list[str] | None = None
     main_catalog_url: str = "http://127.0.0.1:8000/api/v1/financial-reports"
@@ -195,7 +198,7 @@ def collect(config: RecurringConfig, run_dir: Path, today: date, audit: bool) ->
     if audit:
         command.extend(("--audit-start", start.isoformat()))
     if config.ocr:
-        command.extend(("--ocr", config.ocr))
+        command.extend(("--ocr", config.ocr, "--max-identity-rechecks", str(config.max_identity_rechecks)))
     result = _command(command, timeout=config.collection_timeout)
     summary = _output(result, "Recurring CafeF collection")
     _save_json(run_dir / "collection.json", summary)
@@ -210,6 +213,7 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
     if not manifest.is_file():
         return 0
     selected: dict[tuple[str, str], dict] = {}
+    disclosure_pages: dict[tuple[str, str], set[str]] = {}
     for line in manifest.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -223,6 +227,11 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
         ):
             continue
         key = ticker, digest
+        metadata = row.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("channel") == "issuer":
+            reference = cafef_disclosure_reference(row.get("source_page_url"), ticker)
+            if reference is not None and metadata.get("disclosure_id") == reference[1]:
+                disclosure_pages.setdefault(key, set()).add(reference[0])
         if key not in selected or row.get("verification") == row["status"] == "verified":
             selected[key] = row
     with db:
@@ -238,6 +247,9 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
                 )
         added = 0
         for (ticker, digest), row in selected.items():
+            pages = disclosure_pages.get((ticker, digest))
+            if pages is not None and len(pages) == 1:
+                row = {**row, "disclosure_page_url": next(iter(pages))}
             stage = (
                 "ready"
                 if row.get("verification") == row["status"] == "verified"
@@ -739,9 +751,12 @@ def recurring_etl(config_path: str, scan_only: bool = False) -> dict:
                 }
                 return summary
             try:
-                # The discovery command can pass --ocr from the regular configuration.
-                # An operator scan must neither request OCR nor enter publication.
-                collection_config = config.model_copy(update={"ocr": None}) if scan_only else config
+                # The operator scan can read covers using local OCR when enabled.
+                # Paid parsing and activation are handled only after collection.
+                collection_config = (
+                    config.model_copy(update={"ocr": None})
+                    if scan_only and not config.scan_local_identity_ocr else config
+                )
                 summary["collection"] = collection = collect(
                     collection_config, run_dir, today, audit,
                 )
