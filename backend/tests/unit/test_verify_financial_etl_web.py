@@ -8,6 +8,7 @@ from scripts.verify_financial_etl_web import (
     MANIFEST,
     digest,
     read_chat_result,
+    recurring_checks,
     validate_pair,
     verify_question,
 )
@@ -34,6 +35,69 @@ def test_wrong_manifest_pair_is_rejected_even_with_the_index_file_hash(tmp_path)
     release["exact_index_sha256"] = digest(index.read_bytes())
     with pytest.raises(ValueError, match="RELEASE_INDEX_MISMATCH"):
         validate_pair(release)
+
+
+@pytest.mark.parametrize(("disclosed_end", "witness_page", "expected_day"), [
+    (None, 1, "2026-09-30"),
+    (None, 2, None),
+    ("2026-09-29", 1, "2026-09-29"),
+])
+def test_recurring_smoke_prefers_a_numeric_check_with_a_verified_closing_date(
+    tmp_path, disclosed_end, witness_page, expected_day,
+):
+    manifest = tmp_path / MANIFEST
+    manifest.parent.mkdir(parents=True)
+    box = {"xmin": 0.1, "ymin": 0.2, "xmax": 0.3, "ymax": 0.4}
+    registry = manifest.parent / "source.jsonl"
+    registry.write_text(json.dumps({
+        "source_type": "text", "page": 5, "grounding": {"box": box},
+        "text": "Báo cáo lưu chuyển tiền tệ được lập theo phương pháp gián tiếp.",
+    }), encoding="utf-8")
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fixture for closing-date verification")
+    pdf_sha = digest(pdf.read_bytes())
+    disclosure = {
+        "ticker": "AAA", "report_scope": "separate", "report_frequency": "quarterly",
+        "fiscal_year": 2026, "fiscal_quarter": 3, "period_end": disclosed_end,
+    }
+    manifest.write_text(json.dumps({"documents": {"report_a": {
+        "pdf_sha256": pdf_sha, "disclosure": disclosure, "registry_path": "configs/source.jsonl",
+    }}}))
+    manifest_sha = digest(manifest.read_bytes())
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps({"source_manifest_sha256": manifest_sha, "documents": {"report_a": {
+        "sha256": pdf_sha, "pdf": pdf.name,
+        "report_period": {
+            "value": {"kind": "duration", "start": "2026-07-01", "end": "2026-09-30"},
+            "witnesses": [{
+                "kind": "CANONICAL_REPORT_COVER", "page": witness_page,
+                "source_unit_id": "cover", "exact_quote": "Kỳ kết thúc ngày 30/09/2026",
+            }],
+        },
+        "rows": [{
+            "label": "Tổng tài sản", "day": day, "scope": "separate", "unit": "vnd",
+            "page": 3, "row": 17, "col": 2, "source_id": f"cell-{day}",
+            "quote": "1.234", "table_id": "table-1", "box": box,
+        } for day in ("2026-09-29", "2026-09-30")],
+    }}}))
+    release = {
+        "bundle": str(tmp_path), "exact_index": str(index), "source_manifest_sha256": manifest_sha,
+        "exact_index_sha256": digest(index.read_bytes()), "document_id": "report_a",
+        "pdf_sha256": pdf_sha, "disclosure": disclosure.copy(),
+    }
+    bundle, index, _ = validate_pair(release)
+
+    [check] = recurring_checks({"checks": []}, release, bundle, index)
+
+    if expected_day:
+        assert check["id"] == "new-report-cell"
+        assert check["exact"]["day"] == expected_day
+        assert check["accept_verified_fact"]
+    else:
+        assert check["id"] == "new-report-method"
+        assert not check["accept_verified_fact"]
+    assert release["disclosure"]["period_end"] == disclosed_end
+    assert digest(manifest.read_bytes()) == manifest_sha
 
 
 @pytest.mark.parametrize("wrong_period", [False, True])

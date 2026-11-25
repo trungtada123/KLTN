@@ -348,8 +348,17 @@ def narrative_check(disclosure, registry):
 
 
 def recurring_checks(case, release, bundle, index):
-    documents = read_json(bundle / MANIFEST)["documents"]
-    index_documents = read_json(index)["documents"]
+    from app.integrations.financial_exact_lookup import indexed_report_end
+
+    raw_manifest = (bundle / MANIFEST).read_bytes()
+    raw_index = index.read_bytes()
+    if (
+        digest(raw_manifest) != release["source_manifest_sha256"]
+        or digest(raw_index) != release["exact_index_sha256"]
+    ):
+        raise ValueError("RELEASE_INDEX_MISMATCH: staged catalog or exact index changed")
+    documents = json.loads(raw_manifest)["documents"]
+    index_documents = json.loads(raw_index)["documents"]
     for document_id, entry in index_documents.items():
         pdf = (bundle / entry["pdf"]).resolve(strict=True)
         if (
@@ -364,7 +373,9 @@ def recurring_checks(case, release, bundle, index):
         raise ValueError("Release and report disclosure metadata differ")
     check = case.get("check_overrides", {}).get(release["pdf_sha256"])
     if check is None:
-        check = new_report_check(disclosure, index_documents[document_id]["rows"])
+        entry = index_documents[document_id]
+        period_end = disclosure.get("period_end") or indexed_report_end(entry, doc["pdf_sha256"])
+        check = new_report_check({**disclosure, "period_end": period_end}, entry["rows"])
     if check is None:
         root = bundle / "workspace/finagent_v1_1"
         registry = (root / doc["registry_path"]).resolve(strict=True)

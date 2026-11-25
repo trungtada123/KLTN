@@ -216,6 +216,44 @@ def _candidates(rows, match, day: str):
     }
 
 
+def indexed_report_end(entry: object, pdf_sha256: str) -> str | None:
+    """Read the closing date attested by the indexed cover of this exact PDF."""
+    if not isinstance(entry, dict) or entry.get("sha256") != pdf_sha256:
+        return None
+    period = entry.get("report_period")
+    if not isinstance(period, dict):
+        return None
+    value = period.get("value")
+    witnesses = period.get("witnesses")
+    if not isinstance(value, dict) or not isinstance(witnesses, list):
+        return None
+    try:
+        end = date.fromisoformat(value["end"])
+        duration = value.get("kind") == "duration" and date.fromisoformat(value["start"]) < end
+    except (KeyError, TypeError, ValueError):
+        return None
+    # An instant date on a cover can also be the day a notice was published.
+    day, month, year = end.day, end.month, end.year
+    closing_date = (
+        rf"(?:ket thuc (?:vao )?ngay|tai ngay|as at|as of|ended(?: on)?)\s+"
+        rf"(?:{end.isoformat()}|0?{day}[/.\-]0?{month}[/.\-]{year}|"
+        rf"0?{day}\s+thang\s+0?{month}(?:\s+nam)?\s+{year})\b"
+    )
+    for witness in witnesses:
+        if (
+            not isinstance(witness, dict) or witness.get("kind") != "CANONICAL_REPORT_COVER"
+            or witness.get("page") != 1 or not witness.get("source_unit_id")
+        ):
+            continue
+        quote = witness.get("exact_quote")
+        if isinstance(quote, str) and quote.strip() and (
+            duration or (value.get("kind") == "instant"
+                         and re.search(closing_date, " ".join(fold(quote).split())))
+        ):
+            return end.isoformat()
+    return None
+
+
 class ExactLookup:
     def __init__(self, bundle: Path, index: Path, expected_hash: str):
         raw = index.read_bytes()
@@ -407,16 +445,9 @@ class ExactLookup:
 
     def supports_report_end(self, document: dict, day: str, scope: str) -> bool:
         entry = self.documents.get(document["document_id"])
-        if not entry or entry["sha256"] != document["sha256"] or not self._registered():
+        if not entry or indexed_report_end(entry, document["sha256"]) != day:
             return False
-        period = entry.get("report_period") or {}
-        if (period.get("value") or {}).get("end") != day:
-            return False
-        if not any(
-            witness.get("kind") == "CANONICAL_REPORT_COVER" and witness.get("page") == 1
-            and witness.get("source_unit_id") and witness.get("exact_quote")
-            for witness in period.get("witnesses", ())
-        ):
+        if not self._registered():
             return False
         rows = [*entry["rows"], *entry.get("duration_rows", [])]
         return any(row["day"] == day and row["scope"] == scope and self._valid_cell(row)

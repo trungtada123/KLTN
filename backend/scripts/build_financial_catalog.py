@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import runpy
 import shutil
@@ -29,6 +30,39 @@ from scripts.financial_source_preparation import (  # noqa: E402
 
 class EmbeddingMemoryError(RuntimeError):
     """The pinned encoder ran out of memory while constructing the index."""
+
+
+def _check_disclosed_identity(metadata: dict, registry: Path) -> None:
+    if metadata.get("source") != "cafef" or metadata.get("verification_method") != "cafef_disclosure":
+        return
+
+    from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity
+
+    company = metadata.get("company_name")
+    if not isinstance(company, str) or not company.strip():
+        raise PreparationError("PREPARATION_REVIEW", "CAFEF_PDF_IDENTITY_UNCONFIRMED")
+    hints = {
+        "year": metadata["fiscal_year"], "quarter": metadata["fiscal_quarter"],
+        "report_frequency": metadata["report_frequency"], "report_scope": metadata["report_scope"],
+    }
+    pages: dict[int, list[str]] = {}
+    with registry.open(encoding="utf-8") as source:
+        for line in source:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            page, text = row.get("page"), row.get("text")
+            if row.get("source_type") == "text" and type(page) is int and 1 <= page <= 3:
+                if isinstance(text, str) and text.strip():
+                    pages.setdefault(page, []).append(text)
+    evidence = _read_identity(
+        [(number, "\n".join(pages[number])) for number in sorted(pages)], company, hints,
+    )
+    if evidence["verification"] != "verified" or any(
+        evidence.get(field) != metadata[field]
+        for field in ("fiscal_year", "fiscal_quarter", "report_frequency", "report_scope")
+    ):
+        raise PreparationError("PREPARATION_REVIEW", "CAFEF_PDF_IDENTITY_UNCONFIRMED")
 
 
 def build(request: dict, progress: dict | None = None) -> dict:
@@ -100,6 +134,7 @@ def build(request: dict, progress: dict | None = None) -> dict:
     )
     source_paths = parsed["paths"]
     metadata = request["metadata"]
+    _check_disclosed_identity(metadata, Path(source_paths["registry_path"]))
     imported = onboard_bundle(
         request["pdf"],
         chunks_path=source_paths["chunks_path"],

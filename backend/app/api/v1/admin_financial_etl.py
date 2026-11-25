@@ -125,7 +125,7 @@ def _queued_records(
 
 
 def _period(value: str) -> bool:
-    if re.fullmatch(r"20\d{2}-Q[1-4]", value):
+    if re.fullmatch(r"20\d{2}(?:-Q[1-4]|-H1)?", value):
         return True
     if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", value):
         with suppress(ValueError):
@@ -238,6 +238,8 @@ def _queued_reports(receipt: dict, settings: Settings, stage: str) -> dict:
                      if record and settings.admin_financial_etl_archive is not None else None),
             identity_evidence=_identity_evidence(record),
         )
+        if record.get("verification_method") == "cafef_disclosure" and item["identity_evidence"]:
+            item["identity_source"] = "cafef_disclosure"
         if stage == "ready" and (period := _verified_period(record)) is not None:
             item["verified_period"] = period
     return {"count": _queue_count(receipt, stage), "items": items}
@@ -270,13 +272,16 @@ def _existing_reports(receipt: dict) -> dict:
                 f"/api/v1/admin/financial/documents/{document_id}/pdf"
                 f"?manifest_sha256={manifest}"
             )
-        items.append({
+        item = {
             "ticker": ticker, "sha256": digest, "matched_catalog": matched_catalog,
             "observed_at": _timestamp(row.get("observed_at")),
             "title": _safe_title(row.get("title")),
             "source_url": disclosure[0] if disclosure else None, "pdf_url": pdf_url,
             "identity_evidence": _identity_evidence(row),
-        })
+        }
+        if row.get("verification_method") == "cafef_disclosure" and item["identity_evidence"]:
+            item["identity_source"] = "cafef_disclosure"
+        items.append(item)
     return {"count": _queue_count(receipt, "already_in_catalog"), "items": items}
 
 

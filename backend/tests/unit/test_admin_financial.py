@@ -52,10 +52,10 @@ def installed(tmp_path, monkeypatch):
         "documents": {DOC_ID: {
             "pdf": "assets/pdfs/report.pdf", "sha256": pdf_sha,
             "report_period": {
-                "value": {"end": "2025-06-30"},
+                "value": {"kind": "instant", "end": "2025-06-30"},
                 "witnesses": [{
                     "kind": "CANONICAL_REPORT_COVER", "page": 1,
-                    "source_unit_id": "cover", "exact_quote": "30/06/2025",
+                    "source_unit_id": "cover", "exact_quote": "Kỳ kết thúc ngày 30/06/2025",
                 }],
             },
         }},

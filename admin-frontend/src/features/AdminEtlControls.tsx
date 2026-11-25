@@ -48,7 +48,9 @@ function verifiedPeriodLabel(period: AdminFinancialEtlReport["verified_period"])
 }
 
 export function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) {
-  return <dl className="admin-identity-evidence">
+  const fromDisclosure = report.identity_source === "cafef_disclosure";
+  const sourceLabel = fromDisclosure ? "Theo công bố CafeF" : "Nguồn công bố";
+  return <><dl className="admin-identity-evidence">
     {evidenceFields.map(([key, label]) => {
       const evidence = report.identity_evidence?.[key];
       let value = evidence?.value;
@@ -57,7 +59,9 @@ export function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) 
         const [year, month, day] = value.split("-");
         const label = verifiedPeriodLabel(report.verified_period);
         if (month?.startsWith("Q")) value = label ?? `Quý ${month.slice(1)}/${year}`;
+        else if (month === "H1") value = label ?? `Bán niên ${year}`;
         else if (month && day) value = label ? `${label} · Chốt ${day}/${month}/${year}` : `Ngày chốt ${day}/${month}/${year}`;
+        else if (!month) value = label ?? `Năm ${year}`;
       }
       const page = evidence?.page;
       return <div key={key}>
@@ -71,7 +75,10 @@ export function ReportEvidence({ report }: { report: AdminFinancialEtlReport }) 
         </dd>
       </div>;
     })}
-  </dl>;
+  </dl>
+    {report.source_url ? <a href={report.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">{sourceLabel}</a>
+      : fromDisclosure && <small>{sourceLabel}</small>}
+  </>;
 }
 
 function FinancialReports({ review, ready, readyCount }: {
@@ -110,7 +117,6 @@ function FinancialReports({ review, ready, readyCount }: {
                 <summary>Xem bằng chứng</summary>
                 <ReportEvidence report={item} />
                 {period && item.title && item.title !== title && <small>Nhãn từ nguồn · {item.title}</small>}
-                {item.source_url && <a href={item.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
                 {item.observed_at && <small>Phát hiện {marketTime(item.observed_at)}</small>}
               </details>
             </td>

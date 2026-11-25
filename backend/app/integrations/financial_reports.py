@@ -45,6 +45,7 @@ from app.integrations.financial_exact_lookup import (
     ExactLookup,
     confirmed_company_question,
     exact_date_option,
+    indexed_report_end,
     single_lookup_date,
 )
 from app.integrations.financial_explicit_intent import (
@@ -626,6 +627,11 @@ class FinancialReports:
             result = dict(enabled=True, documents=documents, worker_startup=startup_state)
             if (isinstance(self._exact, ExactLookup)
                     and hashlib.sha256(raw).hexdigest() == self._exact.manifest_hash):
+                for document in documents:
+                    if "period_end" not in document and (end := indexed_report_end(
+                        self._exact.documents.get(document["document_id"]), document["sha256"],
+                    )):
+                        document["period_end"] = end
                 result["catalog_release"] = {
                     "source_manifest_sha256": self._exact.manifest_hash,
                     "exact_index_sha256": self.settings.financial_reports_exact_index_sha256,

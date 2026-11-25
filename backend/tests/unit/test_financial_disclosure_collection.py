@@ -10,7 +10,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import pymupdf
 import pytest
-from app.contexts.ingestion.infrastructure.cafef_discovery import DiscoveryError, DiscoveryRecord
+from app.contexts.ingestion.infrastructure.cafef_discovery import (
+    CafeFDiscovery,
+    DiscoveryError,
+    DiscoveryRecord,
+)
 from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity, inspect_report
 from scripts import download_financial_disclosures
 from scripts.download_financial_disclosures import _download, run_collection
@@ -58,6 +62,74 @@ def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3,
         max_bytes=1024 * 1024, ocr=ocr, overlap=overlap, discovery=discovery,
         **{"max_documents": 10, "retry_delay": 0, **settings},
     )
+
+
+@pytest.mark.parametrize(("title", "period", "frequency", "quarter"), [
+    ("hợp nhất quý III năm 2026", "2026-Q3", "quarterly", 3),
+    ("bán niên năm 2026 (hợp nhất)", "2026-H1", "semiannual", None),
+    ("hợp nhất năm 2026", "2026", "annual", None),
+])
+def test_complete_cafef_disclosure_skips_content_and_upgrades_saved_pdf(
+    tmp_path, monkeypatch, title, period, frequency, quarter,
+):
+    detail_url = "https://cafef.vn/du-lieu/aaa-123/bao-cao-tai-chinh.chn"
+    with pymupdf.open() as document:
+        document.new_page()
+        body = document.tobytes()
+    heading = f"Báo cáo tài chính {title}"
+    filename = "AAA_VI_BaoCaoTaiChinh.pdf"
+    disclosed = False
+    downloads = []
+
+    def respond(request):
+        if str(request.url) == detail_url:
+            detail = f'<div class="Box-TieuDe">{heading}</div>' if disclosed else ""
+            return httpx.Response(200, text=f'''
+                <div id="namebox"><h1>Công ty cổ phần Sao Mai (HOSE)</h1></div>
+                <div id="newscontent"><div class="divContentArticlesDetail">{detail}
+                    <div class="divLstFileAttach"><a href="{PDF_URL}">{filename}</a></div>
+                </div></div>
+            ''')
+        assert str(request.url) == PDF_URL
+        downloads.append(PDF_URL)
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/pdf"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        cafef = CafeFDiscovery(client)
+
+        class IssuerDiscovery(Discovery):
+            def aggregate(self, *_):
+                return []
+
+            def issuer(self, ticker, *_):
+                return cafef._disclosure(
+                    ticker, f"AAA: {heading}", detail_url,
+                    datetime(2026, 10, 20, tzinfo=VIETNAM), detail_url, 1,
+                )
+
+        discovery = IssuerDiscovery()
+        assert _run(client, tmp_path, discovery)["inventory"] == {"review": 1}
+
+        def unexpected_page_read(*args, **kwargs):
+            pytest.fail("complete CafeF disclosure should not read PDF page content")
+
+        monkeypatch.setattr(
+            "app.contexts.ingestion.infrastructure.cafef_pdf._read_identity", unexpected_page_read,
+        )
+        disclosed = True
+        saved = _run(client, tmp_path, discovery, ocr="unused-ocr")
+        fresh = _run(client, tmp_path / "fresh", discovery, ocr="unused-ocr")
+        assert saved["counts"]["verified_from_disclosure"] == 1
+        assert saved["inventory"] == fresh["inventory"] == {"verified": 1}
+        assert len(downloads) == 2
+
+    for archive in (tmp_path, tmp_path / "fresh"):
+        row = json.loads((archive / "manifest.jsonl").read_text(encoding="utf-8"))
+        assert row["verification_method"] == "cafef_disclosure"
+        assert row["identity_evidence"]["period"] == {"value": period, "page": None}
+        assert row["report_frequency"] == frequency
+        assert row["fiscal_quarter"] == quarter
+        assert row["period_end"] is None and row["page_count"] == 1
 
 
 @pytest.mark.parametrize(("options", "expected"), [

@@ -15,10 +15,16 @@ from app.api.v1.query import (
     _guard_worker_clarification,
     _resume_verified_financial_comparison,
 )
-from app.contexts.query.application.financial_accounting_intent import bind_explicit_accounting_question
+from app.contexts.query.application.financial_accounting_intent import (
+    bind_explicit_accounting_question,
+)
 from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
-from app.integrations.financial_query_tasks import FinancialTaskExecutor, _bind_document, _calculation_targets
+from app.integrations.financial_query_tasks import (
+    FinancialTaskExecutor,
+    _bind_document,
+    _calculation_targets,
+)
 from app.integrations.financial_reports import ReportError, report_wait
 
 
@@ -90,7 +96,11 @@ class Reports:
                     "rows": [],
                     "duration_rows": rows if rows is not None else [cell()],
                     "report_period": {
-                        "value": {"kind": "duration", "start": "2025-01-01", "end": "2025-06-30"}
+                        "value": {"kind": "duration", "start": "2025-01-01", "end": "2025-06-30"},
+                        "witnesses": [{
+                            "kind": "CANONICAL_REPORT_COVER", "page": 1,
+                            "source_unit_id": "cover", "exact_quote": "Sáu tháng đầu năm 2025",
+                        }],
                     },
                 }
             }

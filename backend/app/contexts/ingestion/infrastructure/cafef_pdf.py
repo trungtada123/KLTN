@@ -119,10 +119,7 @@ def _scan_cover(page, ocr: str, company: str, hints: dict) -> tuple[str, dict]:
     return text, proof
 
 
-def inspect_report(
-    source: bytes | Path, company: str, hints: dict, *, ocr: str | None = None,
-) -> dict:
-    """Return a strict identity receipt or a review reason for the raw attachment."""
+def _open_pdf(source: bytes | Path) -> pymupdf.Document:
     if isinstance(source, Path):
         with source.open("rb") as stream:
             header = stream.read(5)
@@ -134,10 +131,22 @@ def inspect_report(
         options = {"stream": source}
     if header != b"%PDF-" or b"%%EOF" not in tail:
         raise ValueError("invalid PDF markers")
-    with pymupdf.open(filetype="pdf", **options) as pdf:
-        if not pdf.page_count or pdf.is_encrypted or pdf.is_repaired:
-            raise ValueError("PDF cannot be opened intact")
+    pdf = pymupdf.open(filetype="pdf", **options)
+    if not pdf.page_count or pdf.is_encrypted or pdf.is_repaired:
+        pdf.close()
+        raise ValueError("PDF cannot be opened intact")
+    return pdf
+
+
+def inspect_report(
+    source: bytes | Path, company: str, hints: dict, *, ocr: str | None = None,
+    disclosure_identity: dict | None = None,
+) -> dict:
+    """Validate the attachment and extract identity only if the disclosure is insufficient."""
+    with _open_pdf(source) as pdf:
         document = {"page_count": pdf.page_count, "identity_version": IDENTITY_VERSION}
+        if disclosure_identity is not None:
+            return {**document, **disclosure_identity}
         cover = pdf[0]
         cover_facts = _read_identity([(1, cover.get_text())], company, hints)
         if cover_facts["verification"] == "verified" and cover_facts["period_end"]:

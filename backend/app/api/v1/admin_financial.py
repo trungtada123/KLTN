@@ -15,7 +15,7 @@ from app.api.v1.admin_financial_etl import router as etl_router
 from app.core.admin_security import Admin
 from app.core.config import Settings, get_settings
 from app.core.operations_status import financial_observation
-from app.integrations.financial_exact_lookup import ExactLookup
+from app.integrations.financial_exact_lookup import ExactLookup, indexed_report_end
 from app.integrations.financial_report_selection import fold
 from app.integrations.financial_reports import (
     REPORT_CATALOG_MANIFEST,
@@ -148,17 +148,10 @@ def _index_state(catalog: InstalledCatalog, document: dict) -> str:
 
 def _registered_end(catalog: InstalledCatalog, document: dict) -> str | None:
     end = document.get("period_end")
-    if end is None and catalog.index is not None and _index_state(catalog, document) == "confirmed":
-        period = catalog.index.documents[document["document_id"]].get("report_period") or {}
-        witnesses = period.get("witnesses") if isinstance(period, dict) else None
-        if isinstance(witnesses, list) and any(
-            isinstance(witness, dict)
-            and witness.get("kind") == "CANONICAL_REPORT_COVER" and witness.get("page") == 1
-            and witness.get("source_unit_id") and witness.get("exact_quote")
-            for witness in witnesses
-        ):
-            value = period.get("value")
-            end = value.get("end") if isinstance(value, dict) else None
+    if end is None and catalog.index is not None:
+        return indexed_report_end(
+            catalog.index.documents.get(document["document_id"]), document["sha256"],
+        )
     try:
         return date.fromisoformat(end).isoformat() if isinstance(end, str) else None
     except ValueError:

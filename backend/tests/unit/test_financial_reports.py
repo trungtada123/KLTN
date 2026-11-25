@@ -1,12 +1,14 @@
 import base64
 import hashlib
 import json
+from datetime import date
 from pathlib import Path
 from threading import Event, Thread
 
 import pytest
 from app.api.v1.financial_reports import router
 from app.core.config import Settings
+from app.integrations.financial_report_selection import select_report
 from app.integrations.financial_reports import FinancialReports, ReportError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -164,6 +166,67 @@ def ask(client, question="clear", headers=OWNER, **other):
             **other,
         },
     )
+
+
+@pytest.mark.parametrize(("proof_status", "expected_date"), [
+    ("valid", "2025-06-30"),
+    ("explicit_date", "2025-03-31"),
+    ("wrong_pdf", None),
+    ("different_catalog", None),
+    ("no_quote", None),
+    ("invalid_date", None),
+    ("publication_quote", None),
+    ("mismatched_quote", None),
+])
+def test_catalog_selects_by_the_closing_date_from_the_pinned_index(
+    demo, monkeypatch, proof_status, expected_date,
+):
+    client, _, settings, startups = demo
+    bundle = settings.financial_reports_bundle
+    manifest = bundle / "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
+    raw = json.loads(manifest.read_bytes())
+    document = raw["documents"][DOC]
+    document["display_name"] = "HPG · Báo cáo riêng bán niên 2025"
+    document["disclosure"] = {"source": "cafef", "report_scope": "separate"}
+    if proof_status == "explicit_date":
+        document["disclosure"]["period_end"] = expected_date
+    manifest.write_text(json.dumps(raw), encoding="utf8")
+    manifest_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    indexed_end = "2025-06-31" if proof_status == "invalid_date" else "2025-06-30"
+    quote = {
+        "no_quote": "",
+        "publication_quote": "Thông tin này đã được công bố vào ngày 30/6/2025",
+        "mismatched_quote": "Cho kỳ kế toán kết thúc ngày 30 tháng 9 năm 2025",
+    }.get(proof_status, "Cho kỳ kế toán kết thúc ngày 30/6/2025")
+    index = bundle / "exact-lookup.json"
+    index.write_text(json.dumps({
+        "source_manifest_sha256": "f" * 64 if proof_status == "different_catalog" else manifest_hash,
+        "documents": {DOC: {
+            "pdf": "assets/pdfs/report.pdf",
+            "sha256": "f" * 64 if proof_status == "wrong_pdf" else document["pdf_sha256"],
+            "report_period": {
+                "value": {"kind": "instant", "end": indexed_end},
+                "witnesses": [{
+                    "kind": "CANONICAL_REPORT_COVER", "page": 1, "source_unit_id": "cover",
+                    "exact_quote": quote,
+                }],
+            },
+        }},
+    }), encoding="utf8")
+    service = FinancialReports(settings.model_copy(update={
+        "financial_reports_exact_index": index,
+        "financial_reports_exact_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
+    }))
+    monkeypatch.setattr(client.app.state, "financial_reports", service)
+    response = client.get(BASE, headers=OWNER)
+    assert response.status_code == 200
+    documents = response.json()["documents"]
+    assert documents[0].get("period_end") == expected_date
+    picked, _, _ = select_report(
+        documents, "Theo BCTC riêng bán niên 2025 của HPG", None, report_end=date(2025, 6, 30),
+    )
+    assert picked == (DOC if proof_status == "valid" else None)
+    assert not startups
 
 
 @pytest.mark.parametrize(("replacement_source", "replacement_end", "replaces"), [

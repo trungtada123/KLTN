@@ -160,15 +160,20 @@ def _select_cafef_record(records: list[dict], manifest: list[dict]) -> dict:
     ]
     if not verified:
         raise ValueError("CafeF publication requires a current verified PDF")
-    identity = tuple(verified[0].get(key) for key in _EDITION_FIELDS)
-    if any(tuple(row.get(key) for key in _EDITION_FIELDS) != identity for row in verified[1:]):
+    # The web disclosure can attest the fiscal period without giving an exact closing date.
+    # When another receipt for the same bytes knows that date, retain the stronger evidence.
+    identities = {tuple(row.get(key) for key in _EDITION_FIELDS if key != "period_end")
+                  for row in verified}
+    closing_dates = {row["period_end"] for row in verified if row.get("period_end")}
+    if len(identities) != 1 or len(closing_dates) > 1:
         raise ValueError("CafeF disclosures disagree on verified report metadata")
     replacements = {
         digest for row in current if row.get("status") == row.get("verification") == "verified"
         if (digest := _verified_replacement(row, manifest))
     }
     predecessor = next(iter(replacements)) if len(replacements) == 1 else None
-    return {**verified[0], "replaces_sha256": predecessor}
+    chosen = max(verified, key=lambda row: bool(row.get("period_end")))
+    return {**chosen, "replaces_sha256": predecessor}
 
 
 def _copy_bundle(base: Path, staging: Path, manifest: dict) -> None:

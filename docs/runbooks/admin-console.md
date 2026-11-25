@@ -88,7 +88,9 @@ thuộc cấu hình máy chủ hiện có, không mở thành nút thực thi l�
 
 Đăng ký deployment bằng `python -m scripts.prefect_financial_recurring serve --config <config> --name <deployment> --schedule` để tạo lịch mặc định 20:00 giờ Việt Nam. Khi khởi động lại với cùng tên, runner dùng lịch đã lưu ở Prefect. Dùng đúng checkout, kho và thư mục hàng chờ của môi trường. Khi diễn tập, tắt các lệnh kích hoạt kho và khởi động API chính, rồi đặt `max_new_ocr=0`. Kiểm lại cấu hình thu thập, OCR và xuất bản trước khi bật lịch của môi trường công khai.
 
-Admin hiển thị riêng giờ đã lưu, lượt theo lịch tiếp theo, trạng thái runner, lượt hoàn tất gần nhất và hàng chờ. **Tạm dừng lịch** áp dụng cho các lượt theo lịch chưa bắt đầu. **Quét nguồn ngay** gửi một lượt thu thập, xác minh PDF và cập nhật hàng chờ. Kết quả đổi lịch được đọc lại từ Prefect và thao tác được ghi vào nhật ký.
+Admin hiển thị riêng giờ đã lưu, lượt theo lịch tiếp theo, trạng thái runner, lượt hoàn tất gần nhất và hàng chờ. **Tạm dừng lịch** áp dụng cho các lượt theo lịch chưa bắt đầu. **Quét nguồn ngay** gửi một lượt thu thập và cập nhật hàng chờ. Kết quả đổi lịch được đọc lại từ Prefect và thao tác được ghi vào nhật ký.
+
+Khi trang CafeF ghi rõ doanh nghiệp, kỳ và phạm vi của đúng tệp BCTC, lượt quét dùng trực tiếp mô tả đó và Admin dẫn link **Theo công bố CafeF**. Tệp vẫn được kiểm tra tính toàn vẹn. Hồ sơ thiếu thông tin tiếp tục đối chiếu phần còn thiếu trong PDF. Việc đọc bảng số và thuyết minh để lập chỉ mục thuộc bước đưa báo cáo vào kho.
 
 PDF scan có thể chứa chữ ký số dưới dạng văn bản, còn phần bìa và nội dung là ảnh. Trên máy chạy collector, cài Tesseract và dữ liệu ngôn ngữ `vie`/`eng`, rồi đặt `"ocr": "/usr/bin/tesseract"` và `"scan_local_identity_ocr": true` để lượt quét đọc các trang đầu tại máy. Lượt quét kiểm lại hồ sơ cũ từ đúng PDF đã lưu, với tối đa `max_identity_rechecks` hồ sơ mỗi lượt. Trong **Hồ sơ cần xử lý**, trạng thái **Chờ đưa vào kho** nghĩa là hồ sơ đã xác minh được thông tin và còn chờ các bước ETL tiếp theo. Lượt chỉ quét không dùng hạn mức API OCR, lập chỉ mục hay xuất bản.
 

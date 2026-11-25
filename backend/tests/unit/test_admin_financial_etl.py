@@ -300,6 +300,15 @@ def test_admin_can_open_matching_pdf_for_its_current_queue_stage(environment, tm
         assert ready["verified_period"] == {"frequency": frequency, "year": 2026, "quarter": None}
         assert ready["title"] == "Báo cáo tài chính hợp nhất quý 3/2026"
 
+    for value in ("2026-Q3", "2026-H1", "2026"):
+        with closing(sqlite3.connect(db_path)) as store, store:
+            review.update(verification_method="cafef_disclosure", verification_page=None,
+                          identity_evidence={"period": {"value": value, "page": None}})
+            store.execute("UPDATE job SET record=?", (json.dumps(review),))
+        ready = client.get(PATH).json()["ready_reports"]["items"][0]
+        assert ready["identity_source"] == "cafef_disclosure"
+        assert ready["identity_evidence"] == {"period": {"value": value, "page": None}}
+
 
 def test_ready_preview_shows_newer_reports_without_changing_review_order(environment, tmp_path):
     client, _, _, now = environment

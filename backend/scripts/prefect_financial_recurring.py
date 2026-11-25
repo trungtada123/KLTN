@@ -351,7 +351,12 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
             reference = cafef_disclosure_reference(row.get("source_page_url"), ticker)
             if reference is not None and metadata.get("disclosure_id") == reference[1]:
                 disclosure_pages.setdefault(key, set()).add(reference[0])
-        if key not in selected or row.get("verification") == row["status"] == "verified":
+        previous = selected.get(key)
+        verified = row.get("verification") == row["status"] == "verified"
+        if previous is None or (verified and (
+            previous.get("verification") != "verified"
+            or row.get("period_end") or not previous.get("period_end")
+        )):
             selected[key] = row
     matches = _catalog_matches(config) if selected else {}
     with db:
@@ -922,7 +927,7 @@ def recurring_etl(config_path: str, scan_only: bool = False) -> dict:
                 {
                     **{key: row.get(key) for key in (
                         "ticker", "sha256", "title", "observed_at", "document_id", "matched_catalog",
-                        "catalog_manifest_sha256", "identity_evidence",
+                        "catalog_manifest_sha256", "identity_evidence", "verification_method",
                     )},
                     "source_page_url": row.get("disclosure_page_url") or row.get("source_page_url"),
                 }

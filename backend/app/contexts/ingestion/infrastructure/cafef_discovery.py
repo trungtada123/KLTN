@@ -135,12 +135,108 @@ _REPORT_TITLE = re.compile(
     r"^(?:(?:cbtt|cong bo thong tin|cong bo|dinh chinh|dieu chinh|thay the)"
     r"(?: ve)?[ :.-]+)*(?:bao cao tai chinh|bctc)\b"
 )
+_QUARTER_NUMBERS = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "1": 1, "2": 2, "3": 3, "4": 4}
+_PERIOD_SCOPE = r"hop nhat|tong hop|cong ty me|rieng(?: le)?"
+_PERIOD_YEAR = (
+    rf"(?:\s+(?:{_PERIOD_SCOPE}))?(?:\s*(?:[/.-]|nam)\s*|\s+)"
+    r"(20\d{2})(?!\s*[-–]\s*\d)\b"
+)
+_QUARTER_PERIOD = re.compile(rf"\b(?:quy\s*|q\s*)(iv|iii|ii|i|[1-4])\b{_PERIOD_YEAR}")
+_HALF_YEAR_PERIOD = re.compile(
+    rf"\b(?:ban nien|(?:6|sau) thang dau(?: nam)?)\b{_PERIOD_YEAR}"
+)
+_ANNUAL_PERIOD = re.compile(
+    rf"^\s*(?:(?:{_PERIOD_SCOPE}|da kiem toan|kiem toan|cho)\s+)*"
+    r"nam(?: tai chinh)?\s+(20\d{2})(?!\s*[-–]\s*\d)\b"
+)
+_SCOPE_PATTERNS = {
+    "consolidated": r"\b(?:hop nhat|consolidated)\b",
+    "combined": r"\b(?:tong hop|combined)\b",
+    "separate": r"\b(?:cong ty me|rieng|parent company|separate)\b",
+}
+_ATTACHMENT_SCOPES = {
+    "consolidated": r"\b(?:baocaotaichinhhopnhat|consolidatedfinancialstatements)\b",
+    "combined": r"\b(?:baocaotaichinhtonghop|combinedfinancialstatements)\b",
+    "separate": r"\b(?:baocaotaichinhme|baocaotaichinhrieng|congtyme|parentcompany)\b",
+}
 _PARTS = (
     ("thuyetminh", "notestofinancialstatements"),
     ("baocaoketquahoatdongkinhdoanh", "incomestatement"),
     ("baocaoluuchuyentiente", "cashflowstatement"),
     ("bangcandoiketoan", "bangcandoi", "balancesheet"),
 )
+
+
+def _detail_text(disclosure: html.HtmlElement, xpath: str) -> str | None:
+    nodes = disclosure.xpath(xpath)
+    return (" ".join(nodes[0].text_content().split()) or None) if len(nodes) == 1 else None
+
+
+def _explicit_report_hints(text: str, ticker: str) -> dict[str, set[str | int]]:
+    """Read identity claims that can be quoted from a single disclosure heading."""
+    heading = re.sub(rf"^{ticker}\s*:\s*", "", _fold(text), flags=re.IGNORECASE)
+    if not (title := _REPORT_TITLE.match(heading)):
+        return {}
+    heading = heading[title.end():]
+    quarters = _QUARTER_PERIOD.findall(heading)
+    half_years = _HALF_YEAR_PERIOD.findall(heading)
+    annual = _ANNUAL_PERIOD.match(heading)
+    frequencies: set[str | int] = set()
+    years: set[str | int] = {int(year) for _, year in quarters} | {int(year) for year in half_years}
+    if quarters:
+        frequencies.add("quarterly")
+    if half_years:
+        frequencies.add("semiannual")
+    if annual:
+        frequencies.add("annual")
+        years.add(int(annual[1]))
+    scope: set[str | int] = set() if re.search(r"\b(?:khong|chua)\b", heading) else {
+        value for value, pattern in _SCOPE_PATTERNS.items() if re.search(pattern, heading)
+    }
+    return {
+        "year": years,
+        "quarter": {_QUARTER_NUMBERS[quarter] for quarter, _ in quarters},
+        "report_frequency": frequencies,
+        "report_scope": scope,
+    }
+
+
+def _issuer_hints(
+    ticker: str, listing_title: str, detail_title: str | None,
+    description_heading: str | None, filename: str,
+) -> dict[str, str | int | bool | None]:
+    hints = _hints(listing_title, filename)
+    title_facts = _explicit_report_hints(detail_title or "", ticker)
+    description_facts = {}
+    if description_heading and len(description_heading) <= 180 and not re.search(
+        r"[.!?;](?:\s|$)|\b(?:kem|tham chieu|doi chieu|cung ky)\b", _fold(description_heading),
+    ):
+        description_facts = _explicit_report_hints(description_heading, ticker)
+    listing_facts = _explicit_report_hints(listing_title, ticker)
+    filename_words = re.sub(r"[^a-z0-9]+", " ", _fold(filename))
+    filename_facts = _explicit_report_hints(f"BCTC {filename_words}", ticker)
+    filename_facts["report_scope"].update(
+        scope for scope, pattern in _ATTACHMENT_SCOPES.items() if re.search(pattern, filename_words)
+    )
+    conflicts = []
+    for field, key in (
+        ("year", "disclosure_year"), ("quarter", "disclosure_quarter"),
+        ("report_frequency", "disclosure_frequency"), ("report_scope", "disclosure_scope"),
+    ):
+        direct = title_facts.get(field, set()) | description_facts.get(field, set())
+        other = listing_facts.get(field, set()) | filename_facts.get(field, set())
+        if len(direct | other) > 1:
+            conflicts.append(field)
+            hints[field] = None
+            hints[key] = None
+        else:
+            hints[key] = next(iter(direct), None)
+            if direct:
+                hints[field] = hints[key]
+    if hints["disclosure_frequency"] in {"semiannual", "annual"} and "quarter" not in conflicts:
+        hints["quarter"] = None
+    hints["metadata_conflicts"] = ",".join(conflicts) or None
+    return hints
 
 
 def _attachment_labels(filename: str) -> tuple[str | None, str]:
@@ -156,7 +252,9 @@ def _attachment_labels(filename: str) -> tuple[str | None, str]:
     packed = re.sub(r"[^a-z0-9]", "", normalized)
     if any(token in packed for token in ("congbothongtin", "disclosure")):
         role = "scope_notice"
-    elif any(token in packed for token in ("giaitrinh", "explanation", "explannation")):
+    elif any(
+        token in packed for token in ("giaitrinh", "explanation", "explaination", "explannation")
+    ):
         role = "supporting"
     elif any(token in packed for group in _PARTS for token in group):
         role = "component"
@@ -409,6 +507,20 @@ class CafeFDiscovery:
         # The issuer list emits mixed-case paths which redirect to lowercase.
         url, disclosure_id = reference
         disclosure = self._html(url)
+        detail_title = _detail_text(
+            disclosure, '//*[@id="newscontent"]//div[contains(@class,"Box-TieuDe")]',
+        )
+        body = '//*[@id="newscontent"]//div[contains(@class,"Box-Noidung")]'
+        description = _detail_text(disclosure, body)
+        description_heading = _detail_text(
+            disclosure, body + '[not(.//br) and count(.//p | .//div) <= 1]',
+        )
+        company = _detail_text(disclosure, '//*[@id="namebox"]/h1')
+        detail_ticker = _detail_text(disclosure, '//span[contains(@id,"NewsContent1_lblSymbol")]')
+        origin = _detail_text(disclosure, '//*[@id="newscontent"]//*[@id="originSource"]//a')
+        exchange = None
+        if company and (market := re.search(r"\s*\((HOSE|HSX|HNX|UPCOM)\)$", company, re.I)):
+            company, exchange = company[:market.start()], market[1].upper()
         attachments = {}
         for anchor in disclosure.xpath('//div[contains(@class,"divLstFileAttach")]//a[@href]'):
             filename = anchor.text_content().strip()
@@ -452,6 +564,10 @@ class CafeFDiscovery:
             identity_href = urlsplit(href)
             reference = (identity_href.netloc + identity_href.path).encode()
             attachment_id = hashlib.sha256(reference).hexdigest()[:16]
+            hints = _issuer_hints(ticker, title, detail_title, description_heading, filename)
+            if detail_ticker and detail_ticker.upper() != ticker:
+                conflicts = hints["metadata_conflicts"]
+                hints["metadata_conflicts"] = f"{conflicts},ticker" if conflicts else "ticker"
             records.append(
                 DiscoveryRecord(
                     ticker=ticker,
@@ -461,12 +577,21 @@ class CafeFDiscovery:
                     original_filename=filename,
                     title=title,
                     observed_at=observed_at,
+                    company_name=company,
                     metadata={
-                        **_hints(title, filename),
+                        **hints,
                         "channel": "issuer",
                         "disclosure_id": disclosure_id,
                         "discovery_page": page,
                         "discovery_url": discovery_url,
+                        "listing_title": title,
+                        "disclosure_title": detail_title,
+                        "disclosure_description": description,
+                        "disclosure_company_name": company,
+                        "disclosure_exchange": exchange,
+                        "disclosure_origin": origin,
+                        "disclosure_ticker": detail_ticker,
+                        "disclosure_statement_count": len(selected),
                         "language": language,
                         "attachment_role": role,
                         "attachment_count": len(attachments),

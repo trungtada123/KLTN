@@ -151,7 +151,6 @@ export function AdminFinancialPanel({ csrf }: { csrf: string }) {
                   <details className="admin-report-evidence">
                     <summary>Xem bằng chứng</summary>
                     <ReportEvidence report={{ ...evidence, pdf_url: item.pdf_url }} />
-                    {evidence.source_url && <a href={evidence.source_url} className="admin-source-pdf" target="_blank" rel="noreferrer">Nguồn công bố</a>}
                   </details>}
               </td>
             </tr>;

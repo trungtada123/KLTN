@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { AdminFinancialCatalog, AdminFinancialEtl, AdminRssWorker } from "../src/api/adminApi";
-import { AdminFinancialEtlControls, AdminRssControls, useAdminFinancialEtl } from "../src/features/AdminEtlControls";
+import { AdminFinancialEtlControls, AdminRssControls, ReportEvidence, useAdminFinancialEtl } from "../src/features/AdminEtlControls";
 import { AdminFinancialPanel } from "../src/features/AdminSourcesPanels";
 
 function FinancialControls() {
@@ -109,5 +109,21 @@ describe("ETL operator controls", () => {
     expect(html).toContain("<div>BCTC · Quý 2/2023</div>");
     expect(html).toContain("<div>BCTC · Năm 2024</div>");
     expect(html).toContain("<div>Nguồn chưa xác minh</div>");
+  });
+
+  it.each([
+    ["2026-Q3", "Quý 3/2026"], ["2026-H1", "Bán niên 2026"], ["2026", "Năm 2026"],
+  ])("links CafeF evidence for %s without claiming a PDF page", (period, label) => {
+    const source = "https://cafef.vn/du-lieu/ptx-3000000/bao-cao.chn";
+    const html = renderToStaticMarkup(<ReportEvidence report={{
+      ticker: "PTX", observed_at: null, identity_source: "cafef_disclosure",
+      source_url: source, pdf_url: "/api/v1/admin/financial/etl/ready/PTX/pdf",
+      identity_evidence: { period: { value: period, page: null } },
+    }} />);
+    expect(html).toContain(label);
+    expect(html).toContain(`href="${source}"`);
+    expect(html.match(/Theo công bố CafeF/g)).toHaveLength(1);
+    expect(html).toContain("Chưa xác nhận");
+    expect(html).not.toContain("#page=");
   });
 });

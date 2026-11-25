@@ -27,11 +27,14 @@ from app.contexts.ingestion.infrastructure.cafef_http import RequestPacing, retr
 from app.contexts.ingestion.infrastructure.cafef_pdf import (
     IDENTITY_VERSION,
     LOCAL_OCR_METHOD,
+    fold,
     inspect_report,
 )
+from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 from scripts.financial_etl_scope import COLLECTION_PROFILES, load_issuers
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
+DISCLOSURE_METHOD = "cafef_disclosure"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursor (
     channel TEXT PRIMARY KEY, through TEXT NOT NULL
@@ -253,17 +256,63 @@ def _fetch_candidate(db, client, root, row, issuer, max_bytes, ocr):
         return _store_candidate_pdf(db, root, row, issuer, artifact, ocr)
 
 
+def _disclosure_identity(record: dict, issuer: dict) -> dict | None:
+    metadata = record["metadata"]
+    reference = cafef_disclosure_reference(record["source_page_url"], record["ticker"])
+    if (
+        metadata.get("channel") != "issuer" or reference is None
+        or metadata.get("disclosure_id") != reference[1]
+        or metadata.get("attachment_role") != "statement"
+        or metadata.get("disclosure_statement_count") != 1
+        or metadata.get("metadata_conflicts")
+    ):
+        return None
+    company = metadata.get("disclosure_company_name")
+    year, quarter = metadata.get("disclosure_year"), metadata.get("disclosure_quarter")
+    frequency = metadata.get("disclosure_frequency")
+    scope = metadata.get("disclosure_scope")
+    if (
+        not isinstance(company, str) or fold(company) != fold(issuer["company_name"])
+        or type(year) is not int or not 1900 <= year <= 2100
+        or scope not in {"parent", "separate", "consolidated", "combined"}
+    ):
+        return None
+    if frequency == "quarterly" and type(quarter) is int and 1 <= quarter <= 4:
+        period = f"{year}-Q{quarter}"
+    elif frequency == "semiannual" and quarter is None:
+        period = f"{year}-H1"
+    elif frequency == "annual" and quarter is None:
+        period = str(year)
+    else:
+        return None
+    return {
+        "verification": "verified", "verification_method": DISCLOSURE_METHOD,
+        "report_scope": scope, "report_frequency": frequency,
+        "fiscal_year": year, "fiscal_quarter": quarter, "period_end": None,
+        "identity_evidence": {
+            key: {"value": value, "page": None}
+            for key, value in (("company", company), ("period", period), ("scope", scope))
+        },
+    }
+
+
 def _store_candidate_pdf(db, root, row, issuer, artifact, ocr):
     latest = _latest_observation(db, row["identity"])
     provenance = latest["provenance"] if latest else row["provenance"]
     temporary, digest, size, download_url = artifact
-    if digest == row["sha256"] and row["status"] in {"verified", "review"}:
+    record = json.loads(provenance)
+    disclosure = _disclosure_identity(record, issuer)
+    unchanged = row["status"] == "verified" or (row["status"] == "review" and disclosure is None)
+    if digest == row["sha256"] and unchanged:
         _check_file(_raw_path(root, digest), digest)
         with db:
             db.execute("DELETE FROM retry WHERE identity=?", (row["identity"],))
         return "rechecked_unchanged"
     pdf = temporary if temporary.is_file() else _raw_path(root, digest)
-    facts = inspect_report(pdf, issuer["company_name"], json.loads(provenance)["metadata"], ocr=ocr)
+    facts = inspect_report(
+        pdf, issuer["company_name"], record["metadata"], ocr=ocr,
+        disclosure_identity=disclosure,
+    )
     _save_pdf(root, digest, temporary)
     status = facts["verification"]
     facts.update(
@@ -343,24 +392,28 @@ def _write_manifest(db, root):
     temporary.replace(target)
 
 
-def _verify_saved_candidate(db, path, row, issuer, ocr):
-    record = json.loads(row["provenance"])
+def _verify_saved_candidate(db, path, row, issuer, ocr, *, source_proof=None):
+    provenance, disclosure = source_proof or (row["provenance"], None)
+    record = json.loads(provenance)
     facts = json.loads(row["facts"])
     result = inspect_report(
         path, issuer["company_name"], record["metadata"], ocr=ocr,
+        disclosure_identity=disclosure,
     )
     if row["status"] == "verified" and result["verification"] != "verified":
         return row
-    for key in ("verification_reason", "observations", "verification_method", "identity_evidence"):
+    for key in ("verification_reason", "observations", "verification_method", "verification_page",
+                "identity_evidence"):
         facts.pop(key, None)
     facts.update(result)
     encoded = _encoded(facts)
     with db:
         db.execute(
-            "UPDATE candidate SET status=?,facts=? WHERE identity=?",
-            (facts["verification"], encoded, row["identity"]),
+            "UPDATE candidate SET status=?,facts=?,provenance=? WHERE identity=?",
+            (facts["verification"], encoded, provenance, row["identity"]),
         )
-    return {**dict(row), "status": facts["verification"], "facts": encoded}
+    return {**dict(row), "status": facts["verification"], "facts": encoded,
+            "provenance": provenance}
 
 
 def _failure(exc):
@@ -587,6 +640,15 @@ def run_collection(
                     else:
                         if not recheck:
                             facts = json.loads(row["facts"] or "{}")
+                            source_proof = None
+                            if row["status"] == "review":
+                                latest = _latest_observation(db, row["identity"])
+                                provenance = latest["provenance"] if latest else row["provenance"]
+                                proof = _disclosure_identity(
+                                    json.loads(provenance), issuers[row["ticker"]],
+                                )
+                                if proof is not None:
+                                    source_proof = (provenance, proof)
                             manual_recheck = reverify_local and (
                                 row["status"] == "review" or not facts.get("period_end")
                             )
@@ -597,16 +659,23 @@ def run_collection(
                             )
                             budget = max_documents if reverify_local else max_identity_rechecks
                             remaining_budget = counts["reverified"] < budget
-                            if remaining_budget and (manual_recheck or retry_scan):
-                                counts["reverified"] += 1
+                            if source_proof is not None or (remaining_budget and (
+                                manual_recheck or retry_scan
+                            )):
+                                if source_proof is None:
+                                    counts["reverified"] += 1
                                 try:
                                     row = _verify_saved_candidate(
                                         db, path, row, issuers[row["ticker"]], ocr,
+                                        source_proof=source_proof,
                                     )
                                 except (OSError, ValueError, RuntimeError) as exc:
                                     problems[row["identity"]] = _failure(exc)
                                 else:
-                                    counts[f"reverified_{row['status']}"] += 1
+                                    if source_proof is not None:
+                                        counts["verified_from_disclosure"] += 1
+                                    else:
+                                        counts[f"reverified_{row['status']}"] += 1
                             if recheck_budget:
                                 url = json.loads(row["provenance"])["attachment_url"]
                                 url_groups.setdefault(url, []).append(row)
