@@ -4,9 +4,11 @@ import json
 import re
 from pathlib import Path
 
+PILOT_TICKERS = ("PMS", "FPT", "PTX")
 COLLECTION_PROFILES = {
     "demo": ("PMS",),
-    "pilot": ("PMS", "FPT", "PTX"),
+    "pilot": PILOT_TICKERS,
+    "pilot_extended": (*PILOT_TICKERS, "HPG", "VCB", "SSI", "BID", "ACB"),
 }
 
 

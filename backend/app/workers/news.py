@@ -4,6 +4,7 @@ import asyncio
 import errno
 import json
 import os
+import signal
 import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -12,11 +13,17 @@ from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import create_engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from app.contexts.news.infrastructure.operations_observations import NewsObservationBatch
 from app.contexts.news.infrastructure.providers import LiveNewsCollector
 from app.contexts.news.infrastructure.repository import SqlAlchemyNewsRepository
+from app.contexts.news.infrastructure.worker_control import (
+    POLL_SECONDS,
+    NewsWorkerControl,
+    WorkerLeaseHeld,
+)
 from app.core.config import get_settings
 
 
@@ -50,18 +57,22 @@ def _warning_codes(warnings):
     return sorted(codes)
 
 
+def _worker_engine(settings):
+    connect_args = (
+        {"connect_timeout": 5, "options": "-c statement_timeout=10000 -c lock_timeout=5000"}
+        if settings.database_url.startswith("postgresql")
+        else {}
+    )
+    return create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
+
+
 async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
     settings = settings or get_settings()
     if not settings.news_enabled:
         return {"status": "disabled", "ingested_count": 0, "warnings": []}
     engine = None
     if factory is None:
-        connect_args = (
-            {"connect_timeout": 5, "options": "-c statement_timeout=10000 -c lock_timeout=5000"}
-            if settings.database_url.startswith("postgresql")
-            else {}
-        )
-        engine = create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
+        engine = _worker_engine(settings)
         factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     path = Path(settings.news_artifact_dir)
     if not path.is_absolute():
@@ -189,6 +200,7 @@ def append_cycle(directory: Path, record: dict) -> None:
         "warning_codes",
         "warning_count",
         "scheduled",
+        "request_id",
         "pid",
     }
     payload = {name: value for name, value in record.items() if name in allowed}
@@ -250,14 +262,81 @@ async def run_news_worker(
     settings = settings or get_settings()
     directory = state_directory(settings)
     with worker_lock(directory):
+        engine = (
+            _worker_engine(settings) if not once and refresh is None and settings.news_enabled
+            else None
+        )
+        control = (
+            NewsWorkerControl(
+                sessionmaker(engine), interval_seconds, settings.news_worker_cycle_timeout_seconds
+            )
+            if engine is not None
+            else None
+        )
         started = directory / "started.json"
-        started.write_text(
-            json.dumps({"pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()})
-        )
-        started.chmod(0o600)
-        await _run_news_worker(
-            interval_seconds, once=once, settings=settings, refresh=refresh, sleeper=sleeper
-        )
+
+        def mark_ready():
+            temporary = directory / "started.tmp"
+            with os.fdopen(
+                os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w"
+            ) as stream:
+                json.dump({"pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()}, stream)
+            temporary.replace(started)
+
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        stopping = False
+        handle_termination = control is not None and sys.platform == "linux" and task is not None
+
+        def stop_owned_worker():
+            nonlocal stopping
+            stopping = True
+            if task is not None:
+                task.cancel()
+
+        if handle_termination:
+            loop.add_signal_handler(signal.SIGTERM, stop_owned_worker)
+        try:
+            await _run_news_worker(
+                interval_seconds, once=once, settings=settings, refresh=refresh, sleeper=sleeper,
+                control=control, on_ready=mark_ready,
+            )
+        except asyncio.CancelledError:
+            if not stopping:
+                raise
+        finally:
+            if handle_termination:
+                loop.remove_signal_handler(signal.SIGTERM)
+            if engine is not None and control is not None:
+                try:
+                    await asyncio.to_thread(control.stop)
+                except SQLAlchemyError:
+                    # An ungraceful stop is detected when the shared lease expires.
+                    pass
+                finally:
+                    engine.dispose()
+
+
+async def _control_transaction(method, *args):
+    reported = False
+    lease_deadline = None
+    while True:
+        try:
+            return await asyncio.to_thread(method, *args)
+        except WorkerLeaseHeld as error:
+            if lease_deadline is None:
+                lease_deadline = monotonic() + error.seconds_remaining + POLL_SECONDS
+            remaining = lease_deadline - monotonic()
+            if remaining <= 0:
+                raise
+            await asyncio.sleep(min(POLL_SECONDS, remaining))
+        except SQLAlchemyError as error:
+            if not reported:
+                print(json.dumps({
+                    "event": "rss_control_unavailable", "error_type": type(error).__name__,
+                }), flush=True)
+                reported = True
+            await asyncio.sleep(POLL_SECONDS)
 
 
 async def _run_news_worker(
@@ -267,25 +346,43 @@ async def _run_news_worker(
     settings=None,
     refresh=None,
     sleeper=asyncio.sleep,
+    control=None,
+    on_ready=None,
 ) -> None:
     settings = settings or get_settings()
     if not 60 <= interval_seconds <= 86400:
         raise ValueError("News interval must be between 60 seconds and one day")
     directory = state_directory(settings)
     refresh = refresh or refresh_process
+    next_scheduled = monotonic()
     while True:
+        cycle = None
+        if control is not None:
+            remaining = next_scheduled - monotonic()
+            cycle = await _control_transaction(control.tick, remaining)
+        if on_ready is not None:
+            on_ready()
+            on_ready = None
+        if control is not None and cycle is None:
+            await sleeper(min(POLL_SECONDS, max(0, next_scheduled - monotonic())))
+            continue
         started = datetime.now(UTC)
         started_clock = monotonic()
+        scheduled = cycle.scheduled if cycle is not None else not once
+        if scheduled:
+            next_scheduled = started_clock + interval_seconds
         record = {
             "event": "cycle_completed",
             "cycle_id": uuid4().hex,
             "started_at": started.isoformat(),
             "interval_seconds": interval_seconds,
-            "scheduled": not once,
+            "scheduled": scheduled,
             "pid": os.getpid(),
             "gemini_calls": 0,
             "search_calls": 0,
         }
+        if cycle is not None and cycle.request_id:
+            record["request_id"] = cycle.request_id
         try:
             result = await refresh(settings=settings)
             record.update(result)
@@ -305,12 +402,15 @@ async def _run_news_worker(
         )
         if not once:
             record["next_due_at"] = datetime.fromtimestamp(
-                started.timestamp() + interval_seconds, UTC
+                started.timestamp() + max(0, next_scheduled - started_clock), UTC
             ).isoformat()
         append_cycle(directory, record)
+        if control is not None:
+            await _control_transaction(control.finish, record.get("status", "failed"))
+            continue
         if once:
             return
-        await sleeper(max(0, interval_seconds - (monotonic() - started_clock)))
+        await sleeper(max(0, next_scheduled - monotonic()))
 
 
 def cycle_main():

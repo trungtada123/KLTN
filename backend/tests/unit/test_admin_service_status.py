@@ -121,8 +121,17 @@ def test_empty_ssi_snapshot_does_not_confirm_history_or_realtime(monkeypatch):
         observation = admin_services.ssi_observation(db, now)
         assert observation["history"]["status"] == "unknown"
         assert observation["history"]["snapshot_id"] == "test-published"
+        assert observation["history"]["closed_session"] is None
         assert observation["realtime"]["status"] == "unknown"
         assert observation["realtime"]["observed_at"] == runtime["heartbeat_at"]
+        snapshot = db.get(MarketFullSnapshotRecord, "test-published")
+        snapshot.manifest = {"history_end": "2026-11-23"}
+        db.commit()
+        history = admin_services.ssi_observation(db, now, market=runtime)["history"]
+        assert history["closed_session"] == "2026-11-23"
+        snapshot.manifest = {"history_end": "2026-11-31"}
+        db.commit()
+        assert admin_services.ssi_observation(db, now)["history"]["closed_session"] is None
         runtime.update(heartbeat_at=now, worker_running=True, stream_state="connected_idle")
         assert admin_services.ssi_observation(db, now)["realtime"]["status"] == "idle"
         runtime.update(stream_state="streaming", last_trade_at=now)

@@ -285,9 +285,9 @@ def test_fast_report_end_requires_registered_scope_and_latest_source_day(exact):
     lookup.documents["report"]["rows"][0]["scope"] = "separate"
     assert not lookup.supports_report_end(doc, "2025-06-30", "separate")
     lookup.documents["report"]["report_period"] = {
-        "value": {"end": "2025-06-30"},
+        "value": {"kind": "instant", "end": "2025-06-30"},
         "witnesses": [{"kind": "CANONICAL_REPORT_COVER", "page": 1,
-                       "source_unit_id": "text-1", "exact_quote": "30/06/2025"}],
+                       "source_unit_id": "text-1", "exact_quote": "Kỳ kết thúc ngày 30/06/2025"}],
     }
     assert lookup.supports_report_end(doc, "2025-06-30", "separate")
     assert not lookup.supports_report_end(doc, "2025-01-01", "separate")

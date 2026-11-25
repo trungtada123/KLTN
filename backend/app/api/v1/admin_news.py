@@ -1,11 +1,11 @@
-"""Read-only inventory and passive observations of real News operations."""
+"""Inventory, observations and bounded control for the independent RSS worker."""
 
 import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import distinct, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
@@ -20,7 +20,12 @@ from app.contexts.news.infrastructure.operations_observations import (
     read_news_observations,
 )
 from app.contexts.news.infrastructure.sources import NEWS_SOURCES, SOURCE_BY_ID
-from app.core.admin_security import Admin, Database, utc
+from app.contexts.news.infrastructure.worker_control import (
+    WorkerUnavailable,
+    queue_worker_refresh,
+    read_worker_control,
+)
+from app.core.admin_security import Admin, Database, audit, utc
 from app.core.config import get_settings
 from app.db.models import DatasetSnapshotRecord
 
@@ -119,6 +124,28 @@ def _rss_status(directory: Path, db: Session) -> dict:
         result["warning_codes"] = sorted({
             code for code in warnings if isinstance(code, str) and code in _WARNING_CODES
         })
+    return result
+
+
+@router.get("/news/refresh")
+def news_refresh_status(current: Admin, db: Database):
+    return read_worker_control(db)
+
+
+@router.post("/news/refresh", status_code=202)
+def request_news_refresh(current: Admin, db: Database):
+    try:
+        result = queue_worker_refresh(db)
+    except WorkerUnavailable:
+        raise HTTPException(503, "Chưa xác nhận worker RSS đang chạy.") from None
+    audit(
+        db,
+        "refresh_rss",
+        "already_active" if result["duplicate"] else "queued",
+        actor=get_settings().admin_username,
+        targets=[result["request_id"]] if result["request_id"] else [],
+    )
+    db.commit()
     return result
 
 

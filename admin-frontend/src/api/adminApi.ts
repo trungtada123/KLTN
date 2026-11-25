@@ -8,7 +8,7 @@ export type AdminSession = {username:string;csrf_token:string;expires_at:string;
 export type AdminCheckpoint = {ticker:string;exchange:string;status:string;rows:number;last_success_at:string|null;next_retry_at:string|null;error_code:string|null;rejected_count:number};
 export type AdminAudit = {id:string;created_at:string;actor:string|null;action:string;outcome:string;targets:string[]};
 type Observation = { status: string; observed_at: string | null };
-type FinancialWorker = Observation & { startup_status: string | null };
+type FinancialWorker = Observation & { startup_status: string | null; source?: string | null };
 export type AdminNewsObservation = Observation & { last_status: string | null; last_success_at: string | null;
   checked_count: number | null; success_count: number | null; error_code: string | null };
 export type AdminFinancialScope = "" | "separate" | "consolidated" | "combined" | "unknown";
@@ -26,6 +26,46 @@ export type AdminFinancialCatalog = {
   }[];
   total: number; offset: number; limit: number;
 };
+export type AdminFinancialSchedule = {
+  enabled: boolean; time: string; timezone: "Asia/Ho_Chi_Minh"; next_run_at: string | null;
+};
+export type AdminFinancialEvidence = Partial<Record<"company" | "period" | "scope", {
+  value: string; page: number | null;
+}>>;
+export type AdminFinancialEtlReport = {
+  ticker: string; observed_at: string | null; sha256?: string | null;
+  title?: string | null; reason?: string | null; source_url?: string | null; pdf_url?: string | null;
+  identity_evidence?: AdminFinancialEvidence;
+  identity_source?: "cafef_disclosure";
+  verified_period?: { frequency: "quarterly" | "semiannual" | "annual"; year: number; quarter: number | null };
+};
+type AdminEtlReports<Item = AdminFinancialEtlReport> = { count: number | null; items: Item[] };
+export type AdminFinancialEtl = {
+  configured: boolean;
+  runner: "ready" | "offline" | "unconfirmed";
+  schedule: AdminFinancialSchedule | null;
+  latest_run: { state: string; at: string | null } | null;
+  latest_result?: string | null;
+  latest_result_at?: string | null;
+  last_collection?: { tickers: string[]; complete: boolean | null; new_jobs: number | null; scan_only: boolean } | null;
+  ready_for_processing?: number | null;
+  pending_review: AdminEtlReports;
+  ready_reports?: AdminEtlReports;
+  already_in_catalog?: AdminEtlReports<AdminFinancialEtlReport & { matched_catalog: "serving" | "approved" }>;
+  active_scan: { id: string; state: string } | null;
+  can_scan: boolean;
+  can_edit_schedule: boolean;
+};
+export type AdminRssWorker = {
+  status: "idle" | "running" | "unavailable";
+  heartbeat_at: string | null;
+  interval_seconds: number | null;
+  next_due_at: string | null;
+  request: {
+    id: string; status: string; queued_at: string; started_at: string | null;
+    completed_at: string | null; outcome: string | null;
+  } | null;
+};
 export type AdminNewsSources = {
   observed_at: string;
   sources: { source_id: string; name: string; article_count: number;
@@ -41,7 +81,7 @@ export type AdminNewsSources = {
 export type AdminServiceStatus = {
   checked_at: string;
   ssi: {
-    history: Observation & { snapshot_id: string | null; as_of: string | null };
+    history: Observation & { snapshot_id: string | null; as_of: string | null; closed_session?: string | null };
     realtime: Observation & { stream_state: string | null; last_trade_at: string | null };
   };
   financial: FinancialWorker;
@@ -66,7 +106,7 @@ export const adminApi = {
   session:()=>request<AdminSession>("/session"),
   login:(username:string,password:string)=>mutate<AdminSession>("/login",{username,password}),
   logout:(csrf:string)=>mutate<void>("/logout",{},csrf),
-  status:()=>request<{market:FullMarketStatus;policy:{history_days:number;requests_per_second:number;concurrency:number;quote_retention_days:number;scope:string}}>("/market/status"),
+  status:()=>request<{market:FullMarketStatus;ssi?:AdminServiceStatus["ssi"];policy:{history_days:number;requests_per_second:number;concurrency:number;quote_retention_days:number;scope:string}}>("/market/status"),
   checkpoints:(status:string,offset:number)=>request<{items:AdminCheckpoint[];total:number}>(`/market/checkpoints?status=${encodeURIComponent(status)}&offset=${offset}&limit=50`),
   retry:(tickers:string[],csrf:string)=>mutate<{queued:string[];skipped:string[];message:string}>("/market/retry",{tickers},csrf),
   audit:()=>request<{events:AdminAudit[]}>("/audit"),
@@ -79,5 +119,11 @@ export const adminApi = {
     return request<AdminFinancialCatalog>(`/financial/catalog?${params}`);
   },
   newsSources: (offset: number) => request<AdminNewsSources>(`/news/sources?offset=${offset}&limit=25`),
+  rssWorker: () => request<AdminRssWorker>("/news/refresh"),
+  refreshRss: (csrf: string) => mutate<{status: "queued" | "running";request_id: string | null;duplicate: boolean}>("/news/refresh", {}, csrf),
+  financialEtl: () => request<AdminFinancialEtl>("/financial/etl"),
+  scanFinancial: (csrf: string) => mutate<{id: string;state: string;queued: boolean}>("/financial/etl/scan", {}, csrf),
+  updateFinancialSchedule: (schedule: Pick<AdminFinancialSchedule, "time" | "enabled">, csrf: string) =>
+    mutate<AdminFinancialSchedule>("/financial/etl/schedule", schedule, csrf),
   services: () => request<AdminServiceStatus>("/services/status"),
 };

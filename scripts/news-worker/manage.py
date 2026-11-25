@@ -121,6 +121,8 @@ def manage(mode, current, cfg, directory):
     if not current.news_enabled:
         raise RuntimeError("News is disabled in application configuration")
     os.umask(0o077)
+    started_path = directory / "started.json"
+    started_path.unlink(missing_ok=True)
     with (directory / "worker.log").open("ab") as log:
         process = subprocess.Popen(
             [str(cfg["host_python"]), "-B", str(HERE / "manage.py"), "run"],
@@ -130,13 +132,15 @@ def manage(mode, current, cfg, directory):
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    for _ in range(300):
+    # A preceding worker may have exited without releasing the shared DB lease.
+    # The child can wait for that bounded lease without treating its PID as ready.
+    startup_deadline = time.monotonic() + 160  # Max cycle 120s, lease margin 20s, startup 20s.
+    while time.monotonic() < startup_deadline:
         observed = identity(process.pid)
         if process.poll() is not None:
             raise RuntimeError(
                 "RSS worker exited during startup; inspect private worker.log"
             )
-        started_path = directory / "started.json"
         child_started = (
             json.loads(started_path.read_text()) if started_path.exists() else {}
         )

@@ -1,6 +1,6 @@
 import json
 import logging
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -70,6 +70,95 @@ def test_manifest_sync_deduplicates_preserves_served_and_holds_review(tmp_path):
             b: "superseded",
             c: "ready",
         }
+
+
+def test_manifest_sync_links_only_one_current_disclosure_of_exact_pdf(tmp_path):
+    config = config_for(tmp_path)
+    aggregate = "https://cafef.vn/du-lieu/ajax/ajaxcongbothongtin.ashx?symbol=FPT"
+    detail = "https://cafef.vn/du-lieu/fpt-1234/bao-cao-tai-chinh.chn"
+    other = "https://cafef.vn/du-lieu/fpt-5678/bao-cao-tai-chinh.chn"
+    verified = disclosure("a" * 64, source_page_url=aggregate, metadata={"channel": "aggregate"})
+    held = disclosure(
+        "a" * 64,
+        status="review",
+        verification="review",
+        source_page_url=detail,
+        metadata={"channel": "issuer", "disclosure_id": "1234"},
+    )
+    historical = {
+        **held, "source_page_url": other, "current": False,
+        "metadata": {"channel": "issuer", "disclosure_id": "5678"},
+    }
+    wrong_ticker = {
+        **held, "ticker": "PMS",
+        "source_page_url": "https://cafef.vn/du-lieu/pms-1234/bao-cao-tai-chinh.chn",
+    }
+    wrong_digest = {**held, "sha256": "b" * 64}
+    manifest(config, verified, historical, wrong_ticker, wrong_digest, held)
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        record, stage = db.execute(
+            "SELECT record, stage FROM job WHERE ticker=? AND sha256=?", ("FPT", "a" * 64)
+        ).fetchone()
+        assert stage == "ready"
+        assert json.loads(record) == {**verified, "disclosure_page_url": detail}
+        manifest(config, verified, {**historical, "current": True}, held)
+        recurring.sync_jobs(db, config)
+        record = db.execute(
+            "SELECT record FROM job WHERE ticker=? AND sha256=?", ("FPT", "a" * 64)
+        ).fetchone()[0]
+        assert json.loads(record) == verified
+
+
+def test_manifest_sync_reuses_only_exact_company_and_pdf_from_pinned_catalog(tmp_path):
+    reference = tmp_path / "reference.json"
+    config = config_for(tmp_path, reference_release=reference)
+    digest, different_pdf = "a" * 64, "b" * 64
+    catalog = {
+        "document_id": "ptx-existing",
+        "pdf_sha256": digest,
+        "disclosure": {
+            "ticker": "PTX", "report_scope": "combined", "fiscal_year": 2026,
+            "fiscal_quarter": 3, "report_frequency": "quarterly", "period_end": "2026-09-30",
+            "canonical_url": "https://cafef.vn/du-lieu/ptx-1234/cong-bo.chn",
+            "identity_evidence": {"scope": {"value": "combined", "page": 9}},
+        },
+    }
+    bundle = tmp_path / "reference"
+    source = bundle / recurring.SOURCE_MANIFEST
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({"documents": {"ptx-existing": catalog}}))
+    source_hash = recurring._hash(source)
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps({
+        "source_manifest_sha256": source_hash, "documents": {"ptx-existing": {"sha256": digest}},
+    }))
+    reference.write_text(json.dumps({
+        "bundle": "reference", "exact_index": "index.json",
+        "source_manifest_sha256": source_hash, "exact_index_sha256": recurring._hash(index),
+    }))
+    held = disclosure(digest, ticker="PTX", status="review", verification="review")
+    manifest(config, held, {**held, "ticker": "FPT"}, {**held, "sha256": different_pdf})
+    with closing(recurring.open_state(tmp_path)) as db:
+        recurring.sync_jobs(db, config)
+        assert [tuple(row) for row in db.execute(
+            "SELECT ticker, sha256, stage FROM job ORDER BY ticker, sha256",
+        )] == [
+            ("FPT", digest, "waiting_review"), ("PTX", digest, "already_in_catalog"),
+            ("PTX", different_pdf, "waiting_review"),
+        ]
+        saved = db.execute("SELECT record FROM job WHERE stage='already_in_catalog'").fetchone()[0]
+        record = json.loads(saved)
+        assert record["identity_evidence"]["scope"] == {"value": "combined", "page": 9}
+        assert record["verification"] == "review"
+        assert record["matched_catalog"] == "approved"
+        assert record["catalog_manifest_sha256"] == source_hash
+        assert recurring.next_jobs(db, datetime.now(recurring.VIETNAM)) == []
+        index.write_text("{}")
+        with pytest.raises(ValueError, match="SHA-256 pins"):
+            recurring.sync_jobs(db, config)
+        recurring.sync_jobs(db, config.model_copy(update={"reference_release": None}))
+        assert db.execute("SELECT COUNT(*) FROM job WHERE stage='waiting_review'").fetchone()[0] == 3
 
 
 @pytest.mark.parametrize("first_fails", [False, True])
@@ -438,3 +527,49 @@ def test_failed_catchup_retries_same_run_without_losing_original_summary(tmp_pat
     assert len(scans) == 2 and scans[1].parent == scans[0]
     assert recurring._read_json(scans[0] / "summary.json")["status"] == "incomplete"
     assert recurring._read_json(scans[1] / "summary.json")["status"] == "no_new_reports"
+
+
+@pytest.mark.parametrize("local_ocr", [False, True])
+def test_manual_scan_skips_paid_ocr_and_publication(tmp_path, monkeypatch, local_ocr):
+    config = config_for(
+        tmp_path, profile="pilot_extended", ocr="/usr/bin/tesseract",
+        scan_local_identity_ocr=local_ocr,
+        activate_command=["/not-used"],
+    )
+    now = datetime.now(recurring.VIETNAM)
+    ctx = SimpleNamespace(id="manual-scan", scheduled_start_time=now)
+    manifest(config, disclosure("a" * 64, status="review", verification="review"))
+
+    def collect(scan_config, path, day, audit):
+        assert scan_config.ocr == ("/usr/bin/tesseract" if local_ocr else None)
+        assert scan_config.tickers == ("PMS", "FPT", "PTX", "HPG", "VCB", "SSI", "BID", "ACB")
+        return {"discovery": {"complete": True}}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("source-only scan must not run this step")
+
+    monkeypatch.setattr(recurring, "read_config", lambda _: config)
+    monkeypatch.setattr(recurring, "get_run_logger", lambda: logging.getLogger(__name__))
+    monkeypatch.setattr(recurring, "flow_run", ctx)
+    monkeypatch.setattr(recurring, "collect", collect)
+    monkeypatch.setattr(recurring, "process_jobs", forbidden)
+    monkeypatch.setattr(recurring, "activate", forbidden)
+    result = recurring.recurring_etl.fn("config.json", scan_only=True)
+    assert result["status"] == "work_pending"
+    assert result["queue"] == {"waiting_review": 1}
+    assert result["scan_only"] and result["ocr_budget_used"] == 0
+    assert result["run_finished_at"]
+    assert recurring._read_json(tmp_path / "latest.json")["pending_pdfs"][0]["ticker"] == "FPT"
+    with closing(recurring.open_state(tmp_path)) as db:
+        assert recurring.get_state(db, "last_completed_pipeline") is None
+
+
+def test_bootstrap_schedule_preserves_existing_prefect_schedule(monkeypatch):
+    deployment = SimpleNamespace(schedules=[{"active": False, "cron": "17 21 * * *"}])
+    client = SimpleNamespace(read_deployment_by_name=lambda _: deployment)
+    monkeypatch.setattr(recurring, "get_client", lambda **_: nullcontext(client))
+    assert recurring.initial_schedules("daily", True) is None
+    deployment.schedules.clear()
+    started = recurring.initial_schedules("daily", True)
+    assert started and started[0].cron == "0 20 * * *"
+    assert recurring.initial_schedules("daily", False) is None

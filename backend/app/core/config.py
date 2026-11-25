@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -23,6 +24,11 @@ class Settings(BaseSettings):
     admin_idle_minutes: int = Field(default=30, ge=5, le=60)
     admin_financial_release: Path | None = None
     admin_financial_update_receipt: Path | None = None
+    admin_financial_operations_status_dir: Path | None = None
+    admin_financial_prefect_api_url: str | None = None
+    admin_financial_prefect_deployment_id: UUID | None = None
+    admin_financial_etl_state_dir: Path | None = None
+    admin_financial_etl_archive: Path | None = None
     operations_status_dir: Path | None = None
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
     market_data_mode: str = "fixture"

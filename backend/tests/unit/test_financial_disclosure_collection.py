@@ -4,13 +4,18 @@ import sqlite3
 import sys
 from dataclasses import replace
 from datetime import date, datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import httpx
 import pymupdf
 import pytest
-from app.contexts.ingestion.infrastructure.cafef_discovery import DiscoveryError, DiscoveryRecord
-from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity
+from app.contexts.ingestion.infrastructure.cafef_discovery import (
+    CafeFDiscovery,
+    DiscoveryError,
+    DiscoveryRecord,
+)
+from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity, inspect_report
 from scripts import download_financial_disclosures
 from scripts.download_financial_disclosures import _download, run_collection
 
@@ -51,12 +56,80 @@ class Discovery:
         return []
 
 
-def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3, **settings):
+def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3, ocr=None, **settings):
     return run_collection(
         client, directory, ISSUERS, start=start, end=end, mode="incremental",
-        max_bytes=1024 * 1024, ocr=None, overlap=overlap, discovery=discovery,
+        max_bytes=1024 * 1024, ocr=ocr, overlap=overlap, discovery=discovery,
         **{"max_documents": 10, "retry_delay": 0, **settings},
     )
+
+
+@pytest.mark.parametrize(("title", "period", "frequency", "quarter"), [
+    ("hợp nhất quý III năm 2026", "2026-Q3", "quarterly", 3),
+    ("bán niên năm 2026 (hợp nhất)", "2026-H1", "semiannual", None),
+    ("hợp nhất năm 2026", "2026", "annual", None),
+])
+def test_complete_cafef_disclosure_skips_content_and_upgrades_saved_pdf(
+    tmp_path, monkeypatch, title, period, frequency, quarter,
+):
+    detail_url = "https://cafef.vn/du-lieu/aaa-123/bao-cao-tai-chinh.chn"
+    with pymupdf.open() as document:
+        document.new_page()
+        body = document.tobytes()
+    heading = f"Báo cáo tài chính {title}"
+    filename = "AAA_VI_BaoCaoTaiChinh.pdf"
+    disclosed = False
+    downloads = []
+
+    def respond(request):
+        if str(request.url) == detail_url:
+            detail = f'<div class="Box-TieuDe">{heading}</div>' if disclosed else ""
+            return httpx.Response(200, text=f'''
+                <div id="namebox"><h1>Công ty cổ phần Sao Mai (HOSE)</h1></div>
+                <div id="newscontent"><div class="divContentArticlesDetail">{detail}
+                    <div class="divLstFileAttach"><a href="{PDF_URL}">{filename}</a></div>
+                </div></div>
+            ''')
+        assert str(request.url) == PDF_URL
+        downloads.append(PDF_URL)
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/pdf"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        cafef = CafeFDiscovery(client)
+
+        class IssuerDiscovery(Discovery):
+            def aggregate(self, *_):
+                return []
+
+            def issuer(self, ticker, *_):
+                return cafef._disclosure(
+                    ticker, f"AAA: {heading}", detail_url,
+                    datetime(2026, 10, 20, tzinfo=VIETNAM), detail_url, 1,
+                )
+
+        discovery = IssuerDiscovery()
+        assert _run(client, tmp_path, discovery)["inventory"] == {"review": 1}
+
+        def unexpected_page_read(*args, **kwargs):
+            pytest.fail("complete CafeF disclosure should not read PDF page content")
+
+        monkeypatch.setattr(
+            "app.contexts.ingestion.infrastructure.cafef_pdf._read_identity", unexpected_page_read,
+        )
+        disclosed = True
+        saved = _run(client, tmp_path, discovery, ocr="unused-ocr")
+        fresh = _run(client, tmp_path / "fresh", discovery, ocr="unused-ocr")
+        assert saved["counts"]["verified_from_disclosure"] == 1
+        assert saved["inventory"] == fresh["inventory"] == {"verified": 1}
+        assert len(downloads) == 2
+
+    for archive in (tmp_path, tmp_path / "fresh"):
+        row = json.loads((archive / "manifest.jsonl").read_text(encoding="utf-8"))
+        assert row["verification_method"] == "cafef_disclosure"
+        assert row["identity_evidence"]["period"] == {"value": period, "page": None}
+        assert row["report_frequency"] == frequency
+        assert row["fiscal_quarter"] == quarter
+        assert row["period_end"] is None and row["page_count"] == 1
 
 
 @pytest.mark.parametrize(("options", "expected"), [
@@ -223,6 +296,53 @@ def test_other_company_or_scope_in_prose_does_not_verify_a_report():
         assert _read_identity(pages, company, hints)["verification"] == "review"
 
 
+def test_scanned_cover_is_rechecked_locally_once_on_exact_saved_pdf(tmp_path, monkeypatch):
+    with pymupdf.open(stream=_pdf(explicit_period=True)) as text_pdf, pymupdf.open() as scan:
+        cover = scan.new_page()
+        cover.insert_image(cover.rect, pixmap=text_pdf[0].get_pixmap())
+        body = scan.tobytes(deflate=True)
+
+    native = inspect_report(body, ISSUERS["AAA"]["company_name"], {})
+    assert native["verification_reason"] == "PDF needs local OCR for identity"
+    downloads = []
+    attempts = []
+
+    def transport(request):
+        downloads.append(str(request.url))
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/pdf"})
+
+    def mock_local_ocr(command, **_kwargs):
+        attempts.append(command)
+        text = b"Cong ty co phan Sao Mai\nBao cao tai chinh hop nhat quy III nam 2026\n"
+        return SimpleNamespace(stdout=text + b"Ket thuc ngay 30 thang 09 nam 2026")
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf.subprocess.run", mock_local_ocr)
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        discovery = Discovery()
+        assert _run(client, tmp_path, discovery)["inventory"] == {"review": 1}
+        assert attempts == []
+        options = {"ocr": "/local/tesseract", "max_identity_rechecks": 1}
+        confirmed = _run(client, tmp_path, discovery, **options)
+        assert confirmed["counts"]["reverified_verified"] == 1
+        assert _run(client, tmp_path, discovery, **options)["counts"].get("reverified", 0) == 0
+
+    assert len(downloads) == len(attempts) == 1
+    record = json.loads((tmp_path / "manifest.jsonl").read_text(encoding="utf-8"))
+    assert record["verification_method"] == "local_ocr"
+    assert record["sha256"] == hashlib.sha256(body).hexdigest()
+    assert record["period_end"] == "2026-09-30"
+
+
+def test_interim_cover_with_march_close_confirms_first_quarter_with_matching_source():
+    company = "Cong ty co phan Sao Mai"
+    cover = f"{company} Bao cao tai chinh hop nhat giua nien do tai ngay 31 thang 3 nam 2025"
+    hints = {"report_frequency": "quarterly", "quarter": 1, "year": 2025}
+    assert _read_identity([(1, cover)], company, hints)["period_end"] == "2025-03-31"
+    assert _read_identity([(1, cover)], company, {**hints, "quarter": 2})["verification"] == "review"
+    previous_period = cover.replace("tai ngay", "cho ky ke toan truoc tai ngay")
+    assert _read_identity([(1, previous_period)], company, hints)["verification"] == "review"
+
+
 def test_scan_quarter_and_financial_position_heading_use_specific_source_evidence():
     company = "Cong ty co phan Sao Mai"
     hints = {"year": 2026, "quarter": 3, "report_scope": "consolidated"}
@@ -265,6 +385,93 @@ def test_reviewed_quarter_two_can_be_verified_as_half_year_only_with_pdf_period(
     assert _read_identity([(1, cover)], company, hints)["verification"] == "review"
 
 
+@pytest.mark.parametrize(("heading", "hints", "outcome"), [
+    ("hợp nhất giữa niên độ tại ngày 30 tháng 6 năm 2023 và cho giai đoạn "
+     "từ ngày 1 tháng 1 năm 2023 đến ngày 30 tháng 6 năm 2023", {}, "semiannual"),
+    ("riêng bán niên cho kỳ từ ngày 01/01/2025 đến ngày 30/06/2025",
+     {"year": 2025, "report_scope": "separate"}, "semiannual"),
+    ("hợp nhất quý II năm 2023 tại ngày 30/06/2023", {}, "quarterly"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2023 và cho giai đoạn "
+     "từ ngày 01/04/2023 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2022 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2022 và cho kỳ "
+     "từ ngày 01/01/2023 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ tại ngày 30/06/2023 ghi chú kỳ so sánh "
+     "từ ngày 01/01/2023 đến ngày 30/06/2023", {}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"year": 2024}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"quarter": 3}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"report_scope": "separate"}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/06/2023",
+     {"report_frequency": "annual", "quarter": None}, "review"),
+    ("hợp nhất giữa niên độ cho kỳ từ ngày 01/01/2023 đến ngày 30/09/2023", {}, "review"),
+])
+def test_quarter_two_source_and_pdf_cover_have_compatible_reporting_intervals(heading, hints, outcome):
+    company = "Công ty Cổ phần Doanh nghiệp Mẫu"
+    source = {
+        "year": 2023, "report_frequency": "quarterly", "quarter": 2,
+        "report_scope": "consolidated", "reviewed": False, **hints,
+    }
+    cover = f"{company}\nBáo cáo tài chính {heading}"
+    report = _read_identity([(1, cover)], company, source)
+    if outcome == "review":
+        assert report["verification"] == "review"
+    else:
+        assert report["verification"] == "verified"
+        assert report["report_frequency"] == outcome
+        assert report["period_end"] == f"{source['year']}-06-30"
+        assert report["fiscal_quarter"] == (2 if outcome == "quarterly" else None)
+        assert report["identity_evidence"]["period"]["page"] == 1
+    assert _read_identity([(1, cover)], "Công ty Cổ phần Khác", source)["verification"] == "review"
+
+
+@pytest.mark.parametrize(("cover", "hints", "expected"), [
+    ("năm tài chính kết thúc ngày 31 tháng 12 năm 2022 và cho giai đoạn "
+     "từ ngày 1 tháng 10 năm 2022 đến ngày 31 tháng 12 năm 2022", {}, "quarterly"),
+    ("năm tài chính kết thúc ngày 31/12/2025 và cho kỳ từ ngày 01/10/2025 đến ngày 31/12/2025",
+     {"year": 2025, "report_scope": "separate"}, "quarterly"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {"report_frequency": "annual", "quarter": None}, "annual"),
+    ("năm tài chính kết thúc ngày 31/12/2022", {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/01/2022 đến ngày 31/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2021 đến ngày 31/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 30/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022, cột so sánh cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {"quarter": 3}, "review"),
+    ("năm tài chính kết thúc ngày 31/12/2022 và cho kỳ từ ngày 01/10/2022 đến ngày 31/12/2022",
+     {"year": 2023}, "review"),
+])
+def test_year_end_cover_can_support_q4_only_with_an_explicit_matching_interval(cover, hints, expected):
+    company = "Công ty Cổ phần Doanh nghiệp Mẫu"
+    source = {
+        "year": 2022, "report_frequency": "quarterly", "quarter": 4,
+        "report_scope": "consolidated", **hints,
+    }
+    scope = "riêng" if source["report_scope"] == "separate" else "hợp nhất"
+    page = f"{company}\nBáo cáo tài chính {scope} cho {cover}"
+    report = _read_identity([(1, page)], company, source)
+    if expected == "review":
+        assert report["verification"] == "review"
+    else:
+        assert report["verification"] == "verified"
+        assert report["report_frequency"] == expected
+        assert report["period_end"] == f"{source['year']}-12-31"
+        assert report["fiscal_quarter"] == (4 if expected == "quarterly" else None)
+        assert report["identity_evidence"]["period"]["page"] == 1
+    assert _read_identity([(1, page)], "Công ty Cổ phần Khác", source)["verification"] == "review"
+    different_scope = "consolidated" if scope == "riêng" else "separate"
+    mismatched = _read_identity([(1, page)], company, {**source, "report_scope": different_scope})
+    assert mismatched["verification"] == "review"
+
+
 @pytest.mark.parametrize(("scope_label", "hints"), [
     ("riêng", {"report_frequency": "semiannual", "report_scope": "separate"}),
     ("hợp nhất", {"report_frequency": "quarterly", "quarter": 2,
@@ -283,6 +490,11 @@ def test_interim_heading_with_june_close_verifies_as_half_year(scope_label, hint
         "fiscal_quarter": None,
         "period_end": "2026-06-30",
         "verification_page": 2,
+        "identity_evidence": {
+            "company": {"value": company, "page": 2},
+            "period": {"value": "2026-06-30", "page": 2},
+            "scope": {"value": hints["report_scope"], "page": 2},
+        },
     }
     for ending in (
         "cho kỳ kế toán kết thúc ngày 30/9/2026",
@@ -291,6 +503,144 @@ def test_interim_heading_with_june_close_verifies_as_half_year(scope_label, hint
     ):
         result = _read_identity([(2, f"{title} {ending}")], company, hints)
         assert result["verification"] == "review"
+
+
+@pytest.mark.parametrize(("company", "docket", "hints", "body", "expected"), [
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2027", {},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", True),
+    ("Cong ty Co phan Khac", "30 thang 09 nam 2027", {},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2026", {},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2027", {"report_scope": "separate"},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 09 nam 2027", {},
+     "Tham khao bao cao tai chinh tong hop tu cong ty me", False),
+    ("Cong ty Co phan Sao Mai", "30 thang 06 nam 2027", {"quarter": 2},
+     "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so ke toan don tich", False),
+])
+def test_balance_sheet_date_and_own_basis_confirm_report_scope(company, docket, hints, body, expected):
+    known_company = "Cong ty Co phan Sao Mai"
+    with pymupdf.open() as pdf:
+        for index in range(9):
+            page = pdf.new_page()
+            if index == 0:
+                page.insert_text((30, 50), f"{company}\nBao cao tai chinh")
+            elif index == 1:
+                page.insert_text((30, 50), f"Bao cao tinh hinh tai chinh\nTai ngay {docket}")
+            elif index == 8:
+                page.insert_text((30, 50), f"Co so lap bao cao tai chinh tong hop\n{body}")
+        source = pdf.tobytes()
+    result = inspect_report(source, known_company, {
+        "year": 2027, "quarter": 3, "report_frequency": "quarterly", **hints,
+    })
+    assert (result["verification"] == "verified") is expected
+    if expected:
+        assert result["report_scope"] == "combined"
+        assert result["fiscal_quarter"] == 3
+        assert result["identity_evidence"] == {
+            "company": {"value": known_company, "page": 1},
+            "period": {"value": "2027-09-30", "page": 2},
+            "scope": {"value": "combined", "page": 9},
+        }
+
+
+@pytest.mark.parametrize("statement_issuer", ["", "Cong ty co phan Khac\n"])
+def test_second_quarter_needs_explicit_period_and_same_company(statement_issuer):
+    company = "Cong ty Co phan Sao Mai"
+    with pymupdf.open() as pdf:
+        cover = pdf.new_page()
+        cover.insert_text((30, 50), f"{company}\nBao cao tai chinh quy II nam 2027")
+        position = pdf.new_page()
+        position.insert_text((30, 50), f"{statement_issuer}Bao cao tinh hinh tai chinh\n"
+                             "Tai ngay 30 thang 06 nam 2027")
+        pdf.new_page()
+        notes = pdf.new_page()
+        notes.insert_text((30, 50), "Co so lap bao cao tai chinh tong hop\n"
+                          "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so don tich")
+        facts = inspect_report(pdf.tobytes(), company, {
+            "report_frequency": "quarterly", "quarter": 2, "year": 2027,
+        })
+    if statement_issuer:
+        assert facts["verification"] == "review"
+        assert facts["observations"] == ["page 2: company heading disagrees with source"]
+    else:
+        assert facts["verification"] == "verified"
+        assert facts["fiscal_quarter"] == 2
+        assert facts["identity_evidence"]["scope"] == {"value": "combined", "page": 4}
+
+
+def test_local_scope_search_stops_after_matching_basis_page(monkeypatch):
+    pages = []
+    company = "Cong ty Co phan Sao Mai"
+
+    def scan_page(page, _ocr, _dpi, _mode):
+        pages.append(page.number + 1)
+        return {
+            1: f"{company}\nBao cao tai chinh",
+            2: "Bao cao tinh hinh tai chinh\nTai ngay 30 thang 09 nam 2027",
+            9: "Co so lap bao cao tai chinh tong hop\n"
+               "Bao cao tai chinh tong hop cua cong ty duoc lap tren co so don tich",
+        }.get(page.number + 1, "")
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._ocr_text", scan_page)
+    with pymupdf.open() as pdf:
+        for _ in range(25):
+            pdf.new_page()
+        facts = inspect_report(pdf.tobytes(), company, {
+            "report_frequency": "quarterly", "quarter": 3, "year": 2027,
+        }, ocr="/local/tesseract")
+    assert facts["verification"] == "verified"
+    assert facts["identity_evidence"]["scope"] == {"value": "combined", "page": 9}
+    assert pages == [1, 2, 3, 7, 8, 9]
+
+
+def test_full_text_cover_completes_identity_without_reading_following_pages(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("A complete cover should not need additional pages or OCR")
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._pdf_pages", unexpected)
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._ocr_text", unexpected)
+    facts = inspect_report(_pdf(explicit_period=True), ISSUERS["AAA"]["company_name"], {},
+                           ocr="/local/tesseract")
+    assert facts["verification"] == "verified"
+    assert facts["period_end"] == "2026-09-30"
+    assert facts["verification_page"] == 1
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_scan_recovers_missing_date_digits_from_cover_before_reading_later_pages(
+    monkeypatch, recovered,
+):
+    company = "Cong ty co phan Sao Mai"
+    heading = (f"{company} Bao cao tai chinh hop nhat giua nien do tai ngay 30 thang 6 nam 2025 "
+               "va cho giai doan tu ngay {start} nam 2025 den ngay 30 thang 6 nam 2025")
+    calls = []
+
+    def scan_page(page, _ocr, _dpi, mode, *, clip=None, language="vie+eng"):
+        calls.append((page.number + 1, mode, clip is not None, language))
+        if page.number != 0:
+            return ""
+        start = "1 thang 1" if clip is not None and recovered else "| thang |"
+        return heading.format(start=start)
+
+    monkeypatch.setattr("app.contexts.ingestion.infrastructure.cafef_pdf._ocr_text", scan_page)
+    with pymupdf.open(stream=_pdf(explicit_period=True)) as source, pymupdf.open() as scan:
+        cover = scan.new_page()
+        cover.insert_image(cover.rect, pixmap=source[0].get_pixmap())
+        scan.new_page()
+        facts = inspect_report(scan.tobytes(), company, {
+            "report_frequency": "quarterly", "quarter": 2, "year": 2025,
+        }, ocr="/local/tesseract")
+    if recovered:
+        assert facts["verification"] == "verified"
+        assert facts["report_frequency"] == "semiannual"
+        assert facts["period_end"] == "2025-06-30"
+        assert all(item["page"] == 1 for item in facts["identity_evidence"].values())
+        assert calls == [(1, "11", False, "vie+eng"), (1, "6", True, "vie")]
+    else:
+        assert facts["verification"] == "review"
+        assert calls[:2] == [(1, "11", False, "vie+eng"), (1, "6", True, "vie")]
 
 
 def test_recheck_keeps_previous_bytes_when_the_same_source_url_changes(tmp_path):

@@ -18,8 +18,11 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 from prefect import flow, get_run_logger, task
 from prefect.cache_policies import NO_CACHE
+from prefect.client.orchestration import get_client
+from prefect.exceptions import ObjectNotFound
 from prefect.runtime import flow_run
 from prefect.schedules import Cron
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt
@@ -40,6 +43,11 @@ from scripts.prefect_financial_etl import (
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 AUDIT_DAYS = 90
 AUDIT_INTERVAL = timedelta(days=7)
+ADMIN_OPERATIONS_TAG = "astrofi-financial-ops-v1"
+CATALOG_FACTS = (
+    "report_scope", "report_frequency", "fiscal_year", "fiscal_quarter", "period_end",
+)
+FINAL_JOB_STAGES = ("verified", "served", "superseded", "already_in_catalog")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job (
     ticker TEXT NOT NULL, sha256 TEXT NOT NULL, record TEXT NOT NULL,
@@ -73,12 +81,15 @@ class RecurringConfig(BaseModel):
     backend_python: Path
     research_python: Path
     web_case: Path
-    profile: Literal["demo", "pilot"] = "pilot"
+    reference_release: Path | None = None
+    profile: Literal["demo", "pilot", "pilot_extended"] = "pilot"
     credential_env: Path | None = None
     parser_packages: Path | None = None
     prepared_receipts: dict[str, Path] = {}
     expected_reports: tuple[ExpectedReport, ...] = ()
     ocr: str | None = None
+    scan_local_identity_ocr: bool = False
+    max_identity_rechecks: NonNegativeInt = 6
     activate_command: list[str] | None = None
     main_start_command: list[str] | None = None
     main_catalog_url: str = "http://127.0.0.1:8000/api/v1/financial-reports"
@@ -123,6 +134,10 @@ def read_config(path: Path) -> RecurringConfig:
         raise ValueError("Recurring ETL requires a base bundle with a source manifest")
     if _read_json(bundle / "BUNDLE_MANIFEST.json").get("worker_input_accounting"):
         raise ValueError("Use the build catalog as the base bundle")
+    if config.reference_release is not None and (
+        not config.reference_release.is_absolute() or not config.reference_release.is_file()
+    ):
+        raise ValueError("The read-only reference release requires an absolute descriptor path")
     for command in (config.activate_command, config.main_start_command):
         if command is not None and (not command or not Path(command[0]).is_absolute()):
             raise ValueError("The release runtime commands require absolute executables")
@@ -192,7 +207,9 @@ def collect(config: RecurringConfig, run_dir: Path, today: date, audit: bool) ->
     if audit:
         command.extend(("--audit-start", start.isoformat()))
     if config.ocr:
-        command.extend(("--ocr", config.ocr))
+        command.extend((
+            "--ocr", config.ocr, "--max-identity-rechecks", str(config.max_identity_rechecks),
+        ))
     result = _command(command, timeout=config.collection_timeout)
     summary = _output(result, "Recurring CafeF collection")
     _save_json(run_dir / "collection.json", summary)
@@ -202,11 +219,120 @@ def collect(config: RecurringConfig, run_dir: Path, today: date, audit: bool) ->
     return summary
 
 
+def _reference_catalog(path: Path) -> tuple[str, dict]:
+    release = _read_json(path)
+    bundle = (path.parent / release["bundle"]).resolve(strict=True)
+    index_path = (path.parent / release["exact_index"]).resolve(strict=True)
+    manifest_path = bundle / SOURCE_MANIFEST
+    manifest_sha = _hash(manifest_path)
+    if manifest_sha != release["source_manifest_sha256"] or (
+        _hash(index_path) != release["exact_index_sha256"]
+    ):
+        raise ValueError("Reference financial catalog and index must match their SHA-256 pins")
+    documents = _read_json(manifest_path)["documents"]
+    index = _read_json(index_path)
+    if index["source_manifest_sha256"] != manifest_sha or {
+        key: row["sha256"] for key, row in index["documents"].items()
+    } != {key: row["pdf_sha256"] for key, row in documents.items()}:
+        raise ValueError("Reference financial catalog and index must pin the same PDFs")
+    return manifest_sha, documents
+
+
+def _catalog_matches(config: RecurringConfig) -> dict[tuple[str, str], dict]:
+    accepted = accepted_bundle(config) / SOURCE_MANIFEST
+    catalogs = []
+    if accepted.is_file():
+        catalogs.append((_hash(accepted), _read_json(accepted)["documents"]))
+    if config.reference_release is not None:
+        catalogs.append(_reference_catalog(config.reference_release))
+    matches = {}
+    conflicting = set()
+    for manifest_sha, documents in catalogs:
+        entries = {}
+        ambiguous = set()
+        for doc_id, doc in documents.items():
+            disclosure = doc.get("disclosure")
+            if not isinstance(disclosure, dict) or not isinstance(doc_id, str):
+                continue
+            ticker, digest = disclosure.get("ticker"), doc.get("pdf_sha256")
+            if ticker not in config.tickers or not isinstance(digest, str) or not re.fullmatch(
+                r"[a-f0-9]{64}", digest,
+            ):
+                continue
+            scope, year = disclosure.get("report_scope"), disclosure.get("fiscal_year")
+            frequency, quarter = disclosure.get("report_frequency"), disclosure.get("fiscal_quarter")
+            if scope not in ("combined", "consolidated", "parent", "separate") or (
+                type(year) is not int or not 1900 <= year <= 2100
+            ) or frequency not in ("quarterly", "semiannual", "annual"):
+                continue
+            if frequency == "quarterly" and (
+                type(quarter) is not int or quarter not in (1, 2, 3, 4)
+            ):
+                continue
+            key = ticker, digest
+            if key in entries:
+                ambiguous.add(key)
+                continue
+            entries[key] = {
+                "document_id": doc_id, "catalog_manifest_sha256": manifest_sha,
+                "matched_catalog": "approved", "disclosure": disclosure,
+            }
+        for key, entry in entries.items():
+            if key in ambiguous or key in conflicting:
+                continue
+            previous = matches.get(key)
+            if previous and any(
+                previous["disclosure"].get(field) != entry["disclosure"].get(field)
+                for field in CATALOG_FACTS
+            ):
+                conflicting.add(key)
+                matches.pop(key)
+            else:
+                matches[key] = entry
+    return matches
+
+
+def _registered_job(row: dict, match: dict) -> dict:
+    disclosure = match["disclosure"]
+    facts = {name: disclosure.get(name) for name in CATALOG_FACTS}
+    ticker = row["ticker"]
+    reference = cafef_disclosure_reference(disclosure.get("canonical_url"), ticker)
+    name = disclosure.get("company_name") or row.get("issuer_name") or ticker
+    evidence = {"company": {"value": name, "page": None}}
+    if facts["period_end"]:
+        evidence["period"] = {"value": facts["period_end"], "page": None}
+    elif facts["report_frequency"] == "quarterly":
+        evidence["period"] = {
+            "value": f"{facts['fiscal_year']}-Q{facts['fiscal_quarter']}", "page": None,
+        }
+    evidence["scope"] = {"value": facts["report_scope"], "page": None}
+    for source in (disclosure, row):
+        witnessed = source.get("identity_evidence")
+        if not isinstance(witnessed, dict):
+            continue
+        for key, item in evidence.items():
+            proof = witnessed.get(key)
+            if isinstance(proof, dict) and proof.get("value") == item["value"] and (
+                type(proof.get("page")) is int and proof["page"] > 0
+            ):
+                item["page"] = proof["page"]
+    return {
+        **row, **facts,
+        **{key: match[key] for key in (
+            "document_id", "catalog_manifest_sha256", "matched_catalog",
+        )},
+        "title": disclosure.get("display_name") or row.get("title"),
+        "disclosure_page_url": reference[0] if reference else row.get("disclosure_page_url"),
+        "identity_evidence": evidence,
+    }
+
+
 def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
     manifest = config.archive / "manifest.jsonl"
     if not manifest.is_file():
         return 0
     selected: dict[tuple[str, str], dict] = {}
+    disclosure_pages: dict[tuple[str, str], set[str]] = {}
     for line in manifest.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -220,8 +346,19 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
         ):
             continue
         key = ticker, digest
-        if key not in selected or row.get("verification") == row["status"] == "verified":
+        metadata = row.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("channel") == "issuer":
+            reference = cafef_disclosure_reference(row.get("source_page_url"), ticker)
+            if reference is not None and metadata.get("disclosure_id") == reference[1]:
+                disclosure_pages.setdefault(key, set()).add(reference[0])
+        previous = selected.get(key)
+        verified = row.get("verification") == row["status"] == "verified"
+        if previous is None or (verified and (
+            previous.get("verification") != "verified"
+            or row.get("period_end") or not previous.get("period_end")
+        )):
             selected[key] = row
+    matches = _catalog_matches(config) if selected else {}
     with db:
         # Unprocessed old revisions are retained in the collector manifest. Only
         # the current verified version is eligible for a new catalog attempt.
@@ -235,11 +372,17 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
                 )
         added = 0
         for (ticker, digest), row in selected.items():
+            pages = disclosure_pages.get((ticker, digest))
+            if pages is not None and len(pages) == 1:
+                row = {**row, "disclosure_page_url": next(iter(pages))}
             stage = (
                 "ready"
                 if row.get("verification") == row["status"] == "verified"
                 else "waiting_review"
             )
+            if match := matches.get((ticker, digest)):
+                row = _registered_job(row, match)
+                stage = "already_in_catalog"
             saved = db.execute(
                 "INSERT OR IGNORE INTO job(ticker,sha256,record,stage) VALUES (?,?,?,?)",
                 (ticker, digest, json.dumps(row), stage),
@@ -247,10 +390,12 @@ def sync_jobs(db: sqlite3.Connection, config: RecurringConfig) -> int:
             added += saved.rowcount
             db.execute(
                 """UPDATE job SET record=?, stage=CASE
-                   WHEN stage IN ('waiting_review','superseded') OR ?='waiting_review' THEN ?
-                   ELSE stage END
+                   WHEN stage IN ('waiting_review','superseded','already_in_catalog')
+                   OR ? IN ('waiting_review','already_in_catalog') THEN ?
+                   ELSE stage END,
+                   reason=CASE WHEN ?='already_in_catalog' THEN NULL ELSE reason END
                    WHERE ticker=? AND sha256=? AND stage NOT IN ('verified','served')""",
-                (json.dumps(row), stage, stage, ticker, digest),
+                (json.dumps(row), stage, stage, stage, ticker, digest),
             )
     return added
 
@@ -697,7 +842,7 @@ def start_main(config: RecurringConfig) -> None:
 
 
 @flow(name="financial-etl-recurring")
-def recurring_etl(config_path: str) -> dict:
+def recurring_etl(config_path: str, scan_only: bool = False) -> dict:
     logger = get_run_logger()
     config = read_config(Path(config_path))
     now = datetime.now(VIETNAM)
@@ -715,6 +860,7 @@ def recurring_etl(config_path: str) -> dict:
             "run_started_at": now.isoformat(),
             "tickers": config.tickers,
             "audit_due": audit,
+            "scan_only": scan_only,
             "verified": [],
             "errors": [],
             "ocr_budget_used": 0,
@@ -726,7 +872,7 @@ def recurring_etl(config_path: str) -> dict:
         try:
             scheduled_day = flow_run.scheduled_start_time.astimezone(VIETNAM).date()
             if (
-                scheduled_day < today
+                not scan_only and scheduled_day < today
                 and get_state(db, "last_completed_pipeline") == today.isoformat()
             ):
                 summary["coalesced"] = {
@@ -735,7 +881,15 @@ def recurring_etl(config_path: str) -> dict:
                 }
                 return summary
             try:
-                summary["collection"] = collection = collect(config, run_dir, today, audit)
+                # The operator scan can read covers using local OCR when enabled.
+                # Paid parsing and activation are handled only after collection.
+                collection_config = (
+                    config.model_copy(update={"ocr": None})
+                    if scan_only and not config.scan_local_identity_ocr else config
+                )
+                summary["collection"] = collection = collect(
+                    collection_config, run_dir, today, audit,
+                )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 summary["errors"].append({"stage": "collect", "reason": str(error)})
             else:
@@ -743,8 +897,9 @@ def recurring_etl(config_path: str) -> dict:
                     set_state(db, "last_full_audit", today.isoformat())
             summary["new_jobs"] = sync_jobs(db, config)
             logger.info("%s new PDF jobs for %s", summary["new_jobs"], ", ".join(config.tickers))
-            process_jobs(config, db, run_dir, now, summary)
-            activate(config, db, summary)
+            if not scan_only:
+                process_jobs(config, db, run_dir, now, summary)
+                activate(config, db, summary)
         except (
             OSError,
             RuntimeError,
@@ -756,16 +911,32 @@ def recurring_etl(config_path: str) -> dict:
             summary["errors"].append({"reason": str(error)})
             raise
         finally:
+            summary["run_finished_at"] = datetime.now(VIETNAM).isoformat()
             summary["elapsed_seconds"] = round(time.monotonic() - started, 1)
             summary["queue"] = dict(db.execute("SELECT stage, COUNT(*) FROM job GROUP BY stage"))
             pending = db.execute(
                 """SELECT ticker, sha256, stage, attempts, retry_after, reason,
                           json_extract(record, '$.observed_at') AS observed_at
-                   FROM job WHERE stage NOT IN ('verified', 'served', 'superseded')
+                   FROM job WHERE stage NOT IN (?,?,?,?)
                    ORDER BY observed_at, ticker, sha256""",
+                FINAL_JOB_STAGES,
             ).fetchall()
             summary["oldest_pending"] = pending[0]["observed_at"] if pending else None
             summary["pending_pdfs"] = [dict(job) for job in pending]
+            summary["existing_reports"] = [
+                {
+                    **{key: row.get(key) for key in (
+                        "ticker", "sha256", "title", "observed_at", "document_id", "matched_catalog",
+                        "catalog_manifest_sha256", "identity_evidence", "verification_method",
+                    )},
+                    "source_page_url": row.get("disclosure_page_url") or row.get("source_page_url"),
+                }
+                for (record,) in db.execute(
+                    """SELECT record FROM job WHERE stage='already_in_catalog'
+                       ORDER BY json_extract(record, '$.observed_at') DESC, ticker, sha256 LIMIT 20""",
+                )
+                for row in (json.loads(record),)
+            ]
             collection = summary.get("collection", {})
             summary["expected_reports_pending"] = watch_expected_reports(
                 config,
@@ -785,7 +956,7 @@ def recurring_etl(config_path: str) -> dict:
             elif summary["verified"]:
                 summary["status"] = "verified"
             elif (
-                any(stage not in {"verified", "served", "superseded"} for stage in summary["queue"])
+                any(stage not in FINAL_JOB_STAGES for stage in summary["queue"])
                 or any(
                     collection.get("inventory", {}).get(key)
                     for key in ("pending", "retry", "invalid_local")
@@ -796,6 +967,8 @@ def recurring_etl(config_path: str) -> dict:
             else:
                 summary["status"] = "no_new_reports"
             _save_json(run_dir / "summary.json", summary)
+            # Readers only see a finished receipt; an interrupted run retains the previous one.
+            _save_json(_isolated_path(config.qa_root, config.qa_root / "latest.json"), summary)
             logger.info(
                 "Recurring ETL %s. Run summary: %s", summary["status"], run_dir / "summary.json"
             )
@@ -803,8 +976,23 @@ def recurring_etl(config_path: str) -> dict:
             raise RuntimeError(
                 "Some CafeF or publication work remains incomplete; read summary.json"
             )
-        set_state(db, "last_completed_pipeline", today.isoformat())
+        if not scan_only:
+            set_state(db, "last_completed_pipeline", today.isoformat())
         return summary
+
+
+def initial_schedules(name: str, enabled: bool) -> list | None:
+    if not enabled:
+        return None
+    with get_client(sync_client=True) as client:
+        try:
+            deployment = client.read_deployment_by_name(f"{recurring_etl.name}/{name}")
+        except ObjectNotFound:
+            deployment = None
+    # Omit schedules on redeployment so Prefect preserves the operator's changes.
+    if deployment is not None and deployment.schedules:
+        return None
+    return [Cron("0 20 * * *", timezone=str(VIETNAM), slug="daily-20h-vietnam")]
 
 
 def main() -> None:
@@ -827,15 +1015,11 @@ def main() -> None:
                 file=sys.stderr,
                 flush=True,
             )
-        schedules = (
-            [Cron("0 20 * * *", timezone=str(VIETNAM), slug="daily-20h-vietnam")]
-            if args.schedule
-            else None
-        )
         recurring_etl.serve(
             name=args.name,
             parameters={"config_path": str(path)},
-            schedules=schedules,
+            schedules=initial_schedules(args.name, args.schedule),
+            tags=[ADMIN_OPERATIONS_TAG],
             global_limit=1,
             limit=1,
             pause_on_shutdown=False,

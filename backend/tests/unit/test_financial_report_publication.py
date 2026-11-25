@@ -269,6 +269,16 @@ def test_cafef_rejects_conflicting_periods_for_same_pdf(cafef_case):
         publish_report_version(**params, build=lambda *args: pytest.fail("unexpected build"))
 
 
+def test_cafef_same_pdf_can_combine_a_disclosed_period_with_a_known_closing_date(cafef_case):
+    record, params = cafef_case
+    web = {**record, "source_identity": "web", "period_end": None,
+           "verification_method": "cafef_disclosure"}
+    pdf = {**record, "period_end": "2026-06-30"}
+    write_rows(params["verified_manifest"], web, pdf)
+    outcome = publish_report_version(**params, build=build_fixture)
+    assert outcome["disclosure"]["period_end"] == "2026-06-30"
+
+
 def test_cafef_rechecks_bytes_when_handing_off(cafef_case):
     record, params = cafef_case
     write_rows(params["verified_manifest"], record)

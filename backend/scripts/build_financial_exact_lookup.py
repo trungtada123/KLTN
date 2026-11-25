@@ -140,6 +140,8 @@ def build(bundle: Path) -> dict:
     from integration.portability import activate_bundle
 
     root = activate_bundle(bundle)
+    from app.integrations.financial_exact_lookup import indexed_report_end
+    from app.integrations.financial_interim_primary_rows import recover_interim_rows
     from finagent_pilot.retrieval import SourceDocument
     from finagent_pilot_clarify.understanding import make_context
     from finagent_pilot_visual.geometry import normalized_box
@@ -147,9 +149,8 @@ def build(bundle: Path) -> dict:
     from finagent_statement_context.enrich import _headers
     from finagent_statement_lane.lookup import _title
     from finagent_v11.facts import _caption_period_state, _duration_start
-    from source_context_resolver_v1 import _canonical_cell, fold, resolve_source_context
-    from app.integrations.financial_interim_primary_rows import recover_interim_rows
     from scripts.financial_balance_reconciliation import reconcile_balance_units
+    from source_context_resolver_v1 import _canonical_cell, fold, resolve_source_context
 
     path = root / "configs/pilot_source_manifest.json"
     raw_manifest = path.read_bytes()
@@ -311,6 +312,8 @@ def build(bundle: Path) -> dict:
             "duration_rows": duration_rows,
             "report_period": report_context["report_period"],
         }
+        if indexed_report_end(documents[doc_id], document.document_pdf_sha256) is None:
+            documents[doc_id]["report_period"] = None
     reference_balances = [
         {**row, "document_id": doc_id, "ticker": issuer, "document_sha256": record["sha256"]}
         for doc_id, record in documents.items()

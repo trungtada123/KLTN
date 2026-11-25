@@ -24,7 +24,10 @@ from app.contexts.query.application.financial_accounting_intent import (
     interest_cost_gap_requested,
 )
 from app.contexts.query.application.financial_metric_vocabulary import FINANCIAL_METRIC_ALIASES
-from app.contexts.query.application.financial_multi_point import breakdown_constraint, evaluate_multi_point
+from app.contexts.query.application.financial_multi_point import (
+    breakdown_constraint,
+    evaluate_multi_point,
+)
 from app.contexts.query.application.inventory_collateral_intent import (
     inventory_collateral_intent,
     inventory_operand_kind,
@@ -41,6 +44,7 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiUnavailable,
 )
 from app.integrations import financial_ai_dialogue
+from app.integrations.financial_exact_lookup import indexed_report_end
 from app.integrations.financial_expression import (
     FinancialExpressionError,
     evaluate_financial_expression,
@@ -203,9 +207,9 @@ def _registered_entry(reports: FinancialReports, document: Mapping) -> Mapping |
 
 
 def _edition_end(reports, document: Mapping) -> date | None:
-    entry = _registered_entry(reports, document) or {}
-    cover = (entry.get("report_period") or {}).get("value") or {}
-    return _day(cover.get("end") or document.get("period_end"))
+    return _day(document.get("period_end")) or _day(indexed_report_end(
+        _registered_entry(reports, document), document.get("sha256", ""),
+    ))
 
 
 def _document_supports(task: QueryTask, entry: Mapping, *, for_search: bool = False,
