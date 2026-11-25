@@ -117,7 +117,7 @@ class MasterClient:
         if board == "HOSE":
             rows.append({"symbol": "VN50 GROWTH", "board": board})
             for i, kind in enumerate(
-                ["Future", "Bond", "ETF Product", "Investment Fund", "CW Product", "Index", None]
+                ["Future", "Bond", "ETF Product", "Investment Fund", "CW Product", "Index"]
             ):
                 rows.append({"symbol": f"EX{i}", "board": board, "stockType": kind})
         return {"data": rows}

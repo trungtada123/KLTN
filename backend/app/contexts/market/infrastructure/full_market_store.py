@@ -73,6 +73,53 @@ def known_stocks(engine, closed_day):
     return {ticker: meta for ticker, meta in stocks.items() if ticker not in ambiguous}
 
 
+def published_stock_scope(engine, now):
+    """Read the last published full-market scope without changing listing state."""
+    with Session(engine) as db:
+        scope = db.execute(
+            select(DatasetSnapshotRecord.id, UniverseVersionRecord)
+            .select_from(DatasetSnapshotRecord)
+            .join(MarketFullSnapshotRecord)
+            .join(UniverseVersionRecord)
+            .where(
+                DatasetSnapshotRecord.slug == "market-full-v3",
+                DatasetSnapshotRecord.status == "published",
+                DatasetSnapshotRecord.as_of <= now,
+                UniverseVersionRecord.slug == FULL_SLUG,
+                UniverseVersionRecord.status == "published",
+                UniverseVersionRecord.effective_at <= DatasetSnapshotRecord.as_of,
+            )
+            .order_by(DatasetSnapshotRecord.as_of.desc(), DatasetSnapshotRecord.version.desc())
+            .limit(1)
+        ).one_or_none()
+        if scope is None:
+            return None
+        snapshot_id, universe = scope
+        rows = db.execute(
+            select(InstrumentRecord, MarketSymbolSyncRecord)
+            .join(UniverseMembershipRecord)
+            .join(MarketSymbolSyncRecord)
+            .where(
+                UniverseMembershipRecord.universe_version_id == universe.id,
+                InstrumentRecord.active.is_(True),
+                InstrumentRecord.exchange.in_(("HOSE", "HNX", "UPCOM")),
+            )
+        ).all()
+        stocks = {
+            instrument.ticker: {
+                "instrument_id": instrument.id,
+                "exchange": instrument.exchange,
+                "source_board": instrument.exchange,
+                "name": instrument.company_name,
+                "sector": instrument.sector,
+                "asset_type": "Stock",
+            }
+            for instrument, checkpoint in rows
+            if checkpoint.quality.get("asset_type") == "Stock"
+        }
+        return snapshot_id, universe.id, utc(universe.effective_at), stocks
+
+
 def save_discovery(engine, master, now):
     if not master:
         raise ValueError("empty_master")

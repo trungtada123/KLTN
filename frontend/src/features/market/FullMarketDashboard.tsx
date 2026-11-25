@@ -20,11 +20,18 @@ export function FullMarketDashboard(){
   const state=status.data;
   const total=list.data?.total??0;
   return <main className="page-shell dashboard-page concept-page concept-market-page">
-    <header className="concept-page-heading"><div><p className="concept-eyebrow">SSI · Toàn bộ cổ phiếu HOSE / HNX / UPCOM</p>
+    <header className="concept-page-heading"><div><p className="concept-eyebrow">SSI · Cổ phiếu HOSE / HNX / UPCOM</p>
       <h1>Thị trường cổ phiếu</h1><p className="concept-page-subtitle">Theo dõi giá, tìm doanh nghiệp và nghiên cứu trên lịch sử đã kiểm chứng.</p></div>
     </header>
     <section className="market-overview" aria-label="Phạm vi dữ liệu thị trường">
       <div className="market-source-strip"><span className={`market-connection-dot${state?.stream_state==="streaming"?" receiving":""}`} aria-hidden="true"/><strong>{streams[state?.stream_state??""]??state?.stream_state??"Đang kiểm tra kết nối"}</strong><span>Giá mới nhất nhận: {marketTime(state?.last_trade_at)}</span><span>{marketNumber(state?.expected_count)} cổ phiếu · HOSE / HNX / UPCOM</span></div>
+      {state?.discovery_state === "limited" && <p role="status">
+        SSI chưa cung cấp đủ phân loại mã. {state.discovery_basis
+          ? "Bộ thu chỉ cập nhật các mã đối chiếu được trong danh sách cổ phiếu đã xác minh"
+          : "Đang chờ đối chiếu lại danh sách cổ phiếu đã xác minh"}
+        {state.universe_published_at && ` (công bố lúc ${marketTime(state.universe_published_at)})`}.
+        Thống kê toàn thị trường dùng bộ dữ liệu đã công bố gần nhất.
+      </p>}
     </section>
     <section className="panel market-board-panel" aria-label="Bảng mã toàn thị trường" id="market-quotes">
       <div className="panel-heading"><div><p className="concept-eyebrow">Khám phá doanh nghiệp</p><h2>Mã và báo giá đã lưu</h2></div><span className="market-result-count">{marketNumber(total)} kết quả</span></div>

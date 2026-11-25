@@ -103,6 +103,13 @@ mỗi người xem: API giám sát tiến trình con, PostgreSQL advisory lock c
 Danh mục lấy toàn bộ mã được SSI xác nhận `stockType=Stock` trên HOSE/HNX/UPCOM.
 Không lấy phái sinh, trái phiếu, chứng quyền, quỹ/ETF, chỉ số hay mã chưa xác định
 loại tài sản. Không gọi danh sách chỉ số và không mở stream chỉ số/phái sinh.
+Khi danh sách một sàn còn mã chưa phân loại, `discovery_state=limited` cho
+biết bộ thu đang đối chiếu danh sách cổ phiếu đã công bố với dữ liệu cùng sàn.
+Ưu tiên masterdata của phiên đã đóng. Nếu SSI xác nhận phiên đó chưa có
+masterdata, dùng quan sát danh sách sàn hiện tại. Giá từng mã đủ căn cứ vẫn
+được thu. Danh sách và snapshot thống kê toàn thị trường giữ mốc công bố cũ
+cho tới khi xác minh lại được phân loại. Giữa các chu kỳ thu, worker kiểm lại
+khi đã qua 5 phút hoặc tới mốc cấu hình nếu mốc đó ngắn hơn.
 Không đồng nghĩa mọi mã đều có giao dịch hoặc dữ liệu lịch sử. Mã thiếu dữ liệu
 giữ trạng thái rõ ràng; không bù 0, không dùng fixture thay dữ liệu thật.
 

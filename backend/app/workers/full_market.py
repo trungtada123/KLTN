@@ -32,6 +32,14 @@ VN = ZoneInfo("Asia/Ho_Chi_Minh")
 BOARDS = ("HOSE", "HNX", "UPCOM")
 
 
+class StockTypesUnavailable(FullMarketSourceError):
+    def __init__(self, boards, observed_boards, non_stocks):
+        super().__init__("incomplete_stock_master_" + boards[0])
+        self.boards = boards
+        self.observed_boards = observed_boards
+        self.non_stocks = non_stocks
+
+
 def stock_topics(master):
     symbols = sorted(t for t, m in master.items() if m.get("asset_type") == "Stock")
     topics = {}
@@ -54,22 +62,33 @@ def closed_cutoff(now):
 async def discover(client, *, previous_stocks=None, closed_day=None):
     master = {}
     non_stocks = set()
+    observed_boards = {}
+    unclassified_boards = []
     for board in BOARDS:
         payload = await client.securities_by_board(board)
         rows = payload.get("data") if isinstance(payload, dict) else payload
         if not isinstance(rows, list) or not rows:
             raise FullMarketSourceError("incomplete_master_" + board)
         accepted_on_board = 0
+        missing_type = False
         for raw in rows:
             if not isinstance(raw, dict):
                 raise FullMarketSourceError("invalid_master_row")
             ticker = str(raw.get("symbol") or raw.get("Symbol") or "").strip().upper()
+            valid_ticker = re.fullmatch(r"[A-Z0-9]{1,16}", ticker) is not None
+            declared_boards = {
+                str(raw[key]).strip().upper() for key in ("board", "exchange") if raw.get(key)
+            }
+            if ticker:
+                observed_boards.setdefault(ticker, set()).update({board, *declared_boards})
             if raw.get("stockType") != "Stock":
                 if raw.get("stockType"):
                     non_stocks.add(ticker)
+                elif valid_ticker:
+                    missing_type = True
                 continue
             actual = str(raw.get("board") or raw.get("exchange") or board).strip().upper()
-            if not re.fullmatch(r"[A-Z0-9]{1,16}", ticker) or actual != board:
+            if not valid_ticker or declared_boards - {board}:
                 raise FullMarketSourceError("invalid_master_symbol")
             if ticker in master:
                 raise FullMarketSourceError("duplicate_master_symbol")
@@ -87,8 +106,14 @@ async def discover(client, *, previous_stocks=None, closed_day=None):
                 "sector": str(raw.get("icbName") or "Unclassified")[:120],
             }
             accepted_on_board += 1
-        if not accepted_on_board:
+        if missing_type:
+            unclassified_boards.append(board)
+        elif not accepted_on_board:
             raise FullMarketSourceError("incomplete_stock_master_" + board)
+    if unclassified_boards:
+        raise StockTypesUnavailable(unclassified_boards, observed_boards, non_stocks)
+    if master.keys() & non_stocks:
+        raise FullMarketSourceError("conflicting_master_type")
     omitted = (previous_stocks or {}).keys() - master.keys() - non_stocks
     if omitted:
         daily = await client.daily_master(closed_day)
@@ -97,9 +122,40 @@ async def discover(client, *, previous_stocks=None, closed_day=None):
         reason = "Prior SSI Stock classification checked against SSI masterdata"
         for ticker in omitted:
             meta = previous_stocks[ticker]
-            if (meta["exchange"], ticker) in daily:
+            if (meta["exchange"], ticker) in daily and not (
+                observed_boards.get(ticker, set()) - {meta["exchange"]}
+            ):
                 master[ticker] = {**meta, "inclusion_reason": reason}
     return master
+
+
+async def reconcile_saved_stocks(client, source, saved_stocks, day):
+    """Restrict collection to previously classified stocks with current board evidence."""
+    try:
+        pairs = await client.daily_master(day)
+    except FullMarketSourceError as exc:
+        if exc.code != "daily_master_unavailable":
+            raise
+        pairs = None
+
+    daily_boards = {}
+    if pairs is not None:
+        if not set(BOARDS).issubset(board for board, _ in pairs):
+            raise FullMarketSourceError("incomplete_daily_master_boards")
+        for board, ticker in pairs:
+            daily_boards.setdefault(ticker, set()).add(board)
+
+    master = {}
+    for ticker, meta in saved_stocks.items():
+        expected = {meta["exchange"]}
+        listed = source.observed_boards.get(ticker, set())
+        if ticker in source.non_stocks or listed - expected:
+            continue
+        if (daily_boards.get(ticker) if pairs is not None else listed) == expected:
+            master[ticker] = meta
+    if not master:
+        raise FullMarketSourceError("no_reconciled_stock_master")
+    return master, "daily_master" if pairs is not None else "board_list"
 
 
 def plan_symbol(state, now, end, settings):
@@ -247,6 +303,7 @@ class FullMarketCollector:
         self.master = {}
         self.mapping = {}
         self.universe_id = None
+        self.limited_cutoff = None
         self.pending = {}
         self.references = {}
         self.topic_symbols = {}
@@ -296,8 +353,31 @@ class FullMarketCollector:
         now = datetime.now(UTC)
         day = closed_cutoff(now).date()
         previous_stocks = await asyncio.to_thread(store.known_stocks, self.engine, day)
-        master = await discover(self.client, previous_stocks=previous_stocks, closed_day=day)
-        uid, mapping = await durable_write(store.save_discovery, self.engine, master, now)
+        try:
+            master = await discover(self.client, previous_stocks=previous_stocks, closed_day=day)
+        except StockTypesUnavailable as exc:
+            # Suppress a new full snapshot as soon as the current classification is incomplete.
+            self.status.update(discovery_state="limited", discovery_untyped_boards=exc.boards)
+            self.limited_cutoff = None
+            self.status.pop("discovery_basis", None)
+            saved_scope = await asyncio.to_thread(store.published_stock_scope, self.engine, now)
+            if saved_scope is None:
+                raise
+            snapshot_id, uid, published_at, saved_stocks = saved_scope
+            self.status.update(
+                snapshot_id=snapshot_id, universe_published_at=published_at.isoformat()
+            )
+            master, basis = await reconcile_saved_stocks(self.client, exc, saved_stocks, day)
+            mapping = {ticker: meta["instrument_id"] for ticker, meta in master.items()}
+            self.limited_cutoff = day
+            self.status["discovery_basis"] = basis
+        else:
+            uid, mapping = await durable_write(store.save_discovery, self.engine, master, now)
+            self.status["discovery_state"] = "verified"
+            for key in (
+                "discovery_untyped_boards", "universe_published_at", "discovery_basis",
+            ):
+                self.status.pop(key, None)
         self.status.pop("discovery_error", None)
         self.status["discovery_reconciled_count"] = sum(
             "inclusion_reason" in meta for meta in master.values()
@@ -323,6 +403,10 @@ class FullMarketCollector:
         now = datetime.now(UTC)
         end = closed_cutoff(now)
         self.status["history_end"] = end.date().isoformat()
+        limited = self.status.get("discovery_state") == "limited"
+        if limited and self.limited_cutoff != end.date():
+            self.status["phase"] = "partial"
+            return self.status
         states = await asyncio.to_thread(
             store.checkpoints, self.engine, list(self.mapping.values())
         )
@@ -479,6 +563,11 @@ class FullMarketCollector:
             )
             row.error_code = error
 
+        def finish_unpublished(error=None):
+            with Session(self.engine) as db:
+                finish(db, error=error)
+                db.commit()
+
         symbol_tasks = [asyncio.create_task(one(job)) for job in jobs]
         try:
             await asyncio.gather(*symbol_tasks)
@@ -493,10 +582,15 @@ class FullMarketCollector:
             self.status["history_rows"] = sum(s["rows"] for s in states.values())
             # Publish and finish the receipt in one transaction, including when
             # the immutable snapshot already exists after an idempotent retry.
-            sid = await durable_write(
-                store.publish_full, self.engine, self.universe_id, self.mapping, end,
-                finalize=finish,
-            )
+            sid = None
+            if limited:
+                if run_id:
+                    await durable_write(finish_unpublished)
+            else:
+                sid = await durable_write(
+                    store.publish_full, self.engine, self.universe_id, self.mapping, end,
+                    finalize=finish,
+                )
             self.status["phase"] = "ready" if sid else "partial"
             if sid:
                 self.status["snapshot_id"] = sid
@@ -509,21 +603,16 @@ class FullMarketCollector:
             await asyncio.gather(*symbol_tasks, return_exceptions=True)
             self.status["phase"] = "partial"
 
-            error = type(exc).__name__
-
-            def fail():
-                with Session(self.engine) as db:
-                    finish(db, error=error)
-                    db.commit()
-
             if run_id:
-                await durable_write(fail)
+                await durable_write(finish_unpublished, type(exc).__name__)
             raise
         return self.status
 
     async def on_event(self, event):
         from app.workers.market import _stream_v3_trade
 
+        if self.status.get("discovery_state") == "limited" and self.limited_cutoff is None:
+            return
         topic = event.topic.lower().split("@")[0]
         content = event.content
         ticker = str(content.get("s", "")).upper()
@@ -694,9 +783,12 @@ class FullMarketCollector:
                 if once:
                     return self.status
                 await asyncio.sleep(30)
+                discovery_interval = self.settings.market_discovery_seconds
+                if self.status.get("discovery_state") == "limited":
+                    discovery_interval = min(discovery_interval, 300)
                 if (
                     datetime.now(UTC) - last_discovery
-                ).total_seconds() >= self.settings.market_discovery_seconds:
+                ).total_seconds() >= discovery_interval:
                     try:
                         changed = await self.discovery()
                         if changed and not once:
@@ -709,6 +801,8 @@ class FullMarketCollector:
                         last_discovery = datetime.now(UTC)
                     except Exception as exc:
                         self.status["discovery_error"] = getattr(exc, "code", type(exc).__name__)
+                        if self.status.get("discovery_state") == "limited":
+                            last_discovery = datetime.now(UTC)
                 if (datetime.now(UTC) - last_prune).total_seconds() >= 60:
                     await durable_write(
                         store.prune_quotes, self.engine, self.settings.market_quote_retention_days
@@ -799,12 +893,18 @@ async def run_full_market(once=False):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                error_code = getattr(exc, "code", type(exc).__name__)
                 store.runtime(
                     engine,
-                    {"phase": "retrying", "error_code": getattr(exc, "code", type(exc).__name__)},
+                    {
+                        **collector.status,
+                        "phase": "retrying",
+                        "stream_state": "not_connected",
+                        "error_code": error_code,
+                    },
                 )
                 if once:
-                    return {"phase": "failed", "error_code": type(exc).__name__}
+                    return {"phase": "failed", "error_code": error_code}
                 await asyncio.sleep(30)
     finally:
         lock_task.cancel()
