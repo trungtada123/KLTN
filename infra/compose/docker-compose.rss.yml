@@ -1,0 +1,50 @@
+services:
+  rss-worker:
+    image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
+    pull_policy: never
+    command:
+      - sh
+      - -ec
+      - |
+        touch /tmp/rss-worker-launch
+        exec python -m app.workers --news --interval-seconds "$$NEWS_WORKER_INTERVAL_SECONDS"
+    environment:
+      DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
+      NEWS_WORKER_INTERVAL_SECONDS: ${ASTROFI_RSS_INTERVAL_SECONDS:-1800}
+      NEWS_ARTIFACT_DIR: /app/.runtime/news
+      NEWS_WORKER_STATE_DIR: /srv/astrofi/news-worker
+      OPERATIONS_STATUS_DIR: /srv/astrofi/operations-status
+    volumes:
+      - api_runtime:/app/.runtime
+      - rss_worker_state:/srv/astrofi/news-worker
+      - admin_operations:/srv/astrofi/operations-status
+    depends_on:
+      api:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from pathlib import Path
+          started = Path('/srv/astrofi/news-worker/started.json')
+          launch = Path('/tmp/rss-worker-launch')
+          raise SystemExit(int(started.stat().st_mtime_ns < launch.stat().st_mtime_ns))
+      interval: 5s
+      timeout: 4s
+      start_period: 10s
+      retries: 20
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+  admin-api:
+    environment:
+      NEWS_WORKER_STATE_DIR: /srv/astrofi/news-worker
+    volumes:
+      - rss_worker_state:/srv/astrofi/news-worker:ro
+
+volumes:
+  rss_worker_state:

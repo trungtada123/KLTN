@@ -1,5 +1,49 @@
 # Chạy Astro Fi bằng Docker Compose
 
+## Bản đầy đủ từ `main`
+
+Chạy từ thư mục gốc của bản clone với Docker Desktop hoặc Docker Engine và Compose 2.24.6 trở lên. Bản này gồm Web, API, PostgreSQL, Admin, bộ đọc BCTC, SSI, bot Telegram, SearxNG, worker RSS và Prefect ETL. Cloudflare Tunnel dùng thêm khi cần phục vụ tên miền HTTPS.
+
+```powershell
+Copy-Item infra/compose/.env.stack.example .env.stack
+```
+
+Điền `.env.stack` và chuẩn bị các tệp riêng trên máy chạy. Các đường dẫn mount và env file dùng đường dẫn tuyệt đối.
+
+| Thành phần | Cần chuẩn bị |
+| --- | --- |
+| PostgreSQL | Đặt `ASTROFI_POSTGRES_PASSWORD` và `ASTROFI_DATABASE_URL` cùng mật khẩu. Dùng host `postgres`, cổng `5432` và DB `finagent` trong URL. Đặt `ASTROFI_SEED_MARKET=false` trước khi dùng dữ liệu thật. |
+| Web và AI | `ASTROFI_API_ENV_FILE` chứa `IDENTITY_SESSION_SECRET`, `GEMINI_API_KEY`, `FINANCIAL_REPORTS_GEMINI_API_KEY`, `LLM_ENABLED=true`, `QUERY_ROUTER_MODE=ai`, `MARKET_QUERY_ENGINE=text_to_sql` và `NEWS_SEARXNG_URL=http://searxng:8080`. Có thể dùng cùng khóa Gemini cho hai biến hoặc dùng pool đúng cấu hình. Bật `FINANCIAL_REPORTS_AI_DIALOGUE_ENABLED=true` để dùng Gemini diễn giải BCTC. |
+| Admin | `ASTROFI_ADMIN_ENV_FILE` chứa `ADMIN_USERNAME` và `ADMIN_PASSWORD_HASH`. Web quản trị mở ở `http://127.0.0.1:5174`. |
+| SSI | `ASTROFI_SSI_ENV_FILE` chứa `SSI_FCDATA_API_KEY` và `SSI_FCDATA_API_SECRET`. Người dùng kết nối SSI Trading và xác thực OTP trên Astro Fi khi cần mở Cash. |
+| Telegram | `ASTROFI_TELEGRAM_ENV_FILE` chứa `TELEGRAM_BOT_TOKEN`. `ASTROFI_TELEGRAM_WEB_URL` là URL HTTPS mà điện thoại mở được. Dùng một worker cho mỗi token. Nếu dùng Cash, đặt cùng `CREDENTIAL_ENCRYPTION_KEY` cho API và bot, cùng `SSI_LIVE_ENABLED=true` trong env Telegram. |
+| BCTC | Giải nén gói kho đã nghiệm thu, trỏ `BCTC_RELEASE_DIR` vào thư mục `release` và `BCTC_R2_WORKER_DIR` vào thư mục `worker`. Lần đầu Compose có thể tải cache BGE-M3 và tokenizer. Có thể gắn cache đã có như phần Báo cáo tài chính bên dưới. |
+| ETL BCTC | Lịch Prefect mặc định tạm dừng. Trong Admin, dùng **Quét nguồn ngay** hoặc bật lịch khi muốn quét định kỳ. Mặc định không gửi OCR mới. Khi cần xử lý toàn văn, đặt `ASTROFI_ETL_ENV_FILE` tới tệp chứa `LANDINGAI_API_KEY` và `FINANCIAL_REPORTS_GEMINI_API_KEY`, rồi đặt `ASTROFI_ETL_MAX_NEW_OCR` theo ngân sách. Việc đưa ứng viên vào kho phục vụ cần kiểm biên bản và chuyển bản phát hành riêng. |
+
+```powershell
+docker compose --env-file .env.stack config --services
+docker compose --env-file .env.stack up -d --build --wait --wait-timeout 1200
+docker compose --env-file .env.stack ps
+```
+
+Mở Web tại `http://127.0.0.1:5173/chat` và Admin tại `http://127.0.0.1:5174`. Kiểm `/api/v1/health` và `/api/v1/ready` qua cổng Web. Kho giá thật cần thời gian đồng bộ hoặc khôi phục snapshot trước khi `/ready` báo sẵn sàng. Chạy `docker compose --env-file .env.stack logs --tail 80 rss-worker financial-etl` để đọc kết quả của hai worker. Prefect và dữ liệu ETL dùng volume riêng.
+
+Để chạy một lượt ETL xử lý toàn văn theo ngân sách đã đặt, dùng lệnh dưới đây trong container. Khi lịch đã tồn tại, Prefect giữ giờ và trạng thái mà Admin đã lưu. **Quét nguồn ngay** luôn chỉ thu thập và xác minh hồ sơ.
+
+```powershell
+docker compose --env-file .env.stack exec financial-etl /opt/prefect/bin/prefect deployment run financial-etl-recurring/docker --param scan_only=false
+```
+
+Sau khi ứng viên qua kiểm thử, `last-verified.json` trong volume ETL chứa đường dẫn `bundle`, `exact_index` và hai SHA-256. Dùng `docker compose --env-file .env.stack cp` để chép hai đường dẫn đó ra thư mục phát hành mới với tên `bundle/` và `exact-lookup.json`. Chép descriptor thành `release.json` và sửa hai đường dẫn bên trong thành `bundle` và `exact-lookup.json`, giữ các SHA-256. Đổi `BCTC_RELEASE_DIR` rồi chạy lại Compose để nạp bản đã kiểm. Giữ bản trước để quay lui nếu cần.
+
+Khi cần mở tên miền, thêm `,infra/compose/docker-compose.tunnel.yml` vào cuối `COMPOSE_FILE` trong `.env.stack`. Sao chép [mẫu cấu hình tunnel](cloudflared.config.example.yml) ra ngoài repo, điền UUID của tunnel và hostname, rồi đặt `ASTROFI_TUNNEL_CONFIG_FILE` và `ASTROFI_TUNNEL_CREDENTIALS_FILE` trỏ đến hai tệp riêng. Tunnel chỉ nối vào Web. Trên Linux, cấp quyền đọc hai tệp cho UID/GID container `65532`. Đặt `ASTROFI_APP_ENV=production`, khai báo URL HTTPS trong `ASTROFI_FRONTEND_ORIGIN`, `ASTROFI_CORS_ORIGINS`, `ASTROFI_TELEGRAM_WEB_URL` và thêm hostname vào `ASTROFI_ALLOWED_HOSTS`. DNS cần trỏ sẵn tới tunnel đó. Dùng một connector cho tên miền demo khi chuyển máy.
+
+```powershell
+docker compose --env-file .env.stack stop
+```
+
+Các volume giữ tài khoản, trạng thái bot, tin đã thu, cache và biên bản ETL khi dừng hoặc tạo lại container. Nếu chỉ muốn thử bằng dữ liệu mẫu, bắt đầu với bản lõi bên dưới.
+
 ## Bản lõi
 
 Chạy các lệnh từ thư mục gốc repo. Cấu hình mặc định dùng dữ liệu mẫu và lắng nghe trên máy cục bộ. Web dùng cổng `5173`, API dùng `8000`, còn PostgreSQL chỉ có trong mạng Compose. Đổi cổng bằng `ASTROFI_WEB_PORT` và `ASTROFI_API_PORT` khi máy đang chạy một bản Astro Fi khác.

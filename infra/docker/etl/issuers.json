@@ -1,0 +1,12 @@
+{
+  "issuers": [
+    {"ticker": "ACB", "exchange": "HOSE", "company_name": "Ngân hàng Thương mại Cổ phần Á Châu"},
+    {"ticker": "BID", "exchange": "HOSE", "company_name": "Ngân hàng Thương mại Cổ phần Đầu tư và Phát triển Việt Nam"},
+    {"ticker": "FPT", "exchange": "HOSE", "company_name": "Công ty Cổ phần FPT"},
+    {"ticker": "HPG", "exchange": "HOSE", "company_name": "Công ty Cổ phần Tập đoàn Hòa Phát"},
+    {"ticker": "PMS", "exchange": "HNX", "company_name": "Công ty Cổ phần Cơ khí Xăng dầu"},
+    {"ticker": "PTX", "exchange": "HNX", "company_name": "Công ty Cổ phần Vận tải và Dịch vụ Petrolimex Nghệ Tĩnh"},
+    {"ticker": "SSI", "exchange": "HOSE", "company_name": "Công ty Cổ phần Chứng khoán SSI"},
+    {"ticker": "VCB", "exchange": "HOSE", "company_name": "Ngân hàng Thương mại Cổ phần Ngoại thương Việt Nam"}
+  ]
+}
