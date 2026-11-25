@@ -1,0 +1,205 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from app.api.v1 import admin_financial, admin_financial_etl
+from app.core import admin_security
+from app.core.config import Settings
+from app.db.models import AdminAuditRecord, AdminSessionRecord, Base
+from app.db.session import get_db
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+PATH = "/api/v1/admin/financial/etl"
+DEPLOYMENT = "fabc5930-4bf9-488d-9ce8-ce68e073f59a"
+SCHEDULE = "317d20f2-68c0-4c50-aaa9-4927de341de5"
+RUN = "3c03f74a-837a-4b5d-9786-31cb8ac93a85"
+COOKIE = "a" * 43
+CSRF = {"Origin": "http://localhost:5174", "X-Admin-CSRF": "fixture-csrf"}
+
+
+@pytest.fixture
+def environment(tmp_path, monkeypatch):
+    now = datetime.now(UTC)
+    (tmp_path / "latest.json").write_text(json.dumps({
+        "status": "work_pending",
+        "run_started_at": now.isoformat(),
+        "run_finished_at": now.isoformat(),
+        "queue": {"waiting_review": 1, "ready": 1},
+        "pending_pdfs": [{
+            "ticker": "FPT", "stage": "waiting_review", "observed_at": now.isoformat(),
+            "sha256": "test", "reason": "PRIVATE-KEY-CANARY",
+            "source_path": "C:/private/canary",
+        }],
+    }), encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        admin_enabled=True,
+        admin_password_hash="scrypt-v1$fixture",
+        admin_cookie_secure=False,
+        admin_financial_prefect_api_url="http://127.0.0.1:14220/api",
+        admin_financial_prefect_deployment_id=DEPLOYMENT,
+        admin_financial_etl_state_dir=tmp_path,
+    )
+    monkeypatch.setattr(admin_financial_etl, "get_settings", lambda: settings)
+    monkeypatch.setattr(admin_security, "get_settings", lambda: settings)
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add(AdminSessionRecord(
+            token_hash=admin_security.digest(COOKIE),
+            csrf_token=CSRF["X-Admin-CSRF"],
+            auth_version=admin_security.auth_version(),
+            created_at=now,
+            last_seen_at=now,
+            expires_at=now + timedelta(minutes=20),
+        ))
+        db.commit()
+
+    def database():
+        with Session(engine) as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(admin_financial.router, prefix="/api/v1")
+    app.dependency_overrides[get_db] = database
+    deployment = {
+        "id": DEPLOYMENT, "status": "READY", "last_polled": now.isoformat(),
+        "paused": False, "tags": [admin_financial_etl.OPERATIONS_TAG],
+        "parameter_openapi_schema": {"properties": {"scan_only": {"type": "boolean"}}},
+        "schedules": [{
+            "id": SCHEDULE, "slug": admin_financial_etl.SCHEDULE_SLUG, "active": True,
+            "schedule": {"cron": "0 20 * * *", "timezone": admin_financial_etl.TIMEZONE},
+        }],
+    }
+    remote = {"deployment": deployment, "scan": None, "outage": False, "calls": []}
+
+    def request(req: httpx.Request):
+        route = (req.method, req.url.path)
+        body = json.loads(req.content) if req.content else None
+        remote["calls"].append((*route, body))
+        if remote["outage"]:
+            return httpx.Response(503, json={"detail": "PRIVATE-ERROR-CANARY"})
+        root = f"/api/deployments/{DEPLOYMENT}"
+        if route == ("GET", root):
+            return httpx.Response(200, json=deployment)
+        if route == ("POST", "/api/flow_runs/filter"):
+            filter_spec = body["flow_runs"]
+            assert filter_spec["deployment_id"] == {"any_": [DEPLOYMENT]}
+            if filter_spec.get("tags"):
+                return httpx.Response(200, json=[remote["scan"]] if remote["scan"] else [])
+            if "expected_start_time" in filter_spec:
+                planned = (now + timedelta(hours=10)).isoformat()
+                return httpx.Response(200, json=[
+                    {"auto_scheduled": False, "expected_start_time": now.isoformat()},
+                    {"auto_scheduled": True, "expected_start_time": planned},
+                ])
+            return httpx.Response(200, json=[{
+                "state_type": "FAILED", "end_time": now.isoformat(),
+                "message": "PRIVATE-ERROR-CANARY",
+            }])
+        if route == ("POST", root + "/create_flow_run"):
+            remote["scan"] = {"id": RUN, "state_type": "SCHEDULED"}
+            return httpx.Response(201, json=remote["scan"])
+        if route == ("PATCH", root + f"/schedules/{SCHEDULE}"):
+            deployment["schedules"][0].update(body)
+            return httpx.Response(204)
+        raise AssertionError(route)
+
+    monkeypatch.setattr(admin_financial_etl, "_client", lambda _: httpx.Client(
+        base_url="http://127.0.0.1:14220/api/", transport=httpx.MockTransport(request),
+    ))
+    yield TestClient(app, base_url="http://localhost"), engine, remote, now
+    engine.dispose()
+
+
+def sign_in(client):
+    client.cookies.set(admin_security.COOKIE, COOKIE)
+
+
+def test_schedule_status_separates_worker_and_receipt_and_filters_secrets(environment):
+    client, _, remote, now = environment
+    assert client.get(PATH).status_code == 401
+    assert not remote["calls"]
+    sign_in(client)
+    response = client.get(PATH)
+    assert response.status_code == 200
+    assert "PRIVATE" not in response.text
+    data = response.json()
+    assert data["runner"] == "ready"
+    assert data["schedule"] == {
+        "time": "20:00", "enabled": True, "timezone": "Asia/Ho_Chi_Minh",
+        "next_run_at": (now + timedelta(hours=10)).isoformat(),
+    }
+    assert data["latest_run"] == {"state": "failed", "at": now.isoformat()}
+    assert data["latest_result"] == "work_pending" and data["latest_result_at"] == now.isoformat()
+    assert data["pending_review"] == {
+        "count": 1, "items": [{"ticker": "FPT", "observed_at": now.isoformat()}],
+    }
+    remote["deployment"]["last_polled"] = (now - timedelta(hours=1)).isoformat()
+    offline = client.get(PATH).json()
+    assert offline["runner"] == "offline"
+    assert offline["schedule"]["enabled"] and not offline["can_scan"]
+
+
+def test_operator_scan_is_source_only_and_reuses_active_prefect_run(environment):
+    client, engine, remote, _ = environment
+    sign_in(client)
+    assert client.post(PATH + "/scan", json={}).status_code == 403
+    assert not remote["calls"]
+    first = client.post(PATH + "/scan", headers=CSRF, json={})
+    second = client.post(PATH + "/scan", headers=CSRF, json={})
+    assert first.json() == {"id": RUN, "state": "scheduled", "queued": True}
+    assert second.json() == {"id": RUN, "state": "scheduled", "queued": False}
+    creates = [body for _, path, body in remote["calls"] if path.endswith("/create_flow_run")]
+    assert len(creates) == 1
+    assert creates[0]["parameters"] == {"scan_only": True}
+    assert creates[0]["idempotency_key"].startswith(admin_financial_etl.SCAN_TAG)
+    with Session(engine) as db:
+        rows = db.scalars(select(AdminAuditRecord).order_by(AdminAuditRecord.created_at)).all()
+        assert [row.outcome for row in rows] == [
+            "requested", "queued", "requested", "already_queued",
+        ]
+        assert all(row.actor == "operator" for row in rows)
+
+
+def test_operator_schedule_update_confirms_prefect_and_records_before_after(environment):
+    client, engine, remote, _ = environment
+    sign_in(client)
+    invalid = client.post(PATH + "/schedule", headers=CSRF, json={"time": "* *", "enabled": True})
+    assert invalid.status_code == 422 and not remote["calls"]
+    response = client.post(PATH + "/schedule", headers=CSRF, json={
+        "time": "21:17", "enabled": False,
+    })
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": False, "time": "21:17", "timezone": "Asia/Ho_Chi_Minh", "next_run_at": None,
+    }
+    with Session(engine) as db:
+        row = db.scalar(select(AdminAuditRecord).where(AdminAuditRecord.outcome == "applied"))
+        assert row.targets == ["20:00 active", "21:17 paused"]
+    assert client.get(PATH).json()["runner"] == "ready"
+
+
+def test_prefect_failure_and_legacy_deployment_keep_work_safe(environment):
+    client, engine, remote, _ = environment
+    sign_in(client)
+    remote["deployment"]["tags"] = []
+    legacy = client.get(PATH).json()
+    assert legacy["schedule"]["time"] == "20:00" and not legacy["can_edit_schedule"]
+    assert client.post(PATH + "/scan", headers=CSRF, json={}).status_code == 409
+    remote["outage"] = True
+    unavailable = client.get(PATH).json()
+    assert unavailable["runner"] == "unconfirmed" and unavailable["pending_review"]["count"] == 1
+    response = client.post(PATH + "/scan", headers=CSRF, json={})
+    assert response.status_code == 503 and "PRIVATE" not in response.text
+    assert not any(path.endswith("/create_flow_run") for _, path, _ in remote["calls"])
+    with Session(engine) as db:
+        outcomes = [r.outcome for r in db.scalars(select(AdminAuditRecord)).all()]
+        assert "unconfirmed" in outcomes and "queued" not in outcomes

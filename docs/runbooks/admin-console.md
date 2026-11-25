@@ -58,8 +58,8 @@ khởi động không âm thầm sửa Origin hoặc mật khẩu hiện có.
 | Tổng quan | Xem coverage, heartbeat, độ trễ nhận → DB và giới hạn thu thập | Không đọc biến môi trường, URL DB hay khóa nguồn |
 | Chất lượng & thử lại | Lọc checkpoint, chọn mã đang lỗi và xác nhận xếp lượt thử lại | Chỉ mã thuộc universe cổ phiếu hiện hành; tối đa 200 mã/yêu cầu; không ép tải lại mã tốt/no-data |
 | Snapshot & ETL | Đối chiếu biểu đồ snapshot, hash, coverage, cảnh báo và receipt | Chỉ đọc; không xóa/sửa snapshot hoặc hàng giá |
-| Kho BCTC | Lọc theo mã, kỳ và phạm vi, kiểm danh mục/chỉ mục, mở PDF đã đăng ký, xem biên bản cập nhật nếu có | Trạng thái kho đang phục vụ cần quan sát từ API chính và hai mã băm khớp kho đã cài |
-| Nguồn Tin tức | Số URL bài đã lưu theo nguồn, lần nhập và ngày xuất bản gần nhất, biên bản lượt thu RSS và kết quả ghi nhận theo từng nguồn | RSS theo lịch, RSS khi tìm theo câu hỏi và công cụ tìm web có ghi nhận riêng |
+| Kho BCTC | Lọc và mở PDF, xem kho đang phục vụ, trạng thái Prefect, lịch và hàng chờ duyệt. Kết nối ETL cho phép xếp lượt quét, đổi giờ và tạm dừng lịch | Dựa trên deployment Prefect đã cấu hình. Nút quét chỉ thu thập PDF và cập nhật hàng chờ |
+| Nguồn Tin tức | Xem số bài, độ mới và kết quả theo nguồn. Xem worker RSS và xếp một lượt thu khi worker sẵn sàng | Worker giữ nguyên lịch định kỳ và dùng cùng giới hạn nguồn cho lượt Admin yêu cầu |
 | Tình trạng dịch vụ | Mốc snapshot lịch sử SSI, trạng thái realtime, bộ đọc BCTC và cấu hình/kết quả từng bước Gemini | Thời điểm đọc trang tách khỏi thời điểm thu được bằng chứng. Giao diện ghi **Chưa xác nhận** khi thiếu bằng chứng hiện hành |
 | Nhật ký quản trị | Xem 50 sự kiện gần nhất: đăng nhập, đăng xuất, yêu cầu thử lại | Không ghi mật khẩu, cookie, CSRF, IP, khóa, nội dung hội thoại hay danh mục |
 
@@ -81,7 +81,19 @@ thuộc cấu hình máy chủ hiện có, không mở thành nút thực thi l�
 - **SSI.** Mục lịch sử dùng cùng tiêu chí dữ liệu với `/ready`. Mục realtime cần heartbeat hiện hành và một thời điểm giao dịch hợp lệ để báo đang nhận dữ liệu. Snapshot lịch sử vẫn có thể truy vấn khi luồng realtime đang chờ.
 - **Quan sát nguồn tin.** API chính và worker RSS ghi kết quả vào `news-source-observations.sqlite3` trong `OPERATIONS_STATUS_DIR`. Launcher RSS trên WSL mặc định dùng cùng `.runtime/operations-status`. Với worker chạy riêng, cấp quyền ghi vào thư mục dùng chung cho worker và quyền chỉ đọc cho Admin. Đọc cache giữ nguyên thời điểm quan sát. Sau một giờ, giao diện giữ lần ghi nhận cũ và báo trạng thái hiện tại là **Chưa xác nhận**.
 
-Khi demo, lọc **HPG** trong Kho BCTC và mở PDF, đối chiếu số bài của một nguồn đã lưu, rồi mở Tình trạng dịch vụ để xem mốc snapshot SSI cạnh trạng thái realtime. Ca Gemini gián đoạn được kiểm bằng biên bản có ghi bước và thời điểm.
+### Điều khiển ETL
+
+**BCTC.** Dùng Prefect của môi trường hiện hành với cấu hình kho và thư mục hàng chờ đã kiểm. Trong backend Admin đặt `ADMIN_FINANCIAL_PREFECT_API_URL` tới API Prefect nội bộ, `ADMIN_FINANCIAL_PREFECT_DEPLOYMENT_ID` là UUID của deployment BCTC và `ADMIN_FINANCIAL_ETL_STATE_DIR` là thư mục `qa_root` của runner. Nếu Admin chạy riêng, gắn thư mục biên bản ở chế độ chỉ đọc. Runner ghi biên bản `latest.json` và giữ biên bản của từng lượt.
+
+Đăng ký deployment bằng `python -m scripts.prefect_financial_recurring serve --config <config> --name <deployment> --schedule` để tạo lịch mặc định 20:00 giờ Việt Nam. Khi khởi động lại với cùng tên, runner dùng lịch đã lưu ở Prefect. Dùng đúng checkout, kho và thư mục hàng chờ của môi trường. Khi diễn tập, tắt các lệnh kích hoạt kho và khởi động API chính, rồi đặt `max_new_ocr=0`. Kiểm lại cấu hình thu thập, OCR và xuất bản trước khi bật lịch của môi trường công khai.
+
+Admin hiển thị riêng giờ đã lưu, lượt theo lịch tiếp theo, trạng thái runner, lượt hoàn tất gần nhất và hàng chờ. **Tạm dừng lịch** áp dụng cho các lượt theo lịch chưa bắt đầu. **Quét nguồn ngay** gửi một lượt chỉ thu thập và cập nhật hàng chờ. OCR và xuất bản kho tuân theo quy trình ETL đã cấu hình. Kết quả đổi lịch được đọc lại từ Prefect và thao tác được ghi vào nhật ký.
+
+**RSS.** Chạy migration `0023_news_worker_runtime` và khởi động lại worker định kỳ trên cùng PostgreSQL với Admin. Nút **Thu RSS ngay** xếp yêu cầu vào một ô chờ dùng chung. Worker định kỳ tiếp nhận yêu cầu và giữ khoảng cách tối thiểu giữa các lượt. Xem trạng thái nhận yêu cầu và kết quả lượt thu ở màn hình Nguồn Tin tức.
+
+**SSI.** Tổng quan hiển thị riêng giao dịch realtime gần nhất, phiên chốt dữ liệu lịch sử, thời điểm công bố snapshot và tình trạng đối chiếu danh sách mã. Dùng **Thử lại mã lỗi** trong mục Chất lượng để xếp lại mã gặp lỗi.
+
+Khi demo, lọc **HPG** trong Kho BCTC và mở PDF, đối chiếu số bài của một nguồn đã lưu, rồi mở Tổng quan để xem mốc snapshot SSI cạnh trạng thái realtime. Ca Gemini gián đoạn được kiểm bằng biên bản có ghi bước và thời điểm.
 
 ## Đăng nhập và bảo vệ phiên
 

@@ -155,11 +155,14 @@ def logout(current: Admin, db: Database, response: Response):
 
 @router.get("/market/status")
 def market_status(current: Admin, db: Database):
+    from app.api.v1.admin_services import ssi_observation
     from app.api.v1.market_full import read_market_status
 
     settings = get_settings()
+    market = read_market_status(db, operational=True)
     return {
-        "market": read_market_status(db, operational=True),
+        "market": market,
+        "ssi": ssi_observation(db, datetime.now(UTC), market=market),
         "policy": {
             "history_days": settings.market_history_days,
             "requests_per_second": settings.market_request_rate,

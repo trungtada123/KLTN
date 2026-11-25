@@ -1,0 +1,385 @@
+"""Admin operations for the configured Prefect financial ETL deployment."""
+
+import json
+import re
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Lock
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
+
+from app.core.admin_security import Admin, Database, audit
+from app.core.config import Settings, get_settings
+
+router = APIRouter(prefix="/etl")
+TIMEZONE = "Asia/Ho_Chi_Minh"
+SCHEDULE_SLUG = "daily-20h-vietnam"
+SCAN_TAG = "astrofi-financial-source-scan"
+OPERATIONS_TAG = "astrofi-financial-ops-v1"
+WRITE_LOCK_ID = 49211235
+local_write_lock = Lock()
+TERMINAL = ("COMPLETED", "FAILED", "CRASHED", "CANCELLED")
+IN_FLIGHT = ("SCHEDULED", "PENDING", "RUNNING", "PAUSED", "CANCELLING")
+RECEIPT_STATES = {"verified", "incomplete", "work_pending", "no_new_reports", "coalesced"}
+
+
+class PrefectUnavailable(RuntimeError):
+    """No usable confirmation from Prefect."""
+
+
+class DailySchedule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    enabled: bool = Field(strict=True)
+
+
+def _at(value: object) -> datetime | None:
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    with suppress(ValueError):
+        stamp = datetime.fromisoformat(value)
+        if stamp.utcoffset() is not None:
+            return stamp
+    return None
+
+
+def _timestamp(value: object) -> str | None:
+    stamp = _at(value)
+    return stamp.isoformat() if stamp is not None else None
+
+
+def _uuid(value: object) -> str | None:
+    if isinstance(value, str):
+        with suppress(ValueError):
+            return str(UUID(value))
+    return None
+
+
+def _receipt(settings: Settings) -> dict:
+    path = (
+        settings.admin_financial_etl_state_dir / "latest.json"
+        if settings.admin_financial_etl_state_dir is not None
+        else settings.admin_financial_update_receipt
+    )
+    if path is not None:
+        with suppress(OSError, ValueError):
+            with Path(path).open("rb") as stream:
+                raw = stream.read(2_000_001)
+            if len(raw) <= 2_000_000:
+                receipt = json.loads(raw)
+                status = receipt.get("status") if isinstance(receipt, dict) else None
+                if isinstance(status, str) and status in RECEIPT_STATES:
+                    return receipt
+    return {}
+
+
+def _review(receipt: dict) -> dict:
+    queue = receipt.get("queue")
+    count = queue.get("waiting_review", 0) if isinstance(queue, dict) else None
+    items = []
+    rows = receipt.get("pending_pdfs")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or row.get("stage") != "waiting_review":
+                continue
+            ticker = row.get("ticker")
+            if isinstance(ticker, str) and re.fullmatch(r"[A-Z0-9]{2,10}", ticker):
+                items.append({"ticker": ticker, "observed_at": _timestamp(row.get("observed_at"))})
+                if len(items) == 20:
+                    break
+    return {"count": count if type(count) is int and count >= 0 else None, "items": items}
+
+
+class PrefectETL:
+    def __init__(self, client: httpx.Client, deployment_id: UUID) -> None:
+        self.client = client
+        self.deployment_id = str(deployment_id)
+        self.path = f"deployments/{deployment_id}"
+
+    def call(self, method: str, path: str, **kwargs):
+        try:
+            response = self.client.request(method, path, **kwargs)
+            response.raise_for_status()
+            payload = None if response.status_code == 204 else response.json()
+        except (httpx.HTTPError, ValueError):
+            raise PrefectUnavailable from None
+        return payload, response.status_code
+
+    def deployment(self) -> dict:
+        deployment, _ = self.call("GET", self.path)
+        if not isinstance(deployment, dict) or _uuid(deployment.get("id")) != self.deployment_id:
+            raise PrefectUnavailable
+        return deployment
+
+    def runs(self, filters: dict, *, limit: int = 1, sort: str = "EXPECTED_START_TIME_DESC"):
+        runs, _ = self.call(
+            "POST", "flow_runs/filter", json={
+                "flow_runs": {"deployment_id": {"any_": [self.deployment_id]}, **filters},
+                "limit": limit,
+                "sort": sort,
+            },
+        )
+        if not isinstance(runs, list) or any(not isinstance(row, dict) for row in runs):
+            raise PrefectUnavailable
+        return runs
+
+    def active_scan(self) -> dict | None:
+        runs = self.runs({
+            "state": {"type": {"any_": IN_FLIGHT}},
+            "tags": {"all_": [SCAN_TAG]},
+        })
+        return _scan(runs[0]) if runs else None
+
+    def next_run(self) -> str | None:
+        runs = self.runs({
+            "state": {"type": {"any_": ["SCHEDULED"]}},
+            "expected_start_time": {"after_": datetime.now(UTC).isoformat()},
+        }, limit=20, sort="EXPECTED_START_TIME_ASC")
+        for run in runs:
+            if run.get("auto_scheduled") is True:
+                return _timestamp(run.get("expected_start_time"))
+        return None
+
+    def latest_run(self) -> dict | None:
+        runs = self.runs({
+            "state": {"type": {"any_": TERMINAL}},
+            "end_time": {"is_null_": False},
+        }, sort="END_TIME_DESC")
+        if runs and runs[0].get("state_type") in TERMINAL:
+            run = runs[0]
+            return {
+                "state": run["state_type"].lower(),
+                "at": _timestamp(run.get("end_time")) or _timestamp(run.get("updated")),
+            }
+        return None
+
+
+def _client(settings: Settings) -> httpx.Client:
+    url = settings.admin_financial_prefect_api_url
+    if not url or settings.admin_financial_prefect_deployment_id is None:
+        raise HTTPException(503, "Chưa cấu hình lịch ETL BCTC.")
+    try:
+        parsed = urlsplit(url)
+        valid = (
+            parsed.scheme in {"http", "https"} and parsed.hostname and
+            parsed.username is None and not parsed.query and not parsed.fragment
+        )
+        if valid:
+            return httpx.Client(base_url=url.rstrip("/") + "/", timeout=3, trust_env=False)
+    except ValueError:
+        pass
+    raise PrefectUnavailable
+
+
+def _operator_ready(deployment: dict) -> bool:
+    schema = deployment.get("parameter_openapi_schema")
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    scan = properties.get("scan_only") if isinstance(properties, dict) else None
+    tags = deployment.get("tags")
+    return (
+        isinstance(tags, list) and OPERATIONS_TAG in tags and
+        isinstance(scan, dict) and scan.get("type") == "boolean" and
+        deployment.get("paused") is False
+    )
+
+
+def _runner(deployment: dict) -> str:
+    status = deployment.get("status")
+    if status == "NOT_READY":
+        return "offline"
+    heartbeat = _at(deployment.get("last_polled"))
+    if status == "READY" and heartbeat is not None:
+        age = (datetime.now(UTC) - heartbeat).total_seconds()
+        return "ready" if -30 <= age <= 180 else "offline"
+    return "unconfirmed"
+
+
+def _schedule(deployment: dict) -> tuple[str, dict] | None:
+    rows = deployment.get("schedules")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return None
+    item = rows[0]
+    schedule = item.get("schedule")
+    schedule_id = _uuid(item.get("id"))
+    if not schedule_id or item.get("slug") != SCHEDULE_SLUG or not isinstance(schedule, dict):
+        return None
+    cron = schedule.get("cron")
+    if not isinstance(cron, str) or schedule.get("timezone") != TIMEZONE:
+        return None
+    match = re.fullmatch(r"([0-5]?[0-9]) ([0-2]?[0-9]) \* \* \*", cron)
+    if match is None:
+        return None
+    minute, hour = map(int, match.groups())
+    if hour > 23 or type(item.get("active")) is not bool:
+        return None
+    return schedule_id, {
+        "enabled": item["active"] and deployment.get("paused") is False,
+        "time": f"{hour:02d}:{minute:02d}",
+        "timezone": TIMEZONE,
+        "next_run_at": None,
+    }
+
+
+def _scan(run: dict) -> dict:
+    state = run.get("state_type")
+    run_id = _uuid(run.get("id"))
+    if run_id is None or state not in (*IN_FLIGHT, *TERMINAL):
+        raise PrefectUnavailable
+    return {"id": run_id, "state": state.lower()}
+
+
+@router.get("")
+def financial_etl(current: Admin):
+    settings = get_settings()
+    receipt = _receipt(settings)
+    receipt_status = receipt.get("status")
+    receipt_at = (
+        _timestamp(receipt.get("run_finished_at")) or _timestamp(receipt.get("run_started_at"))
+    )
+    deployment_id = settings.admin_financial_prefect_deployment_id
+    result = {
+        "configured": bool(settings.admin_financial_prefect_api_url and deployment_id),
+        "runner": "unconfirmed",
+        "schedule": None,
+        "latest_run": ({
+            "state": "failed" if receipt_status == "incomplete" else "completed",
+            "at": receipt_at,
+        } if receipt_status is not None else None),
+        "latest_result": receipt_status,
+        "latest_result_at": receipt_at,
+        "pending_review": _review(receipt),
+        "active_scan": None,
+        "can_scan": False,
+        "can_edit_schedule": False,
+    }
+    if not result["configured"] or deployment_id is None:
+        return result
+    try:
+        with _client(settings) as client:
+            prefect = PrefectETL(client, deployment_id)
+            deployment = prefect.deployment()
+            result["runner"] = _runner(deployment)
+            ready = _operator_ready(deployment)
+            if setup := _schedule(deployment):
+                _, schedule = setup
+                result["schedule"] = schedule
+                result["can_edit_schedule"] = ready
+                if schedule["enabled"]:
+                    with suppress(PrefectUnavailable):
+                        schedule["next_run_at"] = prefect.next_run()
+            with suppress(PrefectUnavailable):
+                result["latest_run"] = prefect.latest_run() or result["latest_run"]
+            if ready and result["runner"] == "ready":
+                result["active_scan"] = prefect.active_scan()
+                result["can_scan"] = result["active_scan"] is None
+    except PrefectUnavailable:
+        pass
+    return result
+
+
+@contextmanager
+def _exclusive_write(db: Database):
+    if db.get_bind().dialect.name == "postgresql":
+        locked = db.scalar(text("SELECT pg_try_advisory_xact_lock(:id)"), {"id": WRITE_LOCK_ID})
+        if not locked:
+            raise HTTPException(409, "Đang xử lý yêu cầu ETL BCTC khác.")
+        yield
+    else:
+        with local_write_lock:
+            yield
+
+
+def _write(db: Database, action: str, targets: list[str], perform: Callable):
+    settings = get_settings()
+    deployment_id = settings.admin_financial_prefect_deployment_id
+    if not settings.admin_financial_prefect_api_url or deployment_id is None:
+        raise HTTPException(503, "Chưa cấu hình lịch ETL BCTC.")
+    actor = settings.admin_username
+    # Store intent separately because a remote mutation and the audit write cannot commit together.
+    audit(db, action, "requested", actor=actor, targets=targets)
+    db.commit()
+    try:
+        with _exclusive_write(db), _client(settings) as client:
+            prefect = PrefectETL(client, deployment_id)
+            deployment = prefect.deployment()
+            if not _operator_ready(deployment):
+                raise HTTPException(409, "Deployment ETL BCTC chưa hỗ trợ điều khiển từ Admin.")
+            outcome, evidence, result = perform(prefect, deployment)
+            audit(db, action, outcome, actor=actor, targets=evidence)
+            db.commit()
+            return result
+    except HTTPException:
+        audit(db, action, "rejected", actor=actor, targets=targets)
+        db.commit()
+        raise
+    except PrefectUnavailable:
+        audit(db, action, "unconfirmed", actor=actor, targets=targets)
+        db.commit()
+        raise HTTPException(
+            503, "Chưa xác nhận được thao tác với Prefect. Hãy làm mới trạng thái."
+        ) from None
+
+
+@router.post("/scan")
+def queue_financial_scan(current: Admin, db: Database):
+    def perform(prefect: PrefectETL, deployment: dict):
+        if _runner(deployment) != "ready":
+            raise HTTPException(409, "Worker ETL BCTC chưa sẵn sàng nhận lượt quét.")
+        if existing := prefect.active_scan():
+            return "already_queued", [existing["id"]], {**existing, "queued": False}
+        # Prefect deduplicates even if the API timed out after receiving the request.
+        slot = int(datetime.now(UTC).timestamp()) // 60
+        run, status = prefect.call(
+            "POST", prefect.path + "/create_flow_run",
+            json={
+                "parameters": {"scan_only": True},
+                "enforce_parameter_schema": True,
+                "tags": [SCAN_TAG],
+                "idempotency_key": f"{SCAN_TAG}:{prefect.deployment_id}:{slot}",
+            },
+        )
+        if not isinstance(run, dict):
+            raise PrefectUnavailable
+        scan = _scan(run)
+        queued = status == 201
+        return "queued" if queued else "already_queued", [scan["id"]], {**scan, "queued": queued}
+
+    return _write(db, "financial_etl_scan", [], perform)
+
+
+@router.post("/schedule")
+def change_financial_schedule(body: DailySchedule, current: Admin, db: Database):
+    requested = f"{body.time} {'active' if body.enabled else 'paused'}"
+
+    def perform(prefect: PrefectETL, deployment: dict):
+        setup = _schedule(deployment)
+        if setup is None:
+            raise HTTPException(409, "Chưa xác nhận được lịch BCTC hằng ngày trong Prefect.")
+        schedule_id, old = setup
+        prior = f"{old['time']} {'active' if old['enabled'] else 'paused'}"
+        if prior == requested:
+            return "no_change", [prior], old
+        hour, minute = map(int, body.time.split(":"))
+        prefect.call(
+            "PATCH", f"{prefect.path}/schedules/{schedule_id}",
+            json={
+                "active": body.enabled,
+                "schedule": {"cron": f"{minute} {hour} * * *", "timezone": TIMEZONE},
+            },
+        )
+        confirmed = _schedule(prefect.deployment())
+        if (
+            confirmed is None or confirmed[0] != schedule_id or
+            confirmed[1]["enabled"] != body.enabled or confirmed[1]["time"] != body.time
+        ):
+            raise PrefectUnavailable
+        return "applied", [prior, requested], confirmed[1]
+
+    return _write(db, "financial_etl_schedule", [requested], perform)

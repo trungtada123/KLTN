@@ -3,6 +3,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { marketNumber, marketTime } from "../../../frontend/src/features/market/marketPresentation";
 import { adminApi, type AdminFinancialCatalog, type AdminFinancialScope, type AdminNewsObservation } from "../api/adminApi";
+import { AdminFinancialEtlControls, AdminRssControls } from "./AdminEtlControls";
 
 const scopes: Record<AdminFinancialScope, string> = {
   "": "Tất cả", separate: "Riêng", consolidated: "Hợp nhất", combined: "Tổng hợp", unknown: "Chưa xác nhận",
@@ -100,7 +101,7 @@ function NewsCheck({ value, configured }: { value: AdminNewsObservation | undefi
   </>;
 }
 
-export function AdminFinancialPanel() {
+export function AdminFinancialPanel({ csrf }: { csrf: string }) {
   const [draft, setDraft] = useState({ ticker: "", period: "", scope: "" as AdminFinancialScope });
   const [filters, setFilters] = useState(draft);
   const [offset, setOffset] = useState(0);
@@ -110,6 +111,7 @@ export function AdminFinancialPanel() {
   return <section className="panel admin-source-panel" aria-label="Kho báo cáo tài chính">
     <PanelHeader title="Kho báo cáo tài chính" description="Tra cứu báo cáo, phiên bản kho và PDF đã đăng ký."
       busy={query.isFetching} refresh={() => void query.refetch()} />
+    <AdminFinancialEtlControls csrf={csrf} />
     {query.isError && <ReadError label="kho báo cáo" />}
     {query.isPending && <p role="status">Đang đọc danh mục BCTC…</p>}
     {data && <>
@@ -160,7 +162,7 @@ export function AdminFinancialPanel() {
   </section>;
 }
 
-export function AdminNewsPanel() {
+export function AdminNewsPanel({ csrf }: { csrf: string }) {
   const [offset, setOffset] = useState(0);
   const query = useQuery({ queryKey: ["admin", "news", offset], queryFn: () => adminApi.newsSources(offset),
     placeholderData: keepPreviousData, retry: false });
@@ -168,6 +170,7 @@ export function AdminNewsPanel() {
   return <section className="panel admin-source-panel" aria-label="Nguồn Tin tức">
     <PanelHeader title="Nguồn Tin tức" description="Theo dõi kho tin đã lưu, lượt thu RSS và tìm kiếm trên web."
       busy={query.isFetching} refresh={() => void query.refetch()} />
+    <AdminRssControls csrf={csrf} />
     {query.isPending && <p role="status">Đang đọc thống kê nguồn…</p>}
     {query.isError && <ReadError label="thống kê Tin tức" />}
     {data && <>

@@ -20,6 +20,8 @@ from zoneinfo import ZoneInfo
 import httpx
 from prefect import flow, get_run_logger, task
 from prefect.cache_policies import NO_CACHE
+from prefect.client.orchestration import get_client
+from prefect.exceptions import ObjectNotFound
 from prefect.runtime import flow_run
 from prefect.schedules import Cron
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt
@@ -40,6 +42,7 @@ from scripts.prefect_financial_etl import (
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 AUDIT_DAYS = 90
 AUDIT_INTERVAL = timedelta(days=7)
+ADMIN_OPERATIONS_TAG = "astrofi-financial-ops-v1"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job (
     ticker TEXT NOT NULL, sha256 TEXT NOT NULL, record TEXT NOT NULL,
@@ -697,7 +700,7 @@ def start_main(config: RecurringConfig) -> None:
 
 
 @flow(name="financial-etl-recurring")
-def recurring_etl(config_path: str) -> dict:
+def recurring_etl(config_path: str, scan_only: bool = False) -> dict:
     logger = get_run_logger()
     config = read_config(Path(config_path))
     now = datetime.now(VIETNAM)
@@ -715,6 +718,7 @@ def recurring_etl(config_path: str) -> dict:
             "run_started_at": now.isoformat(),
             "tickers": config.tickers,
             "audit_due": audit,
+            "scan_only": scan_only,
             "verified": [],
             "errors": [],
             "ocr_budget_used": 0,
@@ -726,7 +730,7 @@ def recurring_etl(config_path: str) -> dict:
         try:
             scheduled_day = flow_run.scheduled_start_time.astimezone(VIETNAM).date()
             if (
-                scheduled_day < today
+                not scan_only and scheduled_day < today
                 and get_state(db, "last_completed_pipeline") == today.isoformat()
             ):
                 summary["coalesced"] = {
@@ -735,7 +739,12 @@ def recurring_etl(config_path: str) -> dict:
                 }
                 return summary
             try:
-                summary["collection"] = collection = collect(config, run_dir, today, audit)
+                # The discovery command can pass --ocr from the regular configuration.
+                # An operator scan must neither request OCR nor enter publication.
+                collection_config = config.model_copy(update={"ocr": None}) if scan_only else config
+                summary["collection"] = collection = collect(
+                    collection_config, run_dir, today, audit,
+                )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 summary["errors"].append({"stage": "collect", "reason": str(error)})
             else:
@@ -743,8 +752,9 @@ def recurring_etl(config_path: str) -> dict:
                     set_state(db, "last_full_audit", today.isoformat())
             summary["new_jobs"] = sync_jobs(db, config)
             logger.info("%s new PDF jobs for %s", summary["new_jobs"], ", ".join(config.tickers))
-            process_jobs(config, db, run_dir, now, summary)
-            activate(config, db, summary)
+            if not scan_only:
+                process_jobs(config, db, run_dir, now, summary)
+                activate(config, db, summary)
         except (
             OSError,
             RuntimeError,
@@ -756,6 +766,7 @@ def recurring_etl(config_path: str) -> dict:
             summary["errors"].append({"reason": str(error)})
             raise
         finally:
+            summary["run_finished_at"] = datetime.now(VIETNAM).isoformat()
             summary["elapsed_seconds"] = round(time.monotonic() - started, 1)
             summary["queue"] = dict(db.execute("SELECT stage, COUNT(*) FROM job GROUP BY stage"))
             pending = db.execute(
@@ -796,6 +807,8 @@ def recurring_etl(config_path: str) -> dict:
             else:
                 summary["status"] = "no_new_reports"
             _save_json(run_dir / "summary.json", summary)
+            # Readers only see a finished receipt; an interrupted run retains the previous one.
+            _save_json(_isolated_path(config.qa_root, config.qa_root / "latest.json"), summary)
             logger.info(
                 "Recurring ETL %s. Run summary: %s", summary["status"], run_dir / "summary.json"
             )
@@ -803,8 +816,23 @@ def recurring_etl(config_path: str) -> dict:
             raise RuntimeError(
                 "Some CafeF or publication work remains incomplete; read summary.json"
             )
-        set_state(db, "last_completed_pipeline", today.isoformat())
+        if not scan_only:
+            set_state(db, "last_completed_pipeline", today.isoformat())
         return summary
+
+
+def initial_schedules(name: str, enabled: bool) -> list | None:
+    if not enabled:
+        return None
+    with get_client(sync_client=True) as client:
+        try:
+            deployment = client.read_deployment_by_name(f"{recurring_etl.name}/{name}")
+        except ObjectNotFound:
+            deployment = None
+    # Omit schedules on redeployment so Prefect preserves the operator's changes.
+    if deployment is not None and deployment.schedules:
+        return None
+    return [Cron("0 20 * * *", timezone=str(VIETNAM), slug="daily-20h-vietnam")]
 
 
 def main() -> None:
@@ -827,15 +855,11 @@ def main() -> None:
                 file=sys.stderr,
                 flush=True,
             )
-        schedules = (
-            [Cron("0 20 * * *", timezone=str(VIETNAM), slug="daily-20h-vietnam")]
-            if args.schedule
-            else None
-        )
         recurring_etl.serve(
             name=args.name,
             parameters={"config_path": str(path)},
-            schedules=schedules,
+            schedules=initial_schedules(args.name, args.schedule),
+            tags=[ADMIN_OPERATIONS_TAG],
             global_limit=1,
             limit=1,
             pause_on_shutdown=False,

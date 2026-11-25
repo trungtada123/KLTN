@@ -45,6 +45,7 @@
 .admin-detail-list > div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
 .admin-detail-list dt { color: var(--text-muted); font-size: 13px; }
 .admin-detail-list dd { margin: 0; text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
+.admin-detail-list .admin-snapshot-id { min-width: 0; overflow-wrap: anywhere; }
 .admin-scope-footer { display: flex; align-items: center; gap: 12px; padding: 18px 0; color: var(--text-muted); }
 .admin-scope-footer svg { flex: none; }
 .admin-scope-footer p { font-size: 12px; margin: 0; }
@@ -92,6 +93,34 @@
 .admin-source-panel .table-wrap { margin-top: 12px; }
 .admin-source-panel td small { display: block; color: var(--text-secondary); }
 .admin-source-pdf { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.admin-etl-controls {
+  margin: 18px 0;
+  padding: clamp(14px, 3vw, 20px);
+  border: 1px solid var(--border-main);
+  border-radius: 10px;
+  background: var(--bg-surface);
+}
+.admin-etl-controls h3 { margin: 0 0 14px; }
+.admin-etl-controls > p { margin: 12px 0 0; }
+.admin-etl-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 16px;
+  margin: 0 0 18px;
+}
+.admin-etl-metrics dt, .admin-etl-actions label { color: var(--text-secondary); font-size: 13px; }
+.admin-etl-metrics dd { margin: 4px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.admin-etl-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.admin-etl-actions label { display: grid; gap: 4px; }
+.admin-etl-actions input {
+  min-height: 40px;
+  padding: 5px 10px;
+  color: var(--text-main);
+  border: 1px solid var(--border-main);
+  border-radius: 6px;
+  background: var(--bg-surface);
+}
+.admin-etl-actions button { min-height: 40px; }
 .admin-service-steps { margin: 24px 0 0; font-size: 16px; }
 @media (max-width:900px) { .admin-access-layout { grid-template-columns: minmax(0,1fr); gap: 20px; margin-top: 20px; } .admin-scope-note { max-width: none; } .admin-overview-grid { grid-template-columns: minmax(0,1fr); } }
 @media (max-width:700px) { .admin-login-panel { padding: 22px; } .admin-principal { font-size: 12px; } .admin-header-actions { flex-wrap: wrap; gap: 10px; } .admin-status-banner { align-items: start; } .admin-status-banner > .secondary-button { font-size: 0; min-width: 44px; flex: none; padding: 12px; } .admin-status-banner > .secondary-button svg { width: 18px; height: 18px; } .admin-overview-grid .panel { padding: 18px; } .admin-metrics > div { padding-inline: 12px; } .admin-metrics dd { font-size: 23px; } .admin-detail-list > div { flex-wrap: wrap; gap: 4px 12px; } .admin-page .market-pagination { margin-inline: -14px; } .admin-section-nav button { min-height: 44px; } .admin-topbar-label { font-size: 11px; } }

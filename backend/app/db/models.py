@@ -58,6 +58,24 @@ class AdminLoginGateRecord(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class NewsWorkerRuntimeRecord(Base):
+    __tablename__ = "news_worker_runtime"
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    worker_id: Mapped[str | None] = mapped_column(String(32))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cycle_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    interval_seconds: Mapped[int | None] = mapped_column(Integer)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_id: Mapped[str | None] = mapped_column(String(32))
+    request_status: Mapped[str | None] = mapped_column(String(16))
+    requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_outcome: Mapped[str | None] = mapped_column(String(16))
+
+
 class MarketRuntimeRecord(Base):
     __tablename__ = "market_runtime"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -266,7 +284,9 @@ class MarketDataRevisionRecord(Base):
 class MarketEtlRunRecord(Base):
     __tablename__ = "market_etl_runs"
     __table_args__ = (
-        CheckConstraint("status IN ('running','complete','partial','failed')", name="ck_market_etl_status"),
+        CheckConstraint(
+            "status IN ('running','complete','partial','failed')", name="ck_market_etl_status"
+        ),
         Index("ix_market_etl_started", "started_at"),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)

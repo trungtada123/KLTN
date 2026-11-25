@@ -11,6 +11,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi import Path as PathParam
 
+from app.api.v1.admin_financial_etl import router as etl_router
 from app.core.admin_security import Admin
 from app.core.config import Settings, get_settings
 from app.core.operations_status import financial_observation
@@ -24,6 +25,7 @@ from app.integrations.financial_reports import (
 )
 
 router = APIRouter(prefix="/admin/financial", tags=["admin"])
+router.include_router(etl_router)
 Scope = Literal["separate", "consolidated", "combined", "unknown"]
 ETL_STATES = {"verified", "incomplete", "work_pending", "no_new_reports", "coalesced"}
 

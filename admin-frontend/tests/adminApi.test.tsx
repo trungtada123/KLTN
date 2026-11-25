@@ -47,6 +47,23 @@ describe("operator boundary",()=>{
     expect(mock.mock.calls[0]![1].headers["X-Admin-CSRF"]).toBe("session-csrf");
     expect(JSON.parse(mock.mock.calls[0]![1].body)).toEqual({tickers:["AAA"]});
   });
+  it("uses the audited operator routes for feed and schedule requests", async () => {
+    const mock = vi.fn(async () => new Response("{}"));
+    vi.stubGlobal("fetch", mock);
+    await adminApi.scanFinancial("session-csrf");
+    await adminApi.updateFinancialSchedule({ time: "21:30", enabled: false }, "session-csrf");
+    await adminApi.refreshRss("session-csrf");
+    expect(mock).toHaveBeenNthCalledWith(1, "/api/v1/admin/financial/etl/scan", expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "X-Admin-CSRF": "session-csrf" }), body: "{}",
+    }));
+    expect(mock).toHaveBeenNthCalledWith(2, "/api/v1/admin/financial/etl/schedule", expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "X-Admin-CSRF": "session-csrf" }),
+      body: JSON.stringify({ time: "21:30", enabled: false }),
+    }));
+    expect(mock).toHaveBeenNthCalledWith(3, "/api/v1/admin/news/refresh", expect.objectContaining({
+      method: "POST", headers: expect.objectContaining({ "X-Admin-CSRF": "session-csrf" }), body: "{}",
+    }));
+  });
   it("keeps unauthorized responses as errors for the login boundary",async()=>{
     vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response('{"detail":"Cần đăng nhập"}',{status:401})));
     await expect(adminApi.status()).rejects.toBeInstanceOf(AdminApiError);

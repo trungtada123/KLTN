@@ -1,6 +1,6 @@
 import json
 import logging
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -438,3 +438,43 @@ def test_failed_catchup_retries_same_run_without_losing_original_summary(tmp_pat
     assert len(scans) == 2 and scans[1].parent == scans[0]
     assert recurring._read_json(scans[0] / "summary.json")["status"] == "incomplete"
     assert recurring._read_json(scans[1] / "summary.json")["status"] == "no_new_reports"
+
+
+def test_manual_scan_skips_ocr_publish_and_pipeline_checkpoint(tmp_path, monkeypatch):
+    config = config_for(tmp_path, ocr="landingai", activate_command=["/not-used"])
+    now = datetime.now(recurring.VIETNAM)
+    ctx = SimpleNamespace(id="manual-scan", scheduled_start_time=now)
+    manifest(config, disclosure("a" * 64, status="review", verification="review"))
+
+    def collect(scan_config, path, day, audit):
+        assert scan_config.ocr is None
+        return {"discovery": {"complete": True}}
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("source-only scan must not run this step")
+
+    monkeypatch.setattr(recurring, "read_config", lambda _: config)
+    monkeypatch.setattr(recurring, "get_run_logger", lambda: logging.getLogger(__name__))
+    monkeypatch.setattr(recurring, "flow_run", ctx)
+    monkeypatch.setattr(recurring, "collect", collect)
+    monkeypatch.setattr(recurring, "process_jobs", forbidden)
+    monkeypatch.setattr(recurring, "activate", forbidden)
+    result = recurring.recurring_etl.fn("config.json", scan_only=True)
+    assert result["status"] == "work_pending"
+    assert result["queue"] == {"waiting_review": 1}
+    assert result["scan_only"] and result["ocr_budget_used"] == 0
+    assert result["run_finished_at"]
+    assert recurring._read_json(tmp_path / "latest.json")["pending_pdfs"][0]["ticker"] == "FPT"
+    with closing(recurring.open_state(tmp_path)) as db:
+        assert recurring.get_state(db, "last_completed_pipeline") is None
+
+
+def test_bootstrap_schedule_preserves_existing_prefect_schedule(monkeypatch):
+    deployment = SimpleNamespace(schedules=[{"active": False, "cron": "17 21 * * *"}])
+    client = SimpleNamespace(read_deployment_by_name=lambda _: deployment)
+    monkeypatch.setattr(recurring, "get_client", lambda **_: nullcontext(client))
+    assert recurring.initial_schedules("daily", True) is None
+    deployment.schedules.clear()
+    started = recurring.initial_schedules("daily", True)
+    assert started and started[0].cron == "0 20 * * *"
+    assert recurring.initial_schedules("daily", False) is None

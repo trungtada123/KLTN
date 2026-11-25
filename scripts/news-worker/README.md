@@ -32,6 +32,20 @@ Lượt đầu chạy ngay sau khởi động; lượt sau cách thời điểm 
 kiểm thử hoặc nhu cầu đã xác định; nghiệm thu hai lượt ở cấu hình 30 phút
 không được thay bằng hai lần gọi `--once` hay giảm interval rồi gọi là 30 phút.
 
+Nút **Thu RSS ngay** dùng cùng worker định kỳ và cùng PostgreSQL với Admin.
+Cập nhật schema tới `0023_news_worker_runtime` trở lên và khởi động lại worker
+để Admin quan sát được nhịp chạy. API chỉ nhận yêu cầu khi có xác nhận worker
+gần đây. Một yêu cầu đang chờ hoặc đang thu được dùng chung cho những lần
+bấm liên tiếp. Nếu lượt tự động đang chạy, Admin hiện lượt đó.
+Sau khi worker tắt đột ngột, worker thay thế có thể chờ hết thời hạn xác nhận
+của tiến trình trước. Lệnh Start đợi worker mới thực sự nhận quyền chạy.
+
+Lượt thu xếp riêng từ Admin giữ khoảng cách 60 giây với lượt thu trước và
+mốc tự động kế tiếp. Nếu lượt tự động đã gần tới hạn, worker gộp yêu cầu
+vào lượt tự động đó. Lượt thu do Admin xếp riêng giữ giờ tự động, có `scheduled: false` và
+`request_id` trong biên bản. Tiến trình `--once` dành cho kiểm thử giữ nguyên
+cách chạy riêng và dùng khóa thư mục hiện có.
+
 Collector giữ giới hạn tải bài, thời gian toàn lượt, số tải đồng thời và
 robots/nguồn cho phép. Kết nối PostgreSQL có connect timeout 5 giây, statement
 timeout 10 giây và lock timeout 5 giây. Bài chỉ được lưu nếu qua quy tắc nguồn,
