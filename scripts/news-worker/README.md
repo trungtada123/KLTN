@@ -1,8 +1,36 @@
-# Worker thu RSS định kỳ
+# Worker thu tin định kỳ
 
-Worker này chạy độc lập với web/API, chỉ lấy RSS từ nguồn đã đăng ký và tải
-bài hợp lệ. Không gọi Gemini, SearxNG, Telegram hoặc giao dịch. Tắt worker
-không xóa kho tin và không dừng chat. Khởi động web không tự bật worker.
+Worker chạy độc lập với web/API, thu tin từ RSS và kho công khai của nhà xuất
+bản. Worker News dùng HTTP đến nhà xuất bản và PostgreSQL. Lệnh Start.ps1 ở gốc
+repo bật worker cùng dự án khi News được bật. Cấu hình Docker dùng
+`infra/compose/docker-compose.rss.yml`. Lệnh dừng giữ kho tin để dùng lại.
+
+Luồng định kỳ dùng RSS CafeF (chứng khoán, doanh nghiệp, tài chính–ngân hàng,
+vĩ mô) và VnExpress Kinh doanh. Ngân sách tải xoay vòng theo nhà xuất bản,
+ưu tiên URL mới và các bài có dấu hiệu cập nhật. Trường hợp nguồn yêu cầu
+tạm dừng qua HTTP 429 hoặc HTTP 503 có `Retry-After`, API và worker ghi nhớ
+mốc được phép thử lại trong cache dùng chung. Kênh RSS Vietstock hiện dành
+cho tra cứu khi được yêu cầu hoặc khi kho chưa đủ bằng chứng.
+
+Worker gắn mã và chủ đề từ tiêu đề và nội dung bài trước khi giới hạn đoạn
+trích lưu kho. Chat tự động ưu tiên bằng chứng đủ dùng từ kho được cập nhật
+gần đây. Chọn Live hoặc yêu cầu rõ tìm trên web vẫn chạy bước tìm bổ sung.
+
+Khi khởi động, worker thu RSS rồi nạp bù 30 ngày gần nhất theo ngày đăng
+bài. VnExpress dùng các trang Kinh doanh có phân trang. CafeF dùng sitemap
+và chọn tối đa hai bài mỗi nhóm chủ đề mỗi ngày trên bốn nhóm tài chính.
+Worker đi qua các ngày trước khi tải thêm bài trong cùng ngày. Số đọc được
+phụ thuộc vào nguồn còn cung cấp URL và ngày xuất bản xác minh được. Kho này
+phục vụ tra cứu tin tài chính trong khoảng thời gian nạp, không phải bản sao
+đầy đủ của hai báo.
+
+Worker lưu tiến độ từng lô sau khi ghi PostgreSQL và tiếp tục khi khởi động
+lại. Sau khi xong hàng đợi đang dở, worker rà tiếp đến mốc mới để bù các bài
+xuất bản trong lúc hệ thống tắt. Kho lưu riêng ngày đăng và lúc bài lần đầu
+khả dụng trong Astro Fi.
+Lượt rà archive lặp lại mỗi 6 giờ sau khi xử lý xong. Khi danh mục hoặc bài
+gặp lỗi, worker ghi nhận lỗi và thử rà lại sau 15 phút. Giữ cả volume
+PostgreSQL lẫn volume trạng thái worker nếu cần tiếp tục đúng lô đang dở.
 
 Trên máy Windows/WSL đã chuẩn bị cho KLTN:
 
@@ -25,6 +53,7 @@ NEWS_WORKER_INTERVAL_SECONDS=1800
 NEWS_WORKER_MAX_ARTICLES=16
 NEWS_WORKER_CYCLE_TIMEOUT_SECONDS=60
 NEWS_WORKER_STATE_DIR=.runtime/news-worker
+NEWS_WORKER_ARCHIVE_ENABLED=true
 ```
 
 Lượt đầu chạy ngay sau khởi động; lượt sau cách thời điểm bắt đầu lượt trước
@@ -70,6 +99,8 @@ Mặc định thư mục private `D:\KLTN\.runtime\news-worker` gồm:
 - `started.json`: mốc bắt đầu worker.
 - `cycles.jsonl`: toàn bộ kết quả từng lượt, không chỉ lượt đạt.
 - `latest.json`: kết quả lượt hoàn tất gần nhất, có mốc lượt kế tiếp.
+- `archive-state.json`: hàng đợi và tiến độ của lượt rà archive.
+- `archive-latest.json`: kết quả lô archive gần nhất.
 - `worker.log`: stdout đã lọc và thông báo vận hành.
 
 Status kiểm tiến trình thật, không suy từ file lock/receipt. Nhật ký tách

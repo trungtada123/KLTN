@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from app.api.v1 import auth
+from app.api.v1 import auth, portfolio
 from app.core import account_identity, session_identity
 from app.core.config import Settings
 from app.db.models import AccountLoginRecord, AccountSessionRecord, Base, UserRecord
@@ -40,6 +40,7 @@ def accounts(monkeypatch, tmp_path):
 
     app = FastAPI()
     app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(portfolio.router, prefix="/api/v1")
     app.dependency_overrides[get_db] = database
     yield SimpleNamespace(app=app, settings=settings, db=factory, client=TestClient(app))
     engine.dispose()
@@ -58,6 +59,23 @@ def register(accounts, username="lan_nguyen", password=PASSWORD):
 
 def login(client, username="lan_nguyen", password=PASSWORD):
     return client.post("/api/v1/auth/login", json={"username": username, "password": password})
+
+
+def test_portfolio_ai_consent_persists_per_account_and_can_be_revoked(accounts):
+    client = accounts.client
+    path = "/api/v1/portfolio/chat/consent"
+    assert client.get(path).status_code == 401
+    created = register(accounts)
+    owner = created.json()["user"]["id"]
+    assert client.get(path).json() == {"allowed": False}
+    assert client.put(path, json={"allowed": True}).status_code == 409
+    headers = {"X-AstroFi-Expected-Account": owner}
+    assert client.put(path, json={"allowed": True}, headers=headers).json() == {"allowed": True}
+    second = TestClient(accounts.app)
+    assert login(second).status_code == 200
+    assert second.get(path).json() == {"allowed": True}
+    assert second.put(path, json={"allowed": False}, headers=headers).json() == {"allowed": False}
+    assert client.get(path).json() == {"allowed": False}
 
 
 def test_register_auto_login_logout_and_second_browser_without_email_service(accounts):

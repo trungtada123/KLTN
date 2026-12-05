@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.query.application.answer_synthesis import (
-    market_difference_conclusion, market_intraday_conclusion, synthesize_answer,
+    market_dated_close_conclusion, market_difference_conclusion, market_intraday_conclusion,
+    synthesize_answer,
 )
 from app.contexts.query.application.answer_synthesis_evidence import (
     market_empty_message, summary_is_limited, synthesis_evidence,
@@ -62,6 +63,7 @@ from app.contexts.query.application.news_routing import (
     bounded_news_plan,
     explicit_archive_facts,
     ground_disclosure_plan,
+    mixed_publisher_news_clause,
     should_ground_news_request,
     split_news_time_scopes,
 )
@@ -76,6 +78,9 @@ from app.contexts.query.application.progress import report_progress
 from app.contexts.query.application.query_plan import FINANCIAL_MULTI_POINT_FORMULAS, QueryPlan, QueryTask
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
+    bind_collector_close_lookup,
+    bind_dated_market_refresh,
+    bind_verified_balance_lookup,
     independent_financial_news,
     recover_financial_equality,
     recover_independent_sources,
@@ -86,6 +91,7 @@ from app.contexts.query.application.query_recovery import (
     recover_market_session_range,
     recover_revenue_choice,
 )
+from app.contexts.news.application.source_status import dated_publisher_answer_supported
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
     GeminiUnavailable,
@@ -260,6 +266,8 @@ def owned_plan_history(db: Session, conversation_id: str, current_turn_id: str) 
     # No saved answer prose or selected source text goes back into the router.
     history = []
     for turn in turns:
+        if (turn.request_options or {}).get("portfolio_context"):
+            continue
         response = turn.response or {}
         item = {"question": turn.question, "plan": response.get("query_plan")}
         selected = (turn.request_context or {}).get("context", {}).get("document_id")
@@ -1000,6 +1008,7 @@ async def execute_owned_ai_query(
     market_service,
     now=None,
     news_replay=None,
+    isolated: bool = False,
 ) -> dict:
     started = time.monotonic()
     deadline = min(
@@ -1016,7 +1025,7 @@ async def execute_owned_ai_query(
         "dataset_snapshot_id": "not_queried",
     }
     try:
-        history = owned_plan_history(db, conversation_id, current_turn_id)
+        history = [] if isolated else owned_plan_history(db, conversation_id, current_turn_id)
         arguments = dict(
             now=clock,
             question=request.question,
@@ -1077,6 +1086,11 @@ async def execute_owned_ai_query(
             if plan is None and pending is None and not request.options.force_refresh else None
         )
         plan = plan or dated_close_plan
+        current_close_plan = (
+            recover_literal_market_quote(request.question, context)
+            if isolated and plan is None and pending is None else None
+        )
+        plan = plan or current_close_plan
         comparison_recovery_plan = (
             recover_market_close_comparison(request.question, context)
             if plan is None and pending is None and not request.options.force_refresh else None
@@ -1107,6 +1121,8 @@ async def execute_owned_ai_query(
                 plan = bind_multi_point_financial(request.question, context)
             if plan is None and pending is None:
                 plan = bind_explicit_accounting_question(request.question, context)
+            if plan is None and pending is None:
+                plan = bind_verified_balance_lookup(request.question, context)
             if plan is None and pending is None and financial_ai:
                 financial_addendum = split_financial_breakdown_addendum(request.question, context)
             if plan is None and financial_addendum is None:
@@ -1276,19 +1292,24 @@ async def execute_owned_ai_query(
             tasks = []
             for task in plan.tasks:
                 if task.service == "market" and task.constraints.source_mode in {"auto", "live"}:
-                    updates = {"constraints": task.constraints.model_copy(update={"refresh": True})}
-                    if task.operation == "query" and not (task.entities and task.metrics):
+                    if task.operation == "query":
                         # A confirmed ticker and metric scope the source refresh;
                         # the original question still drives SQL generation.
-                        explicit = recover_literal_market_quote(task.interpreted_question, context)
-                        if explicit:
-                            target = explicit.tasks[0]
-                            updates.update(entities=target.entities, metrics=target.metrics)
-                    task = task.model_copy(update=updates)
+                        task = bind_dated_market_refresh(
+                            task, context,
+                            question=request.question if len(plan.tasks) == 1 else None,
+                        )
+                        if not (task.entities and task.metrics):
+                            explicit = recover_literal_market_quote(task.interpreted_question, context)
+                            if explicit:
+                                target = explicit.tasks[0]
+                                task = task.model_copy(update={"entities": target.entities, "metrics": target.metrics})
+                    task = task.model_copy(update={"constraints": task.constraints.model_copy(update={"refresh": True})})
                 tasks.append(task)
             plan = plan.model_copy(update={"tasks": tasks})
         scoped_recovery = (
             scoped_session_range or dated_close_plan is not None
+            or current_close_plan is not None
             or recovered_mixed or recovered_comparison or recovered_independent
         )
         plan = question_led_market_plan(plan, scoped_close=scoped_recovery)
@@ -1337,6 +1358,17 @@ async def execute_owned_ai_query(
             task.entity_dependency.source_task_id: task.entity_dependency
             for task in plan.tasks if task.entity_dependency is not None
         }
+        collector_lookup = None
+        if (
+            plan.action == "execute" and not request.options.force_refresh
+            and request.context.as_of is None and request.dataset_snapshot_id is None
+            and (plan.services == ["market"] or set(plan.services) == {"market", "news"})
+            and sum(task.service == "market" for task in plan.tasks) == 1
+            and not any(task.depends_on or task.missing_fields for task in plan.tasks)
+        ):
+            collector_lookup = bind_collector_close_lookup(
+                request.question, context, mixed="news" in plan.services,
+            )
 
         async def market(task, dependencies):
             if recovered_mixed and task.operation == "query":
@@ -1357,6 +1389,8 @@ async def execute_owned_ai_query(
                 recovery["fallback_close"] = close_fallback.model_copy(update={"task_id": task.task_id})
             if task.task_id in endpoint_contracts:
                 recovery["endpoint_contract"] = endpoint_contracts[task.task_id]
+            if task.operation == "query" and collector_lookup and not scoped_session_range:
+                recovery["collector_lookup"] = collector_lookup
             response = await market_service.execute(
                 task,
                 user_id=user_id,
@@ -1399,6 +1433,16 @@ async def execute_owned_ai_query(
                 news_replay["as_of"] if news_replay and not request.dataset_snapshot_id else clock
             )
             replay = news_replay if news_replay and not request.dataset_snapshot_id else None
+            literal_question = task.interpreted_question
+            if not continued_news and not bound_dividend:
+                if len(plan.tasks) == 1:
+                    literal_question = plan.original_question
+                elif set(plan.services) == {"market", "news"} and sum(
+                    item.service == "news" for item in plan.tasks
+                ) == 1:
+                    literal_question = (
+                        mixed_publisher_news_clause(plan.original_question, task) or literal_question
+                    )
             # Independent DB session: News commits cannot interfere with the
             # conversation or parallel Market read-only transaction.
             with Session(db.get_bind(), autoflush=False, expire_on_commit=False) as news_db:
@@ -1414,11 +1458,7 @@ async def execute_owned_ai_query(
                     as_of=source_boundary,
                     snapshot_id=request.dataset_snapshot_id,
                     top_k=request.options.top_k,
-                    literal_question=(
-                        task.interpreted_question
-                        if continued_news or bound_dividend or len(plan.tasks) != 1
-                        else plan.original_question
-                    ),
+                    literal_question=literal_question,
                 )
                 if replay:
                     if request.context.as_of and request.context.as_of < replay["as_of"]:
@@ -1440,7 +1480,9 @@ async def execute_owned_ai_query(
                         }
                     )
                 result = await answer_news_request(
-                    domain_request, news_db, user_id, planned_query=query
+                    domain_request, news_db, user_id,
+                    planned_query=query, force_refresh=task.constraints.refresh,
+                    ranking_question=plan.original_question if len(plan.tasks) == 1 else literal_question,
                 )
                 if task.constraints.compare_previous and isinstance(
                     research := result.get("_news_research"),
@@ -1478,7 +1520,7 @@ async def execute_owned_ai_query(
                 # Only this News section enters synthesis, never a mixed PDF
                 # question/answer. Public cache is disabled for owned requests.
                 result = await synthesize_news_result(
-                    request.question if continued_news else task.interpreted_question,
+                    request.question if continued_news else query.question,
                     result,
                     gateway,
                     user_id=user_id,
@@ -1521,12 +1563,16 @@ async def execute_owned_ai_query(
                     "Chưa cập nhật được nguồn tin trên web trong lượt này. "
                     "Kho đã lưu chưa có bài phù hợp để trả lời phần được hỏi."
                 )
+            discovery_required = source_status in {"partial", "failed"} and not dated_publisher_answer_supported(
+                result, source_ids=query.source_ids, requested_day=query.requested_day if query.explicit_window else None,
+                question=request.question, force_refresh=request.options.force_refresh or task.constraints.refresh,
+            )
             return {
                 **result,
                 "status": "unavailable"
                 if unavailable
                 else "complete"
-                if result.get("status") == "success" and source_status not in {"partial", "failed"}
+                if result.get("status") == "success" and not discovery_required
                 else "partial"
                 if result.get("claims") or compared_previous and source_status == "partial"
                 else "source_limited",
@@ -1848,6 +1894,7 @@ async def execute_owned_ai_query(
             )
             market_conclusion = (
                 market_intraday_conclusion(market_evidence) or market_difference_conclusion(market_evidence)
+                or market_dated_close_conclusion(synthesis_question, market_evidence)
             )
             market_note = "\n\nCó số liệu. Phần nhận xét chưa hoàn tất."
             if standalone_lookup:

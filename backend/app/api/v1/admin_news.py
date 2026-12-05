@@ -215,6 +215,7 @@ def news_sources(
             source_id = row["source_id"]
             source = SOURCE_BY_ID.get(source_id)
             row["rss_configured"] = bool(source and source.feed_urls)
+            row["rss_scheduled"] = bool(source and source.scheduled_rss and source.feed_urls)
             for channel in ("rss_worker", "live_rss"):
                 row[channel] = news_observation(observed.get((channel, source_id)), now=now)
         search_providers = [

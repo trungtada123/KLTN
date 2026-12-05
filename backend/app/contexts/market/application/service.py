@@ -4,52 +4,13 @@ from datetime import datetime
 from decimal import Decimal
 
 from app.contexts.market.application.ports import MarketDataProvider
+from app.contexts.market.application.technical_series import technical_series
 from app.contexts.market.domain.models import PriceBar, TechnicalSnapshot
 
 
-def _ema(values: list[Decimal], period: int) -> list[Decimal]:
-    if not values:
-        return []
-    multiplier = Decimal(2) / Decimal(period + 1)
-    result = [values[0]]
-    for value in values[1:]:
-        result.append((value - result[-1]) * multiplier + result[-1])
-    return result
-
-
 def calculate_technicals(bars: list[PriceBar]) -> TechnicalSnapshot:
-    closes = [bar.close for bar in bars]
-    sma20 = sum(closes[-20:]) / Decimal(20) if len(closes) >= 20 else None
-    sma50 = sum(closes[-50:]) / Decimal(50) if len(closes) >= 50 else None
-    sma200 = sum(closes[-200:]) / Decimal(200) if len(closes) >= 200 else None
-    rsi14: Decimal | None = None
-    if len(closes) >= 15:
-        changes = [closes[i] - closes[i - 1] for i in range(len(closes) - 14, len(closes))]
-        gain = sum((max(change, Decimal(0)) for change in changes), Decimal(0)) / Decimal(14)
-        loss = sum((max(-change, Decimal(0)) for change in changes), Decimal(0)) / Decimal(14)
-        rsi14 = (
-            Decimal(100) if loss == 0 else Decimal(100) - Decimal(100) / (Decimal(1) + gain / loss)
-        )
-    ema12, ema26 = _ema(closes, 12), _ema(closes, 26)
-    macd_series = [left - right for left, right in zip(ema12, ema26, strict=True)]
-    signal_series = _ema(macd_series, 9)
-    return_1d = (closes[-1] / closes[-2] - 1) * 100 if len(closes) >= 2 else None
-    volatility20: Decimal | None = None
-    if len(closes) >= 21:
-        returns = [closes[i] / closes[i - 1] - 1 for i in range(len(closes) - 20, len(closes))]
-        mean = sum(returns) / Decimal(len(returns))
-        variance = sum((value - mean) ** 2 for value in returns) / Decimal(len(returns))
-        volatility20 = variance.sqrt() * Decimal(252).sqrt() * 100
-    return TechnicalSnapshot(
-        sma20=sma20,
-        sma50=sma50,
-        sma200=sma200,
-        rsi14=rsi14,
-        macd=macd_series[-1] if macd_series else None,
-        signal=signal_series[-1] if signal_series else None,
-        return_1d=return_1d,
-        volatility20=volatility20,
-    )
+    series = technical_series(bars)
+    return series[-1] if series else TechnicalSnapshot(None, None, None, None, None, None, None, None)
 
 
 class MarketService:

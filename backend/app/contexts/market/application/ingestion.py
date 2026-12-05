@@ -7,11 +7,11 @@ from datetime import UTC, datetime
 
 from app.contexts.market.application.ports import MarketDataProvider
 from app.contexts.market.application.service import calculate_technicals
+from app.contexts.market.infrastructure.feature_builds import get_feature_build
 from app.contexts.market.domain.models import PriceBar
 from app.db.models import (
     InstrumentRecord,
     MarketDataRevisionRecord,
-    MarketFeatureBuildRecord,
     MarketFeatureRecord,
     MarketFundamentalRecord,
     PriceBarRecord,
@@ -114,27 +114,7 @@ def ingest_market_snapshot(
     fundamentals_inserted = 0
     quote_events_inserted = 0
     features_inserted = 0
-    feature_config_hash = _content_hash({"feature_set_version": "technical-v1"})
-    feature_build = session.scalar(
-        select(MarketFeatureBuildRecord).where(
-            MarketFeatureBuildRecord.feature_set_version == "technical-v1",
-            MarketFeatureBuildRecord.input_revision_set_hash == source_hash,
-            MarketFeatureBuildRecord.config_hash == feature_config_hash,
-        )
-    )
-    if feature_build is None:
-        feature_build = MarketFeatureBuildRecord(
-            id="mfb_"
-            + _content_hash({"revision": source_hash, "config": feature_config_hash})[:28],
-            feature_set_version="technical-v1",
-            input_revision_set_hash=source_hash,
-            config_hash=feature_config_hash,
-            code_commit="market-service-v1",
-            status="published",
-            published_at=retrieved,
-        )
-        session.add(feature_build)
-        session.flush()
+    feature_build = get_feature_build(session, source_hash, retrieved, published=True)
     for ticker, instrument in instruments.items():
         for bar in histories[ticker]:
             exists = session.scalar(

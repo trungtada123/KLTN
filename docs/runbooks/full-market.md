@@ -29,7 +29,7 @@ checkout hiện tại, không cần chép đường dẫn Python/WSL từ máy t
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup.ps1
 # Mở .env bằng trình soạn thảo và điền hai khóa SSI; không đưa khóa lên Git.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start.ps1 -DisableFinancialReports
 # Sau khi dùng xong:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Stop.ps1
 ```
@@ -47,8 +47,8 @@ không nhập OTP Trading để chạy collector. Sau khi sửa `.env`, dừng v
 
 Lần đầu, `backfilling` với số mã tăng dần là bình thường. Biểu đồ ghim snapshot
 chỉ mở được khi đã công bố tập lịch sử tương ứng.
-Thời gian phụ thuộc hạn mức và mạng. Phép đo database rỗng trên máy kiểm tra là
-khoảng 8 phút 27 giây cho 1.517 cổ phiếu; đây không phải cam kết thời gian cho máy khác.
+Thời gian phụ thuộc số mã, số trang dữ liệu và hạn mức SSI. Web hiển thị tiến độ
+trong lúc nạp. Lần chạy đầu với kho cũ sẽ đối chiếu lại mốc đầu lịch sử.
 
 Nếu dùng PostgreSQL tự quản, tự bật dịch vụ trước Start. Start chỉ tự bật
 PostgreSQL mà Setup đã đánh dấu quản lý. Có thể dùng database từ xa bằng
@@ -88,21 +88,39 @@ nhưng hiển thị số dòng bị loại; receipt là partial và manifest ghi
 chất lượng cùng hash vùng cách ly. Không gọi đây là đủ mọi phiên từ nguồn.
 Nếu tất cả dòng đều sai, mã vẫn retry, không được biến thành no_data.
 
-Mặc định 3 request/giây, 4 tác vụ đồng thời, lịch sử 400 ngày lịch, tải chồng
-7 ngày, đối soát toàn bộ mỗi 7 ngày và khám phá lại danh mục mỗi 6 giờ.
-Sau 15:15, kiểm tra lại dữ liệu đóng phiên mỗi 60 phút trong cửa sổ 240 phút,
-đề phòng nguồn công bố hoặc sửa nến chậm. Hai biến tương ứng là
-`MARKET_CLOSE_RECHECK_MINUTES` và `MARKET_CLOSE_GRACE_MINUTES`. Trước 15:15
-không chốt phiên đang mở; ngoài cửa sổ này không tải lại cùng cutoff liên tục.
+Lịch sử nến ngày bắt đầu từ `MARKET_HISTORY_START` (mặc định 01/01/2022). Mã niêm yết
+sau ngày này bắt đầu từ phiên có dữ liệu của SSI. Mỗi mã lưu ngày đã kiểm đến.
+Khi khởi động lại, collector đọc từ mốc đã kiểm, lùi thêm 7 ngày để bù các phiên
+bị bỏ lỡ và nhận điều chỉnh. Mặc định đối soát toàn khoảng mỗi 7 ngày. Cấu hình
+REST mặc định là 3 request/giây với tối đa 4 tác vụ đồng thời.
+
+Sau 15:15 giờ Việt Nam, bộ thu xét phiên vừa đóng. Index Summary của SSI xác nhận
+ngày có phiên. Ngày nghỉ giữ dữ liệu của phiên có giá gần nhất và không tạo nến
+mới. Nếu VN-Index đã có phiên mà SSI chưa trả nến của phiên đó, bộ thu giữ bản
+đã công bố và tiếp tục đối chiếu. Cửa sổ đối chiếu mặc định là 240 phút, giãn cách
+60 phút, cấu hình bằng `MARKET_CLOSE_GRACE_MINUTES` và `MARKET_CLOSE_RECHECK_MINUTES`.
+Quan sát `target_history_end` và `history_end` trong API trạng thái để phân biệt
+ngày hệ thống đang xét với ngày đã được SSI xác nhận có phiên.
+
+Trong phiên, WebSocket nhận giao dịch mới, còn Web làm mới bảng giá mỗi 60 giây.
+Khi kết nối lại trong phiên, worker bù giá đóng cửa theo nến 1 phút đã hoàn tất
+của ngày đó qua REST và lưu kênh riêng. Lượt bù chạy theo hạn mức, nên khi có
+nhiều mã sẽ cần hơn một phút. Lịch sử nhiều ngày bị gián đoạn được bù bằng nến
+ngày. Phần bù trong phiên không dựng lại từng giao dịch đã mất hoặc các nến
+phút của những ngày trước. Khi SSI có nến ngày, giá đóng cửa chính thức ưu tiên
+hơn giá trong phiên của cùng ngày.
 Điều chỉnh các biến `MARKET_*` trong `.env.example` theo hạn mức tài khoản.
 HTTP 429 dùng cooldown chung; lỗi có retry/backoff. Không tạo collector theo
 mỗi người xem: API giám sát tiến trình con, PostgreSQL advisory lock chọn một leader.
 
 ## Nguồn và phạm vi
 
-Danh mục lấy toàn bộ mã được SSI xác nhận `stockType=Stock` trên HOSE/HNX/UPCOM.
-Không lấy phái sinh, trái phiếu, chứng quyền, quỹ/ETF, chỉ số hay mã chưa xác định
-loại tài sản. Không gọi danh sách chỉ số và không mở stream chỉ số/phái sinh.
+Danh mục đọc ba sàn HOSE/HNX/UPCOM. Collector ưu tiên `stockType=Stock`. Khi SSI
+để trống trường này, collector dùng thông tin niêm yết kết hợp mã ngành ICB
+của doanh nghiệp, đồng thời loại các mã có dấu hiệu quỹ, ETF, chứng quyền hoặc
+có ngày đáo hạn. Manifest ghi rõ căn cứ phân loại. Mã thiếu căn cứ giữ nguyên
+trạng thái chưa xác định. Bộ thu dùng VN-Index để xác nhận phiên, không lưu
+chỉ số vào danh mục cổ phiếu.
 Khi danh sách một sàn còn mã chưa phân loại, `discovery_state=limited` cho
 biết bộ thu đang đối chiếu danh sách cổ phiếu đã công bố với dữ liệu cùng sàn.
 Ưu tiên masterdata của phiên đã đóng. Nếu SSI xác nhận phiên đó chưa có

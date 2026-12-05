@@ -8,7 +8,7 @@ import re
 from decimal import Decimal, localcontext
 from time import monotonic
 
-from app.contexts.market.application.price_request import fold_price_text
+from app.contexts.market.application.price_request import fold_price_text, parse_price_request
 from app.contexts.query.application.answer_synthesis_evidence import (
     summary_is_limited,
     synthesis_evidence,
@@ -413,6 +413,29 @@ def market_difference_conclusion(evidence: list[dict]) -> str | None:
     shown = _display_amount(difference, unit)
     label = "metric" if wide else "ticker"
     return f"{high[label]} cao hơn {low[label]} {shown}."
+
+
+def market_dated_close_conclusion(question: str, evidence: list[dict]) -> str | None:
+    """Compare two verified daily closes when the result itself proves the day and unit."""
+    cue = parse_price_request(question)
+    if (
+        not cue.explicit_close or cue.requested_date is None or len(evidence) != 2
+        or not re.search(r"\b(?:so sanh|cao hon|compare|higher)\b", fold_price_text(question))
+    ):
+        return None
+    day = cue.requested_date.strftime("%d/%m/%Y")
+    if any(
+        fact.get("verification") != "read_only_sql_execution"
+        or _market_measures(fact) != {"price_bars.close"}
+        or _market_sql_unit(fact.get("unit") or "") != "đồng/cổ phiếu"
+        or not any(dimension.get("value") == day for dimension in fact.get("row_dimensions", ()))
+        for fact in evidence
+    ):
+        return None
+    try:
+        return _market_column_compare(*evidence, magnitude=False)
+    except (ArithmeticError, TypeError, ValueError):
+        return None
 
 
 def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:

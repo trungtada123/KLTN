@@ -167,6 +167,20 @@ def test_stale_worker_never_looks_live_and_abandoned_request_is_interrupted(
         assert state["request"]["status"] == "interrupted"
 
 
+def test_archive_lease_keeps_manual_rss_request_queued(database):
+    control = NewsWorkerControl(database, interval_seconds=1800, cycle_timeout_seconds=60)
+    assert control.tick(20, archive_due=True) is None
+    archive = control.tick(300, archive_due=True)
+    assert archive.archive and archive.request_id is None
+    with database.begin() as db:
+        request = queue_worker_refresh(db)
+    control.finish("ok")
+    manual = control.tick(300, archive_due=True)
+    assert not manual.archive and manual.request_id == request["request_id"]
+    control.finish("ok")
+    assert control.tick(0, archive_due=True).scheduled
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("old_keeps_lease", [False, True])
 async def test_replacement_waits_only_until_original_lease_deadline(

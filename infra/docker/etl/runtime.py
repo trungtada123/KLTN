@@ -10,6 +10,7 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parent
 STATE = Path("/var/lib/astrofi/financial-etl")
 RELEASE = Path("/srv/financial/release")
+BUILD_BUNDLE = Path("/srv/financial/build-bundle")
 WORKER_PYTHON = "/var/lib/astrofi/financial-worker/venv/bin/python"
 DEPLOYMENT_NAME = "docker"
 FLOW_NAME = "financial-etl-recurring"
@@ -50,7 +51,7 @@ def serve() -> None:
     STATE.mkdir(parents=True, exist_ok=True)
     web = STATE / "web.json"
     _save_json(web, {
-        "worker_python": WORKER_PYTHON,
+        "worker_python": str(ROOT / "preview-worker-python"),
         "embedding_cache": os.environ["SENTENCE_TRANSFORMERS_HOME"],
         "tokenizer_cache": os.environ["TIKTOKEN_CACHE_DIR"],
         "state_root": str(STATE / "web"),
@@ -63,7 +64,7 @@ def serve() -> None:
         "qa_root": str(STATE),
         "archive": str(STATE / "archive"),
         "issuer_catalog": str(ROOT / "issuers.json"),
-        "base_bundle": str(RELEASE / "bundle"),
+        "base_bundle": str(BUILD_BUNDLE),
         "reference_release": str(RELEASE / "release.json"),
         "backend_python": "/opt/venv/bin/python",
         "research_python": WORKER_PYTHON,

@@ -7,7 +7,7 @@ const session = vi.hoisted(() => ({
   enabled: null as boolean | null,
   pending: true,
   error: null as string | null,
-  user: null,
+  user: null as { id: string } | null,
   refresh: vi.fn(),
 }));
 const draft = vi.hoisted(() => vi.fn(() => ""));
@@ -33,6 +33,7 @@ afterEach(() => {
   session.enabled = null;
   session.pending = true;
   session.error = null;
+  session.user = null;
   draft.mockClear();
 });
 
@@ -73,5 +74,16 @@ describe("chat session ownership gate", () => {
     session.pending = false;
     expect(render()).toContain("Câu hỏi của bạn");
     expect(draft).toHaveBeenCalledOnce();
+  });
+
+  it("shows the signed-in portfolio button beside the report catalog", () => {
+    session.enabled = true;
+    session.pending = false;
+    session.user = { id: "owner" };
+    const markup = render();
+    expect(markup).toContain("Dùng danh mục của tôi");
+    expect(markup).toContain("Báo cáo đang có");
+    expect(markup).not.toContain("Thời điểm và nguồn tin");
+    expect(markup).not.toContain("Tùy chọn tổng hợp cuối khả dụng");
   });
 });

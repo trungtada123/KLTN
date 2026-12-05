@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -9,6 +9,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -117,6 +118,14 @@ class MarketLatestQuoteRecord(Base):
     channel: Mapped[str] = mapped_column(String(24))
 
 
+class MarketSessionReferenceRecord(Base):
+    __tablename__ = "market_session_references"
+    instrument_id: Mapped[str] = mapped_column(ForeignKey("instruments.id"), primary_key=True)
+    trading_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    reference_price: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class UserRecord(Base):
     __tablename__ = "users"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -134,6 +143,7 @@ class AccountLoginRecord(Base):
     )
     username: Mapped[str] = mapped_column(String(40), unique=True)
     password_hash: Mapped[str] = mapped_column(String(255))
+    portfolio_ai_consented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AccountSessionRecord(Base):

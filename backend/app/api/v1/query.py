@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -29,7 +30,9 @@ from app.api.v1.credentials import Vault, request_vault, start_fcdata_session
 from app.api.v1.financial_reports import Identity, conversation_report_owner
 from app.api.v1.market import provider as market_provider
 from app.api.v1.news_query import answer_news_request
+from app.api.v1.portfolio import PortfolioAnalysisRequest, _analysis_overview
 from app.contexts.identity.application.credential_vault import ProviderService
+from app.contexts.identity.application.portfolio_ai_consent import portfolio_ai_allowed
 from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.market.application.service import MarketService
 from app.contexts.market.infrastructure.live_price_data import (
@@ -53,6 +56,19 @@ from app.contexts.news.infrastructure.models import (
     NewsSourceRecord,
     SourceDocumentRecord,
 )
+from app.contexts.portfolio.application.analysis import analyze_portfolio
+from app.contexts.portfolio.application.chat import (
+    PLANNER_ERRORS,
+    PrivatePortfolioQuestion,
+    plan_portfolio_chat,
+    portfolio_reply,
+    run_portfolio_analysis,
+)
+from app.contexts.portfolio.application.chat_synthesis import (
+    portfolio_model_context,
+    synthesize_portfolio_chat,
+)
+from app.contexts.portfolio.application.holding_news import read_chat_holding_news
 from app.contexts.query.application.conversation_history import (
     TURN_CONTEXT_AVAILABLE,
     ConversationConflict,
@@ -449,6 +465,7 @@ class QueryOptions(BaseModel):
     financial_followup: FinancialFollowup | None = None
     financial_new_question: bool = False
     plan_followup: PlanFollowup | None = None
+    portfolio_account: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class QueryRequest(BaseModel):
@@ -491,6 +508,7 @@ class QueryResponse(BaseModel):
     clarification: dict | None = None
     synthesis: QuerySynthesis | None = None
     financial_summary: FinancialCalculationSummary | None = None
+    portfolio: dict | None = None
 
 
 async def _query_market(
@@ -1462,7 +1480,9 @@ async def _resume_verified_financial_comparison(
     )
 
 
-async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_id, http_request):
+async def _execute_owned_plan(
+    request, vault, db, user_id, reports, owner, turn_id, http_request, *, isolated=False,
+):
     from app.contexts.query.infrastructure.ai_query_runtime import execute_owned_ai_query
     from app.contexts.query.infrastructure.market_task_service import (
         MarketRefreshCoordinator,
@@ -1591,10 +1611,193 @@ async def _execute_owned_plan(request, vault, db, user_id, reports, owner, turn_
             market_service=market,
             now=clock() if callable(clock) else None,
             news_replay=getattr(state, "ai_news_replay", None) if state else None,
+            isolated=isolated,
         )
         return QueryResponse.model_validate(result)
     finally:
         await market.close()
+
+
+async def _execute_portfolio_chat(request, vault, db, reports, owner, turn_id, http_request):
+    """Read SSI once, then pass only a generated public lookup to the existing plan."""
+    user_id = owner.user_id
+    account = request.options.portfolio_account
+    private = {"status": "clarify", "answer": ""}
+    context = None
+
+    async def add_insight(public_answer=""):
+        if not context or not portfolio_ai_allowed(db, user_id):
+            return
+        report_progress("portfolio_synthesis", "running", "AI đang đối chiếu với danh mục")
+        try:
+            insight = await synthesize_portfolio_chat(
+                request.question, user_id, context,
+                news=private.get("news", {}), public_answer=public_answer,
+            )
+        except PLANNER_ERRORS:
+            insight = None
+        if insight:
+            private["insight"] = insight
+        report_progress(
+            "portfolio_synthesis", "completed" if insight else "warning",
+            "Đã tổng hợp theo danh mục" if insight else "Hiển thị kết quả đã đối chiếu",
+        )
+    report_progress("portfolio_plan", "running", "AI đang lập kế hoạch", agents=["portfolio"])
+    try:
+        spec = await plan_portfolio_chat(request.question, user_id)
+    except PrivatePortfolioQuestion:
+        private["answer"] = (
+            "Bạn hãy hỏi lại chỉ nêu nội dung muốn xem và bỏ thông tin tài khoản, "
+            "số tiền hoặc số lượng cá nhân."
+        )
+        spec = None
+    except PLANNER_ERRORS:
+        private.update(
+            status="unavailable",
+            answer="AI chưa lập được kế hoạch. Bạn có thể thử lại hoặc mở trang Danh mục.",
+        )
+        spec = None
+    if spec is not None:
+        private["plan"] = spec.model_dump(mode="json", exclude_none=True)
+        private["model"] = get_settings().gemini_model
+    report_progress(
+        "portfolio_plan", "completed" if spec is not None else "warning",
+        "Đã lập kế hoạch" if spec is not None else "Chưa lập được kế hoạch",
+        agents=["portfolio"],
+    )
+    if spec is not None and spec.status != "ready":
+        if spec.status == "clarify":
+            private["answer"] = "Bạn muốn xem phần nào của danh mục hoặc cần tra mã nào?"
+        else:
+            private["status"], private["answer"] = portfolio_reply({}, spec, None)
+    if spec is not None and spec.status == "ready":
+        ticker = spec.ticker
+        if spec.uses_portfolio:
+            report_progress("portfolio", "running", "Đang đọc danh mục SSI")
+            try:
+                session_id = vault.latest_authenticated_session_id(user_id, ProviderService.TRADING)
+                async with asyncio.timeout(12):
+                    source = await _analysis_overview(
+                        PortfolioAnalysisRequest(
+                            source="live" if session_id else "saved",
+                            session_id=session_id,
+                            account_no=account,
+                        ),
+                        Response(), vault, user_id,
+                    )
+                analysis = analyze_portfolio(source)
+                snapshot = source["snapshot"]
+                private.update(
+                    source="live" if session_id else "saved", as_of=snapshot.get("as_of"),
+                )
+                if spec.top_holding:
+                    ticker = (analysis.get("top_holding") or {}).get("ticker")
+                    if not (
+                        isinstance(ticker, str) and re.fullmatch(r"[A-Z][A-Z0-9]{2,3}", ticker)
+                    ):
+                        ticker = None
+                private["status"], private["answer"] = run_portfolio_analysis(
+                    analysis, spec, ticker,
+                )
+                context = portfolio_model_context(analysis, spec, ticker)
+                if spec.all_holdings_news:
+                    report_progress(
+                        "portfolio_news", "running", "Đang đọc và chọn sự kiện doanh nghiệp",
+                        agents=["news"],
+                    )
+                    try:
+                        private["news"] = await read_chat_holding_news(
+                            db, snapshot, days=spec.news_days, user_id=user_id,
+                        )
+                    except (*PLANNER_ERRORS, SQLAlchemyError) as exc:
+                        if isinstance(exc, SQLAlchemyError):
+                            db.rollback()
+                        private["news"] = {"status": "unavailable", "items": []}
+                        if private["status"] == "complete":
+                            private["status"] = "partial"
+                    report_progress(
+                        "portfolio_news", "completed" if private["news"]["status"] != "unavailable"
+                        else "warning", "Đã kiểm tra tin theo các mã đang nắm", agents=["news"],
+                    )
+            except (HTTPException, TimeoutError):
+                private.update(
+                    status="unavailable",
+                    answer=(
+                        "Chưa đọc được tiểu khoản đã chọn. Bạn kiểm tra tại Kết nối SSI."
+                        if session_id else "Phiên SSI đã hết hạn và tiểu khoản này chưa có bản lưu."
+                    ),
+                )
+                if spec.all_holdings_news:
+                    private["news"] = {"status": "unavailable", "items": []}
+                if spec.top_holding:
+                    ticker = None
+            report_progress(
+                "portfolio", "completed" if private["status"] == "complete" else "warning",
+                "Đã xử lý phần danh mục",
+            )
+        if spec.public_queries and ticker:
+            public_context = QueryContext(
+                ticker=ticker, as_of=request.context.as_of, document_id=request.context.document_id,
+            )
+            public_request = request.model_copy(update={
+                "question": ". ".join(
+                    text.format(ticker=ticker) for text in spec.public_queries
+                ) + ".",
+                "context": public_context,
+                "options": QueryOptions(
+                    include_trace=request.options.include_trace,
+                    top_k=request.options.top_k,
+                    news_mode=request.options.news_mode,
+                ),
+            })
+            try:
+                result = await _execute_owned_plan(
+                    public_request, vault, db, user_id, reports,
+                    conversation_report_owner(owner.scope, str(request.conversation_id)),
+                    turn_id, http_request, isolated=True,
+                )
+            except (HTTPException, TimeoutError):
+                result = QueryResponse(
+                    trace_id=f"aq_{uuid4().hex}", status="insufficient_evidence",
+                    answer="Chưa truy vấn được phần dữ liệu công khai trong lượt này.",
+                    claims=[], warnings=[], dataset_snapshot_id="not_queried", owner_scoped=True,
+                )
+            if spec.uses_portfolio:
+                await add_insight(result.answer if result.status in {"success", "partial"} else "")
+                if not (
+                    result.sections or result.synthesis or result.financial or result.clarification
+                ):
+                    private["notice"] = result.answer
+                result.portfolio = private
+                result.answer = "\n\n".join(filter(
+                    None, (private.get("insight"), private["answer"], result.answer),
+                ))
+                result.status = (
+                    "success" if result.status == "success" and private["status"] == "complete"
+                    else "partial"
+                )
+            return result
+        if spec.public_queries:
+            notice = (
+                "Chưa xác định được mã có tỷ trọng lớn nhất để tra cứu thêm."
+                if spec.top_holding else "Bạn cho biết mã cổ phiếu cần tra cứu thêm."
+            )
+            private["answer"] = "\n\n".join(filter(None, (private["answer"], notice)))
+            if private["status"] == "complete":
+                private["status"] = "partial"
+    if not private["answer"]:
+        private["answer"] = (
+            "Bạn có thể hỏi về tổng quan, tỷ trọng hoặc lãi/lỗ chưa thực hiện. "
+            "Để hỏi riêng về thị trường, tin tức hoặc báo cáo tài chính, hãy tắt tùy chọn Danh mục."
+        )
+    await add_insight()
+    return QueryResponse(
+        trace_id=f"aq_{uuid4().hex}",
+        status="success" if private["status"] == "complete" else "partial",
+        answer="\n\n".join(filter(None, (private.get("insight"), private["answer"]))),
+        claims=[], warnings=[], dataset_snapshot_id="not_queried", owner_scoped=True,
+        portfolio=private,
+    )
 
 
 @router.post("", response_model=QueryResponse, response_model_exclude_none=True)
@@ -1613,6 +1816,25 @@ async def query(
     settings = get_settings()
     ai_enabled = settings.query_router_mode == "ai"
     account_id = account_user_id(http_request, db) if http_request is not None else None
+    use_portfolio = request.options.portfolio_account is not None
+    if use_portfolio:
+        if not account_id:
+            raise HTTPException(
+                401, "Đăng nhập Astro Fi để dùng danh mục.", headers=OWNED_TRACE_HEADERS,
+            )
+        if (
+            not ai_enabled or request.channel != "web"
+            or request.options.financial_followup or request.options.plan_followup
+        ):
+            raise HTTPException(
+                422, "Tùy chọn Danh mục chỉ hỗ trợ câu hỏi mới trên Chat.",
+                headers=OWNED_TRACE_HEADERS,
+            )
+        if not portfolio_ai_allowed(db, account_id):
+            raise HTTPException(
+                403, "Bạn cần đồng ý chia sẻ mã và tỷ trọng với Gemini trước.",
+                headers=OWNED_TRACE_HEADERS,
+            )
     if http_response is not None and (
         request.conversation_id is not None
         or ai_enabled or financial_enabled or account_id is not None
@@ -1653,7 +1875,12 @@ async def query(
     conversation_id = str(request.conversation_id)
     client_turn_id = str(request.client_turn_id or uuid4())
     raw_context = request.context.model_dump(mode="json")
-    request_options = request.options.model_dump(mode="json")
+    request_options = request.options.model_dump(mode="json", exclude={"portfolio_account"})
+    if use_portfolio:
+        key = settings.identity_session_secret.get_secret_value() or account_id
+        request_options["portfolio_context"] = hmac.digest(
+            key.encode(), f"{account_id}:{request.options.portfolio_account}".encode(), "sha256",
+        ).hex()
     if request.options.financial_followup is None:
         request_options.pop("financial_followup", None)
     if not request.options.financial_new_question:
@@ -1742,7 +1969,12 @@ async def query(
             }
         )
         try:
-            if ai_enabled:
+            if use_portfolio:
+                effective_request.options.portfolio_account = request.options.portfolio_account
+                response = await _execute_portfolio_chat(
+                    effective_request, vault, db, reports, owner, str(turn.id), http_request,
+                )
+            elif ai_enabled:
                 response = await _execute_owned_plan(
                     effective_request,
                     vault,
@@ -1882,6 +2114,10 @@ async def query_stream(
 ) -> StreamingResponse:
     """Stream real operation events, followed by the unchanged validated result."""
     initial_account = account_user_id(http_request, db) if http_request is not None else None
+    if request.options.portfolio_account is not None and initial_account is None:
+        raise HTTPException(
+            401, "Đăng nhập Astro Fi để dùng danh mục.", headers=OWNED_TRACE_HEADERS,
+        )
 
     async def events():
         queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue(maxsize=128)
@@ -1964,7 +2200,7 @@ async def query_stream(
             await asyncio.gather(task, return_exceptions=True)
 
     cache_control = "no-cache, no-transform"
-    if request.conversation_id is not None or (
+    if request.options.portfolio_account is not None or request.conversation_id is not None or (
         initial_account is not None
     ):
         cache_control = "private, no-store, no-transform"

@@ -2,11 +2,12 @@
 
 import asyncio
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from app.contexts.market.application.intraday_recovery import recovered_quotes, recovery_window
 from app.contexts.market.application.service import calculate_technicals
 from app.contexts.market.application.technical_series import technical_series
 from app.contexts.market.domain.models import PriceBar
@@ -14,6 +15,7 @@ from app.contexts.market.infrastructure.full_market_client import FullMarketSour
 from app.workers.full_market import (
     VN,
     FullMarketCollector,
+    classify_stock,
     closed_cutoff,
     discover,
     durable_write,
@@ -58,13 +60,14 @@ def test_restart_does_not_refetch_completed_same_session(status, revision):
     now = datetime(2026, 11, 14, 10, tzinfo=UTC)
     end = closed_cutoff(now)
     settings = SimpleNamespace(
-        market_history_days=400, market_reconcile_days=7, market_overlap_days=7
+        market_history_start=date(2022, 1, 1), market_reconcile_days=7, market_overlap_days=7
     )
     state = dict(
         status=status,
         revision_id=revision,
         last_full_at=now - timedelta(hours=1),
         last_history_end=end.date().isoformat(),
+        quality={"checked_from": "2022-01-01"},
     )
     assert plan_symbol(state, now, end, settings) is None
     state["last_full_at"] = now - timedelta(days=8)
@@ -73,7 +76,7 @@ def test_restart_does_not_refetch_completed_same_session(status, revision):
 
 def test_closed_history_is_rechecked_for_late_publication_without_continuous_refetch():
     settings = SimpleNamespace(
-        market_history_days=400,
+        market_history_start=date(2022, 1, 1),
         market_reconcile_days=7,
         market_overlap_days=7,
         market_close_recheck_minutes=60,
@@ -86,6 +89,7 @@ def test_closed_history_is_rechecked_for_late_publication_without_continuous_ref
         "last_full_at": observed,
         "last_success_at": observed,
         "last_history_end": "2026-11-13",
+        "quality": {"checked_from": "2022-01-01"},
     }
     assert (
         plan_symbol(state, observed + timedelta(minutes=30), closed_cutoff(observed), settings)
@@ -96,6 +100,58 @@ def test_closed_history_is_rechecked_for_late_publication_without_continuous_ref
     assert (
         plan_symbol(state, observed + timedelta(hours=5), closed_cutoff(observed), settings) is None
     )
+
+
+def test_history_catchup_starts_at_checkpoint_not_at_current_overlap():
+    now = datetime(2026, 12, 4, 17, tzinfo=VN)
+    settings = SimpleNamespace(
+        market_history_start=date(2022, 1, 1), market_reconcile_days=30, market_overlap_days=7,
+    )
+    end = closed_cutoff(now)
+    state = {
+        "status": "ready", "revision_id": "r", "last_history_end": "2026-11-18",
+        "last_full_at": now - timedelta(days=20), "quality": {"checked_from": "2022-01-01"},
+    }
+    start, fetch_from, full = plan_symbol(state, now, end, settings)
+    assert start.date() == date(2022, 1, 1)
+    assert fetch_from.date() == date(2026, 11, 11) and not full
+    state["quality"] = {}
+    assert plan_symbol(state, now, end, settings) == (start, start, True)
+
+
+@pytest.mark.parametrize("stamp", ["2026-09-02T17:00:00", "2026-09-03T08:00:00"])
+async def test_confirmed_cutoff_rolls_back_on_exchange_holiday(stamp):
+    class HolidaySource:
+        async def has_trading_session(self, day):
+            return day == date(2026, 9, 1)
+
+    collector = FullMarketCollector(None, None, client=HolidaySource())
+    as_of = datetime.fromisoformat(stamp).replace(tzinfo=VN)
+    assert (await collector.history_cutoff(as_of)).date() == date(2026, 9, 1)
+
+
+def test_untyped_board_uses_positive_issuer_metadata_and_excludes_funds():
+    stock = {"stockType": None, "icbCode": "3573", "listedShare": "100", "icbName": "Food"}
+    assert classify_stock(stock) == (True, "ssi_issuer_sector_and_listing")
+    assert classify_stock({**stock, "icbCode": "0573"})[0] is True
+    assert classify_stock({**stock, "icbCode": "8995"})[0] is False
+    assert classify_stock({**stock, "iNav": "13050"})[0] is False
+    assert classify_stock({**stock, "cwUnderlyingSymbol": "SSI"})[0] is False
+    assert classify_stock({"stockType": None, "symbol": "ABC"}) == (None, None)
+
+
+def test_recovery_takes_only_finished_observed_minutes():
+    now = datetime(2026, 12, 4, 10, 10, 12, tzinfo=VN)
+    start, end = recovery_window(now)
+    rows = [
+        {"timestamp": datetime(2026, 12, 4, 10, minute, tzinfo=VN).isoformat(),
+         "open": "100", "high": "100", "low": "100", "close": "100", "volume": 10}
+        for minute in (8, 9, 10)
+    ]
+    quotes = recovered_quotes("FPT", {"data": rows}, start, end, now)
+    assert [q.event_time.astimezone(VN).minute for q in quotes] == [9, 10]
+    assert all(q.channel == "ssi_v3_minute_close" and q.available_at == now for q in quotes)
+    assert recovery_window(now + timedelta(days=1)) is None
 
 
 def test_merge_preserves_original_observation_and_replaces_corrected_values():

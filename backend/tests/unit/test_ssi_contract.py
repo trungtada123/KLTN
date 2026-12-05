@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 from app.api.v1 import credentials as credentials_api
+from app.api.v1 import market as market_api
 from app.api.v1.portfolio import _normalize_ssi_accounts
 from app.contexts.identity.application.credential_vault import SsiCredentials
 from app.contexts.market.infrastructure.realtime import SsiRealtimeClient
@@ -482,6 +483,38 @@ async def test_fcdata_index_queries_use_documented_parameters() -> None:
         await client.index_summary()
     with pytest.raises(ValueError, match="exactly one"):
         await client.index_summary(index="VNINDEX", board="HOSE")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [204, "204"])
+async def test_v3_history_normalizes_initial_no_content_as_empty_bars(monkeypatch, code):
+    class NoContentClient(SsiFcDataClient):
+        async def _get(self, path, *, token, params):
+            assert path == self.endpoints.ohlc_path
+            assert params["pageIndex"] == 1
+            return {"code": code, "data": None}
+
+    date = datetime(2026, 9, 12, tzinfo=UTC)
+    client = NoContentClient("server-only-token", endpoints=SsiEndpointMap())
+    monkeypatch.setattr(market_api, "SsiFcDataClient", lambda _token: client)
+    monkeypatch.setattr(market_api, "_fcdata_token", lambda *_args: "server-only-token")
+    result = await market_api.ssi_ohlc("session", "SSI", date, date, "1d")
+    assert result == {"provider": "ssi-fcdata", "ticker": "SSI", "timeframe": "1d", "bars": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_page", [True, False])
+async def test_v3_history_rejects_no_content_conflicting_with_pagination(first_page):
+    class TruncatedClient(SsiFcDataClient):
+        async def _get(self, path, *, token, params):
+            if first_page or params["pageIndex"] == 2:
+                return {"code": 204, "data": None, "pagesCount": 2}
+            return {"data": [{"symbol": "SSI", "row": 1}], "pagesCount": 2}
+
+    date = datetime(2026, 9, 12, tzinfo=UTC)
+    client = TruncatedClient("server-only-token", endpoints=SsiEndpointMap())
+    with pytest.raises(SsiContractError, match="data rows"):
+        await client.ohlc("SSI", date, date)
 
 
 @pytest.mark.asyncio

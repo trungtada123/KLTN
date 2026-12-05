@@ -36,3 +36,4 @@ RUN uv venv --python /usr/local/bin/python /opt/prefect \
         landingai-ade==1.18.1 distro==1.9.0 sniffio==1.3.1
 
 COPY infra/docker/etl/runtime.py infra/docker/etl/issuers.json /opt/astrofi-etl/
+COPY --chmod=755 infra/docker/etl/preview-worker-python /opt/astrofi-etl/preview-worker-python

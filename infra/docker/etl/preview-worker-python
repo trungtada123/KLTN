@@ -1,0 +1,3 @@
+#!/bin/sh
+# The preview client resolves the launcher's path. Keep the venv executable intact.
+exec /var/lib/astrofi/financial-worker/venv/bin/python "$@"

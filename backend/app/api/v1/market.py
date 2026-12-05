@@ -462,7 +462,10 @@ async def ssi_ohlc(
     try:
         client = SsiFcDataClient(token)
         payload = await client.ohlc(ticker, start, end, normalized_timeframe)
-        bars = normalize_ohlc(payload, ticker=ticker, available_at=datetime.now(UTC))
+        if isinstance(payload, dict) and payload.get("code") == 204 and payload.get("data") == []:
+            bars = []
+        else:
+            bars = normalize_ohlc(payload, ticker=ticker, available_at=datetime.now(UTC))
     except SsiPayloadError as exc:
         raise HTTPException(status_code=502, detail="SSI OHLC response is invalid") from exc
     except Exception as exc:

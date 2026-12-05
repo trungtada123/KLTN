@@ -510,6 +510,7 @@ def resolve_followup(
                     ("accepted", "running", "cancelled", "error")
                 ),
                 TURN_CONTEXT_AVAILABLE,
+                ConversationTurnRecord.request_options["portfolio_context"].as_string().is_(None),
             )
             .order_by(ConversationTurnRecord.started_at.desc())
             .limit(TURN_CONTEXT_LIMIT)

@@ -14,11 +14,54 @@ from app.contexts.query.application.domain_requests import news_request_from_tas
 from app.contexts.query.application.news_routing import (
     bounded_news_plan,
     ground_disclosure_plan,
+    mixed_publisher_news_clause,
     should_ground_news_request,
 )
-from app.contexts.query.application.query_plan import QueryPlan
+from app.contexts.query.application.query_plan import QueryPlan, QueryTask
 
 AS_OF = datetime(2026, 11, 30, 13, 0, tzinfo=UTC)
+
+
+def test_dated_publisher_lookup_uses_original_source_without_model_plan():
+    question = "Theo bài CafeF ngày 29/11/2026, FPT mở văn phòng mới ở đâu? Dẫn bài gốc."
+    plan = bounded_news_plan(question, {}, as_of=AS_OF, default_mode="live")
+    assert plan is not None
+    [task] = plan.tasks
+    request = news_request_from_task(task, as_of=AS_OF, literal_question=question)
+    assert task.service == "news" and [entity.ticker for entity in task.entities] == ["FPT"]
+    assert request.source_ids == ("cafef",) and request.requested_day.isoformat() == "2026-11-29"
+    assert bounded_news_plan(
+        "Theo CafeF ngày 29/11/2026, giá đóng cửa FPT là bao nhiêu?",
+        {}, as_of=AS_OF, default_mode="live",
+    ) is None
+    amount_question = "Theo bài Vietstock ngày 29/11/2026, FPT đã mua lại mặt bằng với giá bao nhiêu? Dẫn bài gốc."
+    amount = bounded_news_plan(amount_question, {}, as_of=AS_OF, default_mode="live")
+    assert amount is not None and amount.tasks[0].service == "news"
+    assert bounded_news_plan(
+        "Theo Vietstock ngày 29/11/2026, sau khi FPT mua lại mặt bằng với giá bao nhiêu, "
+        "cho biết giá đóng cửa cổ phiếu FPT.",
+        {}, as_of=AS_OF, default_mode="live",
+    ) is None
+
+
+def test_publisher_survives_a_mixed_plan_that_omits_it_from_the_news_rewrite():
+    task = QueryTask(
+        task_id="news", service="news", operation="latest",
+        interpreted_question="FPT mở văn phòng mới ở đâu và khi nào?",
+        time_scope={"kind": "date", "date": "2026-11-29"},
+    )
+    original = (
+        "Cho biết giá đóng cửa MBB phiên 27/11/2026 và theo CafeF ngày 29/11/2026, "
+        "FPT mở văn phòng mới ở đâu và khi nào? Dẫn riêng nguồn giá và bài gốc."
+    )
+    clause = mixed_publisher_news_clause(original, task)
+    assert clause == "theo CafeF ngày 29/11/2026, FPT mở văn phòng mới ở đâu và khi nào?"
+    request = news_request_from_task(task, as_of=AS_OF, literal_question=clause)
+    assert request.source_ids == ("cafef",) and request.requested_day.isoformat() == "2026-11-29"
+    assert mixed_publisher_news_clause(original.replace("29/11", "28/11"), task) is None
+    assert mixed_publisher_news_clause(
+        "Theo CafeF ngày 29/11/2026, giá đóng cửa MBB là bao nhiêu? Và FPT mở văn phòng ở đâu?", task,
+    ) is None
 
 
 def test_generic_query_operation_keeps_saved_dividend_history_on_the_news_path():

@@ -91,6 +91,19 @@ def test_same_row_market_comparison_rejects_incommensurate_source_fields():
         synthesis._render_draft(draft, evidence)
 
 
+def test_dated_close_conclusion_requires_both_verified_prices_for_the_same_day_and_unit():
+    fields = dict(operation="query", result_column="close", metric="Giá đóng cửa",
+                  unit="đồng/cổ phiếu", column_sources=["price_bars.close"],
+                  verification="read_only_sql_execution", row_context="Ngày: 06/11/2026",
+                  row_dimensions=[{"label": "Ngày", "value": "06/11/2026"}])
+    evidence = [_number("E1", "AAA", value="20000", **fields),
+                _number("E2", "BBB", value="21000", **fields)]
+    ask = "So sánh giá đóng cửa AAA và BBB ngày 06/11/2026. Giá mã nào cao hơn?"
+    assert synthesis.market_dated_close_conclusion(ask, evidence) == "BBB cao hơn AAA 1.000 đồng/cổ phiếu."
+    assert synthesis.market_dated_close_conclusion(ask.replace("06/11", "07/11"), evidence) is None
+    assert synthesis.market_dated_close_conclusion(ask, [evidence[0], {**evidence[1], "unit": "USD"}]) is None
+
+
 def test_empty_market_result_remembers_literal_exact_date_without_selecting_another_day():
     from app.contexts.query.application.answer_synthesis_evidence import market_empty_message
 

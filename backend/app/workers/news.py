@@ -1,4 +1,4 @@
-"""Bounded, RSS-only background ingestion with durable per-cycle receipts."""
+"""Bounded news ingestion from publisher RSS and public business archives."""
 
 import asyncio
 import errno
@@ -25,6 +25,7 @@ from app.contexts.news.infrastructure.worker_control import (
     WorkerLeaseHeld,
 )
 from app.core.config import get_settings
+from app.workers.news_archive import CONTINUE_SECONDS, RETRY_SECONDS, refresh_archive
 
 
 def state_directory(settings) -> Path:
@@ -66,6 +67,11 @@ def _worker_engine(settings):
     return create_engine(settings.database_url, pool_pre_ping=True, connect_args=connect_args)
 
 
+def _artifact_root(settings) -> Path:
+    path = Path(settings.news_artifact_dir)
+    return path if path.is_absolute() else Path(__file__).resolve().parents[3] / path
+
+
 async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
     settings = settings or get_settings()
     if not settings.news_enabled:
@@ -74,9 +80,7 @@ async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
     if factory is None:
         engine = _worker_engine(settings)
         factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    path = Path(settings.news_artifact_dir)
-    if not path.is_absolute():
-        path = Path(__file__).resolve().parents[3] / path
+    path = _artifact_root(settings)
     # No search or LLM is called by a scheduled cycle.
     collector = collector or LiveNewsCollector(
         searxng_url="",
@@ -85,6 +89,7 @@ async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
             settings.news_timeout_seconds, settings.news_worker_cycle_timeout_seconds
         ),
         cache_root=path,
+        scheduled_rss=True,
     )
     try:
         with factory() as db:
@@ -125,7 +130,7 @@ async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
             engine.dispose()
 
 
-async def refresh_process(settings, *, command=None) -> dict:
+async def refresh_process(settings, *, command=None, archive=False) -> dict:
     """Bound the entire cycle, including synchronous SQL and parser work."""
     payload = {
         name: getattr(settings, name)
@@ -140,10 +145,14 @@ async def refresh_process(settings, *, command=None) -> dict:
     }
     operations_dir = getattr(settings, "operations_status_dir", None)
     payload["operations_status_dir"] = str(operations_dir) if operations_dir is not None else None
+    if archive:
+        payload["news_worker_state_dir"] = str(state_directory(settings))
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
     process = await asyncio.create_subprocess_exec(
-        *(command or [sys.executable, "-B", "-m", "app.workers.news", "_cycle"]),
+        *(command or [
+            sys.executable, "-B", "-m", "app.workers.news", "_archive" if archive else "_cycle",
+        ]),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -217,6 +226,29 @@ def append_cycle(directory: Path, record: dict) -> None:
         stream.write(line)
     temporary.replace(directory / "latest.json")
     print(line.decode().strip(), flush=True)
+
+
+async def _archive_pass(settings, directory: Path) -> dict:
+    started = monotonic()
+    try:
+        receipt = await refresh_process(settings, archive=True)
+    except Exception as error:  # A failed backfill does not stop periodic RSS.
+        receipt = {
+            "status": "failed",
+            "error_type": type(error).__name__,
+            "next_pass_seconds": RETRY_SECONDS,
+        }
+    receipt.update(
+        event="archive_pass_completed",
+        completed_at=datetime.now(UTC).isoformat(),
+        elapsed_seconds=round(monotonic() - started, 3),
+    )
+    line = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+    temporary = directory / "archive-latest.tmp"
+    temporary.write_text(line + "\n", encoding="utf-8")
+    temporary.replace(directory / "archive-latest.json")
+    print(line, flush=True)
+    return receipt
 
 
 @contextmanager
@@ -353,16 +385,36 @@ async def _run_news_worker(
     if not 60 <= interval_seconds <= 86400:
         raise ValueError("News interval must be between 60 seconds and one day")
     directory = state_directory(settings)
-    refresh = refresh or refresh_process
+    worker_started_at = datetime.now(UTC)
     next_scheduled = monotonic()
+    archive_enabled = refresh is None and getattr(settings, "news_worker_archive_enabled", False)
+    next_archive = next_scheduled if archive_enabled else float("inf")
+    refresh = refresh or refresh_process
     while True:
         cycle = None
         if control is not None:
             remaining = next_scheduled - monotonic()
-            cycle = await _control_transaction(control.tick, remaining)
+            if monotonic() >= next_archive and remaining > 0:
+                cycle = await _control_transaction(control.tick, remaining, True)
+            else:
+                cycle = await _control_transaction(control.tick, remaining)
         if on_ready is not None:
             on_ready()
             on_ready = None
+        if cycle is not None and cycle.archive:
+            receipt = await _archive_pass(settings, directory)
+            delay = receipt["next_pass_seconds"]
+            indexed_at = receipt.get("indexed_at")
+            if (
+                receipt["status"] in {"ok", "partial"}
+                and indexed_at
+                and datetime.fromisoformat(indexed_at) < worker_started_at
+            ):
+                # Once the old queue drains, scan up to the new startup horizon.
+                delay = CONTINUE_SECONDS
+            next_archive = monotonic() + delay
+            await _control_transaction(control.finish, receipt["status"])
+            continue
         if control is not None and cycle is None:
             await sleeper(min(POLL_SECONDS, max(0, next_scheduled - monotonic())))
             continue
@@ -413,7 +465,20 @@ async def _run_news_worker(
         await sleeper(max(0, next_scheduled - monotonic()))
 
 
-def cycle_main():
+async def _archive_cycle(settings):
+    engine = _worker_engine(settings)
+    try:
+        return await refresh_archive(
+            directory=state_directory(settings),
+            artifact_root=_artifact_root(settings),
+            factory=sessionmaker(engine, autoflush=False, expire_on_commit=False),
+            max_articles=settings.news_worker_max_articles,
+        )
+    finally:
+        engine.dispose()
+
+
+def cycle_main(*, archive=False):
     """Private cycle subprocess protocol; credentials arrive only over stdin."""
     from contextlib import redirect_stdout
 
@@ -426,7 +491,9 @@ def cycle_main():
         values = json.loads(raw)
         current = Settings(_env_file=None, **values)
         with redirect_stdout(sys.stderr):
-            result = asyncio.run(refresh_news(settings=current))
+            result = asyncio.run(
+                _archive_cycle(current) if archive else refresh_news(settings=current)
+            )
         print(json.dumps(result, ensure_ascii=False), flush=True)
     except Exception as error:  # noqa: BLE001 -- no database/provider details on stdout
         print(
@@ -443,6 +510,6 @@ def cycle_main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["_cycle"]:
+    if sys.argv[1:] not in (["_cycle"], ["_archive"]):
         raise SystemExit("Use python -m app.workers --news or the news-worker launcher")
-    cycle_main()
+    cycle_main(archive=sys.argv[1] == "_archive")

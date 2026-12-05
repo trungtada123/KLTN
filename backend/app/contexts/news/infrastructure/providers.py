@@ -12,15 +12,18 @@ import socket
 import sqlite3
 import time
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
+from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -33,6 +36,7 @@ from app.contexts.news.application.focus_matching import (
     phrase_in,
     subject_match,
 )
+from app.contexts.news.application.article_issuers import article_tickers
 from app.contexts.news.application.planner import _STOP_WORDS, query_news_focus, resolve_tickers
 from app.contexts.news.application.ports import SearchProvider
 from app.contexts.news.application.search_focus import SearchFocus, fold_text
@@ -71,13 +75,29 @@ MAX_REFERENCE_URLS = 2
 MAX_REFERENCE_DEPTH = 2
 RSS_CACHE_SECONDS = 300
 ARTICLE_CACHE_SECONDS = 300
-ARTICLE_INGESTION_RULES_VERSION = "news-v3-bounded-lead-and-conclusion-excerpt"
+ARTICLE_INGESTION_RULES_VERSION = "news-v7-contextual-issuer-labels"
 _USER_AGENT = "FinAgentNewsReader/1.0 (+https://finagent.local/news-ingestion)"
 _SUPPORTED_TICKERS = frozenset(row[0] for row in UNIVERSE)
+_PUBLISHER_REQUEST_INTERVAL = 0.25
 
 
 class NewsProviderError(RuntimeError):
     """A source failed or violated the bounded fetch policy."""
+
+
+class PublisherCooldown(NewsProviderError):
+    """A publisher has rate-limited this source and its wait is still active."""
+
+
+@dataclass(slots=True)
+class _PublisherPace:
+    lock: asyncio.Lock
+    next_start: float = 0.0
+
+
+_PUBLISHER_PACES: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, _PublisherPace]
+] = WeakKeyDictionary()
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +541,25 @@ def _focused_queries(focus: SearchFocus) -> tuple[str, ...]:
     return ()
 
 
+_PUBLISHER_QUESTION_PREFIX = re.compile(
+    r"^\s*(?:(?:tìm(?: kiếm)?|tra cứu)\s+)?(?:theo\s+)?"
+    r"(?:bài(?: báo| viết)?|tin(?: tức)?)\b[^.!?]{0,120}?"
+    r"(?:,\s*|\s+(?:về(?: (?:việc|chuyện))?|nói về)\s+)",
+    re.IGNORECASE,
+)
+_PUBLISHER_SUBJECT_REQUEST = re.compile(
+    r"^\s*(?:tìm(?: kiếm)?|tra cứu)\s+(?:tin(?: tức)?|bài(?: báo| viết)?)\s+"
+    r"về(?: (?:việc|chuyện))?\s+",
+    re.IGNORECASE,
+)
+_PUBLISHER_QUESTION_TAIL = re.compile(
+    r"(?:[.,;]\s*|\s+(?:và\s+)?)(?:với giá bao nhiêu|"
+    r"(?:cho|gửi|cung cấp)(?:\s+(?:tôi|mình))?\s+(?:link|đường dẫn))\b",
+    re.IGNORECASE,
+)
+_PUBLISHER_TICKER_ALIAS = re.compile(r"\s*\(([A-Z0-9]{2,6})\)")
+
+
 def _discovery_matches(focus: SearchFocus, item: DiscoveryResult) -> bool:
     text = f"{item.title} {item.summary}"
     return focus_match(focus, text, event_required=focus.verification)
@@ -710,6 +749,7 @@ class _BoundedSourceFetcher:
         transport: httpx.AsyncBaseTransport | None = None,
         dns_resolver: Callable[[str], Sequence[str]] | None = None,
         max_body_bytes: int = MAX_ARTICLE_BYTES,
+        fetch_cache: _PersistentNewsFetchCache | None = None,
     ) -> None:
         self.timeout = httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 4.0))
         self.transport = transport
@@ -718,6 +758,9 @@ class _BoundedSourceFetcher:
         self.max_body_bytes = max_body_bytes
         self.semaphore = asyncio.Semaphore(max(1, min(max_concurrent, 8)))
         self._robots: dict[str, tuple[float, RobotFileParser | None, bool]] = {}
+        self._robots_locks: dict[str, asyncio.Lock] = {}
+        self.fetch_cache = fetch_cache
+        self._cooldowns: dict[str, datetime] = {}
         self._client: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> _BoundedSourceFetcher:
@@ -769,6 +812,47 @@ class _BoundedSourceFetcher:
                 raise NewsProviderError("publisher response exceeded the byte limit")
         return bytes(body)
 
+    def _publisher_retry_at(self, source_id: str) -> datetime | None:
+        local = self._cooldowns.get(source_id)
+        cached = self.fetch_cache.get("publisher_cooldown", source_id) if self.fetch_cache else None
+        saved = _parse_source_datetime(cached.payload.get("retry_at")) if cached else None
+        return max((value for value in (local, saved) if value is not None), default=None)
+
+    def _pause_publisher(self, source_id: str, retry_after: str) -> None:
+        now = datetime.now(UTC)
+        if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 9:
+            retry_at = now + timedelta(seconds=int(retry_after))
+        else:
+            retry_at = _parse_source_datetime(retry_after) or now + timedelta(minutes=30)
+        previous = self._publisher_retry_at(source_id)
+        if previous:
+            retry_at = max(previous, retry_at)
+        self._cooldowns[source_id] = retry_at
+        if self.fetch_cache:
+            self.fetch_cache.put(
+                "publisher_cooldown", source_id, payload={"retry_at": retry_at.isoformat()},
+                etag=None, last_modified=None, checked_at=now,
+            )
+
+    @asynccontextmanager
+    async def _publisher_slot(self, source_id: str) -> AsyncIterator[None]:
+        # Independent collectors in one runtime share a source's request pace.
+        # Keep other publishers concurrent and keep the persistent cooldown
+        # shared with the worker after an actual rate-limit response.
+        loop = asyncio.get_running_loop()
+        paces = _PUBLISHER_PACES.setdefault(loop, {})
+        if source_id not in paces:
+            paces[source_id] = _PublisherPace(asyncio.Lock())
+        pace = paces[source_id]
+        async with pace.lock:
+            await asyncio.sleep(max(0.0, pace.next_start - loop.time()))
+            async with self.semaphore:
+                retry_at = self._publisher_retry_at(source_id)
+                if retry_at is not None and retry_at > datetime.now(UTC):
+                    raise PublisherCooldown("publisher requested a pause")
+                pace.next_start = loop.time() + _PUBLISHER_REQUEST_INTERVAL
+                yield
+
     async def _raw_get(
         self,
         url: str,
@@ -791,7 +875,7 @@ class _BoundedSourceFetcher:
                     conditional_headers["If-None-Match"] = if_none_match
                 if if_modified_since:
                     conditional_headers["If-Modified-Since"] = if_modified_since
-            async with self.semaphore:
+            async with self._publisher_slot(source.id):
                 async with client.stream(
                     "GET",
                     current,
@@ -820,6 +904,10 @@ class _BoundedSourceFetcher:
                             status_code=304,
                         )
                     if not 200 <= response.status_code < 300:
+                        retry_after = response.headers.get("retry-after", "").strip()
+                        if response.status_code == 429 or (response.status_code == 503 and retry_after):
+                            self._pause_publisher(source.id, retry_after)
+                            raise PublisherCooldown(f"publisher returned HTTP {response.status_code}")
                         raise NewsProviderError(f"publisher returned HTTP {response.status_code}")
                     body = await self._read_response(response, max_bytes)
                     return _Fetched(
@@ -833,6 +921,12 @@ class _BoundedSourceFetcher:
     async def robots_allowed(self, url: str, source: NewsSource) -> bool:
         parts = urlsplit(url)
         origin = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+        if origin not in self._robots_locks:
+            self._robots_locks[origin] = asyncio.Lock()
+        async with self._robots_locks[origin]:
+            return await self._check_robots(url, source, origin)
+
+    async def _check_robots(self, url: str, source: NewsSource, origin: str) -> bool:
         cached = self._robots.get(origin)
         if cached and time.monotonic() - cached[0] < 600:
             parser, reachable = cached[1], cached[2]
@@ -851,6 +945,10 @@ class _BoundedSourceFetcher:
             allowed = parser.can_fetch(_USER_AGENT, url)
             self._robots[origin] = (time.monotonic(), parser, True)
             return allowed
+        except PublisherCooldown:
+            # The publisher's pause includes robots.txt. Do not turn a rate
+            # limit into a cached robots denial that outlives Retry-After.
+            raise
         except NewsProviderError as error:
             if "HTTP 404" in str(error):
                 parser = RobotFileParser()
@@ -1253,8 +1351,10 @@ class LiveNewsCollector:
         cache_root: str | Path | None = None,
         now_factory: Callable[[], datetime] | None = None,
         search_provider: SearchProvider | None = None,
+        scheduled_rss: bool = False,
     ) -> None:
-        self.searxng_url = searxng_url
+        self.scheduled_rss = scheduled_rss
+        self.searxng_url = "" if scheduled_rss else searxng_url
         self.max_articles = max(1, min(max_articles, 32))
         self.timeout_seconds = max(1.0, min(timeout_seconds, 60.0))
         self.request_timeout_seconds = max(0.5, min(request_timeout_seconds, 12.0))
@@ -1267,7 +1367,7 @@ class LiveNewsCollector:
             cache_root if cache_root is not None else artifact_root
         )
         self.search_provider = search_provider or SearxNGSearchProvider(
-            searxng_url,
+            self.searxng_url,
             timeout_seconds=min(self.request_timeout_seconds, 5.0),
             transport=transport,
         )
@@ -1314,6 +1414,22 @@ class LiveNewsCollector:
         focus = query_news_focus(query, question)
         if focused := _focused_queries(focus):
             return list(focused)
+        if (
+            isinstance(query, NewsQuery) and query.source_ids and query.explicit_window
+            and query.request_operation in {None, "latest", "impact"}
+            and (framing := _PUBLISHER_QUESTION_PREFIX.match(query.question))
+        ):
+            # Publisher and date are already enforced by the source and time filters.
+            # Search the actual subject, without repeating the question's output request.
+            body = _PUBLISHER_SUBJECT_REQUEST.sub("", query.question[framing.end():], count=1)
+            body = re.split(r"[?!]|\.\s+", body, maxsplit=1)[0]
+            if subject := _PUBLISHER_QUESTION_TAIL.split(body, maxsplit=1)[0].strip(" .,;:"):
+                subject = _PUBLISHER_TICKER_ALIAS.sub(
+                    lambda match: "" if match[1] in query.tickers
+                    and match[1] in resolve_tickers(subject[:match.start()]) else match[0],
+                    subject,
+                )
+                return [subject]
         tickers = list(getattr(query, "tickers", ()) or ()) if not isinstance(query, str) else []
         if not tickers:
             tickers = _query_tickers(question)
@@ -1353,6 +1469,8 @@ class LiveNewsCollector:
 
     @staticmethod
     def _search_sources(query: str | object, question: str) -> list[NewsSource]:
+        if isinstance(query, NewsQuery) and query.source_ids:
+            return [source for source in NEWS_SOURCES if source.id in query.source_ids]
         folded = _fold(question)
         tickers = set(getattr(query, "tickers", ()) or ()) if not isinstance(query, str) else set()
         tickers.update(_query_tickers(question))
@@ -1437,12 +1555,14 @@ class LiveNewsCollector:
         warnings: list[str] = []
         discovered: list[DiscoveryResult] = []
         documents: list[NewsDocument] = []
-        reused_count = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout_seconds
-        search_sources = self._search_sources(query, question)
+        search_sources = (
+            [source for source in NEWS_SOURCES if source.scheduled_rss]
+            if self.scheduled_rss else self._search_sources(query, question)
+        )
         query_variants = self._search_queries(query, question, existing_documents)
-        focus = query_news_focus(query, question)
+        focus = SearchFocus() if self.scheduled_rss else query_news_focus(query, question)
         if focused := _focused_queries(focus):
             ranking_question = focused[0]
         reference_sink: dict[str, _Fetched] = {}
@@ -1474,12 +1594,13 @@ class LiveNewsCollector:
                 max_concurrent=self.max_concurrent,
                 transport=self.transport,
                 dns_resolver=self.dns_resolver,
+                fetch_cache=self.fetch_cache,
             ) as fetcher:
                 feed_tasks = [
                     asyncio.create_task(self._feed_candidates(fetcher, source, feed_url))
                     for source, feed_url in feeds
                 ]
-                search_task = asyncio.create_task(
+                search_task = None if self.scheduled_rss else asyncio.create_task(
                     self._discover(query_variants, search_sources, focus)
                 )
                 archive_tasks = [
@@ -1490,9 +1611,10 @@ class LiveNewsCollector:
                 ]
                 discovery_tasks: set[asyncio.Task[object]] = {
                     *feed_tasks,
-                    search_task,
                     *archive_tasks,
                 }
+                if search_task is not None:
+                    discovery_tasks.add(search_task)
                 discovery_budget = min(14.0, self.timeout_seconds * 0.4)
                 done, pending = await asyncio.wait(
                     discovery_tasks,
@@ -1511,6 +1633,10 @@ class LiveNewsCollector:
                         continue
                     try:
                         outcome = task.result()
+                    except PublisherCooldown:
+                        _collection_stat("discovery_failures")
+                        warnings.append(f"RSS discovery failed for {source.name} (publisher rate limit).")
+                        continue
                     except Exception:
                         _collection_stat("discovery_failures")
                         warnings.append(f"RSS discovery failed for {source.name}.")
@@ -1521,7 +1647,7 @@ class LiveNewsCollector:
                     else:
                         _collection_stat("successful_discovery_provider_count")
                         discovered.extend(outcome)
-                if search_task in done and not search_task.cancelled():
+                if search_task is not None and search_task in done and not search_task.cancelled():
                     try:
                         searched, search_warnings = search_task.result()
                     except Exception:
@@ -1576,7 +1702,6 @@ class LiveNewsCollector:
                     reserve_for_retry=reserve, retry_deadline=first_deadline,
                 )
                 documents.extend(first)
-                reused_count = len(warm)
                 if (
                     can_retry and scoped_query is not None and attempted < direct_limit
                     and not any(
@@ -1625,7 +1750,6 @@ class LiveNewsCollector:
                             )
                             discovered.extend(retried)
                             documents.extend(extra)
-                            reused_count += len(reused)
                             _collection_stat("topic_search_retry_accepted", sum(
                                 _matches_collection_window(scoped_query, item)
                                 for item in (*extra, *reused)
@@ -1650,12 +1774,16 @@ class LiveNewsCollector:
         except (httpx.HTTPError, NewsProviderError, UnapprovedNewsSourceError) as error:
             _collection_stat("discovery_failures")
             warnings.append(f"News collection stopped: {type(error).__name__}.")
-        if not discovered and not warnings:
-            warnings.append("No relevant RSS or search discoveries were available.")
-        elif discovered and not documents and not warnings and not reused_count:
-            warnings.append(
-                "Discovery results were found, but no permitted full article text was available."
-            )
+        if not warnings and not documents:
+            stats = _COLLECTION_STATS.get() or {}
+            # A valid body can be outside the requested scope or match an
+            # immutable version. Both are different from an unreadable article.
+            if stats.get("article_requests") and not (stats.get("article_text_verified") or stats.get("reused_cached")):
+                warnings.append(
+                    "Discovery results were found, but no permitted full article text was available."
+                )
+            elif not discovered:
+                warnings.append("No relevant RSS or search discoveries were available.")
         if any(document.published_at is None for document in documents):
             warnings.append(
                 "Some articles have no verified publisher publication date; "
@@ -1680,10 +1808,11 @@ class LiveNewsCollector:
         reserve_for_retry: int = 0,
         retry_deadline: float | None = None,
     ) -> tuple[list[NewsDocument], list[NewsDocument], int]:
-        ranked = self._rank_discovery(
-            [item for item in discovered if item.url not in handled],
-            ranking_question, existing_documents, focus=focus,
-        )
+        remaining = [item for item in discovered if item.url not in handled]
+        if self.scheduled_rss:
+            ranked = self._rank_scheduled_rss(remaining, existing_documents)
+        else:
+            ranked = self._rank_discovery(remaining, ranking_question, existing_documents, focus=focus)
         shortlist = _DISCOVERY_SHORTLIST.get()
         if shortlist is not None and len(shortlist) < 2:
             shortlist.append({
@@ -1977,6 +2106,9 @@ class LiveNewsCollector:
         except (httpx.TimeoutException, TimeoutError, asyncio.CancelledError):
             observe_rss(source.id, "timeout", "provider_timeout")
             raise
+        except PublisherCooldown:
+            observe_rss(source.id, "failed", "publisher_rate_limited")
+            raise
         except Exception:
             observe_rss(source.id, "failed", "provider_failed")
             raise
@@ -2059,6 +2191,38 @@ class LiveNewsCollector:
             except (KeyError, TypeError, ValueError, UnapprovedNewsSourceError):
                 continue
         return results
+
+    def _rank_scheduled_rss(
+        self, candidates: Sequence[DiscoveryResult], existing_documents: Sequence[NewsDocument],
+    ) -> list[DiscoveryResult]:
+        """Allocate the fetch budget across publishers and avoid rechecking the same URLs first."""
+        latest: dict[str, NewsDocument] = {}
+        for document in existing_documents:
+            previous = latest.get(document.canonical_url)
+            if previous is None or document.ingested_at > previous.ingested_at:
+                latest[document.canonical_url] = document
+        oldest = datetime.min.replace(tzinfo=UTC)
+        by_source: dict[str, dict[str, DiscoveryResult]] = {}
+        for item in sorted(
+            candidates, key=lambda candidate: candidate.updated_at or candidate.published_at or oldest,
+            reverse=True,
+        ):
+            if is_article_url(item.url):
+                by_source.setdefault(item.source_id, {}).setdefault(item.url, item)
+
+        def priority(item: DiscoveryResult) -> tuple[int, float, str]:
+            previous = latest.get(item.url)
+            dated = item.updated_at or item.published_at
+            if previous is None:
+                return (0, -dated.timestamp() if dated else 0.0, item.url)
+            if self._discovery_metadata_changed(item, previous):
+                return (1, -dated.timestamp() if dated else 0.0, item.url)
+            record = self.fetch_cache.get("article", self._article_cache_key(item.source_id, item.url))
+            checked = record.checked_at if record else previous.ingested_at
+            return (2, checked.timestamp(), item.url)
+
+        queues = [sorted(items.values(), key=priority) for items in by_source.values()]
+        return [item for batch in zip_longest(*queues) for item in batch if item is not None]
 
     @staticmethod
     def _rank_discovery(
@@ -2248,6 +2412,7 @@ class LiveNewsCollector:
         if not retained_text:
             _collection_stat("rejected_articles")
             return None
+        _collection_stat("article_text_verified")
         stored_hash = content_sha256(retained_text)
         document_id = "news_" + content_sha256(f"{source.id}\0{canonical_url}\0{source_hash}")
         now = self.now_factory()
@@ -2262,8 +2427,9 @@ class LiveNewsCollector:
             [ingested_at, *(stamp for stamp in (published_at, updated_at) if stamp is not None)]
         )
         annotations = extract_event_annotations(retained_text)
-        tickers = self._tickers_in_query_text(retained_text)
-        topics = self._topics_in_text(retained_text)
+        title = extracted_title or result.title
+        tickers = article_tickers(title, full_text)
+        topics = self._topics_in_text(f"{title} {full_text}")
         country = self._country_from_text(
             f"{extracted_title or result.title} {retained_text}", tickers
         )
@@ -2282,7 +2448,7 @@ class LiveNewsCollector:
                 "source_type": source.source_type,
                 "origin_group": source.origin_group,
                 "canonical_url": canonical_url,
-                "title": extracted_title or result.title,
+                "title": title,
                 "text": retained_text,
                 "content_hash": stored_hash,
                 "source_content_hash": source_hash,
@@ -2519,12 +2685,6 @@ class LiveNewsCollector:
                 document,
                 source_content_hash=document.source_content_hash,
             )
-
-    @staticmethod
-    def _tickers_in_query_text(text: str) -> list[str]:
-        from app.contexts.news.application.planner import resolve_tickers
-
-        return resolve_tickers(text)
 
     @staticmethod
     def _topics_in_text(text: str) -> list[str]:

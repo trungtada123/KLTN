@@ -158,8 +158,8 @@ _METRICS["market_features.rsi14"] = MetricSpec(
     "rsi14",
     ("rsi14", "RSI 14"),
     "index 0..100",
-    "implemented as mean gain/loss of the latest 14 changes, not an unspecified RSI "
-    "variant; 15 closing bars required",
+    "technical-v2 uses Wilder smoothing over gains and losses, seeded by the first 14 changes; "
+    "15 closing bars required. Pinned technical-v1 uses a simple trailing mean",
     ("latest", "compare"),
     (("period", 14), ("required_bars", 15)),
 )

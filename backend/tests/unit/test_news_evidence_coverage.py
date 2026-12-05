@@ -8,12 +8,66 @@ from app.contexts.news.application.evidence_coverage import (
     matching_news_answer_targets,
 )
 from app.contexts.news.application.planner import plan_news_query
+from app.contexts.news.application.search_focus import SearchFocus, bind_recent_topics
 from app.contexts.news.application.service import NewsService, _select_quotes
 from app.contexts.news.domain.models import NewsDocument, NewsQuery
+from app.contexts.news.infrastructure.sources import requested_media_sources
 from app.contexts.query.application.domain_requests import news_request_from_task
 from app.contexts.query.application.news_routing import bounded_news_plan
 from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+
+
+def test_loan_amount_requires_evidence_for_the_requested_loan():
+    question = "Theo bài đăng ngày 5 tháng 4 năm 2026, khoản vay hợp vốn trị giá bao nhiêu?"
+    current = "Doanh nghiệp hoàn tất khoản vay hợp vốn quốc tế trị giá 2,75 tỷ USD."
+    background = "Kể từ khoản vay hợp vốn đầu tiên trị giá 400 triệu USD năm 2019, công ty đã mở rộng quy mô."
+    secondary_value = "Khoản vay có lãi suất ưu đãi, giúp công ty tiết kiệm 20 triệu USD."
+    historic = "Khoản vay hợp vốn đầu tiên của doanh nghiệp trị giá bao nhiêu?"
+
+    requirements = coverage_requirements(question)
+    assert requirements == ("loan_amount",)
+    assert matching_news_answer_targets(requirements, current, question=question) == {"loan_amount"}
+    assert not matching_news_answer_targets(requirements, background, question=question)
+    assert not matching_news_answer_targets(requirements, secondary_value, question=question)
+    assert matching_news_answer_targets(requirements, background, question=historic) == {"loan_amount"}
+    assert not matching_news_answer_targets(requirements, current, question=historic)
+
+
+def test_syndicated_loan_topic_does_not_require_a_planner_verb():
+    focus = bind_recent_topics(
+        SearchFocus(subject_groups=(("ACB",),)),
+        ["khoản vay hợp vốn"],
+        "Theo bài hôm nay, ACB huy động khoản vay hợp vốn trị giá bao nhiêu?",
+        ("ACB",),
+        event="huy động khoản vay hợp vốn",
+    )
+
+    assert focus.required_topic_groups == (("khoản vay hợp vốn", "vay hợp vốn", "syndicated loan"),)
+
+
+def test_named_publisher_is_a_source_constraint():
+    assert requested_media_sources("Theo bài Cafef đăng hôm qua, khoản vay trị giá bao nhiêu?") == ("cafef",)
+    assert requested_media_sources("Bài viết trên Vietstock nói về vấn đề nào?") == ("vietstock",)
+    assert requested_media_sources("Đợt phát hành được VnExpress đề cập ngày 02/12/2026") == ("vnexpress",)
+    assert requested_media_sources("Kế hoạch được báo CafeF đưa tin ngày 03/12/2026") == ("cafef",)
+    assert not requested_media_sources("VnExpress là một doanh nghiệp như thế nào?")
+
+
+def test_handover_impact_requires_an_answer_about_the_schedule():
+    question = "Điều chỉnh tiến độ thi công có ảnh hưởng lịch bàn giao đã cam kết không?"
+    requirement = ("handover_schedule_impact",)
+    assert coverage_requirements(question) == requirement
+    assert not coverage_requirements("Mốc bàn giao dự kiến là thời điểm nào?")
+    for answer in (
+        "Việc rà soát không ảnh hưởng đến tiến độ cam kết bàn giao các dự án đã bán.",
+        "Do chậm thi công, lịch bàn giao sẽ lùi sang tháng sau.",
+    ):
+        assert matching_news_answer_targets(requirement, answer, question=question) == set(requirement)
+    assert not matching_news_answer_targets(requirement, question, question=question)
+    assert not matching_news_answer_targets(
+        requirement, "Việc điều chỉnh dự án không làm thay đổi tổng vốn đầu tư.", question=question,
+    )
 
 
 @pytest.mark.parametrize(("action", "registered_target", "executed_target"), [

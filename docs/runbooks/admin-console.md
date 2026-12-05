@@ -57,9 +57,11 @@ khởi động không âm thầm sửa Origin hoặc mật khẩu hiện có.
 |---|---|---|
 | Tổng quan | Xem coverage, heartbeat, độ trễ nhận → DB và giới hạn thu thập | Không đọc biến môi trường, URL DB hay khóa nguồn |
 | Chất lượng & thử lại | Lọc checkpoint, chọn mã đang lỗi và xác nhận xếp lượt thử lại | Chỉ mã thuộc universe cổ phiếu hiện hành; tối đa 200 mã/yêu cầu; không ép tải lại mã tốt/no-data |
-| Snapshot & ETL | Đối chiếu biểu đồ snapshot, hash, coverage, cảnh báo và receipt | Chỉ đọc; không xóa/sửa snapshot hoặc hàng giá |
-| Kho BCTC | Lọc và mở PDF, xem kho đang phục vụ, trạng thái Prefect, lịch và hàng chờ duyệt. Kết nối ETL cho phép xếp lượt quét, đổi giờ và tạm dừng lịch | Dựa trên deployment Prefect đã cấu hình. Nút quét chỉ thu thập PDF và cập nhật hàng chờ |
-| Nguồn Tin tức | Xem số bài, độ mới và kết quả theo nguồn. Xem worker RSS và xếp một lượt thu khi worker sẵn sàng | Worker giữ nguyên lịch định kỳ và dùng cùng giới hạn nguồn cho lượt Admin yêu cầu |
+| ETL thị trường | Xem độ phủ, phiên đã công bố, chất lượng từng lượt nạp và lịch sử theo phiên bản | Dữ liệu đã công bố được đọc ở chế độ chỉ đọc |
+| ETL tin tức | Xem trạng thái worker, lượt kế tiếp, kết quả lưu kho và xếp một lượt thu RSS | Lượt thu theo yêu cầu dùng cùng giới hạn nguồn như lượt định kỳ |
+| ETL báo cáo tài chính | Xem lịch Prefect, chế độ xử lý, lượt kế tiếp và hàng chờ. Có thể yêu cầu quét, đổi giờ và bật hoặc tạm dừng lịch | Nút quét cập nhật hàng chờ PDF theo deployment Prefect đã cấu hình |
+| Kho BCTC | Lọc và mở PDF, xem tình trạng kho đang phục vụ | Đọc cùng kho đã cấu hình cho Admin |
+| Nguồn Tin tức | Xem số bài, độ mới và kết quả theo nguồn | Báo riêng RSS định kỳ và tìm tin theo yêu cầu |
 | Tình trạng dịch vụ | Mốc snapshot lịch sử SSI, trạng thái realtime, bộ đọc BCTC và cấu hình/kết quả từng bước Gemini | Thời điểm đọc trang tách khỏi thời điểm thu được bằng chứng. Giao diện ghi **Chưa xác nhận** khi thiếu bằng chứng hiện hành |
 | Nhật ký quản trị | Xem 50 sự kiện gần nhất: đăng nhập, đăng xuất, yêu cầu thử lại | Không ghi mật khẩu, cookie, CSRF, IP, khóa, nội dung hội thoại hay danh mục |
 
@@ -84,7 +86,7 @@ thuộc cấu hình máy chủ hiện có, không mở thành nút thực thi l�
 
 ### Điều khiển ETL
 
-**BCTC.** Dùng Prefect của môi trường hiện hành với cấu hình kho và thư mục hàng chờ đã kiểm. Trong backend Admin đặt `ADMIN_FINANCIAL_PREFECT_API_URL` tới API Prefect nội bộ, `ADMIN_FINANCIAL_PREFECT_DEPLOYMENT_ID` là UUID của deployment BCTC và `ADMIN_FINANCIAL_ETL_STATE_DIR` là thư mục `qa_root` của runner. Nếu Admin chạy riêng, gắn thư mục biên bản ở chế độ chỉ đọc. Runner ghi biên bản `latest.json` và giữ biên bản của từng lượt.
+**BCTC.** Dùng Prefect của môi trường hiện hành với cấu hình kho và thư mục hàng chờ đã kiểm. Trong backend Admin đặt `ADMIN_FINANCIAL_PREFECT_API_URL` tới API Prefect nội bộ. Chọn deployment bằng UUID trong `ADMIN_FINANCIAL_PREFECT_DEPLOYMENT_ID` hoặc tên đầy đủ trong `ADMIN_FINANCIAL_PREFECT_DEPLOYMENT_NAME`. Đặt `ADMIN_FINANCIAL_ETL_STATE_DIR` tới thư mục `qa_root` của runner. Nếu Admin chạy riêng, gắn thư mục biên bản ở chế độ chỉ đọc. Runner ghi biên bản `latest.json` và giữ biên bản của từng lượt.
 
 Đăng ký deployment bằng `python -m scripts.prefect_financial_recurring serve --config <config> --name <deployment> --schedule` để tạo lịch mặc định 20:00 giờ Việt Nam. Khi khởi động lại với cùng tên, runner dùng lịch đã lưu ở Prefect. Dùng đúng checkout, kho và thư mục hàng chờ của môi trường. Khi diễn tập, tắt các lệnh kích hoạt kho và khởi động API chính, rồi đặt `max_new_ocr=0`. Kiểm lại cấu hình thu thập, OCR và xuất bản trước khi bật lịch của môi trường công khai.
 
@@ -100,7 +102,7 @@ Khi PDF trùng mã doanh nghiệp và SHA-256 với một tài liệu có kỳ v
 
 Phạm vi mặc định `pilot` gồm PMS, FPT và PTX. Đặt `"profile": "pilot_extended"` trong cấu hình runner để quét thêm HPG, VCB, SSI, BID và ACB. Mỗi biên bản ghi danh sách mã, trạng thái quét và số hồ sơ mới. Giới hạn `max_documents` áp dụng cho PDF tải mới mỗi lượt.
 
-**RSS.** Chạy migration `0023_news_worker_runtime` và khởi động lại worker định kỳ trên cùng PostgreSQL với Admin. Nút **Thu RSS ngay** xếp yêu cầu vào một ô chờ dùng chung. Worker định kỳ tiếp nhận yêu cầu và giữ khoảng cách tối thiểu giữa các lượt. Xem trạng thái nhận yêu cầu và kết quả lượt thu ở màn hình Nguồn Tin tức.
+**RSS.** Chạy migration `0023_news_worker_runtime` và khởi động worker định kỳ trên cùng PostgreSQL với Admin. Nút **Thu RSS ngay** xếp yêu cầu vào một ô chờ dùng chung. Worker định kỳ tiếp nhận yêu cầu và giữ khoảng cách tối thiểu giữa các lượt. Xem trạng thái nhận yêu cầu và kết quả lượt thu ở mục **ETL dữ liệu → ETL tin tức**.
 
 **SSI.** Tổng quan hiển thị riêng giao dịch realtime gần nhất, phiên chốt dữ liệu lịch sử, thời điểm công bố snapshot và tình trạng đối chiếu danh sách mã. Dùng **Thử lại mã lỗi** trong mục Chất lượng để xếp lại mã gặp lỗi.
 

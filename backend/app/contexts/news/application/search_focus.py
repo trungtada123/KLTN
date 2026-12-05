@@ -490,6 +490,11 @@ def _recent_topic_group(phrase: str, original: str) -> tuple[str, ...]:
 def _recent_topic_groups(phrase: str, original: str) -> tuple[tuple[str, ...], ...]:
     if re.fullmatch(_BUSINESS_TOPIC, phrase) or phrase == "business news":
         return (_BUSINESS_EVIDENCE,)
+    if re.fullmatch(
+        r"(?:(?:huy dong|hoan tat|hoan thanh|ky ket|thu xep) )?(?:khoan )?vay hop von|syndicated loan",
+        phrase,
+    ):
+        return (("khoản vay hợp vốn", "vay hợp vốn", "syndicated loan"),)
     if trade := _REGISTERED_SHARE_TRADE.fullmatch(phrase):
         side = trade["side"]
         if re.search(rf"\bdang ky (?:giao dich )?{side}\b", original):

@@ -1,3 +1,4 @@
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -27,13 +28,16 @@ class Settings(BaseSettings):
     admin_financial_operations_status_dir: Path | None = None
     admin_financial_prefect_api_url: str | None = None
     admin_financial_prefect_deployment_id: UUID | None = None
+    admin_financial_prefect_deployment_name: str | None = None
+    admin_market_api_url: str | None = None
+    admin_telegram_state_dir: Path | None = None
     admin_financial_etl_state_dir: Path | None = None
     admin_financial_etl_archive: Path | None = None
     operations_status_dir: Path | None = None
     database_url: str = "postgresql+psycopg://finagent:finagent@localhost:5432/finagent"
     market_data_mode: str = "fixture"
     market_auto_enabled: bool = True
-    market_history_days: int = Field(default=400, ge=20, le=1000)
+    market_history_start: date = date(2022, 1, 1)
     market_request_rate: float = Field(default=3, ge=0.1, le=10)
     market_concurrency: int = Field(default=4, ge=1, le=8)
     market_overlap_days: int = Field(default=7, ge=1, le=30)
@@ -88,7 +92,7 @@ class Settings(BaseSettings):
     news_max_articles: int = 16
     news_timeout_seconds: int = 35
     news_artifact_dir: str = "data/raw/news"
-    news_retrieval: str = "bm25"
+    news_retrieval: str = "semantic"
     news_use_qdrant: bool = False
     news_llm_ranking: bool = False
     news_embedding_model: str = "BAAI/bge-m3"
@@ -98,13 +102,16 @@ class Settings(BaseSettings):
     news_worker_max_articles: int = Field(default=16, ge=1, le=32)
     news_worker_cycle_timeout_seconds: float = Field(default=60, ge=1, le=120)
     news_worker_state_dir: Path = Path(".runtime/news-worker")
+    news_worker_archive_enabled: bool = True
     llm_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_market_fallback_model: str = Field(
         default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?$"
     )
-    gemini_requests_per_minute: int = 15
+    gemini_requests_per_minute: int = Field(
+        default=15, ge=0, description="Set to 0 to disable the local per-minute limit"
+    )
     gemini_requests_per_day: int = 500
     # Empty numbered slots leave the existing single-key transports unchanged.
     gemini_pool_enabled: bool = False

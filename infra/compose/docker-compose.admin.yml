@@ -14,6 +14,7 @@ services:
       DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
       ADMIN_ENABLED: "true"
       ADMIN_COOKIE_SECURE: "false"
+      ADMIN_MARKET_API_URL: http://api:8000
       ADMIN_ORIGINS: http://localhost:${ASTROFI_ADMIN_PORT:-5174},http://127.0.0.1:${ASTROFI_ADMIN_PORT:-5174}
       OPERATIONS_STATUS_DIR: /srv/astrofi/operations-status
     volumes:

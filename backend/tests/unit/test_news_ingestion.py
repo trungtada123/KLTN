@@ -536,6 +536,27 @@ def test_news_snapshot_pins_unknown_source_date_and_detects_manifest_tampering()
         engine.dispose()
 
 
+def test_current_read_corrects_legacy_currency_tag_without_changing_snapshot() -> None:
+    session, engine = _session()
+    try:
+        repository = SqlAlchemyNewsRepository(session)
+        article = _document(text="Ngân hàng Nhà nước điều hành lãi suất VND.").model_copy(
+            update={"title": "Điều hành lãi suất", "tickers": ["VND"]},
+        )
+        repository.save_documents([article])
+        snapshot_id = repository.freeze_snapshot(AS_OF, [article.id])
+        session.commit()
+
+        current, = repository.load_documents()
+        frozen, = repository.load_documents(snapshot_id)
+        assert not current.tickers
+        assert current.id == frozen.id and current.content_hash == frozen.content_hash
+        assert list(frozen.tickers) == ["VND"]
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def test_news_snapshots_pin_point_in_time_event_versions_and_replay_exactly() -> None:
     session, engine = _session()
     try:

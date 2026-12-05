@@ -3,8 +3,12 @@ from datetime import UTC, date, datetime
 import pytest
 from app.contexts.news.application.planner import infer_news_mode
 from app.contexts.query.application.news_routing import dated_archived_article_requested
+from app.contexts.query.application.query_plan import QueryTask
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
+    bind_collector_close_lookup,
+    bind_dated_market_refresh,
+    bind_verified_balance_lookup,
     bind_literal_news_categories,
     independent_financial_news,
     recover_company_reply,
@@ -38,6 +42,67 @@ CONTEXT = {
         )
     ],
 }
+
+
+@pytest.mark.parametrize("scope,phrase,label,code", [
+    ("separate", "riêng", "tổng cộng tài sản", "270"),
+    ("consolidated", "hợp nhất", "tổng nợ phải trả", "300"),
+])
+def test_pinned_balance_lookup_matches_report_date_scope_and_row(scope, phrase, label, code):
+    context = {
+        **CONTEXT,
+        "selected_report": {"document_id": "verified-pdf", "ticker": "HPG", "scope": scope,
+                            "metadata_status": "verified"},
+        "documents": [{"id": "verified-pdf", "edition_end": "2025-06-30"}],
+    }
+    question = f"Trong báo cáo tài chính {phrase} của HPG tại ngày 30/06/2025, {label} (mã số {code}) là bao nhiêu?"
+    plan = bind_verified_balance_lookup(question + " Dẫn trang và đơn vị.", context)
+    assert plan is not None
+    [task] = plan.tasks
+    assert task.constraints.document_id == "verified-pdf"
+    assert task.constraints.row_code == code and task.constraints.scope == scope
+    assert str(task.time_scope.date) == "2025-06-30"
+    assert bind_verified_balance_lookup(question.replace("30/06", "31/12"), context) is None
+    assert bind_verified_balance_lookup(question.replace(code, "999"), context) is None
+    assert bind_verified_balance_lookup(question + " So sánh với kỳ trước.", context) is None
+    assert bind_verified_balance_lookup(question, {**context, "selected_report": None}) is None
+
+
+@pytest.mark.parametrize("question,ticker,mixed", [
+    ("Giá đóng cửa FPT phiên 04/12/2026 là bao nhiêu? Nêu ngày giao dịch và nguồn dữ liệu.", "FPT", False),
+    ("SHS đóng cửa ở mức nào ngày 04/12/2026? Ghi đơn vị và nguồn dữ liệu.", "SHS", False),
+    ("Giá đóng cửa SHS phiên 04/12/2026 là bao nhiêu đồng mỗi cổ phiếu? Nêu nguồn.", "SHS", False),
+    ("Cho biết giá đóng cửa FPT phiên 04/12/2026 và giá một mặt bằng theo CafeF ngày 03/12/2026.", "FPT", True),
+    ("Xếp hạng cổ phiếu giá đóng cửa cao hơn FPT phiên 04/12/2026.", None, False),
+    ("Giá đóng cửa FPT phiên 04/12/2026 và SHS phiên 04/12/2026 là bao nhiêu?", None, False),
+])
+def test_collector_scope_requires_literal_single_stock_close(question, ticker, mixed):
+    lookup = bind_collector_close_lookup(question, CONTEXT, mixed=mixed)
+    if ticker is None:
+        assert lookup is None
+    else:
+        assert lookup.entities[0].ticker == ticker
+        assert lookup.time_scope.date == date(2026, 12, 4)
+
+
+def test_explicit_dated_refresh_binds_both_issuers_and_not_the_provider():
+    context = {**CONTEXT, "entities": [*CONTEXT["entities"], {
+        "id": "SSI", "ticker": "SSI", "aliases": ["SSI"], "services": ["market"],
+    }]}
+    question = "Lấy từ SSI giá đóng cửa chưa điều chỉnh của FPT và HPG ngày 27/11/2026 và 30/11/2026."
+    task = QueryTask(task_id="market_question", service="market", operation="query", interpreted_question=question)
+    bound = bind_dated_market_refresh(task, context)
+    assert bound.interpreted_question == question and bound.operation == "query"
+    assert {entity.ticker for entity in bound.entities} == {"FPT", "HPG"}
+    assert bound.metrics == ["price_bars.close"]
+    assert (bound.time_scope.start, bound.time_scope.end) == (date(2026, 11, 27), date(2026, 11, 30))
+    rewritten = bound.model_copy(update={"interpreted_question": "Kiểm tra giá đóng cửa FPT và SSI."})
+    rebound = bind_dated_market_refresh(rewritten, context, question=question)
+    assert {entity.ticker for entity in rebound.entities} == {"FPT", "HPG"}
+    assert rebound.interpreted_question == rewritten.interpreted_question
+    assert bind_dated_market_refresh(task.model_copy(update={
+        "interpreted_question": "Lấy giá đóng cửa đã điều chỉnh của FPT ngày 30/11/2026",
+    }), context).entities == []
 
 
 INDEPENDENT_FINANCIAL_NEWS_QUESTION = (

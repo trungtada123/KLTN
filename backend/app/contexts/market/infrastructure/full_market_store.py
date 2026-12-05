@@ -2,8 +2,10 @@
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from app.db.models import (
     DatasetSnapshotRecord,
@@ -12,6 +14,7 @@ from app.db.models import (
     MarketFullSnapshotRecord,
     MarketLatestQuoteRecord,
     MarketRuntimeRecord,
+    MarketSessionReferenceRecord,
     MarketSymbolSyncRecord,
     PriceBarRecord,
     QuoteEventRecord,
@@ -20,12 +23,18 @@ from app.db.models import (
     UniverseMembershipRecord,
     UniverseVersionRecord,
 )
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import Date, and_, cast, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 FULL_SLUG = "ssi-market-all"
+FULL_SNAPSHOT_SLUG = "market-full-v3"
+RECONCILED_SLUG = "ssi-market-reconciled"
+RECONCILED_SNAPSHOT_SLUG = "market-reconciled-v1"
 PROVIDER = "ssi-fcdata-v3"
 LOCK_ID = 73732711
+VN = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
 def utc(value):
@@ -82,7 +91,7 @@ def published_stock_scope(engine, now):
             .join(MarketFullSnapshotRecord)
             .join(UniverseVersionRecord)
             .where(
-                DatasetSnapshotRecord.slug == "market-full-v3",
+                DatasetSnapshotRecord.slug == FULL_SNAPSHOT_SLUG,
                 DatasetSnapshotRecord.status == "published",
                 DatasetSnapshotRecord.as_of <= now,
                 UniverseVersionRecord.slug == FULL_SLUG,
@@ -120,6 +129,35 @@ def published_stock_scope(engine, now):
         return snapshot_id, universe.id, utc(universe.effective_at), stocks
 
 
+def _publish_universe(db, slug, content, members, criteria, now):
+    digest = fingerprint(content)
+    universe = db.scalar(
+        select(UniverseVersionRecord).where(
+            UniverseVersionRecord.slug == slug,
+            UniverseVersionRecord.content_hash == digest,
+        )
+    )
+    if universe is not None:
+        return universe.id
+    version = (
+        db.scalar(select(func.max(UniverseVersionRecord.version)).where(UniverseVersionRecord.slug == slug))
+        or 0
+    ) + 1
+    universe = UniverseVersionRecord(
+        id=str(uuid4()), slug=slug, version=version, effective_at=now,
+        criteria_json=criteria, content_hash=digest, status="published",
+    )
+    db.add(universe)
+    db.flush()
+    for rank, ticker in enumerate(sorted(members), 1):
+        instrument_id, reason = members[ticker]
+        db.add(UniverseMembershipRecord(
+            universe_version_id=universe.id, instrument_id=instrument_id,
+            rank=rank, inclusion_reason=reason,
+        ))
+    return universe.id
+
+
 def save_discovery(engine, master, now):
     if not master:
         raise ValueError("empty_master")
@@ -153,50 +191,15 @@ def save_discovery(engine, master, now):
         for ticker, row in records.items():
             if row.exchange in {"HOSE", "HNX", "UPCOM", "DERIVATIVES"} and ticker not in master:
                 row.active = False
-        digest = fingerprint(master)
-        universe = db.scalar(
-            select(UniverseVersionRecord).where(
-                UniverseVersionRecord.slug == FULL_SLUG,
-                UniverseVersionRecord.content_hash == digest,
-            )
-        )
         db.flush()
-        if universe is None:
-            version = (
-                db.scalar(
-                    select(func.max(UniverseVersionRecord.version)).where(
-                        UniverseVersionRecord.slug == FULL_SLUG
-                    )
-                )
-                or 0
-            ) + 1
-            universe = UniverseVersionRecord(
-                id=str(uuid4()),
-                slug=FULL_SLUG,
-                version=version,
-                effective_at=now,
-                criteria_json={
-                    "source": PROVIDER,
-                    "selection": "all_provider_stocks_only",
-                    "asset_type": "Stock",
-                    "boards": ["HOSE", "HNX", "UPCOM"],
-                },
-                content_hash=digest,
-                status="published",
-            )
-            db.add(universe)
-            db.flush()
-            for rank, ticker in enumerate(sorted(master), 1):
-                db.add(
-                    UniverseMembershipRecord(
-                        universe_version_id=universe.id,
-                        instrument_id=records[ticker].id,
-                        rank=rank,
-                        inclusion_reason=(
-                            master[ticker].get("inclusion_reason") or "SSI full board discovery"
-                        ),
-                    )
-                )
+        universe_id = _publish_universe(
+            db, FULL_SLUG, master,
+            {ticker: (records[ticker].id, meta.get("inclusion_reason") or "SSI full board discovery")
+             for ticker, meta in master.items()},
+            {"source": PROVIDER, "selection": "all_provider_stocks_only",
+             "asset_type": "Stock", "boards": ["HOSE", "HNX", "UPCOM"]},
+            now,
+        )
         for ticker in master:
             checkpoint = db.get(MarketSymbolSyncRecord, records[ticker].id)
             if checkpoint is None:
@@ -213,7 +216,38 @@ def save_discovery(engine, master, now):
                     "asset_type": master[ticker].get("asset_type", "UNKNOWN"),
                 }
         db.commit()
-        return universe.id, {t: records[t].id for t in master}
+        return universe_id, {t: records[t].id for t in master}
+
+
+def store_session_references(engine, day, rows, mapping, master, observed_at):
+    values = []
+    for ticker, instrument_id in mapping.items():
+        market = master[ticker]
+        board = market.get("source_board") or market["exchange"]
+        raw = rows.get((board.upper(), ticker))
+        if raw is None:
+            continue
+        try:
+            reference = Decimal(str(raw.get("refPrice")))
+        except InvalidOperation:
+            continue
+        if reference.is_finite() and reference > 0:
+            values.append({
+                "instrument_id": instrument_id, "trading_date": day,
+                "reference_price": reference, "available_at": observed_at,
+            })
+    if not values:
+        return 0
+    factory = pg_insert if engine.dialect.name == "postgresql" else sqlite_insert
+    stmt = factory(MarketSessionReferenceRecord.__table__)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["instrument_id", "trading_date"],
+        set_={"reference_price": stmt.excluded.reference_price, "available_at": stmt.excluded.available_at},
+        where=stmt.excluded.available_at >= MarketSessionReferenceRecord.available_at,
+    )
+    with engine.begin() as connection:
+        connection.execute(stmt, values)
+    return len(values)
 
 
 def checkpoints(engine, ids):
@@ -310,7 +344,7 @@ def store_symbol(engine, ticker, instrument_id, bars, end, now, *, full, quality
             previous = bars[-2].close if len(bars) > 1 else None
             projection = {
                 "instrument_id": instrument_id,
-                "event_time": last.timestamp,
+                "event_time": datetime.combine(last.timestamp.astimezone(VN).date(), time(15), VN),
                 "available_at": now,
                 "price": last.close,
                 "volume": last.volume,
@@ -388,21 +422,54 @@ def old_history(engine, ticker, revision_id):
         ]
 
 
-def publish_full(engine, universe_id, mapping, end, *, finalize=None):
+def _publish_reconciled_universe(db, source_universe_id, mapping, now):
+    universe = db.get(UniverseVersionRecord, source_universe_id)
+    if not universe or universe.slug != FULL_SLUG or universe.status != "published":
+        raise ValueError("reconciled_history_requires_verified_universe")
+    ids = set(db.scalars(select(UniverseMembershipRecord.instrument_id).where(
+        UniverseMembershipRecord.universe_version_id == source_universe_id,
+        UniverseMembershipRecord.instrument_id.in_(mapping.values()),
+    )))
+    if ids != set(mapping.values()):
+        raise ValueError("unverified_members_in_reconciled_history")
+    return _publish_universe(
+        db, RECONCILED_SLUG,
+        {"source_universe_id": source_universe_id, "members": mapping},
+        {ticker: (iid, "Previously classified SSI stock matched to daily master")
+         for ticker, iid in mapping.items()},
+        {"source": PROVIDER, "selection": "verified_stocks_reconciled_with_daily_master",
+         "asset_type": "Stock", "source_universe_id": source_universe_id},
+        now,
+    )
+
+
+def publish_full(
+    engine, universe_id, mapping, end, *, finalize=None, reconciled=False, require_session=False
+):
     with Session(engine, expire_on_commit=False) as db:
         states = db.scalars(
             select(MarketSymbolSyncRecord).where(
                 MarketSymbolSyncRecord.instrument_id.in_(mapping.values())
             )
         ).all()
-        if len(states) != len(mapping) or any(
+        if not mapping or len(states) != len(mapping) or any(
             r.status not in {"ready", "no_data"} or r.last_history_end != end.date().isoformat()
+            or (reconciled and r.quality.get("asset_type") != "Stock")
             for r in states
+        ) or (require_session and not any(
+            (stamp := r.quality.get("retained_end"))
+            and datetime.fromisoformat(stamp).astimezone(VN).date() == end.date()
+            for r in states
+        )
         ):
             if finalize:
                 finalize(db, None)
                 db.commit()
             return None
+        now = datetime.now(UTC)
+        slug = RECONCILED_SNAPSHOT_SLUG if reconciled else FULL_SNAPSHOT_SLUG
+        if reconciled:
+            universe_id = _publish_reconciled_universe(db, universe_id, mapping, now)
         by_id = {v: k for k, v in mapping.items()}
         manifest = {
             "format": "full-market-v1",
@@ -415,6 +482,7 @@ def publish_full(engine, universe_id, mapping, end, *, finalize=None):
                     "revision_id": r.revision_id,
                     "feature_build_id": r.feature_build_id,
                     "asset_type": r.quality.get("asset_type", "UNKNOWN"),
+                    "classification_basis": r.quality.get("classification_basis"),
                     "rejected_count": r.quality.get("rejected_count", 0),
                     "quality_status": r.quality.get("status", "accepted"),
                     "quarantine_hash": fingerprint(r.quality.get("quarantined_rows", [])),
@@ -426,8 +494,10 @@ def publish_full(engine, universe_id, mapping, end, *, finalize=None):
             "history_end": end.date().isoformat(),
             "availability_policy": "observed_at_retrieval",
         }
+        if reconciled:
+            manifest["coverage"] = "verified_stocks_reconciled_with_daily_master"
         digest = fingerprint(manifest)
-        sid = "market-full-v3-" + digest[:24]
+        sid = slug + "-" + digest[:24]
         if db.get(DatasetSnapshotRecord, sid):
             if finalize:
                 finalize(db, sid)
@@ -436,16 +506,15 @@ def publish_full(engine, universe_id, mapping, end, *, finalize=None):
         version = (
             db.scalar(
                 select(func.max(DatasetSnapshotRecord.version)).where(
-                    DatasetSnapshotRecord.slug == "market-full-v3"
+                    DatasetSnapshotRecord.slug == slug
                 )
             )
             or 0
         ) + 1
-        now = datetime.now(UTC)
         db.add(
             DatasetSnapshotRecord(
                 id=sid,
-                slug="market-full-v3",
+                slug=slug,
                 version=version,
                 as_of=now,
                 content_hash=digest,
@@ -473,11 +542,26 @@ def upsert_latest(db, values):
     dialect = db.get_bind().dialect.name
     if dialect == "postgresql":
         from sqlalchemy.dialects.postgresql import insert
+
+        def session_date(column):
+            return cast(func.timezone("Asia/Ho_Chi_Minh", column), Date)
     else:
         from sqlalchemy.dialects.sqlite import insert
-    statement = insert(MarketLatestQuoteRecord).values(values)
+
+        def session_date(column):
+            return func.date(column, "+7 hours")
+    statement = insert(MarketLatestQuoteRecord).values([
+        {**row, "event_time": utc(row["event_time"]), "available_at": utc(row["available_at"])}
+        for row in values
+    ])
     excluded = statement.excluded
     current = MarketLatestQuoteRecord
+    incoming_day = session_date(excluded.event_time)
+    current_day = session_date(current.event_time)
+    incoming_close = excluded.channel == "historical_close"
+    current_close = current.channel == "historical_close"
+    incoming_minute = excluded.channel == "ssi_v3_minute_close"
+    current_minute = current.channel == "ssi_v3_minute_close"
     statement = statement.on_conflict_do_update(
         index_elements=["instrument_id"],
         set_={
@@ -485,22 +569,33 @@ def upsert_latest(db, values):
             for k in ["event_time", "available_at", "price", "volume", "ref_price", "channel"]
         },
         where=or_(
-            excluded.event_time > current.event_time,
+            incoming_day > current_day,
             and_(
-                excluded.event_time == current.event_time,
+                incoming_day == current_day,
                 or_(
-                    # Provider corrections to a daily close may reduce volume.
-                    # Compare observation time instead of treating them as ticks.
                     and_(
-                        excluded.channel == "historical_close",
-                        current.channel == "historical_close",
-                        excluded.available_at >= current.available_at,
+                        incoming_close,
+                        or_(~current_close, excluded.available_at >= current.available_at),
                     ),
                     and_(
-                        excluded.channel != "historical_close",
+                        ~incoming_close,
+                        ~current_close,
                         or_(
-                            current.channel == "historical_close",
-                            excluded.volume >= current.volume,
+                            excluded.event_time > current.event_time,
+                            and_(
+                                excluded.event_time == current.event_time,
+                                or_(
+                                    and_(~incoming_minute, current_minute),
+                                    and_(
+                                        incoming_minute, current_minute,
+                                        excluded.available_at >= current.available_at,
+                                    ),
+                                    and_(
+                                        ~incoming_minute, ~current_minute,
+                                        excluded.volume >= current.volume,
+                                    ),
+                                ),
+                            ),
                         ),
                     ),
                 ),
@@ -529,6 +624,34 @@ def flush_quotes(engine, events, mapping, references):
                 }
             )
         upsert_latest(db, values)
+        db.commit()
+        return count
+
+
+def store_recovered_quotes(engine, instrument_id, quotes):
+    """Persist minute aggregates separately from matched-trade events."""
+    from app.workers.market import _persist_quotes
+
+    if not quotes:
+        return 0
+    events = [
+        (q.ticker, q, fingerprint([
+            q.channel, q.ticker, q.event_time.isoformat(), str(q.price), q.volume,
+        ]))
+        for q in quotes
+    ]
+    last = quotes[-1]
+    with Session(engine, expire_on_commit=False) as db:
+        count = _persist_quotes(db, events, provider=PROVIDER, commit=False)
+        upsert_latest(db, [{
+            "instrument_id": instrument_id,
+            "event_time": last.event_time,
+            "available_at": last.available_at,
+            "price": last.price,
+            "volume": last.volume,
+            "ref_price": None,
+            "channel": last.channel,
+        }])
         db.commit()
         return count
 

@@ -6,22 +6,30 @@ import { AccessibleDialog } from "../../../frontend/src/components/AccessibleDia
 import { marketNumber, marketTime } from "../../../frontend/src/features/market/marketPresentation";
 import { AdminSnapshotPanel } from "./AdminSnapshotPanel";
 import { AdminSsiStatusPanel } from "./AdminSsiStatusPanel";
-import { AdminFinancialPanel, AdminNewsPanel, AdminServicesPanel } from "./AdminSourcesPanels";
+import { AdminFinancialPanel, AdminNewsEtlPanel, AdminNewsPanel, AdminServicesPanel } from "./AdminSourcesPanels";
+import { AdminFinancialEtlPanel } from "./AdminEtlControls";
 
 const tabs = [
   { id: "overview", label: "Tổng quan", icon: Activity },
   { id: "checkpoints", label: "Chất lượng & thử lại", icon: ListChecks },
-  { id: "snapshots", label: "Snapshot & ETL", icon: Database },
+  { id: "etl", label: "ETL dữ liệu", icon: Database },
   { id: "financial", label: "Kho BCTC", icon: FileText },
   { id: "news", label: "Nguồn Tin tức", icon: Newspaper },
   { id: "services", label: "Tình trạng dịch vụ", icon: Server },
   { id: "audit", label: "Nhật ký quản trị", icon: History },
 ];
+const etlTabs = [
+  { id: "market", label: "ETL thị trường" },
+  { id: "news", label: "ETL tin tức" },
+  { id: "financial", label: "ETL báo cáo tài chính" },
+] as const;
+type EtlTab = typeof etlTabs[number]["id"];
 const phases:Record<string,string> = {ready:"Đã thu thập xong phạm vi",partial:"Còn mã cần thử lại",starting:"Đang khởi động",discovering:"Đang khám phá mã",backfilling:"Đang nạp lịch sử",checking:"Đang kiểm tra",retrying:"Đang chờ thử lại",waiting_configuration:"Cần cấu hình nguồn",stopped:"Đã dừng",not_started:"Chưa khởi động"};
-const outcomes:Record<string,string> = {success:"Thành công",denied:"Từ chối",queued:"Đã xếp lượt",
+const outcomes:Record<string,string> = {success:"Thành công",ok:"Hoàn tất",denied:"Từ chối",queued:"Đã xếp lượt",
   no_change:"Không thay đổi",already_active:"Đã có lượt đang xử lý",requested:"Đã ghi yêu cầu",
   already_queued:"Đã có lượt trong hàng chờ",applied:"Đã áp dụng",rejected:"Bị từ chối",
-  unconfirmed:"Chưa xác nhận"};
+  unconfirmed:"Chưa xác nhận", completed:"Hoàn tất", complete:"Hoàn tất", interrupted:"Bị gián đoạn",
+  running:"Đang chạy", failed:"Thất bại", partial:"Hoàn tất một phần"};
 const actions:Record<string,string> = {login:"Đăng nhập",logout:"Đăng xuất",
   retry_failed_symbols:"Yêu cầu thử lại mã lỗi",refresh_rss:"Yêu cầu thu RSS",
   financial_etl_scan:"Yêu cầu quét nguồn BCTC",financial_etl_schedule:"Cập nhật lịch BCTC"};
@@ -58,6 +66,7 @@ export function AdminPage() {
 function AdminWorkspace({session}:{session:AdminSession}) {
   const cache = useQueryClient();
   const [tab,setTab] = useState("overview");
+  const [etlTab, setEtlTab] = useState<EtlTab>("market");
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const status = useQuery({queryKey:["admin","status"],queryFn:adminApi.status,refetchInterval:5000,retry:false});
@@ -65,6 +74,10 @@ function AdminWorkspace({session}:{session:AdminSession}) {
   async function logout(){setBusy(true);setError("");try{await adminApi.logout(session.csrf_token);cache.setQueryData(["admin","session"],null);cache.removeQueries({predicate:q=>q.queryKey[0]==="admin"&&q.queryKey[1]!=="session"});}catch(cause){setError(cause instanceof Error?cause.message:"Chưa đăng xuất được.");}finally{setBusy(false);}}
   const state=status.data?.market;
   const workerConfirmed = !status.isError && state?.worker_running;
+  function openEtl(next: EtlTab) {
+    setEtlTab(next);
+    setTab("etl");
+  }
   const phaseLabel = status.isError ? "Chưa xác nhận tình trạng bộ thu"
     : state?.phase === "partial" && state.discovery_state === "limited" ? "Phạm vi thu đang bị giới hạn"
     : phases[state?.phase ?? ""] ?? "Đang kiểm tra";
@@ -79,14 +92,25 @@ function AdminWorkspace({session}:{session:AdminSession}) {
       <dl className="market-metrics admin-metrics"><div><dt>Mã trong phạm vi</dt><dd>{marketNumber(state?.expected_count)}</dd><span>{Object.entries(state?.boards??{}).map(([b,n])=>`${b}: ${n}`).join(" · ")}</span></div><div><dt>Có lịch sử</dt><dd>{marketNumber(state?.ready_count)}</dd><span>{marketNumber(state?.history_rows)} dòng hợp lệ</span></div><div><dt>Nguồn chưa có phiên</dt><dd>{marketNumber(state?.no_data_count)}</dd><span>Trong phạm vi ngày thu thập</span></div><div><dt>Chờ nạp / đang lỗi</dt><dd>{marketNumber(state?.pending_count)} / {marketNumber(state?.failed_count)}</dd><span>Giữ checkpoint để tiếp tục</span></div></dl>
       <div className="admin-overview-grid">
         <AdminSsiStatusPanel market={state} ssi={status.data?.ssi} observationFailed={status.isError} />
-        <section className="panel"><h2>Chính sách đang áp dụng</h2><dl className="admin-detail-list"><div><dt>Lịch sử</dt><dd>{status.data?.policy.history_days??"—"} ngày</dd></div><div><dt>Giới hạn REST</dt><dd>{status.data?.policy.requests_per_second??"—"} yêu cầu/giây</dd></div><div><dt>Đồng thời</dt><dd>{status.data?.policy.concurrency??"—"}</dd></div><div><dt>Lưu báo giá mẫu</dt><dd>{status.data?.policy.quote_retention_days??"—"} ngày</dd></div></dl><p>Thiết lập nguồn và giới hạn do người vận hành quản lý trên máy chủ. Trang này không hiển thị khóa, biến môi trường hoặc chuỗi kết nối.</p></section>
+        <section className="panel"><h2>Chính sách đang áp dụng</h2><dl className="admin-detail-list"><div><dt>Ngày bắt đầu thu lịch sử</dt><dd>{status.data?.policy.history_start.split("-").reverse().join("/") ?? "—"}</dd></div><div><dt>Giới hạn REST</dt><dd>{status.data?.policy.requests_per_second??"—"} yêu cầu/giây</dd></div><div><dt>Đồng thời</dt><dd>{status.data?.policy.concurrency??"—"}</dd></div><div><dt>Lưu báo giá SSI</dt><dd>{status.data?.policy.quote_retention_days??"—"} ngày</dd></div></dl><p>Thiết lập nguồn và giới hạn do người vận hành quản lý trên máy chủ. Trang này không hiển thị khóa, biến môi trường hoặc chuỗi kết nối.</p></section>
       </div>
       <section className="admin-scope-footer"><ShieldCheck size={18}/><p>Không có công cụ SQL tự do, đọc file, xem log thô, xóa snapshot hoặc truy cập dữ liệu cá nhân trong khu quản trị này.</p></section>
     </>}
     {tab==="checkpoints"&&<Checkpoints session={session}/>}
-    {tab==="snapshots"&&<div className="market-research-section admin-snapshots"><AdminSnapshotPanel/></div>}
-    {tab==="financial"&&<AdminFinancialPanel csrf={session.csrf_token}/>}
-    {tab==="news"&&<AdminNewsPanel csrf={session.csrf_token}/>}
+    {tab === "etl" && <>
+      <nav className="admin-section-nav admin-etl-nav" aria-label="Các luồng ETL">
+        {etlTabs.map(item => <button type="button" key={item.id} aria-pressed={etlTab === item.id}
+          onClick={() => setEtlTab(item.id)}>{item.label}</button>)}
+      </nav>
+      {etlTab === "market" && <div className="market-research-section admin-snapshots">
+        <AdminSnapshotPanel market={state} servingId={status.data?.ssi?.history.snapshot_id}
+          closedSession={status.data?.ssi?.history.closed_session} />
+      </div>}
+      {etlTab === "news" && <AdminNewsEtlPanel csrf={session.csrf_token} />}
+      {etlTab === "financial" && <AdminFinancialEtlPanel csrf={session.csrf_token} />}
+    </>}
+    {tab==="financial"&&<AdminFinancialPanel openEtl={() => openEtl("financial")} />}
+    {tab==="news"&&<AdminNewsPanel openEtl={() => openEtl("news")} />}
     {tab==="services"&&<AdminServicesPanel/>}
     {tab==="audit"&&<AuditLog/>}
   </main>;
@@ -112,6 +136,29 @@ function Checkpoints({session}:{session:AdminSession}) {
 }
 
 function AuditLog() {
-  const audit=useQuery({queryKey:["admin","audit"],queryFn:adminApi.audit,retry:false});
-  return <section className="panel"><div className="panel-heading"><div><h2>Nhật ký quản trị</h2><p>50 sự kiện gần nhất, gồm người thao tác, kết quả và đối tượng liên quan.</p></div><button className="secondary-button" onClick={()=>void audit.refetch()}><RefreshCw size={16}/> Làm mới</button></div>{audit.isError&&<p role="alert">Không đọc được nhật ký. Hãy kiểm tra phiên quản trị.</p>}{audit.isPending&&<p role="status">Đang đọc nhật ký…</p>}<div className="table-wrap" tabIndex={0} role="region" aria-label="Nhật ký quản trị"><table><thead><tr><th scope="col">Thời điểm</th><th scope="col">Người vận hành</th><th scope="col">Thao tác</th><th scope="col">Kết quả</th><th scope="col">Đối tượng</th></tr></thead><tbody>{audit.data?.events.map(e=><tr key={e.id}><td>{marketTime(e.created_at)}</td><td>{e.actor??"Chưa xác thực"}</td><td>{actions[e.action]??e.action}</td><td>{outcomes[e.outcome]??e.outcome}</td><td>{e.targets.join(", ")||"—"}</td></tr>)}</tbody></table></div>{audit.data?.events.length===0&&<p>Chưa có sự kiện quản trị.</p>}</section>;
+  const audit = useQuery({ queryKey: ["admin", "audit"], queryFn: adminApi.audit, retry: false });
+  return <section className="panel">
+    <div className="panel-heading">
+      <div><h2>Nhật ký quản trị</h2><p>50 thao tác gần nhất. Kết quả thu RSS được cập nhật theo biên nhận của worker.</p></div>
+      <button className="secondary-button" onClick={() => void audit.refetch()}><RefreshCw size={16} /> Làm mới</button>
+    </div>
+    {audit.isError && <p role="alert">Không đọc được nhật ký. Hãy kiểm tra phiên quản trị.</p>}
+    {audit.isPending && <p role="status">Đang đọc nhật ký…</p>}
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="Nhật ký quản trị">
+      <table><thead><tr><th scope="col">Thời điểm</th><th scope="col">Người vận hành</th>
+        <th scope="col">Thao tác</th><th scope="col">Ghi nhận thao tác</th>
+        <th scope="col">Kết quả thu RSS</th><th scope="col">Đối tượng</th></tr></thead>
+        <tbody>{audit.data?.events.map(event => <tr key={event.id}>
+          <td>{marketTime(event.created_at)}</td><td>{event.actor ?? "Chưa xác thực"}</td>
+          <td>{actions[event.action] ?? event.action}</td><td>{outcomes[event.outcome] ?? event.outcome}</td>
+          <td>{event.execution ? <>
+            {outcomes[event.execution.outcome ?? event.execution.status] ?? "Chưa xác nhận"}
+            {event.execution.completed_at && <small>{marketTime(event.execution.completed_at)}</small>}
+          </> : event.action === "refresh_rss" && event.targets.length ? "Không có biên nhận tương ứng" : "—"}</td>
+          <td>{event.targets.join(", ") || "—"}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    {audit.data?.events.length === 0 && <p>Chưa có sự kiện quản trị.</p>}
+  </section>;
 }

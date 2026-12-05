@@ -254,10 +254,28 @@ _RECORD = re.compile(r"\b(?:chot quyen|dang ky cuoi cung|record date)\b")
 _RECORD_REQUEST = re.compile(rf"{_RECORD.pattern}|\bchot danh sach\b")
 _ASK_WHEN = re.compile(r"\b(?:khi nao|(?:ngay|luc|thoi diem) nao|ngay may|when|what date)\b")
 _ASK_DAY = re.compile(r"\b(?:ngay (?:nao|may)|what date|which date)\b")
+_LOAN_TOPIC = r"\b(?:khoan (?:vay|tin dung)|vay hop von|han muc tin dung|(?:syndicated )?loan|credit facility)\b"
+_LOAN_AMOUNT_ASK = re.compile(
+    r"\b(?:(?:tri gia|gia tri|quy mo)\b.{0,70}\b(?:bao nhieu|the nao)"
+    r"|(?:bao nhieu (?:tien|usd|vnd|dong)|how much|loan amount|value of the loan))\b"
+)
+_LOAN_AMOUNT_SOURCE = re.compile(
+    rf"{_LOAN_TOPIC}(?:(?![;!?]|\b(?:lai suat|tiet kiem|phi|du an|du no|tai san bao dam"
+    r"|interest rate|fees|collateral)\b).){0,85}?"
+    r"\d[\d.,]*\s*(?:(?:nghin|tram)\s+)?"
+    r"(?:(?:ty|trieu|million|billion|nghin)\s+)?(?:usd|vnd|eur|jpy|dong|dollars?)\b"
+)
+_LOAN_BACKGROUND = re.compile(r"\b(?:ke tu|truoc do|truoc day|tung vay|tung huy dong|previously|since)\b")
+_LOAN_FIRST = re.compile(rf"{_LOAN_TOPIC}(?: (?:hop von|quoc te|cua doanh nghiep))* dau tien\b|\bfirst (?:syndicated )?loan\b")
+_LOAN_EVENT_YEAR = re.compile(
+    rf"{_LOAN_TOPIC}(?: (?:hop von|quoc te|cua doanh nghiep))* (?:vao )?nam ((?:19|20)\d{{2}})\b"
+)
 _WARRANT_BOND = re.compile(r"\b(?:trai phieu kem chung quyen|bonds with warrants)\b")
 _VOTE = re.compile(r"\b(?:(?:lay|xin) y kien|lay bieu quyet|shareholder vote)\b")
 _ASK_PAYMENT_WHEN = re.compile(
     r"\b(?:chi|tra|thanh toan|pay)\b[^?;]{0,45}\b(?:khi nao|(?:hom|ngay) (?:nao|may)|when|what date)\b"
+    r"|\b(?:khi nao|(?:hom|ngay) (?:nao|may)|when|what date)\s+"
+    r"(?:(?:se|du kien)\s+)?(?:chi tra|tra|thanh toan|pay)\b"
 )
 _DATE_REQUEST = re.compile(
     r"\b(?:lich (?:chi tra|thanh toan)|ngay (?:thanh toan|chi tra)|payment date|"
@@ -367,10 +385,28 @@ _APPOINTMENT = re.compile(
     r"\b(?:bo nhiem|giao\s+[\w ]{1,45}\s+giu chuc|appoint(?:ed|s|ment))\b"
     r"[^.;]{3,110}\b(?:tong giam doc|giam doc|chu tich|ceo|chair(?:person|man)?)\b"
 )
+_ROLE_PATTERN = (
+    r"(?:(?:quyen )?(?:pho )?(?:tong giam doc|giam doc|chu tich)|"
+    r"(?:acting )?(?:deputy )?(?:ceo|chair(?:person|man)?))"
+)
+_APPOINTMENT_ROLE = re.compile(rf"\b{_ROLE_PATTERN}\b")
+_APPOINTMENT_DESTINATION = re.compile(
+    rf"\b(?:giu chuc(?: vu)?|giu vi tri|lam|as)\s+(?P<role>{_ROLE_PATTERN})\b"
+)
 _EFFECTIVE_FROM = re.compile(
     r"\b(?:ke tu|bat dau tu|co hieu luc tu|tu ngay|effective (?:from|on))\b"
 )
 _PROJECT = re.compile(r"\b(?:du an|project|plant|nha may|cong trinh)\b")
+_HANDOVER = r"(?:ban giao|handovers?)"
+_HANDOVER_SCHEDULE = re.compile(
+    rf"\b(?:(?:lich|tien do|moc|thoi han|cam ket)(?: \w+){{0,3}} {_HANDOVER}"
+    rf"|{_HANDOVER} (?:da cam ket|theo cam ket|dung han|dung tien do|schedule|deadlines?))\b"
+)
+_HANDOVER_IMPACT = re.compile(
+    r"\b(?:anh huong|tac dong|thay doi|dieu chinh|cham|tre|lui|doi|giu nguyen|giu dung|"
+    r"dung (?:han|tien do|lich)|affect(?:s|ed)?|impact(?:s|ed)?|change[ds]?|delay(?:s|ed)?|"
+    r"postpone[ds]?|unchanged|on schedule|on time)\b"
+)
 _MILESTONE = re.compile(
     r"\b(?:hoan thanh|hoan tat|(?:dua |di )?vao van hanh|dua vao hoat dong|"
     r"chinh thuc van hanh|complet(?:e|ed|ion)|went into operation|began operations)\b"
@@ -466,7 +502,14 @@ _EXCERPT_DETAILS = (
      r"\d[\d.,]*\s*(?:%|phan tram|percent\b)"),
     ("shares", r"\b(?:bao nhieu|so luong) co(?: phieu| phan)?\b",
      r"\d[\d.,]*(?:\s+(?:nghin|ngan|trieu|ty|million|billion))?\s+co (?:phieu|phan)\b"),
-    ("amount", r"\b(?:bao nhieu|how (?:many|much)|muc nao|so luong|gia tri)\b",
+    ("category", r"\b(?:hang muc (?:nao|gi)|(?:nhung|cac) hang muc(?: nao)?|"
+     r"giai thuong (?:nao|gi)|(?:which|what) (?:categories|awards?))\b",
+     r"\b(?:(?:hang muc|giai thuong)\s*(?:gom|bao gom|cu the la|la|:)|"
+     r"(?:vinh danh|gianh|nhan|dat)\b[^.!?]{0,160}\b(?:hang muc|giai thuong)\s*:|"
+     r"(?:giai nhat|giai nhi|giai ba|top\s+\d+)\b[^.!?]{0,240}"
+     r"\b(?:va|cung voi)\b[^.!?]{0,80}\b(?:giai|top\s+\d+)|"
+     r"(?:categories|awards)\s*(?:include|were|:))"),
+    ("amount", r"\b(?:bao nhieu|how (?:many|much)|(?<!hang )muc nao|so luong|gia tri)\b",
      r"\d[\d.,]*\s*(?:nghin|ngan|trieu|ty|dong|usd|vnd|co phieu|co phan|"
      r"thousand|million|billion|shares?|tonnes?|tan)\b"),
     ("time", r"\b(?:khi nao|(?:ngay|hom|thang|thoi diem) (?:nao|may)|moc nao|"
@@ -510,6 +553,7 @@ _DETAIL_PATTERNS = tuple(
 )
 
 TARGET_LABELS = {
+    "loan_amount": "giá trị khoản vay",
     "land_leased_area": "diện tích thuê đất",
     "land_converted_area": "diện tích đất chuyển mục đích",
     "insider_share_quantity": "số cổ phiếu đã mua",
@@ -531,6 +575,7 @@ TARGET_LABELS = {
     "project_planned_investment": "mức đầu tư dự kiến của dự án",
     "project_service_schedule": "mốc dự kiến cung cấp dịch vụ",
     "project_actual_revenue": "doanh thu thực tế của dự án",
+    "handover_schedule_impact": "ảnh hưởng đến lịch bàn giao",
     "dividend_original_plan": "phương án cổ tức ban đầu",
     "dividend_revision": "kết quả xem xét lại phương án cổ tức",
     "dividend_implementation_notice": "thông báo triển khai cổ tức",
@@ -695,12 +740,16 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
         return project.targets
     question = normalize_dividend_question(question)
     text = _fold(question)
+    if _HANDOVER_SCHEDULE.search(text) and _HANDOVER_IMPACT.search(text):
+        return ("handover_schedule_impact",)
     if _LAND_LEASE.search(text) and re.search(r"\b(?:met vuong|m2|dien tich|bao nhieu ha)\b", text):
         return ("land_leased_area", "land_converted_area") if _LAND_CONVERSION.search(text) else (
             "land_leased_area",
         )
     if insider_trade := _insider_trade_requirements(text):
         return insider_trade
+    if re.search(_LOAN_TOPIC, text) and _LOAN_AMOUNT_ASK.search(text):
+        return ("loan_amount",)
     if _BRAND_VALUATION.search(text) and "bao nhieu" in text:
         if "ngan hang tu nhan" in text:
             return ("brand_valuation", "brand_private_bank_rank")
@@ -749,8 +798,12 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
         actual = _ACTUAL_PAYMENT_REQUEST.search(text)
         scheduled_payment = _DATE_REQUEST.search(text) or any(
             _ASK_PAYMENT_WHEN.search(clause)
-            and not (_ACTUAL_PAYMENT_REQUEST.search(clause) or _DIVIDEND_TRADING_QUESTION.search(clause))
-            for clause in re.split(r"[?!;]", text)
+            and not (
+                _RECORD_REQUEST.search(clause)
+                or _ACTUAL_PAYMENT_REQUEST.search(clause)
+                or _DIVIDEND_TRADING_QUESTION.search(clause)
+            )
+            for clause in re.split(r"[?!;,]|\b(?:va|and)\b", text)
         )
         payment_date = scheduled_payment or (
             _ASK_WHEN.search(text) and not (trading_date or actual or _RECORD_REQUEST.search(text))
@@ -986,10 +1039,15 @@ def _matching_corporate_targets(text: str, title: str, requested: str) -> set[st
                  and not re.search(r"\bcong ty me\b", requested))
     ):
         matched.add("profit_target_change")
-    if _APPOINTMENT.search(text) and not _NOT_CONFIRMED.search(text):
-        if not re.search(r"\bquyen (?:tong giam doc|giam doc)\b", requested) or re.search(
-            r"\bquyen (?:tong giam doc|giam doc)\b", text
-        ):
+    appointment = _APPOINTMENT.search(text)
+    if appointment and not _NOT_CONFIRMED.search(text):
+        requested_role = _APPOINTMENT_ROLE.search(requested)
+        destination = _APPOINTMENT_DESTINATION.search(appointment[0])
+        mentioned_role = _APPOINTMENT_ROLE.search(appointment[0])
+        assigned_role = destination["role"] if destination else (
+            mentioned_role[0] if mentioned_role else None
+        )
+        if not requested_role or requested_role[0] == assigned_role:
             matched.add("appointment")
             if _EFFECTIVE_FROM.search(text) and _DAY.search(text):
                 matched.add("appointment_date")
@@ -1065,6 +1123,24 @@ def matching_news_answer_targets(
     title = _fold(context)
     requested = _fold(question)
     matched: set[str] = set()
+    if "handover_schedule_impact" in requirements:
+        return frozenset({"handover_schedule_impact"}) if any(
+            _HANDOVER_SCHEDULE.search(clause) and _HANDOVER_IMPACT.search(clause)
+            and not clause.endswith("?")
+            for clause in re.split(r"(?<=[.!?;])\s+|\n+", text)
+        ) else frozenset()
+    if "loan_amount" in requirements:
+        source_year = _LOAN_EVENT_YEAR.search(text)
+        requested_year = _LOAN_EVENT_YEAR.search(requested)
+        if requested_year:
+            relevant = re.search(rf"\b{requested_year[1]}\b", text)
+        elif _LOAN_FIRST.search(requested):
+            relevant = _LOAN_FIRST.search(text)
+        else:
+            relevant = not (source_year or _LOAN_BACKGROUND.search(text))
+        if relevant and _LOAN_AMOUNT_SOURCE.search(text):
+            return frozenset({"loan_amount"})
+        return frozenset()
     if "land_leased_area" in requirements and _AREA_VALUE.search(text):
         if _LAND_LEASE.search(text):
             matched.add("land_leased_area")

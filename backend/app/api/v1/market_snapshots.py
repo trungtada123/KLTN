@@ -65,6 +65,10 @@ def etl_runs(db: Database, limit: int = Query(default=20, ge=1, le=100)):
 
 @router.get("/snapshots")
 def snapshots(db: Database, limit: int = Query(default=20, ge=1, le=100)):
+    return list_market_snapshots(db, limit, mode=get_settings().market_data_mode)
+
+
+def list_market_snapshots(db, limit: int, *, mode: str):
     rows = db.scalars(
         select(DatasetSnapshotRecord)
         .where(
@@ -81,7 +85,6 @@ def snapshots(db: Database, limit: int = Query(default=20, ge=1, le=100)):
         if full and any(s.get("asset_type") != "Stock" for s in full.manifest["symbols"].values()):
             continue
         items.append(describe_snapshot(db, row))
-    mode = get_settings().market_data_mode
     # Fixture revisions in a database must not silently become live choices.
     items = [
         item
@@ -112,6 +115,12 @@ def snapshots(db: Database, limit: int = Query(default=20, ge=1, le=100)):
 
 @router.get("/snapshots/{snapshot_id}/history/{ticker}")
 def snapshot_history(snapshot_id: str, ticker: str, db: Database):
+    return read_snapshot_history(
+        db, snapshot_id, ticker, allow_fixture=get_settings().market_data_mode == "fixture",
+    )
+
+
+def read_snapshot_history(db, snapshot_id: str, ticker: str, *, allow_fixture: bool):
     snapshot = db.get(DatasetSnapshotRecord, snapshot_id)
     if (
         snapshot is None
@@ -122,7 +131,7 @@ def snapshot_history(snapshot_id: str, ticker: str, db: Database):
     metadata = describe_snapshot(db, snapshot)
     if ticker.upper() not in metadata["tickers"]:
         raise HTTPException(404, "ticker has no bars in the selected snapshot")
-    if metadata["data_kind"] == "fixture" and get_settings().market_data_mode != "fixture":
+    if metadata["data_kind"] == "fixture" and not allow_fixture:
         raise HTTPException(422, "fixture snapshot cannot be used in live/database mode")
     provider = SqlAlchemyMarketDataProvider(lambda: Session(db.get_bind()), snapshot_id=snapshot_id)
     bars = provider.history(ticker)

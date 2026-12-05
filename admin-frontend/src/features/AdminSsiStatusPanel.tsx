@@ -51,8 +51,8 @@ export function AdminSsiStatusPanel({
       <dl className="admin-detail-list">
         <div><dt>Kho lịch sử</dt><dd>{history?.status === "published" ? "Đã công bố" : "Chưa xác nhận"}</dd></div>
         <div><dt>Phiên chốt phạm vi</dt><dd>{session ?? "Chưa xác nhận"}</dd></div>
-        <div><dt>Mốc dữ liệu snapshot</dt><dd>{marketTime(history?.as_of)}</dd></div>
-        {history?.snapshot_id && <div><dt>Snapshot</dt><dd className="admin-snapshot-id">{history.snapshot_id}</dd></div>}
+        <div><dt>Mốc công bố dữ liệu</dt><dd>{marketTime(history?.as_of)}</dd></div>
+        {history?.snapshot_id && <div><dt>Phiên bản dữ liệu</dt><dd className="admin-snapshot-id">{history.snapshot_id}</dd></div>}
       </dl>
       {limited && <p>Thống kê toàn thị trường dùng snapshot đã công bố. Giá từng mã đã xác minh vẫn có thể được cập nhật.</p>}
     </section>

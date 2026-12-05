@@ -12,6 +12,8 @@ CommandKind = Literal[
     "prompt",
     "financial_catalog",
     "saved_news",
+    "portfolio_news",
+    "portfolio_agent",
     "status",
     "source",
     "chart",
@@ -83,6 +85,7 @@ class CommandResult:
     menu_section: MenuSection | None = None
     pending_command: str | None = None
     news_mode: Literal["live"] | None = None
+    news_days: int | None = None
 
 
 def _error(command: str, usage: str) -> CommandResult:
@@ -151,8 +154,16 @@ def parse_command(text: str) -> CommandResult:
         return CommandResult(kind="status" if command == "/status" else "source", command=command)
     if command == "/portfolio":
         if argument:
-            return _error(command, "Dùng /portfolio để xem Danh mục SSI.")
+            return CommandResult(kind="portfolio_agent", command=command, query=argument)
         return CommandResult(kind="menu", command=command, menu_section="portfolio")
+    if command == "/portfolio_news":
+        if argument and (not re.fullmatch(r"[1-9]\d?", argument) or int(argument) > 30):
+            return _error(
+                command, "Dùng /portfolio_news hoặc /portfolio_news 14 để xem tin theo số ngày.",
+            )
+        return CommandResult(kind="portfolio_news", command=command, news_days=int(argument or "7"))
+    if command == "/portfolio_agent":
+        return CommandResult(kind="portfolio_agent", command=command)
     if command == "/cancel":
         if argument:
             return _error(command, "Dùng /cancel để dừng câu hỏi đang chạy.")

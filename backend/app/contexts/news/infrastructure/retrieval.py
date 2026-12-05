@@ -818,7 +818,8 @@ def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
     matches_keyword = _keyword_match(keyword_terms, document_terms)
     matches_topic = _topic_terms_match(document, set(query.topics))
     if query.topics:
-        return matches_topic and (matches_keyword or not keyword_terms)
+        tagged_issuer = ticker_linked and set(query.topics).issubset(document.topics)
+        return matches_topic and (tagged_issuer or matches_keyword or not keyword_terms)
     if keyword_terms:
         if focus.verification and focus.subject_groups and focus.event_groups:
             return True  # passed the stronger entity/event contract above
@@ -826,6 +827,20 @@ def _matches_query(document: NewsDocument, query: NewsQuery) -> bool:
     # Broad questions such as "what happened today?" intentionally use the
     # date lane as their topic. Entity-specific requests remain hard-filtered.
     return bool(query.tickers) or not query.topics
+
+
+def uses_semantic_candidate_scope(query: NewsQuery) -> bool:
+    """Keep exact evidence rules for literal and special historical requests."""
+    if not query.semantic_ranking or query.prior_publication_cutoff is not None:
+        return False
+    intent = query_news_intent(query)
+    focus = query_news_focus(query)
+    return (
+        intent.mode not in {"verify", "evolution"}
+        and not focus.verification
+        and not focus.required_phrases
+        and not _is_historical_current_status_query(query)
+    )
 
 
 def _bm25_scores(query: NewsQuery, documents: Sequence[NewsDocument]) -> dict[str, float]:
@@ -1098,11 +1113,13 @@ def _historical_status_documents(
 def _as_of_documents(query: NewsQuery, documents: Sequence[NewsDocument]) -> list[NewsDocument]:
     eligible: list[NewsDocument] = []
     focus = query_news_focus(query)
+    semantic_scope = uses_semantic_candidate_scope(query)
     for document in documents:
         if (
             document.published_at is None
             or _knowledge_time(document) > query.as_of
             or not is_article_url(document.canonical_url)
+            or bool(query.source_ids and document.source_id not in query.source_ids)
         ):
             continue
         if document.annotation_known_at and document.annotation_known_at > query.as_of:
@@ -1121,7 +1138,8 @@ def _as_of_documents(query: NewsQuery, documents: Sequence[NewsDocument]) -> lis
             )
         quote = document.event_status_quote
         if quote and (
-            focus.require_topic_passage and not scoped_topic_passages(focus, document.title, [quote])
+            not semantic_scope and focus.require_topic_passage
+            and not scoped_topic_passages(focus, document.title, [quote])
             or not query.include_background and len(query.tickers) == 1
             and not passage_matches_ticker(document, quote, query.tickers[0], query.question)
         ):
@@ -1231,6 +1249,7 @@ def _linked_recent_followups(
     start,
     end,
 ) -> list[NewsDocument]:
+    semantic_scope = uses_semantic_candidate_scope(query)
     event_ids = {document.event_id for document in relevant_context if document.event_id}
     relevant_ids = {document.id for document in relevant_context}
     linked_ids = {item for document in relevant_context for item in document.related_document_ids}
@@ -1249,7 +1268,7 @@ def _linked_recent_followups(
             or not _exact_status_quote(document)
         ):
             continue
-        if query.tickers and not any(
+        if query.tickers and not semantic_scope and not any(
             _ticker_match(document, ticker, query.question) for ticker in query.tickers
         ):
             continue
@@ -1300,14 +1319,24 @@ def eligible_documents(
 
     # The context set identifies recent follow-ups. Older entries in this set
     # never appear as current evidence unless they carry explicit effectiveness.
-    relevant_context = [document for document in latest if _matches_query(document, query)]
+    semantic_scope = uses_semantic_candidate_scope(query)
+    tickers = set(query.tickers)
+    if semantic_scope:
+        relevant_context = [
+            document for document in latest
+            if not tickers or not tickers.isdisjoint(document.tickers)
+        ]
+    else:
+        relevant_context = [document for document in latest if _matches_query(document, query)]
+    relevant_ids = {document.id for document in relevant_context}
     context_event_ids = {document.event_id for document in relevant_context if document.event_id}
     survivors = [
         document
         for document in survivors
-        if _matches_query(document, query)
+        if document.id in relevant_ids
         or (
-            document.event_id
+            not semantic_scope
+            and document.event_id
             and document.event_id in context_event_ids
             and _exact_status_quote(document)
         )
@@ -1360,7 +1389,7 @@ def eligible_documents(
         for document in survivors
         if query.window_basis == "activity"
         and document not in recent
-        and _matches_query(document, query)
+        and document.id in relevant_ids
         and document.id not in conflicted_assertions
         and _is_effective_background(document, query)
     ]
@@ -1399,11 +1428,16 @@ def _cap_by_event(
     selected: list[NewsDocument] = []
     group_counts: Counter[str] = Counter()
     origins: dict[str, set[str]] = defaultdict(set)
+    focus = query_news_focus(query)
+    is_latest = not focus.verification and query_news_intent(query).mode == "latest"
+    one_event = is_latest and bool(re.search(r"\b(?:mot|1)\s+tin\b", fold_text(query.question)))
 
     def add_if_allowed(document: NewsDocument, *, first_per_event: bool) -> None:
         if len(selected) >= query.top_k:
             return
         group = _event_group(document)
+        if one_event and group_counts and group not in group_counts:
+            return
         if first_per_event and group_counts[group] > 0:
             return
         if group_counts[group] >= _MAX_EVENT_DOCUMENTS:
@@ -1414,8 +1448,12 @@ def _cap_by_event(
         group_counts[group] += 1
         origins[group].add(document.origin_group)
 
-    focus = query_news_focus(query)
-    if not focus.verification and query_news_intent(query).mode == "latest":
+    if query.semantic_ranking:
+        for document in ordered:
+            add_if_allowed(document, first_per_event=False)
+        return selected
+
+    if is_latest:
         # Apply issuer priority only to company-wide news. Read the user's
         # topic as well as typed keywords so an explicit school or other unit
         # request keeps its own subject even if the planner dropped a keyword.
@@ -1742,7 +1780,7 @@ def _evolution_retrieval(
     else:
         components = _history_components(known)
         matching = [doc for doc in known if _matches_query(doc, query)]
-    scores = _bm25_scores(query, known)
+    scores = {} if query.semantic_ranking else _bm25_scores(query, known)
     seeds = [
         doc for doc in matching
         if ((scoped_dividend or scoped_reference) and not query.explicit_window)
@@ -1987,8 +2025,11 @@ def retrieve_news(
     if query.prior_publication_cutoff is not None:
         selected, warnings, proofs = _prior_effective_documents(query, documents)
         return NewsRetrievalResult(
-            selected, warnings, _bm25_scores(query, selected), prior_effective_proofs=proofs,
+            selected, warnings, {} if query.semantic_ranking else _bm25_scores(query, selected),
+            prior_effective_proofs=proofs,
         )
+    if query.semantic_ranking and ranker is None:
+        return NewsRetrievalResult([], ["news_semantic_ranker_unavailable"], {})
     active_ranker = ranker or BM25Retriever()
     if (
         query_news_intent(query).mode == "evolution"
@@ -1998,7 +2039,7 @@ def retrieve_news(
     candidates, warnings = eligible_documents(query, documents)
     ranked = active_ranker.rank(query, candidates)
     selected = _cap_by_event(query, candidates, ranked)
-    scores = _bm25_scores(query, candidates)
+    scores = {} if query.semantic_ranking else _bm25_scores(query, candidates)
 
     if not query.explicit_window and len(selected) < min(query.top_k, 3):
         expanded_start = query.as_of - timedelta(days=_EXPANDED_DAYS)
@@ -2013,7 +2054,7 @@ def retrieve_news(
             candidates = expanded
             ranked = active_ranker.rank(query, candidates)
             selected = _cap_by_event(query, candidates, ranked)
-            scores = _bm25_scores(query, candidates)
+            scores = {} if query.semantic_ranking else _bm25_scores(query, candidates)
             warnings.append("news_window_expanded_to_30_days")
         warnings.extend(expanded_warnings)
 
@@ -2026,5 +2067,8 @@ def retrieve_news(
     return NewsRetrievalResult(
         documents=selected,
         warnings=list(dict.fromkeys(warnings)),
-        scores={document.id: scores.get(document.id, 0.0) for document in selected},
+        scores=(
+            {} if query.semantic_ranking
+            else {document.id: scores.get(document.id, 0.0) for document in selected}
+        ),
     )

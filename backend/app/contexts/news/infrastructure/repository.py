@@ -9,7 +9,9 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
+from app.contexts.market.infrastructure.fixture_provider import INSTRUMENT_CATALOG
+from app.contexts.news.application.article_issuers import reconcile_article_tickers
+from app.contexts.news.application.planner import resolve_tickers
 from app.contexts.news.domain.models import NewsDocument, content_sha256
 from app.contexts.news.infrastructure.artifacts import NewsArtifactStore, sha256_json, utc
 from app.contexts.news.infrastructure.models import (
@@ -35,6 +37,9 @@ class NewsSnapshotNotFound(LookupError):
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_INSTRUMENTS_BY_TICKER = {
+    ticker: (exchange, name, sector) for ticker, exchange, name, sector in INSTRUMENT_CATALOG
+}
 
 
 def classify_ingestion(incoming, existing_documents) -> dict[str, int]:
@@ -339,11 +344,11 @@ class SqlAlchemyNewsRepository:
         return incoming
 
     def _link_instruments(self, document: NewsDocument) -> None:
-        universe = {ticker: (exchange, name, sector) for ticker, exchange, name, sector in UNIVERSE}
+        headline_tickers = set(resolve_tickers(document.title))
         for ticker in document.tickers:
-            if ticker not in universe:
+            if ticker not in _INSTRUMENTS_BY_TICKER:
                 continue
-            exchange, name, sector = universe[ticker]
+            exchange, name, sector = _INSTRUMENTS_BY_TICKER[ticker]
             instrument = self.session.scalar(
                 select(InstrumentRecord).where(
                     InstrumentRecord.ticker == ticker, InstrumentRecord.exchange == exchange
@@ -365,7 +370,7 @@ class SqlAlchemyNewsRepository:
                     NewsInstrumentRecord(
                         document_id=document.id,
                         instrument_id=instrument.id,
-                        mention_type="source_ticker",
+                        mention_type="headline" if ticker in headline_tickers else "body",
                     )
                 )
         self.session.flush()
@@ -427,6 +432,8 @@ class SqlAlchemyNewsRepository:
         source: SourceDocumentRecord,
         news: NewsDocumentRecord,
         event: NewsEventVersionRecord | None,
+        *,
+        current: bool = False,
     ) -> NewsDocument:
         registered = self.session.get(NewsSourceRecord, source.source_id)
         if registered is None:
@@ -447,6 +454,9 @@ class SqlAlchemyNewsRepository:
         annotation = news.annotation_payload
         if sha256_json(annotation) != news.annotation_hash:
             raise ValueError(f"stored annotation hash is invalid for {source.id}")
+        tickers = annotation.get("tickers", [])
+        if current:
+            tickers = reconcile_article_tickers(source.title, source.text, tickers)
         if event is not None:
             event_payload = {
                 "event_id": event.event_id,
@@ -477,7 +487,7 @@ class SqlAlchemyNewsRepository:
             "first_seen_at": _database_utc(source.first_seen_at),
             "ingested_at": _database_utc(source.ingested_at),
             "available_at": _database_utc(source.available_at),
-            "tickers": annotation.get("tickers", []),
+            "tickers": tickers,
             "topics": annotation.get("topics", []),
             "country": annotation.get("country", "VN"),
             # Legacy base annotations may carry these values; newly written
@@ -518,7 +528,7 @@ class SqlAlchemyNewsRepository:
                 .order_by(SourceDocumentRecord.available_at, SourceDocumentRecord.id)
             ).all()
             return [
-                self._document_from_rows(source, news, self._event_for(news.id, now))
+                self._document_from_rows(source, news, self._event_for(news.id, now), current=True)
                 for news, source in rows
             ]
 

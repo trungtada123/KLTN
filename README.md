@@ -18,7 +18,7 @@ Install WSL Ubuntu, Node.js >=24 and pnpm 11. From the repository root:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Setup.ps1
 # Configure SSI_FCDATA_API_KEY and SSI_FCDATA_API_SECRET in .env.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start.ps1 -DisableFinancialReports
 # Open http://127.0.0.1:5173/market
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Stop.ps1
 ```
@@ -30,17 +30,24 @@ set `MARKET_DATA_MODE=live`, `SSI_LIVE_ENABLED=true`, `SSI_FCDATA_PROTOCOL=v3` a
 `MARKET_AUTO_ENABLED=true`; keep a working PostgreSQL `DATABASE_URL`.
 
 Start migrates the configured database, starts API/web and supervises one market
-collector per database. Discovery loads every `Stock` equity returned by SSI
-for HOSE/HNX/UPCOM, excluding other asset classes, and backfills
-400 calendar days in the background and resumes saved checkpoints after restart.
+collector per database. It discovers equities on HOSE/HNX/UPCOM, loads daily
+history from `MARKET_HISTORY_START` (2022-01-01 by default) and resumes from
+saved per-symbol checkpoints after restart. In-session prices come from SSI
+WebSocket. The website refreshes them every 60 seconds, and reconnection can
+recover completed minute closes through SSI REST.
 The status API exposes coverage and stream state; operational diagnostics and ETL receipts
 are available in the [separate admin website](docs/runbooks/admin-console.md). An acknowledged
 connection during a closed session is not evidence of receiving live trades.
 Read [the whole-market runbook](docs/runbooks/full-market.md) for operation and limits.
 
+`Start.ps1` also starts the News worker when News is enabled. It visits the
+publishers' business archives for the previous 30 days in the background and
+uses CafeF and VnExpress RSS every 30 minutes by default. See
+[News worker setup and coverage](scripts/news-worker/README.md).
+
 On machines with the Financial R2 assets and worker configured, `.\Start.ps1`
 starts financial reports alongside the market application. Use
-`.\Start.ps1 -DisableFinancialReports` for a market-only machine.
+`.\Start.ps1 -DisableFinancialReports -DisableNewsWorker` for a market-only machine.
 
 ## Main chat with financial report R2
 

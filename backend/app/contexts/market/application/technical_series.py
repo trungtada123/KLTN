@@ -1,40 +1,81 @@
-"""Prefix-equivalent technicals with linear EMA recurrence, no future inputs."""
+"""Versioned, prefix-consistent daily indicators."""
 
+from collections import deque
+from collections.abc import Iterable
 from decimal import Decimal
 
-from app.contexts.market.domain.models import TechnicalSnapshot
+from app.contexts.market.domain.models import PriceBar, TechnicalSnapshot
+
+FEATURE_SET_VERSION = "technical-v2"
+ZERO = Decimal(0)
+ONE = Decimal(1)
+RSI_PERIOD = 14
+SMA_PERIODS = (20, 50, 200)
 
 
-def technical_series(bars):
-    closes = []
-    returns = []
-    ema12 = ema26 = signal = None
-    output = []
-    for bar in bars:
+class _Ema:
+    def __init__(self, period: int):
+        self.period = period
+        self.multiplier = Decimal(2) / Decimal(period + 1)
+        self.seed = ZERO
+        self.count = 0
+        self.value: Decimal | None = None
+
+    def add(self, value: Decimal) -> Decimal | None:
+        if self.value is not None:
+            self.value += (value - self.value) * self.multiplier
+        else:
+            self.seed += value
+            self.count += 1
+            if self.count == self.period:
+                self.value = self.seed / self.period
+        return self.value
+
+
+def technical_series(bars: Iterable[PriceBar]) -> list[TechnicalSnapshot]:
+    closes: deque[Decimal] = deque(maxlen=max(SMA_PERIODS))
+    totals = [ZERO] * len(SMA_PERIODS)
+    returns: deque[Decimal] = deque(maxlen=20)
+    fast, slow, signal_ema = _Ema(12), _Ema(26), _Ema(9)
+    gain = loss = ZERO
+    output: list[TechnicalSnapshot] = []
+    for index, bar in enumerate(bars):
         close = bar.close
+        rsi = change_pct = None
         if closes:
-            returns.append(close / closes[-1] - 1)
+            previous = closes[-1]
+            change = close - previous
+            up, down = max(change, ZERO), max(-change, ZERO)
+            daily_return = close / previous - ONE
+            change_pct = daily_return * 100
+            returns.append(daily_return)
+            if index <= RSI_PERIOD:
+                gain += up
+                loss += down
+                if index == RSI_PERIOD:
+                    gain /= RSI_PERIOD
+                    loss /= RSI_PERIOD
+            else:
+                gain = (gain * (RSI_PERIOD - 1) + up) / RSI_PERIOD
+                loss = (loss * (RSI_PERIOD - 1) + down) / RSI_PERIOD
+            if index >= RSI_PERIOD:
+                # A wholly flat seed has neither upward nor downward momentum.
+                rsi = Decimal(50) if gain == loss == 0 else 100 * gain / (gain + loss)
+
+        smas = []
+        for i, period in enumerate(SMA_PERIODS):
+            totals[i] += close
+            if len(closes) >= period:
+                totals[i] -= closes[-period]
+            smas.append(totals[i] / period if index + 1 >= period else None)
         closes.append(close)
-        ema12 = close if ema12 is None else (close - ema12) * (Decimal(2) / Decimal(13)) + ema12
-        ema26 = close if ema26 is None else (close - ema26) * (Decimal(2) / Decimal(27)) + ema26
-        macd = ema12 - ema26
-        signal = macd if signal is None else (macd - signal) * (Decimal(2) / Decimal(10)) + signal
-        smas = [sum(closes[-n:]) / Decimal(n) if len(closes) >= n else None for n in [20, 50, 200]]
-        rsi = None
-        if len(closes) >= 15:
-            changes = [closes[i] - closes[i - 1] for i in range(len(closes) - 14, len(closes))]
-            gain = sum((max(v, Decimal(0)) for v in changes), Decimal(0)) / 14
-            loss = sum((max(-v, Decimal(0)) for v in changes), Decimal(0)) / 14
-            rsi = Decimal(100) if loss == 0 else Decimal(100) - Decimal(100) / (1 + gain / loss)
+        ema12, ema26 = fast.add(close), slow.add(close)
+        macd = ema12 - ema26 if ema12 is not None and ema26 is not None else None
+        signal = signal_ema.add(macd) if macd is not None else None
         volatility = None
-        if len(returns) >= 20:
-            recent = returns[-20:]
-            mean = sum(recent) / 20
-            variance = sum((v - mean) ** 2 for v in recent) / 20
+        if len(returns) == returns.maxlen:
+            mean = sum(returns) / 20
+            variance = sum((v - mean) ** 2 for v in returns) / 20
             volatility = variance.sqrt() * Decimal(252).sqrt() * 100
-        output.append(
-            TechnicalSnapshot(
-                *smas, rsi, macd, signal, returns[-1] * 100 if returns else None, volatility
-            )
-        )
+        output.append(TechnicalSnapshot(*smas, rsi, macd, signal, change_pct, volatility))
     return output

@@ -17,7 +17,7 @@ from app.contexts.news.application.planner import (
 from app.contexts.news.application.search_focus import SearchFocus, bind_named_event
 from app.contexts.query.application.news_routing import bounded_news_plan, dated_archived_article_requested
 from app.contexts.query.application.plan_continuation import InvalidPlanChoice, apply_plan_choice
-from app.contexts.query.application.query_plan import QueryPlan, QueryTask
+from app.contexts.query.application.query_plan import EntityReference, QueryPlan, QueryTask, TimeScope
 from app.integrations.financial_explicit_intent import disclosure_subjects, report_calendar_matches
 from app.integrations.financial_report_selection import has_requested_scope
 
@@ -463,6 +463,32 @@ def recover_literal_market_quote(question: str, context: dict) -> QueryPlan | No
     return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 
+def bind_dated_market_refresh(task: QueryTask, context: dict, *, question: str | None = None) -> QueryTask:
+    """Keep explicit daily-close source bounds alongside a question-led SQL task."""
+    question = question or task.interpreted_question
+    cue = parse_price_request(question)
+    if not cue.explicit_close or cue.wants_intraday or not cue.date_tokens or cue.invalid_date:
+        return task
+    subject = fold_price_text(question)
+    if re.search(r"\b(?:gia|dong cua) (?:da )?dieu chinh\b|\badjusted close\b", subject):
+        return task
+    subject = re.sub(r"\b(?:tu|qua|nguon(?: du lieu)?(?: cua)?|theo(?: du lieu)?|from|via) "
+                     r"ssi(?: fcdata)?\b", " ", subject)
+    matches = _entity(subject, context, "market", multiple=True)
+    if not matches:
+        return task
+    dates = sorted(set(_dates(question)))
+    time_scope = (
+        TimeScope(kind="date", date=dates[0]) if len(dates) == 1
+        else TimeScope(kind="date_range", start=dates[0], end=dates[-1])
+    )
+    return task.model_copy(update={
+        "entities": [EntityReference.model_validate(match) for match in matches],
+        "metrics": ["price_bars.close"],
+        "time_scope": time_scope, "quote_kind": "daily_close",
+    })
+
+
 def _dated_market_close(question: str, context: dict) -> QueryTask | None:
     text = fold_price_text(question).strip(" .?!")
     match = _DATED_CLOSE.fullmatch(text)
@@ -486,6 +512,41 @@ def recover_market_dated_close(question: str, context: dict, *, as_of: datetime)
     if task is None or task.time_scope.date >= as_of.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date():
         return None
     return QueryPlan(original_question=question, action="execute", tasks=[task])
+
+
+def bind_collector_close_lookup(question: str, context: dict, *, mixed: bool) -> QueryTask | None:
+    """Bind a literal single-stock close without changing how the plan runs."""
+    candidates = [
+        part for part in _parts(question)
+        if not re.fullmatch(
+            r"(?:neu|ghi|cho biet) (?:ro )?(?:(?:ngay giao dich|don vi)(?: va nguon(?: du lieu)?)?|nguon(?: du lieu)?)",
+            fold_price_text(part).strip(" .?!"),
+        )
+    ]
+    if mixed:
+        candidates = [*candidates, re.split(r"\s+và\s+", question, maxsplit=1, flags=re.IGNORECASE)[0]]
+    if not mixed and len(candidates) != 1:
+        return None
+    matches = {}
+    for part in candidates:
+        text = fold_price_text(part).strip(" .?!")
+        text = re.sub(r"^cho biet ", "", text)
+        text = re.sub(r" (?:dong moi co phieu|vnd/co phieu)$", "", text)
+        text = re.sub(
+            rf"^(.+?) dong cua (?:o muc nao|bao nhieu) (?:ngay|phien) ({_DATE.pattern})$",
+            r"gia dong cua \1 ngay \2", text,
+        )
+        match = _DATED_CLOSE.fullmatch(text)
+        cue = parse_price_request(part)
+        if not match or not cue.requested_date or cue.invalid_date or cue.wants_intraday or cue.force_refresh:
+            continue
+        if entity := _literal_price_entity(match, part, context):
+            matches[(entity["ticker"], cue.requested_date)] = QueryTask(
+                task_id="collector_close_lookup", service="market", operation="quote",
+                interpreted_question=part, entities=[entity], metrics=["price_bars.close"],
+                quote_kind="daily_close", time_scope={"kind": "date", "date": cue.requested_date},
+            )
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def recover_market_news_close(
@@ -762,6 +823,63 @@ def _latest_balance_lookup(
         )
         return QueryPlan(original_question=question, action="execute", tasks=[task])
     return None
+
+
+def bind_verified_balance_lookup(question: str, context: dict) -> QueryPlan | None:
+    """Use a dated balance-sheet row when the selected report confirms its scope."""
+    selected = context.get("selected_report") or {}
+    if selected.get("metadata_status") != "verified":
+        return None
+    text = fold_price_text(question).strip(" .?!")
+    # Presentation requirements do not add another accounting operation.
+    text = re.sub(
+        r"[.?!]\s*(?:dan|ghi|neu) (?:ro )?(?:trang(?: nguon)?(?: va don vi)?|don vi)(?: tinh)?$",
+        "", text,
+    )
+    entities = _entity(text, context, "financial")
+    if not entities or entities[0]["ticker"] != selected.get("ticker"):
+        return None
+    issuer = re.escape(fold_price_text(entities[0]["mention"]))
+    match = re.fullmatch(
+        rf"(?:trong|theo|tu) (?:bao cao(?: tai chinh| tinh hinh tai chinh)?|bctc)"
+        rf" (?P<scope>rieng|hop nhat|cong ty me) (?:cua )?{issuer} "
+        rf"(?:tai |vao )?(?:ngay )?(?P<day>{_DATE.pattern})\s*[,:\-]?\s*"
+        r"(?P<label>.+?)\s*[\s(]+ma(?: so| dong)?\s+(?P<code>\d{2,4})\)?"
+        r" (?:la )?bao nhieu(?: (?:dong|vnd))?",
+        text,
+    )
+    if not match:
+        return None
+    scope = "consolidated" if match["scope"] == "hop nhat" else "separate"
+    if scope != selected.get("scope"):
+        return None
+    day = parse_price_request(match["day"]).requested_date
+    if day is None:
+        return None
+    document = next(
+        (entry for entry in context.get("documents", []) if entry["id"] == selected["document_id"]),
+        None,
+    )
+    if document is None or day.isoformat() not in {
+        document.get("edition_end"), *document.get("instant_dates", []),
+        (document.get("report_period") or {}).get("end"),
+    }:
+        return None
+    metric = next(
+        (label for pattern, label, code in _BALANCE
+         if code == match["code"] and re.fullmatch(pattern, match["label"])),
+        None,
+    )
+    if metric is None:
+        return None
+    task = QueryTask(
+        task_id="verified_balance_lookup", service="financial", operation="lookup",
+        interpreted_question=question, entities=entities, metrics=[metric],
+        time_scope={"kind": "date", "date": day},
+        constraints={"scope": scope, "table": "statement_of_financial_position",
+                     "row_code": match["code"], "document_id": selected["document_id"]},
+    )
+    return QueryPlan(original_question=question, action="execute", tasks=[task])
 
 
 def recover_literal_financial_plan(question: str, context: dict) -> QueryPlan | None:

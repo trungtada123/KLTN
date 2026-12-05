@@ -11,6 +11,7 @@ services:
     environment:
       DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
       NEWS_WORKER_INTERVAL_SECONDS: ${ASTROFI_RSS_INTERVAL_SECONDS:-1800}
+      NEWS_WORKER_ARCHIVE_ENABLED: ${ASTROFI_NEWS_ARCHIVE_ENABLED:-true}
       NEWS_ARTIFACT_DIR: /app/.runtime/news
       NEWS_WORKER_STATE_DIR: /srv/astrofi/news-worker
       OPERATIONS_STATUS_DIR: /srv/astrofi/operations-status

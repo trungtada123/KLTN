@@ -8,7 +8,7 @@ import os
 import re
 import signal
 from dataclasses import replace
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from time import perf_counter
 from types import SimpleNamespace
@@ -18,7 +18,9 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from app.contexts.market.application.etl_runs import begin_run
+from app.contexts.market.application.intraday_recovery import recovered_quotes, recovery_window
 from app.contexts.market.infrastructure import full_market_store as store
+from app.contexts.market.infrastructure.feature_builds import upgrade_market_feature_builds
 from app.contexts.market.infrastructure.full_market_client import (
     FullMarketClient,
     FullMarketSourceError,
@@ -59,6 +61,31 @@ def closed_cutoff(now):
     return datetime.combine(day, time(23, 59, 59), VN)
 
 
+def classify_stock(raw):
+    declared = raw.get("stockType")
+    if declared:
+        return declared == "Stock", "ssi_stock_type"
+    # SSI currently leaves stockType empty on the three equity boards.
+    # Use positive issuer-sector evidence and explicit non-stock markers.
+    code = str(raw.get("icbCode") or "").strip()
+    if (
+        code in {"8985", "8995"}  # ICB investment funds
+        or raw.get("cwUnderlyingSymbol")
+        or raw.get("maturityDate")
+        or any(ch.isdigit() and ch != "0" for ch in str(raw.get("iNav") or ""))
+    ):
+        return False, "ssi_instrument_metadata"
+    try:
+        listed_shares = Decimal(str(raw.get("listedShare")))
+    except InvalidOperation:
+        return None, None
+    if re.fullmatch(r"[0-9]{4}", code) and code != "0000" and raw.get("icbName") and (
+        listed_shares.is_finite() and listed_shares > 0
+    ):
+        return True, "ssi_issuer_sector_and_listing"
+    return None, None
+
+
 async def discover(client, *, previous_stocks=None, closed_day=None):
     master = {}
     non_stocks = set()
@@ -81,8 +108,9 @@ async def discover(client, *, previous_stocks=None, closed_day=None):
             }
             if ticker:
                 observed_boards.setdefault(ticker, set()).update({board, *declared_boards})
-            if raw.get("stockType") != "Stock":
-                if raw.get("stockType"):
+            is_stock, basis = classify_stock(raw)
+            if is_stock is not True:
+                if is_stock is False:
                     non_stocks.add(ticker)
                 elif valid_ticker:
                     missing_type = True
@@ -95,7 +123,8 @@ async def discover(client, *, previous_stocks=None, closed_day=None):
             master[ticker] = {
                 "exchange": actual,
                 "source_board": board,
-                "asset_type": str(raw.get("stockType") or "UNKNOWN"),
+                "asset_type": "Stock",
+                "classification_basis": basis,
                 "name": str(
                     raw.get("symbolNameVi")
                     or raw.get("symboNameVi")
@@ -159,15 +188,18 @@ async def reconcile_saved_stocks(client, source, saved_stocks, day):
 
 
 def plan_symbol(state, now, end, settings):
-    start = (now.astimezone(VN) - timedelta(days=settings.market_history_days)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
+    first_day = settings.market_history_start
+    start = datetime.combine(first_day, time.min, VN)
+    quality = state.get("quality") or {}
+    previous_start = quality.get("checked_from")
+    previous_end = state.get("last_history_end")
+    if end.date() < first_day or previous_end and previous_end > end.date().isoformat():
+        return None
     full = (
-        not state.get("revision_id")
+        previous_start != first_day.isoformat()
+        or not previous_end
         or not state.get("last_full_at")
-        or (
-            now - store.utc(state["last_full_at"]) >= timedelta(days=settings.market_reconcile_days)
-        )
+        or now - store.utc(state["last_full_at"]) >= timedelta(days=settings.market_reconcile_days)
     )
     if state.get("next_retry_at") and store.utc(state["next_retry_at"]) > now:
         return None
@@ -186,18 +218,14 @@ def plan_symbol(state, now, end, settings):
         and not full
         and state["status"] in {"ready", "no_data"}
         and not close_recheck
+        and not quality.get("refresh_requested")
     ):
         return None
-    # Confirmed no-data symbols need no repeated full fetch within the same cutoff.
-    if (
-        state["status"] == "no_data"
-        and state.get("last_history_end") == end.date().isoformat()
-        and state.get("last_full_at")
-        and now - store.utc(state["last_full_at"]) < timedelta(days=settings.market_reconcile_days)
-        and not close_recheck
-    ):
-        return None
-    fetch_start = start if full else max(start, end - timedelta(days=settings.market_overlap_days))
+    fetch_start = start
+    if not full:
+        checkpoint = date.fromisoformat(previous_end)
+        overlap_start = checkpoint - timedelta(days=settings.market_overlap_days)
+        fetch_start = max(start, datetime.combine(overlap_start, time.min, VN))
     return start, fetch_start, full
 
 
@@ -304,8 +332,13 @@ class FullMarketCollector:
         self.mapping = {}
         self.universe_id = None
         self.limited_cutoff = None
+        self.session_checks = {}
         self.pending = {}
+        self.recover_minutes = asyncio.Event()
+        self.recovery_requested_at = None
+        self.live_session_date = None
         self.references = {}
+        self.reference_checks = {}
         self.topic_symbols = {}
         self.stop = asyncio.Event()
         self.status = {
@@ -349,9 +382,34 @@ class FullMarketCollector:
                 logger.warning("Market heartbeat failed: %s", type(exc).__name__)
             await asyncio.sleep(2)
 
+    async def history_cutoff(self, now):
+        candidate = closed_cutoff(now)
+        has_session = getattr(self.client, "has_trading_session", None)
+        if has_session is None:
+            return candidate
+        day = candidate.date()
+        self.status["target_history_end"] = day.isoformat()
+        for _ in range(20):
+            if day.weekday() < 5:
+                cached = self.session_checks.get(day)
+                if cached is not None and (cached[1] or now < cached[0]):
+                    traded = cached[1]
+                else:
+                    traded = await has_session(day)
+                    seconds = 60 if day == now.astimezone(VN).date() else 900
+                    self.session_checks[day] = (now + timedelta(seconds=seconds), traded)
+                if traded:
+                    self.session_checks = {
+                        key: value for key, value in self.session_checks.items()
+                        if (candidate.date() - key).days < 20
+                    }
+                    return datetime.combine(day, time(23, 59, 59), VN)
+            day -= timedelta(days=1)
+        raise FullMarketSourceError("no_confirmed_recent_session")
+
     async def discovery(self):
         now = datetime.now(UTC)
-        day = closed_cutoff(now).date()
+        day = (await self.history_cutoff(now)).date()
         previous_stocks = await asyncio.to_thread(store.known_stocks, self.engine, day)
         try:
             master = await discover(self.client, previous_stocks=previous_stocks, closed_day=day)
@@ -376,6 +434,7 @@ class FullMarketCollector:
             self.status["discovery_state"] = "verified"
             for key in (
                 "discovery_untyped_boards", "universe_published_at", "discovery_basis",
+                "reconciled_snapshot_id", "reconciled_history_end",
             ):
                 self.status.pop(key, None)
         self.status.pop("discovery_error", None)
@@ -397,16 +456,43 @@ class FullMarketCollector:
         )
         return changed
 
+    async def refresh_session_references(self, day, now):
+        checked = self.reference_checks.get(day)
+        if checked is not None and now < checked:
+            return
+        self.reference_checks = {key: value for key, value in self.reference_checks.items()
+                                 if key >= day - timedelta(days=14)}
+        self.reference_checks[day] = now + timedelta(minutes=15)
+        try:
+            rows = await self.client.daily_master_rows(day)
+        except FullMarketSourceError as error:
+            self.status["reference_error"] = error.code
+            return
+        count = await durable_write(
+            store.store_session_references, self.engine, day, rows,
+            self.mapping, self.master, datetime.now(UTC),
+        )
+        if count:
+            self.status.pop("reference_error", None)
+            local = now.astimezone(VN)
+            interval = timedelta(minutes=30) if day == local.date() and local.time() < time(15, 15) else timedelta(hours=6)
+            self.reference_checks[day] = now + interval
+
     async def cycle(self):
         from app.workers.market import _quality_reason
 
         now = datetime.now(UTC)
-        end = closed_cutoff(now)
+        end = await self.history_cutoff(now)
         self.status["history_end"] = end.date().isoformat()
         limited = self.status.get("discovery_state") == "limited"
         if limited and self.limited_cutoff != end.date():
             self.status["phase"] = "partial"
             return self.status
+        if isinstance(self.client, FullMarketClient):
+            await self.refresh_session_references(end.date(), now)
+            local = now.astimezone(VN)
+            if local.date() != end.date() and local.weekday() < 5 and time(8, 30) <= local.time() < time(15, 15):
+                await self.refresh_session_references(local.date(), now)
         states = await asyncio.to_thread(
             store.checkpoints, self.engine, list(self.mapping.values())
         )
@@ -422,6 +508,8 @@ class FullMarketCollector:
         jobs = [job for job in jobs if job[3] is not None]
         self.status["phase"] = "backfilling" if jobs else "checking"
         self.status["cycle_pending"] = len(jobs)
+        history_days = (end.date() - self.settings.market_history_start).days + 1
+        self.status["history_start"] = self.settings.market_history_start.isoformat()
         quality = {}
         run_id = None
         inserted = 0
@@ -431,15 +519,13 @@ class FullMarketCollector:
                 self.engine,
                 provider=store.PROVIDER,
                 tickers=[j[0] for j in jobs],
-                history_days=self.settings.market_history_days,
+                history_days=history_days,
                 runtime_id="full-market",
             )
             self.status["run_id"] = run_id
             with Session(self.engine) as db:
                 receipt = db.get(MarketEtlRunRecord, run_id)
-                receipt.requested_start = (
-                    now.astimezone(VN) - timedelta(days=self.settings.market_history_days)
-                ).replace(hour=0, minute=0, second=0, microsecond=0)
+                receipt.requested_start = min(job[3][1] for job in jobs)
                 receipt.requested_end = end
                 db.commit()
         semaphore = asyncio.Semaphore(self.settings.market_concurrency)
@@ -456,19 +542,15 @@ class FullMarketCollector:
                     metrics["asset_type"] = self.master[ticker].get("asset_type", "UNKNOWN")
                     observed = datetime.now(UTC)
                     fetched = [replace(b, available_at=observed) for b in fetched]
-                    if full and not fetched and state.get("revision_id"):
-                        previous_bars = await asyncio.to_thread(
-                            store.old_history, self.engine, ticker, state["revision_id"]
-                        )
-                        if any(bar.timestamp >= start for bar in previous_bars):
-                            raise FullMarketSourceError("history_disappeared")
-                    old = (
-                        []
-                        if full
-                        else await asyncio.to_thread(
-                            store.old_history, self.engine, ticker, state.get("revision_id")
-                        )
+                    old = await asyncio.to_thread(
+                        store.old_history, self.engine, ticker, state.get("revision_id")
                     )
+                    if full and not fetched and any(
+                        start <= bar.timestamp <= end for bar in old
+                    ):
+                        raise FullMarketSourceError("history_disappeared")
+                    metrics["checked_from"] = start.date().isoformat()
+                    metrics["classification_basis"] = self.master[ticker].get("classification_basis")
                     bars = merge_history(old, fetched, start)
                     if not full:
                         previous = state.get("quality") or {}
@@ -512,7 +594,7 @@ class FullMarketCollector:
                         observed,
                         full=full,
                         quality=metrics,
-                        history_days=self.settings.market_history_days,
+                        history_days=history_days,
                     )
                     inserted += result["bars_inserted"]
                     metrics["revision_id"] = result.get("revision_id")
@@ -558,7 +640,7 @@ class FullMarketCollector:
             row.snapshot_id = sid
             row.status = (
                 "failed" if error else "partial"
-                if not sid or any(q["status"] != "accepted" for q in quality.values())
+                if limited or not sid or any(q["status"] != "accepted" for q in quality.values())
                 else "complete"
             )
             row.error_code = error
@@ -571,6 +653,8 @@ class FullMarketCollector:
         symbol_tasks = [asyncio.create_task(one(job)) for job in jobs]
         try:
             await asyncio.gather(*symbol_tasks)
+            if isinstance(self.client, FullMarketClient):
+                await durable_write(upgrade_market_feature_builds, self.engine, list(self.mapping.values()))
             states = await asyncio.to_thread(
                 store.checkpoints, self.engine, list(self.mapping.values())
             )
@@ -583,16 +667,20 @@ class FullMarketCollector:
             # Publish and finish the receipt in one transaction, including when
             # the immutable snapshot already exists after an idempotent retry.
             sid = None
-            if limited:
+            can_publish_reconciled = limited and self.status.get("discovery_basis") == "daily_master"
+            if limited and not can_publish_reconciled:
                 if run_id:
                     await durable_write(finish_unpublished)
             else:
                 sid = await durable_write(
                     store.publish_full, self.engine, self.universe_id, self.mapping, end,
-                    finalize=finish,
+                    finalize=finish, reconciled=can_publish_reconciled,
+                    require_session=isinstance(self.client, FullMarketClient),
                 )
-            self.status["phase"] = "ready" if sid else "partial"
-            if sid:
+            self.status["phase"] = "ready" if sid and not limited else "partial"
+            if sid and can_publish_reconciled:
+                self.status.update(reconciled_snapshot_id=sid, reconciled_history_end=end.date().isoformat())
+            elif sid:
                 self.status["snapshot_id"] = sid
         except BaseException as exc:
             # gather does not cancel peers when a sibling fails. Settle owned
@@ -649,6 +737,7 @@ class FullMarketCollector:
             self.status["invalid_events"] += 1
             return
         if parsed:
+            self.live_session_date = parsed[1].event_time.astimezone(VN).date()
             self.status["received_events"] += 1
             self.status["stream_state"] = "streaming"
             self.status["last_trade_at"] = event.received_at.isoformat()
@@ -713,6 +802,59 @@ class FullMarketCollector:
             if self.pending:
                 logger.warning("Collector stopped with %d unflushed quotes", len(self.pending))
 
+    async def recover_stream_gap(self):
+        last_attempt = None
+        while not self.stop.is_set():
+            await self.recover_minutes.wait()
+            self.recover_minutes.clear()
+            requested = self.recovery_requested_at
+            window = recovery_window(requested)
+            if not window or window == last_attempt:
+                continue
+            start, end = window
+            if self.live_session_date != start.date():
+                try:
+                    confirmed = await self.client.has_trading_session(start.date())
+                except Exception as exc:
+                    self.status["minute_recovery_state"] = getattr(exc, "code", type(exc).__name__)
+                    confirmed = False
+                if not confirmed:
+                    self.status["minute_recovery_state"] = "waiting_for_session"
+                    await asyncio.sleep(60)
+                    if recovery_window(datetime.now(UTC)):
+                        self.recover_minutes.set()
+                    continue
+            last_attempt = window
+            self.status["minute_recovery_state"] = "running"
+            inserted = 0
+            pending = tuple(self.mapping.items())
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(60 * attempt)
+                failures = []
+                for ticker, instrument_id in pending:
+                    try:
+                        # Recovery shares the quota gate with daily history.
+                        payload = await self.client.ohlc(ticker, start, end, "1m")
+                        quotes = recovered_quotes(ticker, payload, start, end, datetime.now(UTC))
+                        inserted += await durable_write(
+                            store.store_recovered_quotes, self.engine, instrument_id, quotes
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Market minute recovery %s failed: %s", ticker, type(exc).__name__,
+                        )
+                        failures.append((ticker, instrument_id))
+                pending = failures
+                if not pending:
+                    break
+            self.status.update(
+                minute_recovery_state="partial" if pending else "complete",
+                minute_recovery_failed=len(pending),
+                minute_recovery_inserted=inserted,
+                minute_recovery_through=end.isoformat(),
+            )
+
     async def stream(self):
         from app.contexts.market.infrastructure.ssi_v3_stream import SsiV3MarketStream
 
@@ -729,7 +871,10 @@ class FullMarketCollector:
 
             async def connected(state):
                 self.status[state_key] = state
-                self.status["stream_connected_at"] = datetime.now(UTC).isoformat()
+                now = datetime.now(UTC)
+                self.status["stream_connected_at"] = now.isoformat()
+                self.recovery_requested_at = now
+                self.recover_minutes.set()
 
             stream_url = getattr(self.settings, "ssi_stream_url", "wss://stream.ssi.com.vn").rstrip(
                 "/"
@@ -767,7 +912,11 @@ class FullMarketCollector:
             await self.discovery()
             if not once:
                 stream_tasks = start_streams()
-                tasks.extend([*stream_tasks, asyncio.create_task(self.quote_writer())])
+                tasks.extend([
+                    *stream_tasks,
+                    asyncio.create_task(self.quote_writer()),
+                    asyncio.create_task(self.recover_stream_gap()),
+                ])
             last_discovery = datetime.now(UTC)
             last_prune = datetime.now(UTC)
             while not self.stop.is_set():
@@ -782,7 +931,7 @@ class FullMarketCollector:
                 await durable_write(store.runtime, self.engine, dict(self.status))
                 if once:
                     return self.status
-                await asyncio.sleep(30)
+                await asyncio.sleep(60)
                 discovery_interval = self.settings.market_discovery_seconds
                 if self.status.get("discovery_state") == "limited":
                     discovery_interval = min(discovery_interval, 300)

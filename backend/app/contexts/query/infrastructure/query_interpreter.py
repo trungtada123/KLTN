@@ -1592,6 +1592,25 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         task.constraints.source_mode = "live" if mode == "auto" else mode
 
 
+def _ground_news_source_control(plan: QueryPlan, context: Mapping[str, Any]) -> None:
+    if context.get("snapshot_id"):
+        evidence = "Yêu cầu đã chọn dataset_snapshot_id."
+    elif context.get("as_of"):
+        evidence = "Yêu cầu đã chọn context.as_of."
+    elif context.get("source_mode") in {"live", "saved", "snapshot"}:
+        evidence = "Yêu cầu đã chọn chế độ nguồn News."
+    else:
+        return
+    resolve_plan_news_source_modes(plan, context)
+    for task in plan.tasks:
+        if task.service != "news" or task.constraints.news_scope is not None:
+            continue
+        for item in task.field_provenance:
+            if item.field == "constraints.source_mode":
+                item.source = "explicit_user"
+                item.evidence = evidence
+
+
 def _apply_metric_ambiguities(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     """Ask about unresolved metric families declared by verified metadata.
 
@@ -3101,6 +3120,7 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     }
     history_text = _trusted_history_text(context)
     original = plan.original_question
+    _ground_news_source_control(plan, context)
     selected = context.get("selected_report")
     selected_doc = (
         documents.get(selected.get("document_id"))
@@ -3568,6 +3588,7 @@ _SAFE_PLAN_SCHEMA_MESSAGES = frozenset({
     "Comparison scope needs at least two intervals",
     "Unspecified time cannot contain an inferred period",
     "A field cannot have contradictory duplicate provenance",
+    "Only a Market task may request a quote kind",
     "An aggregation must remain aggregate or compare",
     "Task cannot depend on itself",
     "A scalar factor requires a financial multiplication",
@@ -4500,7 +4521,15 @@ def _interpreted_plan(
         return plan if relation is None else plan.model_copy(update={"request_relation": relation})
     except ValidationError as exc:
         summary = _schema_error_summary(exc)
-        if "Relative/calendar scope needs its requested expression" in summary:
+        invalid_news_task = isinstance(tasks, list) and any(
+            len(location := item["loc"]) >= 2 and location[0] == "tasks"
+            and isinstance(index := location[1], int) and 0 <= index < len(tasks)
+            and isinstance(tasks[index], dict) and tasks[index].get("service") == "news"
+            for item in exc.errors(include_url=False, include_context=False, include_input=False)
+        )
+        if error is InterpretationError and (
+            invalid_news_task or "Relative/calendar scope needs its requested expression" in summary
+        ):
             error = QueryPlanCorrection
         raise error(f"Interpreter returned an invalid request: plan schema: {summary}") from None
     except ValueError:

@@ -14,14 +14,16 @@ from app.contexts.news.application.event_scope import (
     named_news_scope,
     saved_project_history,
 )
-from app.contexts.news.application.evidence_coverage import disclosure_history_requested
+from app.contexts.news.application.evidence_coverage import coverage_requirements, disclosure_history_requested
 from app.contexts.news.application.planner import (
+    news_compact_date_range,
     news_knowledge_boundary,
     news_knowledge_day,
     news_publication_month,
     news_relative_day,
     news_requested_day,
     news_rolling_hours,
+    news_saved_reporting_quarter,
     news_search_focus,
     news_window_basis,
     resolve_tickers,
@@ -40,6 +42,7 @@ from app.contexts.news.application.search_focus import (
     project_aliases,
 )
 from app.contexts.news.domain.models import NewsQuery, NewsQueryFocus
+from app.contexts.news.infrastructure.sources import SOURCE_BY_ID, requested_media_sources
 from app.contexts.query.application.query_plan import QueryTask
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -70,6 +73,8 @@ def news_request_from_task(
     """Source mode and calendar bounds come from slots, never another router."""
     if task.service != "news" or task.missing_fields or as_of.tzinfo is None:
         raise ValueError("News requires a confirmed task and aware source boundary")
+    if task.operation == "lookup":
+        task = task.model_copy(update={"operation": "latest"})
     window = task.time_scope
     news_scope = task.constraints.news_scope
     scope = (
@@ -78,6 +83,8 @@ def news_request_from_task(
         else None
     )
     request_text = literal_question or task.interpreted_question
+    asks_loan_amount = "loan_amount" in coverage_requirements(request_text)
+    source_ids = requested_media_sources(request_text)
     scheduled_dividend = dividend_time_is_event_schedule(request_text)
     knowledge_day = news_knowledge_day(request_text)
     if knowledge_day:
@@ -86,11 +93,16 @@ def news_request_from_task(
         "date", "date_range", "calendar_period", "relative",
     }:
         window = type(window)()
+    if news_scope is None and window.kind != "comparison" and (
+        compact_range := news_compact_date_range(request_text)
+    ):
+        window = type(window)(kind="date_range", start=compact_range[0], end=compact_range[1])
     hours = news_rolling_hours(request_text)
     requested_day = news_requested_day(request_text)
     requested_basis = news_window_basis(request_text, explicit=True)
     relative_day = news_relative_day(request_text, as_of)
     publication_month = news_publication_month(request_text)
+    reporting_quarter = news_saved_reporting_quarter(request_text)
     explicit = False
     start = as_of - timedelta(days=7)
     end = as_of
@@ -136,6 +148,13 @@ def news_request_from_task(
         explicit = True
     elif fiscal_year_as_publication_window and fiscal_start is not None:
         start = min(datetime.combine(fiscal_start, time.min, VN).astimezone(UTC), as_of)
+        explicit = True
+    elif reporting_quarter and (
+        window.kind in {"unspecified", "latest_available"}
+        or (window.kind in {"date_range", "calendar_period"}
+            and (window.start, window.end) == reporting_quarter)
+    ):
+        start = min(datetime.combine(reporting_quarter[0], time.min, VN).astimezone(UTC), as_of)
         explicit = True
     elif window.kind in {"date_range", "calendar_period"}:
         if not window.start or not window.end:
@@ -195,6 +214,11 @@ def news_request_from_task(
     # Generic channel labels emitted by the planner are request framing, not
     # an extra subject that every article must mention.
     request_labels = _NEWS_REQUEST_LABELS
+    request_labels = request_labels | {
+        label for source_id in source_ids
+        for alias in (source_id, fold_text(SOURCE_BY_ID[source_id].name))
+        for label in (alias, f"bao {alias}")
+    }
     if task.operation == "latest" and subjects:
         request_labels = request_labels | _NEWS_BUSINESS_DIGEST_LABELS
         if any(re.search(rf"\b{label}\b", fold_text(request_text)) for label in _NEWS_BUSINESS_DIGEST_LABELS):
@@ -205,6 +229,11 @@ def news_request_from_task(
     event = task.constraints.event
     if event and fold_text(event) in request_labels:
         event = None
+    if asks_loan_amount:
+        literal_terms = f" {fold_text(request_text)} "
+        topics = [topic for topic in topics if f" {fold_text(topic)} " in literal_terms]
+        if event and f" {fold_text(event)} " not in literal_terms:
+            event = None
     keywords = list(
         dict.fromkeys(
             [
@@ -328,10 +357,11 @@ def news_request_from_task(
     ):
         start = as_of - _NAMED_EVOLUTION_LOOKBACK
     return NewsQuery(
-        question=task.interpreted_question,
+        question=request_text if asks_loan_amount else task.interpreted_question,
         tickers=tickers,
         topics=topics,
         keywords=keywords,
+        source_ids=source_ids,
         as_of=as_of,
         window_start=min(start, end),
         window_end=as_of if news_scope == "prior_effective" else end,

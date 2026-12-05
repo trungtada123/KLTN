@@ -4,13 +4,11 @@ import {
   AlertCircle,
   ArrowRight,
   BarChart2,
-  CalendarDays,
   CheckCircle2,
   ChevronDown,
   CircleDot,
   CircleStop,
   Clock3,
-  Cpu,
   FileText,
   History,
   Layers,
@@ -78,6 +76,7 @@ const AGENT_LABELS: Record<string, string> = {
   market: "Thị trường",
   news: "Tin tức",
   financial: "Báo cáo tài chính",
+  portfolio: "Danh mục",
   synthesis: "Tổng hợp",
 };
 
@@ -86,9 +85,10 @@ type AgentRunStatus = "selected" | "running" | "completed" | "warning" | "not-qu
 const AGENT_STAGES: Record<string, readonly QueryProgressEvent["stage"][]> = {
   general: ["general"],
   market: ["market"],
-  news: ["news_storage", "news_discovery", "news_verification"],
+  news: ["news_storage", "news_discovery", "news_verification", "portfolio_news"],
   financial: ["financial"],
-  synthesis: ["synthesis"],
+  portfolio: ["portfolio_plan", "portfolio", "portfolio_news"],
+  synthesis: ["synthesis", "portfolio_synthesis"],
 };
 
 export function deriveAgentStatuses(
@@ -526,6 +526,14 @@ function sectionHasResult(section: QuerySection): boolean {
 
 export function queryOutcomeLabel(status: string, result?: QueryResponse, sections = result?.sections) {
   if (status === "error") return "Có lỗi";
+  if (result?.portfolio && !sections?.length) {
+    if (status === "success") return "Hoàn thành";
+    if (result.portfolio.status === "clarify") return "Cần làm rõ";
+    if (result.portfolio.status === "unavailable") return result.portfolio.model
+      ? "Chưa đọc được danh mục" : "Chưa lập được kế hoạch";
+    if (result.portfolio.status === "source_limited" && !result.portfolio.source) return "Chưa đủ dữ liệu";
+    return "Hoàn tất một phần";
+  }
   if (!["success", "partial", "source_limited", "insufficient_evidence", "unavailable"].includes(status)) {
     return incompleteStatuses[status] ?? "Chưa có kết quả";
   }
@@ -967,6 +975,29 @@ function statusIcon(status: TurnStatus) {
   }
 }
 
+function PortfolioNews({ news }: { news: NonNullable<NonNullable<QueryResponse["portfolio"]>["news"]> }) {
+  const date = new Intl.DateTimeFormat("vi-VN", { day: "numeric", month: "numeric", timeZone: "Asia/Ho_Chi_Minh" });
+  return (
+    <section className="chat-answer chat-portfolio-news" aria-label="Tin liên quan đến danh mục">
+      <h3 className="chat-answer-kicker">Tin liên quan đến danh mục</h3>
+      {news.status === "unavailable" ? <p>Chưa đọc được kho tin trong lượt này.</p>
+        : news.status === "empty" ? <p>{news.holding_count === 0
+          ? "Danh mục chưa có mã cổ phiếu đang nắm giữ."
+          : "Chưa tìm được sự kiện nổi bật có nguồn đủ rõ về các mã đang nắm giữ."}</p>
+          : <ul>{news.items.map((item) => (
+            <li key={item.url}>
+              <span className="muted">{item.tickers.join(", ")} · {date.format(new Date(item.published_at))} · {item.source}</span>
+              <a href={item.url} target="_blank" rel="noreferrer">{item.title}</a>
+              {item.evidence && <p>{item.evidence}</p>}
+            </li>
+          ))}</ul>}
+      {news.window_start && news.window_end && <p className="muted">
+        Tin đã thu thập từ {date.format(new Date(news.window_start))} đến {date.format(new Date(news.window_end))}.
+      </p>}
+    </section>
+  );
+}
+
 function ProgressPanel({ turn, now, active, onCancel }: {
   turn: ChatTurn;
   now: number;
@@ -1024,7 +1055,9 @@ function ProgressPanel({ turn, now, active, onCancel }: {
       {turn.response ? (!compactMarket && (
         <div className="chat-progress-summary" aria-label="Tóm tắt tiến trình">
           {turn.progressAvailable ? (
-            <><span>{turn.progress.length} mốc xử lý</span><span aria-hidden="true" className="chat-summary-divider" /><span>{agents.length} tác nhân</span></>
+            <><span>{turn.progress.length} mốc xử lý</span>{agents.length > 0 && <>
+              <span aria-hidden="true" className="chat-summary-divider" /><span>{agents.length} tác nhân</span>
+            </>}</>
           ) : <span>Đã lưu câu trả lời · chi tiết tiến trình chưa được lưu</span>}
         </div>
       )) : (
@@ -1167,8 +1200,8 @@ export function ChatConversationPage() {
 }
 
 function ChatWorkspace() {
+  const auth = useAuth();
   const queryClient = useQueryClient();
-  const gemini = useQuery({ queryKey: ["gemini-status"], queryFn: queryApi.geminiStatus, staleTime: 60_000 });
   const financialCatalog = useQuery({
     queryKey: ["financial-report-catalog"],
     queryFn: ({ signal }) => financialReportsApi.catalog(signal),
@@ -1184,6 +1217,71 @@ function ChatWorkspace() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [reportCatalogOpen, setReportCatalogOpen] = useState(false);
   const [selectedReport, setSelectedReport] = useState<FinancialReportDocument | null>(null);
+  const [portfolioOwner, setPortfolioOwner] = useState<string | null>(null);
+  const [portfolioConsentOwner, setPortfolioConsentOwner] = useState<string | null>(null);
+  const [checkingPortfolioConsent, setCheckingPortfolioConsent] = useState(false);
+  const [portfolioConsentError, setPortfolioConsentError] = useState<string | null>(null);
+  const portfolioToggleRef = useRef<HTMLButtonElement>(null);
+  const [chosenAccount, setChosenAccount] = useState("");
+  const usePortfolio = Boolean(auth.user && portfolioOwner === auth.user.id);
+  const portfolioAccounts = useQuery({
+    queryKey: ["chat-portfolio-accounts", auth.user?.id],
+    queryFn: ({ signal }) => queryApi.portfolioAccounts(signal),
+    enabled: usePortfolio,
+    retry: false,
+    gcTime: 0,
+  });
+  const availableAccounts = portfolioAccounts.data?.accounts ?? [];
+  const selectedAccount = !usePortfolio ? undefined
+    : availableAccounts.find((account) => account.account_no === chosenAccount)?.account_no
+      ?? (availableAccounts.length === 1 ? availableAccounts[0]?.account_no : undefined);
+
+  async function togglePortfolio() {
+    const user = auth.user?.id;
+    if (!user || checkingPortfolioConsent) return;
+    setChosenAccount("");
+    setSubmissionError(null);
+    setPortfolioConsentError(null);
+    if (usePortfolio) {
+      setPortfolioOwner(null);
+      return;
+    }
+    const owner = conversationBrowserOwnerVersion();
+    setCheckingPortfolioConsent(true);
+    try {
+      const consent = await queryApi.portfolioConsent();
+      if (owner !== conversationBrowserOwnerVersion()) return;
+      if (consent.allowed) setPortfolioOwner(user);
+      else setPortfolioConsentOwner(user);
+    } catch (error) {
+      if (owner === conversationBrowserOwnerVersion()) {
+        setSubmissionError(error instanceof Error ? error.message : "Chưa bật được Danh mục.");
+      }
+    } finally {
+      setCheckingPortfolioConsent(false);
+    }
+  }
+
+  async function savePortfolioConsent(allowed: boolean) {
+    const user = auth.user?.id;
+    if (!user || (allowed && user !== portfolioConsentOwner) || checkingPortfolioConsent) return;
+    const owner = conversationBrowserOwnerVersion();
+    setCheckingPortfolioConsent(true);
+    setPortfolioConsentError(null);
+    try {
+      const consent = await queryApi.setPortfolioConsent(user, allowed);
+      if (owner !== conversationBrowserOwnerVersion()) return;
+      setPortfolioConsentOwner(null);
+      setPortfolioOwner(consent.allowed ? user : null);
+    } catch (error) {
+      if (owner !== conversationBrowserOwnerVersion()) return;
+      const message = error instanceof Error ? error.message : "Chưa lưu được lựa chọn.";
+      if (allowed) setPortfolioConsentError(message);
+      else setSubmissionError(message);
+    } finally {
+      setCheckingPortfolioConsent(false);
+    }
+  }
   const [focusComposerAfterCatalog, setFocusComposerAfterCatalog] = useState(false);
   const [historyActionError, setHistoryActionError] = useState<string | null>(null);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
@@ -1379,6 +1477,11 @@ function ChatWorkspace() {
   ) {
     const prompt = queryText.trim();
     if (!prompt || activeTurnRef.current || preparingRef.current || restoringConversation || remoteTurnPending) return;
+    const usePortfolioForTurn = usePortfolio && !financialFollowup && !planFollowup;
+    if (usePortfolioForTurn && (!selectedAccount || portfolioAccounts.isFetching || portfolioAccounts.isError)) {
+      setSubmissionError("Chọn tiểu khoản SSI trước khi gửi câu hỏi.");
+      return;
+    }
     const ownerVersion = conversationBrowserOwnerVersion();
     preparingRef.current = true;
     let conversationId = selectedConversation;
@@ -1386,7 +1489,7 @@ function ChatWorkspace() {
     try {
       if (!conversationId) {
         setPreparingConversation(true);
-        const conversation = await conversationApi.create(prompt);
+        const conversation = await conversationApi.create(usePortfolioForTurn ? "Hỏi về danh mục" : prompt);
         if (ownerVersion !== conversationBrowserOwnerVersion()) return;
         conversationId = conversation.id;
         saveSelectedConversationId(conversation.id);
@@ -1440,6 +1543,7 @@ function ChatWorkspace() {
           financialFollowup,
           financialDocumentId: financialFollowup || planFollowup ? undefined : reportDocumentId,
           planFollowup,
+          portfolioAccount: usePortfolioForTurn ? selectedAccount : undefined,
           financialNewQuestion: financialFollowup || planFollowup ? undefined : true,
           onProgress: (event) => {
             if (controller.signal.aborted || ownerVersion !== conversationBrowserOwnerVersion()) return;
@@ -1524,6 +1628,7 @@ function ChatWorkspace() {
 
   const savedConversations = history.data?.pages.flatMap((page) => page.conversations) ?? [];
   const composerBlocked = busy || remoteTurnPending || restoringConversation || (detail.isError && !detail.data);
+  const portfolioBlocked = usePortfolio && (!selectedAccount || portfolioAccounts.isFetching || portfolioAccounts.isError);
   const quickPrompts = financialEnabled
     ? [...QUICK_PROMPTS.slice(0, -1), { label: "Xem số liệu báo cáo", question: "Tổng tài sản HPG cuối kỳ là bao nhiêu?", Icon: FileText }]
     : QUICK_PROMPTS;
@@ -1533,19 +1638,10 @@ function ChatWorkspace() {
       <header className={showingConversation ? "chat-workspace-heading" : "chat-workspace-heading is-empty"}>
         {showingConversation && (
           <div className="chat-heading-copy">
-            <p className="section-kicker">Nghiên cứu có thể truy vết</p>
             <h1>Hỏi Astro Fi</h1>
-            <p className="muted">Phân tích thị trường với tiến trình, nguồn và thời điểm được ghi nhận rõ ràng.</p>
           </div>
         )}
         <div className="chat-heading-tools">
-          <div className="chat-service-badge">
-            <span className="chat-service-icon"><Cpu size={17} /></span>
-            <div>
-              <strong>{gemini.isPending ? "Đang kiểm tra tổng hợp" : gemini.isError ? "Chưa kiểm tra được AI" : gemini.data?.enabled ? "Tổng hợp bằng AI" : "Chế độ dựa trên dữ liệu"}</strong>
-              <span>{gemini.isError ? "Khả năng tổng hợp sẽ được xác định khi xử lý câu hỏi" : gemini.data?.enabled ? "Tùy chọn tổng hợp cuối khả dụng" : "Mức xác minh hiển thị cùng từng nhận định"}</span>
-            </div>
-          </div>
           <div className="chat-workspace-actions">
             <button className="chat-history-button" type="button" onClick={() => { setHistoryActionError(null); setHistoryOpen(true); }} aria-haspopup="dialog">
               <History size={16} /><span>Lịch sử</span>
@@ -1581,15 +1677,16 @@ function ChatWorkspace() {
             <div className="chat-welcome-symbol chat-brand-avatar" aria-hidden="true">
               <img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" />
             </div>
-            <p className="section-kicker">Trợ lý nghiên cứu thị trường</p>
             <h1 id="chat-welcome-title">Bạn muốn tìm hiểu điều gì?</h1>
-            <p className="muted">{financialEnabled ? "Hỏi về giá, kỹ thuật, tin tức hoặc báo cáo tài chính." : "Hỏi về giá, kỹ thuật hoặc tin tức."} Mỗi câu trả lời ghi rõ tiến trình và dẫn tới bằng chứng liên quan.</p>
+            <p className="muted">{financialEnabled ? "Hỏi về thị trường, tin tức và báo cáo tài chính." : "Hỏi về thị trường và tin tức."} Có thể kết hợp với danh mục SSI của bạn.</p>
           </div>
           {!selectedReport && <div className="chat-welcome-prompts">
-            <div className="quick-prompts-label">Gợi ý câu hỏi</div>
             <div className="quick-prompts chat-quick-prompts">
-              {quickPrompts.map(({ label, question: prompt, Icon }) => (
-                <button key={label} type="button" className="prompt-chip" disabled={composerBlocked} onClick={() => void handleAsk(prompt)}>
+              {(usePortfolio ? [
+                { label: "Danh mục đang lời hay lỗ?", question: "Danh mục của mình đang lời hay lỗ?", Icon: PieChart },
+                { label: "Mã có tỷ trọng lớn nhất", question: "Mã có tỷ trọng lớn nhất trong danh mục và giá đóng cửa phiên gần nhất là bao nhiêu?", Icon: TrendingUp },
+              ] : quickPrompts).map(({ label, question: prompt, Icon }) => (
+                <button key={label} type="button" className="prompt-chip" disabled={composerBlocked || portfolioBlocked} onClick={() => void handleAsk(prompt)}>
                   <Icon size={16} aria-hidden="true" /><span>{label}</span><ArrowRight size={14} aria-hidden="true" />
                 </button>
               ))}
@@ -1644,6 +1741,38 @@ function ChatWorkspace() {
                   <div className="chat-assistant-avatar chat-assistant-avatar-large" aria-hidden="true"><img className="astro-fi-avatar" src="/brand/astro-fi-avatar-v1.png" alt="" /></div>
                   <div className="chat-assistant-content">
                     <ProgressPanel turn={turn} now={now} active={active} onCancel={cancelActive} />
+                    {turn.response?.portfolio?.insight && (
+                      <section className="chat-answer" aria-label="Phân tích theo danh mục">
+                        <h3 className="chat-answer-kicker">Phân tích theo danh mục</h3>
+                        <MarkdownAnswer text={turn.response.portfolio.insight} />
+                      </section>
+                    )}
+                    {turn.response?.portfolio && (
+                      <section className="chat-answer chat-portfolio-answer" aria-label="Danh mục của tôi">
+                        <h3 className="chat-answer-kicker"><PieChart size={16} aria-hidden="true" /> Danh mục của tôi</h3>
+                        <MarkdownAnswer text={turn.response.portfolio.answer} />
+                        {turn.response.portfolio.source && (
+                          <p className="muted">
+                            {turn.response.portfolio.source === "live" ? "Dữ liệu từ SSI Trading" : "Phiên SSI đã hết hạn. Đang dùng bản lưu"}
+                            {turn.response.portfolio.as_of && " · " + new Intl.DateTimeFormat("vi-VN", {
+                              dateStyle: "short", timeStyle: "short", timeZone: "Asia/Ho_Chi_Minh",
+                            }).format(new Date(turn.response.portfolio.as_of))}
+                            {turn.response.portfolio.source === "saved" && <> · <Link to="/connections">Kết nối lại SSI</Link></>}
+                          </p>
+                        )}
+                        {turn.response.portfolio.notice && <p className="muted">{turn.response.portfolio.notice}</p>}
+                        {turn.response.portfolio.model && turn.response.portfolio.plan && (
+                          <p className="muted">
+                            Kế hoạch do {turn.response.portfolio.model} lập
+                            {turn.response.portfolio.plan.news_days > 0
+                              && ` · tra tin ${turn.response.portfolio.plan.news_days} ngày`}
+                            {turn.response.portfolio.plan.market_metric && " · tra dữ liệu thị trường"}
+                            {turn.response.portfolio.plan.financial_metric && " · tra báo cáo tài chính"}
+                          </p>
+                        )}
+                      </section>
+                    )}
+                    {turn.response?.portfolio?.news && <PortfolioNews news={turn.response.portfolio.news} />}
                     {turn.response && (turn.response.sections?.length || turn.response.clarification || turn.response.synthesis?.answer
                       || (!financial && plannerFailureIssue(turn.response))) ? <PlanQueryResult
                       result={{ ...turn.response!, turn_id: turn.response!.turn_id ?? turn.id }}
@@ -1665,7 +1794,7 @@ function ChatWorkspace() {
                         onReply={(text, followup) => void handleAsk(text, { financialFollowup: followup })}
                         retry={retry}
                       />
-                    ) : turn.response && <AssistantAnswer result={turn.response} question={turn.question} />}
+                    ) : turn.response && !turn.response.portfolio && <AssistantAnswer result={turn.response} question={turn.question} />}
                     {(turn.status === "error" || turn.status === "cancelled") && !turn.response && (
                       <div className="chat-failure-card" role="alert">
                         <XCircle size={17} />
@@ -1703,7 +1832,7 @@ function ChatWorkspace() {
           value={question}
           onChange={(event) => updateDraft(event.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedReport ? "Nhập câu hỏi về báo cáo đã chọn…" : pendingClarification ? "Đặt câu hỏi mới…" : financialEnabled ? "Hỏi về giá, tin tức hoặc báo cáo tài chính…" : "Hỏi về một mã cổ phiếu, diễn biến giá hoặc tin tức thị trường…"}
+          placeholder={usePortfolio ? "Hỏi về danh mục hoặc đối chiếu với dữ liệu thị trường…" : selectedReport ? "Nhập câu hỏi về báo cáo đã chọn…" : "Nhập câu hỏi về thị trường…"}
           rows={2}
           disabled={composerBlocked}
         />
@@ -1722,22 +1851,17 @@ function ChatWorkspace() {
               }}
             ><FileText size={15} aria-hidden="true" /> Báo cáo đang có</button>
           )}
-          <details className="chat-query-options">
-            <summary><CalendarDays size={15} /> Thời điểm và nguồn tin <ChevronDown size={13} /></summary>
-            <div className="chat-options-popover">
-              <label htmlFor="chat-news-mode">Tin tức</label>
-            <select id="chat-news-mode" value={newsMode} onChange={(event) => setNewsMode(event.target.value as "auto" | "live" | "snapshot")} disabled={composerBlocked}>
-                <option value="auto">Tự chọn theo câu hỏi</option>
-                <option value="live">Cập nhật từ nguồn được duyệt</option>
-                <option value="snapshot">Chỉ dùng dữ liệu đã lưu</option>
-              </select>
-              <label htmlFor="chat-as-of">Phân tích tại thời điểm (giờ máy của bạn)</label>
-              <input id="chat-as-of" type="datetime-local" value={asOf} onChange={(event) => setAsOf(event.target.value)} disabled={composerBlocked} />
-              <label htmlFor="chat-snapshot-id">Mã bộ dữ liệu đã chốt (nếu có)</label>
-              <input id="chat-snapshot-id" value={snapshotId} onChange={(event) => setSnapshotId(event.target.value)} placeholder="news-…" disabled={composerBlocked} />
-              <p>Khi chọn thời điểm hoặc bộ dữ liệu cũ, hệ thống chỉ dùng bằng chứng đã lưu, không gọi web.</p>
-            </div>
-          </details>
+          {auth.user ? (
+            <button ref={portfolioToggleRef} className="chat-report-catalog-trigger chat-portfolio-toggle" type="button"
+              aria-pressed={usePortfolio} disabled={composerBlocked || checkingPortfolioConsent}
+              onClick={() => void togglePortfolio()}>
+              <PieChart size={15} aria-hidden="true" /> Dùng danh mục của tôi
+            </button>
+          ) : auth.enabled && (
+            <Link className="chat-report-catalog-trigger chat-portfolio-toggle" to="/login?next=%2Fchat">
+              <PieChart size={15} aria-hidden="true" /> Dùng danh mục của tôi
+            </Link>
+          )}
           <span className="chat-composer-hint"><kbd>Enter</kbd> gửi · <kbd>Shift + Enter</kbd> xuống dòng</span>
           {activeTurnId ? (
             <button className="chat-send-button chat-stop-button" type="button" onClick={cancelActive}>
@@ -1752,12 +1876,54 @@ function ChatWorkspace() {
               <LoaderCircle className="chat-spin" size={16} /><span>Máy chủ đang xử lý</span>
             </button>
           ) : (
-            <button className="chat-send-button" type="submit" disabled={!question.trim() || composerBlocked} aria-label="Gửi câu hỏi">
+            <button className="chat-send-button" type="submit" disabled={!question.trim() || composerBlocked || portfolioBlocked} aria-label="Gửi câu hỏi">
               <span>Gửi câu hỏi</span><Send size={15} />
             </button>
           )}
         </div>
+        {usePortfolio && (
+          <div className="chat-portfolio-settings">
+            {portfolioAccounts.isFetching ? <span role="status">Đang tải tiểu khoản SSI…</span>
+              : portfolioAccounts.isError ? (
+                <><span role="alert">Chưa tải được tiểu khoản SSI.</span>
+                  <button type="button" className="chat-history-button" onClick={() => void portfolioAccounts.refetch()}>Thử lại</button>
+                  <Link to="/connections">Kết nối SSI</Link></>
+              ) : availableAccounts.length ? (
+                <><label htmlFor="chat-portfolio-account">Tiểu khoản SSI</label>
+                  <select id="chat-portfolio-account" value={selectedAccount ?? ""} disabled={composerBlocked}
+                    onChange={(event) => setChosenAccount(event.target.value)}>
+                    <option value="" disabled>Chọn tiểu khoản</option>
+                    {availableAccounts.map((account) => (
+                      <option key={account.account_no} value={account.account_no}>
+                        {account.account_type?.toUpperCase() === "CASH" ? "Cash" : account.account_type?.toUpperCase() === "MARGIN" ? "Margin" : "Tiểu khoản"} •••{account.account_no.slice(-3)}
+                      </option>
+                    ))}
+                  </select>
+                  {portfolioAccounts.data?.source === "saved" && <span>Dùng bản lưu SSI</span>}</>
+              ) : <><span>Chưa có dữ liệu danh mục.</span><Link to="/connections">Kết nối SSI</Link></>}
+            <button type="button" className="chat-history-button"
+              disabled={composerBlocked || checkingPortfolioConsent}
+              onClick={() => void savePortfolioConsent(false)}>Thu hồi quyền chia sẻ với AI</button>
+          </div>
+        )}
       </form>
+      <AccessibleDialog open={Boolean(auth.user && portfolioConsentOwner === auth.user.id)}
+        title="Cho phép Gemini phân tích danh mục?"
+        description="Astro Fi sẽ gửi mã cổ phiếu đang nắm và tỷ trọng khi cần để Gemini trả lời câu hỏi."
+        returnFocusRef={portfolioToggleRef} dismissible={!checkingPortfolioConsent}
+        onClose={() => setPortfolioConsentOwner(null)}>
+        <div className="chat-portfolio-consent">
+          <p>Số tài khoản, số dư, số lượng và giá vốn được xử lý tại Astro Fi.</p>
+          <p>Lựa chọn được lưu trên tài khoản và áp dụng cả với bot Telegram đã liên kết. Bạn có thể thu hồi quyền trong Chat.</p>
+          {portfolioConsentError && <p role="alert">{portfolioConsentError}</p>}
+          <div className="chat-workspace-actions">
+            <button type="button" className="chat-history-button" disabled={checkingPortfolioConsent}
+              onClick={() => setPortfolioConsentOwner(null)}>Không đồng ý</button>
+            <button type="button" className="chat-new-button" disabled={checkingPortfolioConsent}
+              onClick={() => void savePortfolioConsent(true)}>Đồng ý</button>
+          </div>
+        </div>
+      </AccessibleDialog>
       <p className="chat-disclaimer">Kết quả nghiên cứu có thể chưa đầy đủ; hãy mở bằng chứng để kiểm tra nguồn và thời điểm.</p>
 
       <FinancialReportCatalogDialog

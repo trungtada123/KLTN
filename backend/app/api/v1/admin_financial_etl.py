@@ -355,23 +355,35 @@ class PrefectETL:
                 return _timestamp(run.get("expected_start_time"))
         return None
 
-    def latest_run(self) -> dict | None:
-        runs = self.runs({
-            "state": {"type": {"any_": TERMINAL}},
-            "end_time": {"is_null_": False},
-        }, sort="END_TIME_DESC")
-        if runs and runs[0].get("state_type") in TERMINAL:
-            run = runs[0]
-            return {
-                "state": run["state_type"].lower(),
-                "at": _timestamp(run.get("end_time")) or _timestamp(run.get("updated")),
-            }
-        return None
+    def latest_run(self, *, include_direct: bool = False) -> dict | None:
+        filters = {"state": {"type": {"any_": TERMINAL}}, "end_time": {"is_null_": False}}
+        scheduled = self.runs(filters, sort="END_TIME_DESC")
+        direct = []
+        if include_direct:
+            with suppress(PrefectUnavailable):
+                rows, _ = self.call("POST", "flow_runs/filter", json={
+                    "flows": {"name": {"any_": ["financial-etl"]}},
+                    "flow_runs": {"deployment_id": {"is_null_": True}, **filters},
+                    "limit": 1, "sort": "END_TIME_DESC",
+                })
+                if isinstance(rows, list):
+                    direct = rows
+        candidates = []
+        for source, rows in (("deployment", scheduled), ("direct", direct)):
+            run = rows[0] if rows else None
+            if isinstance(run, dict) and run.get("state_type") in TERMINAL:
+                at = _at(run.get("end_time")) or _at(run.get("updated"))
+                if at is not None:
+                    candidates.append((at, run["state_type"], source))
+        if not candidates:
+            return None
+        at, state, source = max(candidates, key=lambda item: item[0])
+        return {"state": state.lower(), "at": at.isoformat(), "source": source}
 
 
 def _client(settings: Settings) -> httpx.Client:
     url = settings.admin_financial_prefect_api_url
-    if not url or settings.admin_financial_prefect_deployment_id is None:
+    if not url:
         raise HTTPException(503, "Chưa cấu hình lịch ETL BCTC.")
     try:
         parsed = urlsplit(url)
@@ -384,6 +396,28 @@ def _client(settings: Settings) -> httpx.Client:
     except ValueError:
         pass
     raise PrefectUnavailable
+
+
+def _prefect_read(client: httpx.Client, settings: Settings) -> tuple[PrefectETL, dict]:
+    deployment_id = settings.admin_financial_prefect_deployment_id
+    if deployment_id is not None:
+        prefect = PrefectETL(client, deployment_id)
+        return prefect, prefect.deployment()
+    name = settings.admin_financial_prefect_deployment_name
+    if not name or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+", name):
+        raise PrefectUnavailable
+    try:
+        response = client.get(f"deployments/name/{name}")
+        response.raise_for_status()
+        deployment = response.json()
+    except (httpx.HTTPError, ValueError):
+        raise PrefectUnavailable from None
+    tags = deployment.get("tags") if isinstance(deployment, dict) else None
+    if not isinstance(tags, list) or OPERATIONS_TAG not in tags:
+        raise PrefectUnavailable
+    if not (resolved := _uuid(deployment.get("id"))):
+        raise PrefectUnavailable
+    return PrefectETL(client, UUID(resolved)), deployment
 
 
 def _operator_ready(deployment: dict) -> bool:
@@ -427,11 +461,19 @@ def _schedule(deployment: dict) -> tuple[str, dict] | None:
     minute, hour = map(int, match.groups())
     if hour > 23 or type(item.get("active")) is not bool:
         return None
+    defaults = deployment.get("parameters") or {}
+    parameters = item.get("parameters") or {}
+    scan_only = None
+    if isinstance(defaults, dict) and isinstance(parameters, dict):
+        mode = parameters.get("scan_only", defaults.get("scan_only", False))
+        if type(mode) is bool:
+            scan_only = mode
     return schedule_id, {
         "enabled": item["active"] and deployment.get("paused") is False,
         "time": f"{hour:02d}:{minute:02d}",
         "timezone": TIMEZONE,
         "next_run_at": None,
+        "scan_only": scan_only,
     }
 
 
@@ -445,7 +487,10 @@ def _scan(run: dict) -> dict:
 
 @router.get("")
 def financial_etl(current: Admin):
-    settings = get_settings()
+    return read_financial_etl(get_settings())
+
+
+def read_financial_etl(settings: Settings):
     receipt = _receipt(settings)
     receipt_status = receipt.get("status")
     receipt_at = (
@@ -453,12 +498,17 @@ def financial_etl(current: Admin):
     )
     deployment_id = settings.admin_financial_prefect_deployment_id
     result = {
-        "configured": bool(settings.admin_financial_prefect_api_url and deployment_id),
+        "configured": bool(
+            settings.admin_financial_prefect_api_url
+            and (deployment_id or settings.admin_financial_prefect_deployment_name)
+        ),
         "runner": "unconfirmed",
+        "last_polled_at": None,
         "schedule": None,
         "latest_run": ({
             "state": "failed" if receipt_status == "incomplete" else "completed",
             "at": receipt_at,
+            "source": "receipt",
         } if receipt_status is not None else None),
         "latest_result": receipt_status,
         "latest_result_at": receipt_at,
@@ -471,13 +521,13 @@ def financial_etl(current: Admin):
         "can_scan": False,
         "can_edit_schedule": False,
     }
-    if not result["configured"] or deployment_id is None:
+    if not result["configured"]:
         return result
     try:
         with _client(settings) as client:
-            prefect = PrefectETL(client, deployment_id)
-            deployment = prefect.deployment()
+            prefect, deployment = _prefect_read(client, settings)
             result["runner"] = _runner(deployment)
+            result["last_polled_at"] = _timestamp(deployment.get("last_polled"))
             ready = _operator_ready(deployment)
             if setup := _schedule(deployment):
                 _, schedule = setup
@@ -487,7 +537,10 @@ def financial_etl(current: Admin):
                     with suppress(PrefectUnavailable):
                         schedule["next_run_at"] = prefect.next_run()
             with suppress(PrefectUnavailable):
-                result["latest_run"] = prefect.latest_run() or result["latest_run"]
+                result["latest_run"] = (
+                    prefect.latest_run(include_direct=bool(settings.admin_financial_prefect_deployment_name))
+                    or result["latest_run"]
+                )
             if ready and result["runner"] == "ready":
                 result["active_scan"] = prefect.active_scan()
                 result["can_scan"] = result["active_scan"] is None
@@ -558,8 +611,10 @@ def _exclusive_write(db: Database):
 
 def _write(db: Database, action: str, targets: list[str], perform: Callable):
     settings = get_settings()
-    deployment_id = settings.admin_financial_prefect_deployment_id
-    if not settings.admin_financial_prefect_api_url or deployment_id is None:
+    if not settings.admin_financial_prefect_api_url or not (
+        settings.admin_financial_prefect_deployment_id
+        or settings.admin_financial_prefect_deployment_name
+    ):
         raise HTTPException(503, "Chưa cấu hình lịch ETL BCTC.")
     actor = settings.admin_username
     # Store intent separately because a remote mutation and the audit write cannot commit together.
@@ -567,8 +622,7 @@ def _write(db: Database, action: str, targets: list[str], perform: Callable):
     db.commit()
     try:
         with _exclusive_write(db), _client(settings) as client:
-            prefect = PrefectETL(client, deployment_id)
-            deployment = prefect.deployment()
+            prefect, deployment = _prefect_read(client, settings)
             if not _operator_ready(deployment):
                 raise HTTPException(409, "Deployment ETL BCTC chưa hỗ trợ điều khiển từ Admin.")
             outcome, evidence, result = perform(prefect, deployment)
@@ -625,6 +679,9 @@ def change_financial_schedule(body: DailySchedule, current: Admin, db: Database)
         schedule_id, old = setup
         prior = f"{old['time']} {'active' if old['enabled'] else 'paused'}"
         if prior == requested:
+            if old["enabled"]:
+                with suppress(PrefectUnavailable):
+                    old["next_run_at"] = prefect.next_run()
             return "no_change", [prior], old
         hour, minute = map(int, body.time.split(":"))
         prefect.call(
@@ -640,6 +697,10 @@ def change_financial_schedule(body: DailySchedule, current: Admin, db: Database)
             confirmed[1]["enabled"] != body.enabled or confirmed[1]["time"] != body.time
         ):
             raise PrefectUnavailable
-        return "applied", [prior, requested], confirmed[1]
+        schedule = confirmed[1]
+        if schedule["enabled"]:
+            with suppress(PrefectUnavailable):
+                schedule["next_run_at"] = prefect.next_run()
+        return "applied", [prior, requested], schedule
 
     return _write(db, "financial_etl_schedule", [requested], perform)

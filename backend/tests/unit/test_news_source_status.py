@@ -6,7 +6,32 @@ from unittest.mock import AsyncMock
 
 import pytest
 from app.api.v1.news_query import unavailable
-from app.contexts.news.application.source_status import discovery_outcome, source_status_lines
+from app.contexts.news.application.source_status import (
+    dated_publisher_answer_supported,
+    discovery_outcome,
+    source_status_lines,
+)
+
+
+@pytest.mark.parametrize("question,force,day,status,expected", [
+    ("Theo CafeF ngày 04/12/2026, dự án đã chốt gì?", False, 4, "success", True),
+    ("Theo CafeF ngày 04/12/2026, hãy tìm thêm trên web.", False, 4, "success", False),
+    ("Theo CafeF ngày 04/12/2026, dự án đã chốt gì?", True, 4, "success", False),
+    ("Theo CafeF ngày 03/12/2026, dự án đã chốt gì?", False, 3, "success", False),
+    ("Theo CafeF ngày 04/12/2026, dự án đã chốt gì?", False, 4, "partial", False),
+])
+def test_dated_publisher_completion_requires_same_day_cited_evidence(question, force, day, status, expected):
+    from datetime import date
+
+    url = "https://cafef.vn/mot-bai-bao.chn"
+    result = {
+        "status": status, "answer": f"Đã phê duyệt. [Nguồn]({url})",
+        "claims": [{"evidence": [{"url": url, "published_at": "2026-12-03T19:00:00+00:00",
+                                  "quote": "đã phê duyệt"}]}],
+    }
+    assert dated_publisher_answer_supported(
+        result, source_ids=["cafef"], requested_day=date(2026, 12, day), question=question, force_refresh=force,
+    ) is expected
 from app.contexts.query.application.news_synthesis import (
     _final_source_status,
     _research_notices,

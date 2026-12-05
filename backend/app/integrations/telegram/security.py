@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from hmac import digest
 
 _BOT_TOKEN = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
 _SECRET_FIELD = re.compile(
@@ -28,6 +29,10 @@ def contains_credentials(text: str) -> bool:
 
 def valid_bot_token(token: str) -> bool:
     return bool(re.fullmatch(r"\d{6,}:[A-Za-z0-9_-]{20,}", token.strip()))
+
+
+def portfolio_service_key(token: str) -> str:
+    return digest(token.strip().encode(), b"astrofi:telegram-portfolio:v1", "sha256").hex()
 
 
 class TelegramLogRedactor(logging.Filter):

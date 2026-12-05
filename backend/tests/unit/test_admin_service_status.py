@@ -14,6 +14,25 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 
+def test_telegram_observation_returns_only_fresh_public_state(tmp_path):
+    now = datetime.now(UTC)
+    state = tmp_path / "state-123456789.status.json"
+    state.write_text(json.dumps({
+        "state": "polling", "updated_at": now.isoformat(),
+        "active_updates": 2, "chat_id": 654321, "token": "private-value",
+    }))
+    (tmp_path / "state-private.status.json").write_text(json.dumps({
+        "state": "failed", "updated_at": (now + timedelta(seconds=1)).isoformat(),
+    }))
+
+    assert admin_services.telegram_observation(tmp_path, now + timedelta(seconds=2)) == {
+        "status": "polling", "observed_at": now, "active_updates": 2,
+    }
+    assert admin_services.telegram_observation(tmp_path, now + timedelta(minutes=3)) == {
+        "status": "stale", "observed_at": now, "active_updates": None,
+    }
+
+
 def test_runtime_receipt_keeps_only_evidence_and_masks_stale_observations(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None,

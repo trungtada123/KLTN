@@ -155,16 +155,19 @@ def logout(current: Admin, db: Database, response: Response):
 
 @router.get("/market/status")
 def market_status(current: Admin, db: Database):
-    from app.api.v1.admin_services import ssi_observation
+    from app.api.v1.admin_services import main_market_status, ssi_observation
     from app.api.v1.market_full import read_market_status
 
     settings = get_settings()
     market = read_market_status(db, operational=True)
+    observed = main_market_status(settings.admin_market_api_url)
+    market["enabled"] = observed["enabled"]
     return {
         "market": market,
+        "enabled_source": observed["source"],
         "ssi": ssi_observation(db, datetime.now(UTC), market=market),
         "policy": {
-            "history_days": settings.market_history_days,
+            "history_start": settings.market_history_start.isoformat(),
             "requests_per_second": settings.market_request_rate,
             "concurrency": settings.market_concurrency,
             "quote_retention_days": settings.market_quote_retention_days,
@@ -182,16 +185,16 @@ def runs(current: Admin, db: Database, limit: int = Query(default=20, ge=1, le=1
 
 @router.get("/market/snapshots")
 def snapshots(current: Admin, db: Database, limit: int = Query(default=20, ge=1, le=100)):
-    from app.api.v1.market_snapshots import snapshots as read_snapshots
+    from app.api.v1.market_snapshots import list_market_snapshots
 
-    return read_snapshots(db, limit)
+    return list_market_snapshots(db, limit, mode="published")
 
 
 @router.get("/market/snapshots/{snapshot_id}/history/{ticker}")
 def snapshot_history(snapshot_id: str, ticker: str, current: Admin, db: Database):
-    from app.api.v1.market_snapshots import snapshot_history as read_history
+    from app.api.v1.market_snapshots import read_snapshot_history
 
-    return read_history(snapshot_id, ticker, db)
+    return read_snapshot_history(db, snapshot_id, ticker, allow_fixture=False)
 
 
 @router.get("/market/checkpoints")
@@ -272,6 +275,9 @@ def retry_symbols(payload: RetrySymbols, current: Admin, db: Database):
 
 @router.get("/audit")
 def audit_events(current: Admin, db: Database, limit: int = Query(default=50, ge=1, le=200)):
+    from app.contexts.news.infrastructure.worker_control import read_worker_control
+
+    rss_request = read_worker_control(db).get("request")
     rows = db.scalars(
         select(AdminAuditRecord)
         .order_by(AdminAuditRecord.created_at.desc(), AdminAuditRecord.id.desc())
@@ -286,6 +292,14 @@ def audit_events(current: Admin, db: Database, limit: int = Query(default=50, ge
                 "action": row.action,
                 "outcome": row.outcome,
                 "targets": row.targets,
+                "execution": {
+                    "status": rss_request["status"],
+                    "outcome": rss_request["outcome"],
+                    "completed_at": rss_request["completed_at"],
+                } if (
+                    row.action == "refresh_rss" and rss_request
+                    and rss_request["id"] in row.targets
+                ) else None,
             }
             for row in rows
         ]
