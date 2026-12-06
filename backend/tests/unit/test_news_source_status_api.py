@@ -17,6 +17,7 @@ def configure(monkeypatch, mode="live"):
     settings = Settings(
         _env_file=None,
         news_mode=mode,
+        news_retrieval="bm25",
         llm_enabled=False,
         ssi_live_enabled=False,
         news_artifact_dir=".runtime/test-news-source-status",
@@ -56,7 +57,10 @@ def test_live_warning_classification_preserves_real_saved_evidence(
         return [], [warning]
 
     monkeypatch.setattr(news_query, "collector", lambda *_args: SimpleNamespace(collect=collect))
-    response = client.post("/api/v1/query", json={"question": "Tin mới FPT có gì?"})
+    response = client.post(
+        "/api/v1/query",
+        json={"question": "Tin mới FPT có gì?", "options": {"news_mode": "live"}},
+    )
     assert response.status_code == 200
     data = response.json()
     assert data["claims"]
@@ -80,7 +84,10 @@ def test_discovery_timeout_reports_acquisition_failure_without_losing_saved_sour
         raise TimeoutError
 
     monkeypatch.setattr(news_query, "collector", lambda *_args: SimpleNamespace(collect=timeout))
-    response = client.post("/api/v1/query", json={"question": "Tin mới FPT có gì?"})
+    response = client.post(
+        "/api/v1/query",
+        json={"question": "Tin mới FPT có gì?", "options": {"news_mode": "live"}},
+    )
     data = response.json()
     assert response.status_code == 200 and data["claims"]
     assert "Chưa cập nhật được tin mới nhất" in data["answer"]

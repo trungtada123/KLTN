@@ -203,8 +203,9 @@ def test_vietnam_index_and_uncued_geography_do_not_depend_on_language():
         LiveNewsCollector._country_from_text("Doanh nghiệp nước ngoài ra mắt sản phẩm mới", [])
         == "unknown"
     )
-    assert LiveNewsCollector._tickers_in_query_text("FPT Telecom có doanh thu 100 tỷ VND") == []
-    assert LiveNewsCollector._tickers_in_query_text("Hòa Phát công bố lợi nhuận") == ["HPG"]
+    from app.contexts.news.application.planner import resolve_tickers
+    assert resolve_tickers("FPT Telecom có doanh thu 100 tỷ VND", user_query=True) == []
+    assert resolve_tickers("Hòa Phát công bố lợi nhuận") == ["HPG"]
 
 
 def test_stock_profile_is_not_article_and_search_hit_preserves_rss_date():

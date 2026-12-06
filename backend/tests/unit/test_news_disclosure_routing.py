@@ -259,6 +259,8 @@ def test_model_split_dividend_lookup_preserves_event_not_typed_publication_month
     assert task.constraints.source_mode == "snapshot"
     assert task.time_scope.kind == "unspecified"
     assert task.depends_on == []
+    restored = QueryPlan.model_validate_json(corrected.model_dump_json())
+    assert restored.tasks[0].time_scope == task.time_scope
 
 
 def test_explicit_saved_month_is_preserved_without_invented_appointment_topics():
@@ -303,6 +305,10 @@ def test_dividend_future_payment_and_publication_date_keep_different_scopes():
     ):
         plan = bounded_news_plan(question, {}, as_of=as_of, default_mode="snapshot")
         assert plan and plan.tasks[0].time_scope.kind == expected
+        restored = QueryPlan.model_validate_json(plan.model_dump_json())
+        request = news_request_from_task(restored.tasks[0], as_of=as_of, literal_question=question)
+        assert request.explicit_window is (expected == "date")
+        assert request.window_basis == ("publication" if expected == "date" else "activity")
 
 
 def test_explicit_saved_only_news_boundary_overrides_live_preference():

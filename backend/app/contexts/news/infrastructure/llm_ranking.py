@@ -3,7 +3,7 @@
 import asyncio
 from datetime import timedelta
 
-from app.contexts.news.infrastructure.retrieval import eligible_documents
+from app.contexts.news.infrastructure.retrieval import BM25Retriever, eligible_documents
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     GeminiRateLimitError,
     GeminiUnavailable,
@@ -42,7 +42,9 @@ async def prepare_semantic_news_ranker(query, documents, gateway, *, user_id, qu
             "method": "gemini_semantic", "status": "unavailable",
         }
     start = query.window_start if query.explicit_window else query.as_of - timedelta(days=30)
-    eligible, _ = eligible_documents(query, documents, window_start=start, window_end=query.window_end)
+    eligible, _ = eligible_documents(
+        query, documents, window_start=start, window_end=query.window_end
+    )
     ordered = sorted(
         eligible,
         key=lambda doc: (doc.published_at or doc.available_at, doc.id),
@@ -72,6 +74,34 @@ async def prepare_semantic_news_ranker(query, documents, gateway, *, user_id, qu
             **trace, "status": "ranked", "ranked_ids": ids,
         }
     except (GeminiRateLimitError, GeminiUnavailable, TimeoutError) as error:
+        # A provider 503 is a temporary outage. Degrade only over the exact
+        # already-verified semantic candidate pool sent to Gemini; other errors
+        # retain the existing unavailable/empty semantic behavior.
+        status_codes = tuple(getattr(error, "provider_status_codes", ()))
+        terminal_status = getattr(error, "status_code", None)
+        is_temporary_503 = isinstance(error, GeminiUnavailable) and (
+            terminal_status == 503
+            or (terminal_status is None and bool(status_codes) and status_codes[-1] == 503)
+        )
+        if is_temporary_503:
+            # Reapply normal lexical eligibility to the bounded semantic pool:
+            # semantic mode intentionally relaxes some topic/evidence gates.
+            lexical_query = query.model_copy(update={"semantic_ranking": False})
+            candidates, _ = eligible_documents(
+                lexical_query, list(slots.values()), window_start=start, window_end=query.window_end
+            )
+            lexical = await asyncio.to_thread(BM25Retriever().rank, lexical_query, candidates)
+            candidate_ids = {item.id for item in candidates}
+            fallback_ids = [doc.id for doc in lexical if doc.id in candidate_ids]
+            if fallback_ids:
+                return PreparedSemanticNewsRanker(fallback_ids), [
+                    *warnings, "news_semantic_provider_503_using_bm25"
+                ], {
+                    **trace,
+                    "status": "degraded_bm25",
+                    "error_type": type(error).__name__,
+                    "ranked_ids": fallback_ids,
+                }
         return PreparedSemanticNewsRanker([]), [*warnings, "news_semantic_ranking_unavailable"], {
             **trace, "status": "unavailable", "error_type": type(error).__name__,
         }

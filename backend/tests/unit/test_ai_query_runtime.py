@@ -108,6 +108,8 @@ def client(monkeypatch, request):
         market_query_engine="text_to_sql",
         ssi_live_enabled=False,
         financial_reports_enabled=False,
+        # Keep these HTTP orchestration tests deterministic and offline.
+        news_llm_ranking=False,
         query_synthesis_enabled=getattr(request, "param", False),
     )
     monkeypatch.setattr(query, "get_settings", lambda: settings)
@@ -792,7 +794,9 @@ def test_planner_outage_dispatches_only_literal_news_scope(
     async def unavailable(*args, **kwargs):
         raise runtime.GeminiUnavailable
 
-    async def answer(request, db, user_id, *, planned_query):
+    async def answer(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         seen.append(planned_query)
         return {
             "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
@@ -880,7 +884,9 @@ def test_independent_financial_expression_and_saved_news_use_separate_source_con
             }}
         return run
 
-    async def answer_news(request, _db, _user_id, *, planned_query):
+    async def answer_news(
+        request, _db, _user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         archived.append(planned_query)
         assert "6 tháng" not in request.question
         return {"status": "success", "answer": "Bài cổ tức đã lưu.", "warnings": [], "claims": []}
@@ -968,7 +974,9 @@ def test_optional_editor_keeps_verified_independent_financial_and_news_answers(c
                                   "publication_validation": {"valid": True, "source_id": "cash"}}}
         return run
 
-    async def answer_news(_request, _db, _user_id, *, planned_query):
+    async def answer_news(
+        _request, _db, _user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         assert planned_query.mode == "snapshot" and planned_query.requested_day == date(2025, 4, 8)
         if scenario == "missing_news":
             return {"status": "insufficient_evidence", "answer": "Chưa tìm được bài.", "claims": [], "warnings": []}
@@ -1051,7 +1059,9 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
             }}}
         return await market_execute(task, **kwargs)
 
-    async def answer_news(request, db, user_id, *, planned_query):
+    async def answer_news(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         news_lookups.append(planned_query)
         return {"status": "success", "answer": "Tin cổ tức có nguồn.", "warnings": [], "claims": []}
 
@@ -1169,7 +1179,9 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(
             return {"status": "complete", "answer": "Số tiền đã kiểm trong ô PDF."}
         return execute
 
-    async def find_news(request, db, user_id, *, planned_query):
+    async def find_news(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         assert planned_query.tickers == ["AAA"] and planned_query.mode == "snapshot"
         assert planned_query.requested_day == date(2025, 4, 8)
         assert "30/06/2025" not in request.question
@@ -1581,7 +1593,9 @@ def test_disclosure_misroute_does_not_execute_market(client, monkeypatch):
     browser, market, _ = client
     seen = []
 
-    async def answer(request, db, user_id, *, planned_query):
+    async def answer(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         seen.append(planned_query)
         return {
             "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
@@ -1618,7 +1632,9 @@ def test_pinned_news_fallback_resolves_rolling_cutoff_from_snapshot(client, monk
     async def unavailable(*args, **kwargs):
         raise runtime.GeminiUnavailable
 
-    async def answer(request, db, user_id, *, planned_query):
+    async def answer(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         seen.append(planned_query)
         return {
             "status": "insufficient_evidence", "answer": "Đã tìm.", "warnings": [], "claims": [],
@@ -1859,7 +1875,9 @@ def test_live_news_and_fixed_replay_keep_explicit_query_window_and_label_origin(
             }
         )
 
-    async def answer(request, db, user_id, *, planned_query):
+    async def answer(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         seen.append((request, planned_query))
         return {
             "status": "success",
@@ -1919,7 +1937,9 @@ def test_bare_news_followup_keeps_prior_topic_and_cites_the_matching_read(client
             }],
         })
 
-    async def answer(request, db, user_id, *, planned_query):
+    async def answer(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         queries.append(planned_query)
         prior = planned_query.request_operation != "compare_previous_read"
         snapshot_id = "news-read-" + str(len(queries))

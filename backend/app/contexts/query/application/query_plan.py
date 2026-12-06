@@ -507,11 +507,9 @@ class QueryTask(PlanModel):
                 )
                 data["metrics"] = []
             scope = data.setdefault("time_scope", {})
-            if (
-                data.get("operation") == "latest"
-                and isinstance(scope, dict)
-                and scope.get("kind", "unspecified") == "unspecified"
-            ):
+            if data.get("operation") == "latest" and "kind" not in scope:
+                # A grounded plan can explicitly leave publication time open,
+                # for example when the date in a dividend question is a payment date.
                 scope["kind"] = "latest_available"
             if (
                 constraints.get("compare_previous")

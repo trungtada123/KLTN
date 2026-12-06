@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from app.api.v1 import news_query
+from app.api.v1 import news_query, query
 from app.contexts.news.application.evidence_coverage import coverage_requirements
 from app.contexts.query.application.domain_requests import news_request_from_task
 from app.contexts.query.application.news_continuation import dividend_followup_plan
@@ -95,6 +95,9 @@ def test_http_same_event_followup_can_retrieve_while_model_is_unavailable(
     client, monkeypatch, first_question, ticker, followup, target,
 ):
     browser, market, _ = client
+    settings = query.get_settings().model_copy(update={"news_retrieval": "bm25"})
+    monkeypatch.setattr(news_query, "get_settings", lambda: settings)
+    monkeypatch.setattr(query, "get_settings", lambda: settings)
     conversation = new_conversation(browser)
     plans, queries = [], []
 
@@ -104,7 +107,9 @@ def test_http_same_event_followup_can_retrieve_while_model_is_unavailable(
             return prior(question, ticker)
         raise runtime.GeminiUnavailable
 
-    async def answer(request, db, user_id, *, planned_query):
+    async def answer(
+        request, db, user_id, *, planned_query, force_refresh=False, ranking_question=None,
+    ):
         queries.append(planned_query)
         return {
             "status": "insufficient_evidence", "answer": "Đã tìm nguồn lưu.",
@@ -113,7 +118,10 @@ def test_http_same_event_followup_can_retrieve_while_model_is_unavailable(
 
     monkeypatch.setattr(runtime, "interpret_question", interpret)
     monkeypatch.setattr(news_query, "answer_news_request", answer)
-    assert ask(browser, conversation, first_question).json()["sections"][0]["service"] == "news"
+    first = ask(browser, conversation, first_question)
+    assert first.status_code == 200, first.text
+    assert first.json().get("sections", []), first.json()
+    assert first.json()["sections"][0]["service"] == "news"
     body = ask(browser, conversation, followup).json()
     assert body["query_plan"]["original_question"] == followup
     assert len(body["sections"]) == 1 and body["sections"][0]["service"] == "news"
