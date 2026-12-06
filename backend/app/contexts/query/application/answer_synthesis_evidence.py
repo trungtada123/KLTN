@@ -7,6 +7,7 @@ from itertools import islice
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.price_request import parse_price_request
+from app.contexts.query.application.date_display import display_iso_day
 from app.contexts.query.application.query_plan import FINANCIAL_FACTOR_PATTERN
 
 _USABLE = ("complete", "partial", "source_limited")
@@ -99,8 +100,7 @@ def market_empty_message(task, question: str | None = None):
     tickers = list(dict.fromkeys(filter(None, tickers)))
     scope = f" cho {', '.join(tickers)}" if tickers else ""
     if day:
-        year, month, date = day.split("-")
-        scope += f" trong phiên {date}/{month}/{year}"
+        scope += f" trong phiên {display_iso_day(day)}"
     return f"Không tìm thấy dữ liệu thị trường{scope}."
 
 

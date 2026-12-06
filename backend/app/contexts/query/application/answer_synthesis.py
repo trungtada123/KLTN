@@ -15,6 +15,7 @@ from app.contexts.query.application.answer_synthesis_evidence import (
     summary_is_limited,
     synthesis_evidence,
 )
+from app.contexts.query.application.date_display import display_iso_day
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiRateLimitError
 from app.core.config import get_settings
 from app.core.operations_status import record_gemini_stage
@@ -144,16 +145,11 @@ def _market_sql_unit(value: str) -> str:
     return _display_unit(value)
 
 
-def _day(value: str) -> str:
-    year, month, day = value.split("-")
-    return f"{day}/{month}/{year}"
-
-
 def _period(fact: dict) -> str:
     start, end = fact.get("period_start"), fact.get("period_end")
     if start and end and start != end:
-        return f" từ {_day(start)} đến {_day(end)}"
-    return f" tại {_day(end)}" if end else ""
+        return f" từ {display_iso_day(start)} đến {display_iso_day(end)}"
+    return f" tại {display_iso_day(end)}" if end else ""
 
 
 def _number(fact: dict) -> str:
@@ -200,7 +196,7 @@ def _number(fact: dict) -> str:
     line = f"{label[0].upper()}{label[1:]}{issuer}{when} là {amount}"
     line += f" ({locator})." if locator else "."
     if dates := fact.get("extreme_dates"):
-        line += f" Đạt mức này vào phiên {', '.join(map(_day, dates))}."
+        line += f" Đạt mức này vào phiên {', '.join(map(display_iso_day, dates))}."
     return line
 
 
@@ -284,7 +280,7 @@ def _market_session_compare(facts: list[dict]) -> tuple[str, str]:
             conclusion = f"{highest} có giá cao hơn {lowest}."
         else:
             conclusion = f"{highest} có giá cao nhất, {lowest} có giá thấp nhất."
-    heading = f"{metric} phiên {_day(first['day'])}"
+    heading = f"{metric} phiên {display_iso_day(first['day'])}"
     return "\n".join([heading, *entries, "", conclusion, "Nguồn SSI FCData."]), conclusion
 
 
@@ -366,10 +362,18 @@ def _market_open_close_conclusion(opening: dict, closing: dict, difference: dict
     return f"{opening['ticker']} đóng cửa {direction} so với lúc mở cửa."
 
 
+def _market_query_numbers(evidence: list[dict]) -> list[dict]:
+    return [
+        fact for fact in evidence
+        if fact.get("service") == "market"
+        and fact.get("operation") == "query"
+        and fact.get("kind") == "number"
+    ]
+
+
 def market_intraday_conclusion(evidence: list[dict]) -> str | None:
     """Describe a single source row when all three values independently agree."""
-    facts = [fact for fact in evidence if fact.get("service") == "market"
-             and fact.get("operation") == "query" and fact.get("kind") == "number"]
+    facts = _market_query_numbers(evidence)
     if not facts or any(fact.get("result_row") != 0 for fact in facts):
         return None
     sources = [set(fact.get("column_sources") or ()) for fact in facts]
@@ -386,8 +390,7 @@ def market_intraday_conclusion(evidence: list[dict]) -> str | None:
 
 def market_difference_conclusion(evidence: list[dict]) -> str | None:
     """Describe a checked SQL difference in either row- or column-oriented results."""
-    facts = [fact for fact in evidence if fact.get("service") == "market"
-             and fact.get("operation") == "query" and fact.get("kind") == "number"]
+    facts = _market_query_numbers(evidence)
     gaps = [fact for fact in facts if _DIFFERENCE_LABEL.search(fold_price_text(
         f"{fact.get('metric') or ''} {fact.get('result_column') or ''}".replace("_", " ")
     ))]
@@ -535,7 +538,7 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
             name = source.get("name") or "nguồn đã kiểm"
             page = f", trang PDF {source['page']}" if source.get("page") else ""
             published = first.get("published_at")
-            day = f" (đăng ngày {_day(published[:10])})" if published else ""
+            day = f" (đăng ngày {display_iso_day(published[:10])})" if published else ""
             if first["service"] == "market" and name == "SSI FCData · SQL":
                 line = quote
             else:

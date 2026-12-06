@@ -9,6 +9,7 @@ import re
 from decimal import Decimal, localcontext
 from time import monotonic
 
+from app.contexts.query.application.date_display import display_iso_day
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.application.query_plan import FINANCIAL_MULTI_POINT_FORMULAS
 from app.integrations.financial_publication_validator import metric_names
@@ -69,11 +70,6 @@ def _movement(value, unit: str) -> str:
     if not number:
         return "giữ nguyên"
     return ("tăng " if number > 0 else "giảm ") + _shown(number.copy_abs(), unit)
-
-
-def _period_text(value: str) -> str:
-    year, month, day = value.split("-")
-    return f"{day}/{month}/{year}"
 
 
 def _period_result_pair(final_step: dict, steps: list[dict]) -> tuple[dict, dict] | None:
@@ -195,9 +191,11 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
                 if per_hundred and step["unit"] == "percent" else display
             )
             slot(name, rendered)
-            day = _period_text(step["day"])
+            day = display_iso_day(step["day"])
             start = step.get("period_start")
-            slot(f"{name}_period", f"{_period_text(start)}–{day}" if start else day, needed=False)
+            slot(
+                f"{name}_period", f"{display_iso_day(start)}–{day}" if start else day, needed=False,
+            )
         if per_hundred and unit == "percentage_point":
             slot("base", "100 đồng")
         fallback = f"Kỳ đang xét là {displays[0]}, kỳ so sánh là {displays[1]}."
@@ -211,7 +209,7 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
             for name, proof in zip(("current", "prior"), proofs, strict=True):
                 slot(name, _shown(proof["value"], proof["unit"]))
             sources = " ".join(
-                f"Kỳ kết thúc ngày {_period_text(proof['day'])} là {slots[f'{name}{index}']}."
+                f"Kỳ kết thúc ngày {display_iso_day(proof['day'])} là {slots[f'{name}{index}']}."
                 for name, proof in zip(("current", "prior"), proofs, strict=True)
             )
             fallback = f"{section['answer']}\n\n{sources}"
@@ -230,9 +228,9 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
         end = proofs[0].get("day")
         start = proofs[0].get("period_start")
     if end:
-        period = _period_text(end)
+        period = display_iso_day(end)
         if start:
-            period = f"{_period_text(start)}–{period}"
+            period = f"{display_iso_day(start)}–{period}"
         slot("period", period, needed=False)
         if notice:
             notice = f"{notice.rstrip('.')} ({period})."
@@ -245,9 +243,9 @@ def _facts(question: str, section: dict, index: int) -> dict | None:
         by_ref = {proof.get("input_id"): proof for proof in proofs}
         whole, tail = (by_ref[identifier] for identifier in final_step["args"])
         method = (
-            f"Lấy số lũy kế từ {_period_text(whole['period_start'])} "
-            f"đến {_period_text(whole['day'])} trừ số của giai đoạn "
-            f"{_period_text(tail['period_start'])}–{_period_text(tail['day'])}."
+            f"Lấy số lũy kế từ {display_iso_day(whole['period_start'])} "
+            f"đến {display_iso_day(whole['day'])} trừ số của giai đoạn "
+            f"{display_iso_day(tail['period_start'])}–{display_iso_day(tail['day'])}."
         )
     if operation == "percent_of_total" and final_step:
         numerator, denominator = final_step["args"]
