@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from app.contexts.news.domain.models import NewsDocument, content_sha256
 from app.contexts.news.infrastructure.models import SourceDocumentRecord
 from app.contexts.news.infrastructure.rolling_archive import (
     cafef_sitemaps,
@@ -186,5 +187,86 @@ async def test_archive_resumes_index_discovery_after_timeout(tmp_path, monkeypat
         assert result["discovered"] == {"cafef": 1, "vnexpress": 2}
         assert result["index_errors"] == {"cafef": "ReadTimeout"}
         assert result["status"] == "partial"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_archive_persists_completed_downloads_and_retries_before_batch_finishes(
+    tmp_path, monkeypatch,
+):
+    saved_url, first_failure, final_failure, unfinished, outside_batch = [
+        f"https://vnexpress.net/fpt-{number}.html" for number in range(123456, 123461)
+    ]
+    now = datetime.now(UTC)
+    published = now - timedelta(days=1)
+    path = tmp_path / "archive-state.json"
+    expected_pending = [unfinished, outside_batch, first_failure]
+    checkpointed = asyncio.Event()
+    requests = []
+    restarted = False
+
+    def document(url):
+        body = "FPT công bố kết quả kinh doanh."
+        return NewsDocument(
+            id=url.rsplit("/", 1)[-1], source_id="vnexpress", source_name="VnExpress",
+            source_type="media", canonical_url=url, title=body, text=body,
+            content_hash=content_sha256(body), published_at=published, first_seen_at=now,
+            ingested_at=now, available_at=now, retention="excerpt",
+        )
+
+    async def download(_collector, _fetcher, url):
+        requests.append(url)
+        if not restarted and url == unfinished:
+            await asyncio.Future()
+        if url in (first_failure, final_failure, unfinished):
+            return httpx.ReadTimeout("publisher timed out")
+        return document(url)
+
+    checkpoint = news_archive._checkpoint
+
+    def observe_checkpoint(path, state):
+        checkpoint(path, state)
+        if state["pending"] == expected_pending:
+            checkpointed.set()
+
+    checkpoint(path, {
+        "version": news_archive.CHECKPOINT_VERSION,
+        "indexed_at": now.isoformat(),
+        "window_start": (now - timedelta(days=30)).isoformat(),
+        "pending": [saved_url, first_failure, final_failure, unfinished, outside_batch],
+        "retry": [final_failure, unfinished],
+        "saved": 0, "already_saved": 0, "failed": 0, "rejected": 0,
+        "discovered": {"vnexpress": 5}, "index_errors": {},
+    })
+    monkeypatch.setattr(news_archive, "_download", download)
+    monkeypatch.setattr(news_archive, "_checkpoint", observe_checkpoint)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    arguments = dict(directory=tmp_path, artifact_root=tmp_path, factory=factory, max_articles=4)
+    try:
+        run = asyncio.create_task(news_archive.refresh_archive(**arguments))
+        try:
+            await asyncio.wait_for(checkpointed.wait(), timeout=2)
+            assert not run.done()
+            state = news_archive._load_checkpoint(path)
+            assert state["pending"] == expected_pending
+            assert state["retry"] == sorted([first_failure, unfinished])
+            assert state["saved"] == 1 and state["failed"] == 1
+            with factory() as db:
+                assert db.scalars(select(SourceDocumentRecord.canonical_url)).all() == [saved_url]
+        finally:
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+
+        restarted = True
+        requests.clear()
+        result = await news_archive.refresh_archive(**arguments)
+        assert requests == expected_pending
+        assert result["pending"] == 0 and result["saved"] == 2
+        assert result["failed"] == 3 and result["status"] == "partial"
+        assert news_archive._load_checkpoint(path)["retry"] == []
     finally:
         engine.dispose()

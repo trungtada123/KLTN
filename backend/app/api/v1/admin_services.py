@@ -50,7 +50,9 @@ def main_market_status(base_url: str | None) -> dict:
 
 
 def telegram_observation(directory: Path | None, now: datetime) -> dict:
-    unknown = {"status": "unknown", "observed_at": None, "active_updates": None}
+    unknown = {
+        "status": "unknown", "observed_at": None, "active_updates": None, "failed_updates": None,
+    }
     if directory is None:
         return unknown
     observations = []
@@ -77,11 +79,13 @@ def telegram_observation(directory: Path | None, now: datetime) -> dict:
             if state not in _TELEGRAM_STATES:
                 continue
             updates = payload.get("active_updates")
+            failures = payload.get("failed_updates")
             fresh = (now - timestamp).total_seconds() <= 120
             observations.append({
                 "status": state if fresh else "stale",
                 "observed_at": timestamp,
                 "active_updates": updates if fresh and type(updates) is int and updates >= 0 else None,
+                "failed_updates": failures if fresh and type(failures) is int and failures >= 0 else None,
             })
     except OSError:
         return unknown

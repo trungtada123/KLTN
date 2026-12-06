@@ -89,7 +89,7 @@ export type AdminServiceStatus = {
   };
   financial: FinancialWorker;
   prefect: Pick<AdminFinancialEtl, "configured" | "runner" | "last_polled_at" | "schedule" | "latest_run">;
-  telegram: Observation & { active_updates: number | null };
+  telegram: Observation & { active_updates: number | null; failed_updates: number | null };
   rss: Pick<AdminRssWorker, "status" | "heartbeat_at" | "interval_seconds" | "next_due_at">;
   gemini: Observation & { configured: boolean | null; model: string | null; fallback_model: string | null;
     config_observed_at: string | null;

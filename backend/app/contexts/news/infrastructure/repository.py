@@ -28,7 +28,7 @@ from app.contexts.news.infrastructure.sources import (
     source_for_url,
 )
 from app.db.models import DatasetSnapshotRecord, InstrumentRecord
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 
@@ -201,7 +201,12 @@ class SqlAlchemyNewsRepository:
         # instruments and concurrent live-chat/RSS saves without network locks.
         if self.session.get_bind().dialect.name == "postgresql":
             self.session.execute(text("SELECT pg_advisory_xact_lock(1278497611, 2)"))
-        existing = self.session.scalars(select(SourceDocumentRecord)).all()
+        existing = self.session.execute(
+            select(SourceDocumentRecord.id, SourceDocumentRecord.canonical_url).where(or_(
+                SourceDocumentRecord.id.in_({document.id for document in incoming}),
+                SourceDocumentRecord.canonical_url.in_({document.canonical_url for document in incoming}),
+            ))
+        ).all()
         self.last_save_stats = classify_ingestion(incoming, existing)
         self._register_sources({document.source_id for document in incoming})
         for document in incoming:

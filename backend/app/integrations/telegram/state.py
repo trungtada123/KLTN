@@ -653,6 +653,14 @@ class SQLiteTelegramState:
             ).fetchone()
         return int(row[0])
 
+    def failed_count(self) -> int:
+        """Count terminal failures in the retained queue history."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM telegram_updates WHERE status = 'failed'"
+            ).fetchone()
+        return int(row[0])
+
     def set_last_ticker(
         self,
         user_id: int | str,

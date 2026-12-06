@@ -281,6 +281,7 @@ export function AdminServicesPanel() {
         </div>
         <div><h3>Telegram</h3><Status value={data.telegram.status} /><Observed time={data.telegram.observed_at} />
           {data.telegram.active_updates != null && <small>{marketNumber(data.telegram.active_updates)} lượt đang xử lý</small>}
+          {data.telegram.failed_updates != null && <small>{marketNumber(data.telegram.failed_updates)} lượt thất bại trong lịch sử lưu giữ</small>}
         </div>
         <div><h3>Worker thu RSS</h3><Status value={data.rss.status === "idle" ? "rss_idle" : data.rss.status} />
           <Observed time={data.rss.heartbeat_at} />

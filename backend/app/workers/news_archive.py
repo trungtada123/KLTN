@@ -141,37 +141,55 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
                     SourceDocumentRecord.published_at.between(start, end),
                 )).all())
         queue = [url for url in pending if url not in known]
-        batch, remaining = queue[:max_articles], queue[max_articles:]
-        results = await asyncio.gather(*(_download(collector, fetcher, url) for url in batch))
+        batch = queue[:max_articles]
+        pending_urls = set(queue)
+        retry_urls = set(state["retry"])
+        new_retries = set()
+        saved = 0
+        state["already_saved"] += len(known)
+        if known:
+            state["pending"] = queue
+            state["retry"] = sorted(retry_urls & pending_urls)
+            _checkpoint(path, state)
 
-    stored, retry = [], []
-    failed = rejected = 0
-    retry_urls = set(state["retry"])
-    for url, result in zip(batch, results, strict=True):
-        if isinstance(result, Exception):
-            if url in retry_urls:
-                failed += 1
-            else:
-                retry.append(url)
-        elif result and result.published_at and start <= result.published_at <= end:
-            stored.append(result)
-        else:
-            rejected += 1
+        downloads = {asyncio.create_task(_download(collector, fetcher, url)): url for url in batch}
+        waiting = set(downloads)
+        try:
+            while waiting:
+                completed, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                stored = []
+                for task, url in downloads.items():
+                    if task not in completed:
+                        continue
+                    result = task.result()
+                    pending_urls.remove(url)
+                    if isinstance(result, Exception):
+                        if url in retry_urls:
+                            state["failed"] += 1
+                        else:
+                            new_retries.add(url)
+                    elif result and result.published_at and start <= result.published_at <= end:
+                        stored.append(result)
+                    else:
+                        state["rejected"] += 1
 
-    saved = 0
-    if stored:
-        with factory.begin() as db:
-            repo = SqlAlchemyNewsRepository(db, artifact_root=artifact_root)
-            repo.save_documents(stored)
-            saved = repo.last_save_stats["new_urls"]
-    # Advance only after commit. If interrupted after commit, SQL dedup handles replay.
-    state["pending"] = remaining + retry
-    state["retry"] = sorted((retry_urls & set(remaining)) | set(retry))
-    state["saved"] += saved
-    state["already_saved"] += len(known)
-    state["failed"] += failed
-    state["rejected"] += rejected
-    _checkpoint(path, state)
+                if stored:
+                    with factory.begin() as db:
+                        repo = SqlAlchemyNewsRepository(db, artifact_root=artifact_root)
+                        repo.save_documents(stored)
+                        newly_saved = repo.last_save_stats["new_urls"]
+                    state["saved"] += newly_saved
+                    saved += newly_saved
+                # Commit before advancing so SQL dedup can handle an interrupted checkpoint.
+                state["pending"] = [url for url in queue if url in pending_urls] + [
+                    url for url in batch if url in new_retries
+                ]
+                state["retry"] = sorted((retry_urls & pending_urls) | new_retries)
+                _checkpoint(path, state)
+        finally:
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*downloads, return_exceptions=True)
     incomplete = bool(state["index_errors"] or state["failed"])
     return {
         "status": "in_progress" if state["pending"] else ("partial" if incomplete else "ok"),

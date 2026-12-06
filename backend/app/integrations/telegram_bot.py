@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import time
 import unicodedata
 from collections import deque
@@ -226,6 +227,7 @@ class TelegramBot:
         bot_id = self.token.partition(":")[0]
         suffix = f"-{bot_id}" if bot_id.isdigit() else ""
         self.state_path = state_path.with_name(state_path.stem + suffix + state_path.suffix)
+        self._status_snapshot: dict[str, object] | None = None
         self._transport: TelegramTransport | None = None
         self._slots = asyncio.Semaphore(settings.telegram_concurrency)
         self._busy: set[int] = set()
@@ -1253,11 +1255,21 @@ class TelegramBot:
             await self._send(client, chat_id, text)
 
     def _status(self, state: str, **extra: object) -> None:
+        self._status_snapshot = {"state": state, "updated_at": datetime.now(UTC).isoformat(), **extra}
+        self._publish_status()
+
+    def _publish_status(self) -> None:
+        if self._status_snapshot is None:
+            return
+        try:
+            failed_updates = self.state.failed_count()
+        except sqlite3.Error:
+            failed_updates = None
         path = self.state_path.with_suffix(".status.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(
-            json.dumps({"state": state, "updated_at": datetime.now(UTC).isoformat(), **extra}),
+            json.dumps({**self._status_snapshot, "failed_updates": failed_updates}),
             encoding="utf-8",
         )
         tmp.replace(path)
@@ -1313,17 +1325,23 @@ class TelegramBot:
             },
         }
 
+    def _record_failed_update(self, update_id: int, code: str) -> None:
+        self.state.fail_update(update_id, code)
+        # A handler outcome does not advance the polling heartbeat.
+        with contextlib.suppress(OSError):
+            self._publish_status()
+
     async def _dispatch(self, client: httpx.AsyncClient, record: Any) -> None:
         try:
             await self.handle_update(client, record.payload)
         except asyncio.CancelledError:
-            self.state.fail_update(record.update_id, "interrupted")
+            self._record_failed_update(record.update_id, "interrupted")
             raise
         except TelegramDeliveryUnknown:
-            self.state.fail_update(record.update_id, "delivery_unknown")
+            self._record_failed_update(record.update_id, "delivery_unknown")
             logger.warning("Telegram delivery uncertain; update will not be replayed")
         except Exception as exc:
-            self.state.fail_update(record.update_id, type(exc).__name__)
+            self._record_failed_update(record.update_id, type(exc).__name__)
             logger.warning("Telegram handler failed: %s", type(exc).__name__)
         else:
             self.state.complete_update(record.update_id)
