@@ -47,7 +47,9 @@ export function FullMarketAssetPage(){
       </dl>
       <p className="asset-source-line">{marketQuoteSource(item.quote.channel)} · Thời điểm nguồn: {marketTime(item.quote.event_time)}</p>
       <p>Trạng thái lịch sử: {historyLabels[item.history_status]??item.history_status}. {item.error_code&&`Mã lỗi: ${item.error_code}.`} {item.note}</p>
-      {!!(snapshotId?pinned.data?.snapshot.rejected_count:item.quality?.rejected_count)&&<p role="alert">Đã cách ly {snapshotId?pinned.data?.snapshot.rejected_count:item.quality?.rejected_count} dòng sai từ nguồn. Lịch sử có thể thiếu phiên.</p>}
+    </>}
+    {(item||snapshotId)&&<>
+      {!!(snapshotId?pinned.data?.snapshot.rejected_count:item?.quality?.rejected_count)&&<p role="alert">Đã cách ly {snapshotId?pinned.data?.snapshot.rejected_count:item?.quality?.rejected_count} dòng sai từ nguồn. Lịch sử có thể thiếu phiên.</p>}
       {snapshotId&&<div className="notice"><p>Biểu đồ đang ghim theo snapshot đã chọn; báo giá phía trên được cập nhật riêng.</p><Link to={`/asset/${encodeURIComponent(ticker)}`}>Về lịch sử hiện tại</Link></div>}
       {bars.length>0?<section className="panel">
         <div className="panel-heading">
@@ -59,7 +61,9 @@ export function FullMarketAssetPage(){
         </div>
         <p className="asset-source-line">{bars.length} nến trong khoảng xem</p>
         <MarketChart key={`${ticker}:${snapshotId}`} bars={bars} smaHistory={history}/>
-        <details><summary>Nguồn dữ liệu của biểu đồ</summary>{snapshotId?<><p>Snapshot: {pinned.data?.dataset_snapshot_id}</p><p>SHA-256: {pinned.data?.snapshot.content_hash}</p><p>{pinned.data?.snapshot.replay_notice}</p></>:<><p>Revision: {item.revision_id} · Thu thập: {marketTime(item.last_success_at)}</p><p>Nhận báo giá: {marketTime(item.quote.available_at)}</p></>}</details></section>:<section className="panel"><h2>{snapshotId?"Chưa đọc được snapshot đã chọn":"Chưa có phiên lịch sử hợp lệ"}</h2><p>{snapshotId?(pinned.isPending?"Đang tải đúng dữ liệu đã chọn…":"Không thể đọc mã trong snapshot này. Không thay bằng lịch sử hiện tại hoặc dữ liệu mẫu."):"Hệ thống sẽ tiếp tục nạp/thử lại. Không tạo giá hoặc số liệu thay thế."}</p>{snapshotId&&pinned.isError&&<button className="secondary-button" onClick={()=>void pinned.refetch()}>Thử đọc lại snapshot</button>}</section>}
+        <details><summary>Nguồn dữ liệu của biểu đồ</summary>{snapshotId?<><p>Snapshot: {pinned.data?.dataset_snapshot_id}</p><p>SHA-256: {pinned.data?.snapshot.content_hash}</p><p>{pinned.data?.snapshot.replay_notice}</p></>:<><p>Revision: {item?.revision_id} · Thu thập: {marketTime(item?.last_success_at)}</p><p>Nhận báo giá: {marketTime(item?.quote.available_at)}</p></>}</details></section>:<section className="panel"><h2>{snapshotId?"Chưa đọc được snapshot đã chọn":"Chưa có phiên lịch sử hợp lệ"}</h2><p>{snapshotId?(pinned.isPending?"Đang tải đúng dữ liệu đã chọn…":"Không thể đọc mã trong snapshot này. Không thay bằng lịch sử hiện tại hoặc dữ liệu mẫu."):"Hệ thống sẽ tiếp tục nạp/thử lại. Không tạo giá hoặc số liệu thay thế."}</p>{snapshotId&&pinned.isError&&<button className="secondary-button" onClick={()=>void pinned.refetch()}>Thử đọc lại snapshot</button>}</section>}
+    </>}
+    {item&&<>
       {!snapshotId&&item.technicals&&<section className="panel"><h2>Chỉ báo theo phiên đã đóng</h2><p>Phiên chỉ báo {marketDate(item.technical_as_of)}.</p>
         <dl className="concept-asset-metrics">{Object.entries(item.technicals)
           .filter(([key,value]) => value != null || (key !== "macd" && key !== "signal"))

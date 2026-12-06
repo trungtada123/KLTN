@@ -39,7 +39,7 @@ services:
       MARKET_DATA_MODE: database
       MARKET_AUTO_ENABLED: "false"
       MARKET_DATA_SNAPSHOT_ID: ${ASTROFI_MARKET_SNAPSHOT_ID-market-fixture-2026-09-09-v1}
-      NEWS_MODE: ${ASTROFI_NEWS_MODE:-fixture}
+      NEWS_MODE: ${ASTROFI_NEWS_MODE:-snapshot}
       NEWS_ARTIFACT_DIR: /app/.runtime/news
       # Portfolio database mode is enabled only after a user imports an SSI
       # snapshot; the core profile keeps the deterministic demo available.

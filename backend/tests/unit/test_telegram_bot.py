@@ -616,6 +616,28 @@ async def test_news_menu_waits_for_ticker_and_requires_explicit_live_choice(bot)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("subject,guided", [
+    ("FPT", False), ("FPT VCB", False), ("Tin ngân hàng hôm nay", False),
+    ("FPT", True), ("F P T", True),
+])
+async def test_news_live_subject_reaches_backend_with_explicit_mode(bot, subject, guided):
+    channel = Channel()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        if guided:
+            await bot.handle_update(client, update("/news live"))
+            assert not channel.questions
+            await bot.handle_update(client, update(subject, update_id=2))
+        else:
+            await bot.handle_update(client, update(f"/news@AstroFiBot live {subject}"))
+
+    queries = [call[2] for call in channel.calls if call[0] == "/api/v1/query/stream"]
+    assert len(queries) == 1
+    assert queries[0]["options"]["news_mode"] == "live"
+    expected_subject = "FPT" if subject == "F P T" else subject
+    assert queries[0]["question"] == f"Tìm trên web giúp tôi các tin tức mới nhất về {expected_subject}."
+
+
+@pytest.mark.asyncio
 async def test_news_menu_still_accepts_natural_questions(bot):
     channel = Channel()
     question = "Trong tin đã lưu, FPT có thông báo cổ tức mới không?"

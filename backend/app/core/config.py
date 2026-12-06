@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -167,6 +167,12 @@ class Settings(BaseSettings):
     ssi_api_key_field: str = ""
     ssi_api_secret_field: str = ""
     credential_encryption_key: str = ""
+
+    @field_validator("news_mode", mode="before")
+    @classmethod
+    def normalize_legacy_news_mode(cls, value: object) -> object:
+        # Existing core deployments may still set NEWS_MODE=fixture.
+        return "snapshot" if value == "fixture" else value
 
     # Resolve the repository-local .env instead of depending on the process cwd.
     model_config = SettingsConfigDict(

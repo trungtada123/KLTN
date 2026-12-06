@@ -737,6 +737,7 @@ async def _compose_final_answer(
     user_id: str | None,
     *,
     market_answer: str | None = None,
+    news_mode: str | None = None,
 ) -> dict:
     """Apply the same evidence-bound final composer to web and bot requests."""
     market_claims = result.get("claims", [])
@@ -763,12 +764,7 @@ async def _compose_final_answer(
             "context": request.context.model_dump(mode="json", exclude_none=True),
             "dataset_snapshot_id": result.get("dataset_snapshot_id"),
             "requested_snapshot_id": request.dataset_snapshot_id,
-            "news_mode": resolve_news_mode(
-                request.question,
-                request.options.news_mode,
-                get_settings().news_mode,
-                historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
-            ),
+            **({"news_mode": news_mode} if news_mode is not None else {}),
             "resolved_news_window": result.get("_news_query_context"),
             "news_research": result.get("_news_research"),
         },
@@ -849,6 +845,12 @@ async def _execute_query(
         )
         return QueryResponse.model_validate(result)
     try:
+        news_mode = resolve_news_mode(
+            request.question,
+            request.options.news_mode,
+            get_settings().news_mode,
+            historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
+        )
         result = await answer_news_request(request, db, x_user_id or "demo-user")
         if news_comparison_baseline is not None:
             research = result.get("_news_research")
@@ -861,16 +863,7 @@ async def _execute_query(
     market_answer = None
     if requires_market(request.question):
         market_request = request.model_copy(update={"dataset_snapshot_id": None})
-        snapshot_only = (
-            resolve_news_mode(
-                request.question,
-                request.options.news_mode,
-                get_settings().news_mode,
-                historical=bool(request.dataset_snapshot_id or request.context.as_of is not None),
-            )
-            == "snapshot"
-        )
-        if snapshot_only:
+        if news_mode == "snapshot":
             report_progress(
                 "market",
                 "warning",
@@ -919,7 +912,9 @@ async def _execute_query(
         )
         if result["status"] != "success" or market_result["status"] != "success":
             result["status"] = "partial" if result["claims"] else "insufficient_evidence"
-    result = await _compose_final_answer(request, result, x_user_id, market_answer=market_answer)
+    result = await _compose_final_answer(
+        request, result, x_user_id, market_answer=market_answer, news_mode=news_mode,
+    )
     if private_trace:
         return QueryResponse.model_validate(result)
     report_progress("trace", "running", "Đang lưu câu trả lời và bằng chứng")

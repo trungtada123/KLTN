@@ -98,7 +98,7 @@ def read_market_status(db, *, operational=False):
         "heartbeat_at": record.heartbeat_at if record else None,
         "heartbeat_age_seconds": round(age, 1) if age is not None else None,
         "worker_running": bool(
-            leader and age is not None and age < 30 and data.get("phase") != "stopped"
+            leader and age is not None and 0 <= age < 30 and data.get("phase") != "stopped"
         ),
         "leader_lock_held": leader,
         "quote_sampling": "latest_per_symbol_per_second",
