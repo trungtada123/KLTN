@@ -406,7 +406,8 @@ docker compose --env-file .env.stack up -d --no-deps --no-build --force-recreate
 |---|---|
 | Compose báo thiếu biến hoặc thư mục | Kiểm tra thư mục đang đứng, dòng `COMPOSE_FILE`, các đường dẫn tuyệt đối và đuôi file. Dùng `config --services` để kiểm tên dịch vụ mà không in giá trị khóa. |
 | Cổng đã được dùng | Kiểm tra có bản Astro Fi khác đang chạy. Dừng đúng bản hoặc đổi cổng Web, API hoặc Admin trong `.env.stack`. Nếu đổi cổng Web, cập nhật URL bot và cấu hình origin tương ứng. |
-| `market-init` hoặc `financial-init` báo lỗi | Xem log tương ứng. Với Market kiểm DB và quyền đăng nhập. Với BCTC kiểm đủ ba thư mục, SHA-256 và cache. `Exited (0)` là bình thường. |
+| `market-init` báo thiếu revision Alembic | Dùng cùng tên project và cùng `.env.stack`. Chạy `docker compose --env-file .env.stack up -d --build --wait --wait-timeout 1200` để API và init nhận cùng image. Nếu init cũ vẫn còn sau lần chạy với `--no-recreate`, gỡ riêng container bằng `docker compose --env-file .env.stack rm --stop --force market-init` rồi chạy lại lệnh `up`. |
+| Dịch vụ khởi tạo thoát mã lỗi khác | Xem log tương ứng. Với Market kiểm DB và quyền đăng nhập. Với BCTC kiểm đủ ba thư mục, SHA-256 và cache. `Exited (0)` là bình thường. |
 | Web mở nhưng chưa thấy giá | Xem `ready`, tín hiệu collector và tiến độ nạp. Kiểm quyền FCData nếu có lỗi xác thực. Ngoài phiên, đối chiếu ngày phiên gần nhất. |
 | Tin chưa phủ đủ 30 ngày | Xem lượt thu và lỗi nguồn. Lượt nạp archive chạy nền. Thử hỏi một bài đã có trong thư viện để kiểm đường tìm bài và link. |
 | Gemini báo 402, 429 hoặc 503 | Kiểm phản hồi nhà cung cấp. 402 thường cần kiểm thanh toán, 429 kiểm quota, 503 kiểm trạng thái dịch vụ và thử lại một lượt sau. Sau khi đổi khóa, Compose cần tạo lại API để nạp env mới. |

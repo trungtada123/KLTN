@@ -1,9 +1,4 @@
-x-backend: &backend
-  image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
-  build:
-    context: ../..
-    dockerfile: infra/docker/api/Dockerfile
-    target: runtime
+x-backend-image: &backend-image ${COMPOSE_PROJECT_NAME:-astrofi}-backend
 
 x-database: &database
   DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
@@ -24,7 +19,11 @@ services:
       retries: 10
 
   api:
-    <<: *backend
+    image: *backend-image
+    build:
+      context: ../..
+      dockerfile: infra/docker/api/Dockerfile
+      target: runtime
     env_file:
       - path: ${ASTROFI_API_ENV_FILE:-./.env.docker-api}
         required: false
@@ -63,7 +62,8 @@ services:
         condition: service_completed_successfully
 
   market-init:
-    <<: *backend
+    image: *backend-image
+    pull_policy: never
     environment:
       <<: *database
       ASTROFI_SEED_MARKET: ${ASTROFI_SEED_MARKET:-true}

@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, khoa-luan-1]
 
 jobs:
   structure:
@@ -43,3 +43,11 @@ jobs:
       - run: pnpm install --frozen-lockfile=false
       - run: pnpm --dir frontend lint
       - run: pnpm --dir frontend test
+
+  compose-startup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check clean startup and migration image parity
+        run: bash scripts/qa/check_compose_startup.sh

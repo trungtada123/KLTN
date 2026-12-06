@@ -28,6 +28,8 @@ docker compose --env-file .env.stack ps
 
 Mở Web tại `http://127.0.0.1:5173/chat` và Admin tại `http://127.0.0.1:5174`. Kiểm `/api/v1/health` và `/api/v1/ready` qua cổng Web. Kho giá thật cần thời gian đồng bộ hoặc khôi phục snapshot trước khi `/ready` báo sẵn sàng. Chạy `docker compose --env-file .env.stack logs --tail 80 rss-worker financial-etl` để đọc kết quả của hai worker. Prefect và dữ liệu ETL dùng volume riêng.
 
+Khi cập nhật mã nguồn, chạy lại `up -d --build --wait` với cùng file môi trường và tên project. Compose dựng image backend qua dịch vụ `api` và dùng cùng image cho `market-init`. Dùng `up` ở chế độ tạo lại mặc định để container cũ nhận image mới. Nếu trước đó dùng `restart` hoặc `--no-recreate` và init báo thiếu revision, chạy `docker compose --env-file .env.stack rm --stop --force market-init` rồi chạy lại lệnh `up` ở trên. Lệnh này chỉ gỡ container khởi tạo và giữ volume PostgreSQL.
+
 Để chạy một lượt ETL xử lý toàn văn theo ngân sách đã đặt, dùng lệnh dưới đây trong container. Khi lịch đã tồn tại, Prefect giữ giờ và trạng thái mà Admin đã lưu. **Quét nguồn ngay** luôn chỉ thu thập và xác minh hồ sơ.
 
 ```powershell
