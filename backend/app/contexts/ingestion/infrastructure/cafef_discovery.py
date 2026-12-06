@@ -114,9 +114,13 @@ def _hints(
         scope = "combined"
     elif (report_type and report_type.startswith("H")) or "hop nhat" in cues or "hopnhat" in packed:
         scope = "consolidated"
-    elif (report_type and report_type.startswith("M")) or any(
-        word in cues for word in ("cong ty me", "rieng")
+    elif any(word in cues for word in ("cong ty me", "parent company")) or any(
+        word in packed for word in ("congtyme", "baocaotaichinhme", "parentcompany")
     ):
+        scope = "parent"
+    # M/MS is a non-consolidated feed category, also used for separate reports.
+    # Only an explicit parent-company label establishes the narrower identity.
+    elif (report_type and report_type.startswith("M")) or "rieng" in cues:
         scope = "separate"
     else:
         scope = None
@@ -126,6 +130,11 @@ def _hints(
         "quarter": quarter,
         "report_frequency": frequency,
         "report_scope": scope,
+        **({"report_scope_from_type": True} if (
+            scope == "separate" and report_type in {"M", "MS"}
+            and not re.search(r"\b(?:rieng|separate)\b", cues)
+            and "baocaotaichinhrieng" not in packed
+        ) else {}),
         "reviewed": reviewed,
         "correction": any(word in heading for word in ("dinh chinh", "dieu chinh", "thay the")),
     }
@@ -152,12 +161,14 @@ _ANNUAL_PERIOD = re.compile(
 _SCOPE_PATTERNS = {
     "consolidated": r"\b(?:hop nhat|consolidated)\b",
     "combined": r"\b(?:tong hop|combined)\b",
-    "separate": r"\b(?:cong ty me|rieng|parent company|separate)\b",
+    "parent": r"\b(?:cong ty me|parent company)\b",
+    "separate": r"\b(?:rieng|separate)\b",
 }
 _ATTACHMENT_SCOPES = {
     "consolidated": r"\b(?:baocaotaichinhhopnhat|consolidatedfinancialstatements)\b",
     "combined": r"\b(?:baocaotaichinhtonghop|combinedfinancialstatements)\b",
-    "separate": r"\b(?:baocaotaichinhme|baocaotaichinhrieng|congtyme|parentcompany)\b",
+    "parent": r"\b(?:baocaotaichinhme|congtyme|parentcompany)\b",
+    "separate": r"\bbaocaotaichinhrieng\b",
 }
 _PARTS = (
     ("thuyetminh", "notestofinancialstatements"),

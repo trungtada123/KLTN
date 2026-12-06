@@ -10,10 +10,9 @@ from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
-from lxml import etree, html
-
-from app.contexts.news.infrastructure.providers import NewsProviderError, VN_TZ
+from app.contexts.news.infrastructure.providers import VN_TZ, NewsProviderError
 from app.contexts.news.infrastructure.sources import SOURCE_BY_ID, canonicalize_url
+from lxml import etree, html
 
 WINDOW = timedelta(days=30)
 MAX_INDEX_BYTES = 2 * 1024 * 1024
@@ -113,37 +112,39 @@ def parse_cafef(body: bytes, first_day: date, last_day: date) -> dict[str, date]
     }
 
 
-async def discover_vnexpress(fetcher, start: datetime, end: datetime):
+async def discover_vnexpress(fetcher, start: datetime, end: datetime, *, next_page, save_page):
     source = SOURCE_BY_ID["vnexpress"]
-    found = {}
-    for page in range(1, VNEXPRESS_PAGE_LIMIT + 1):
+    for page in range(next_page, VNEXPRESS_PAGE_LIMIT + 1):
         url = "https://vnexpress.net/kinh-doanh" + (f"-p{page}" if page > 1 else "")
         try:
             fetched = await fetcher.get(url, source, max_bytes=MAX_INDEX_BYTES)
             items = parse_vnexpress(fetched.body)
         except (httpx.HTTPError, NewsProviderError, etree.LxmlError, ValueError) as error:
-            return found, type(error).__name__
+            return type(error).__name__
         if not items:
-            return found, "empty_archive_page"
-        found.update({link: stamp.astimezone(VN_TZ).date()
-                      for link, stamp in items.items() if start <= stamp <= end})
+            return "empty_archive_page"
         if max(items.values()) < start:
-            return found, None
-    return found, "archive_page_limit"
+            return None
+        save_page({
+            link: stamp.astimezone(VN_TZ).date()
+            for link, stamp in items.items() if start <= stamp <= end
+        })
+    return "archive_page_limit"
 
 
-async def discover_cafef(fetcher, start: datetime, end: datetime):
+async def discover_cafef(fetcher, start: datetime, end: datetime, *, next_page, save_page):
     first_day = start.astimezone(VN_TZ).date()
     last_day = end.astimezone(VN_TZ).date()
-    found = {}
-    failures = []
-    for url, (block_start, block_end) in cafef_sitemaps(first_day, last_day).items():
+    sitemaps = list(cafef_sitemaps(first_day, last_day).items())
+    for url, (block_start, block_end) in sitemaps[next_page - 1:]:
         try:
             fetched = await fetcher.get(url, SOURCE_BY_ID["cafef"], max_bytes=MAX_INDEX_BYTES)
-            found.update(parse_cafef(fetched.body, block_start, block_end))
+            candidates = parse_cafef(fetched.body, block_start, block_end)
         except (httpx.HTTPError, NewsProviderError, etree.LxmlError, ValueError) as error:
-            failures.append(type(error).__name__)
-    return found, ",".join(sorted(set(failures))) or None
+            save_page({}, type(error).__name__)
+        else:
+            save_page(candidates)
+    return None
 
 
 def order_candidates(by_source: dict[str, dict[str, date]]) -> list[str]:

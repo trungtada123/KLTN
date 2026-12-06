@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -60,32 +60,66 @@ async def _download(collector, fetcher, url):
         return error
 
 
+async def _discover_archive(fetcher, path: Path, state: dict) -> None:
+    sources = {"cafef": discover_cafef, "vnexpress": discover_vnexpress}
+    discovery = state["discovery"]
+    start = datetime.fromisoformat(state["window_start"])
+    end = datetime.fromisoformat(state["indexed_at"])
+
+    async def discover(source, scan):
+        progress = discovery[source]
+        if progress["complete"]:
+            return
+
+        def save_page(candidates, error=None):
+            progress["candidates"].update({url: day.isoformat() for url, day in candidates.items()})
+            if error:
+                progress["errors"].append(error)
+            progress["next_page"] += 1
+            # The cursor and its URLs must survive termination as one write.
+            _checkpoint(path, state)
+
+        error = await scan(
+            fetcher, start, end, next_page=progress["next_page"], save_page=save_page,
+        )
+        if error:
+            progress["errors"].append(error)
+        progress["complete"] = True
+        _checkpoint(path, state)
+
+    await asyncio.gather(*(discover(source, scan) for source, scan in sources.items()))
+    by_source = {
+        source: {url: date.fromisoformat(day) for url, day in progress["candidates"].items()}
+        for source, progress in discovery.items()
+    }
+    state["discovered"] = {source: len(items) for source, items in by_source.items()}
+    state["index_errors"] = {
+        source: ",".join(sorted(set(progress["errors"])))
+        for source, progress in discovery.items() if progress["errors"]
+    }
+    state["pending"] = order_candidates(by_source)
+    del state["discovery"]
+    _checkpoint(path, state)
+
+
 async def refresh_archive(*, directory, artifact_root, factory, max_articles) -> dict:
     path = directory / "archive-state.json"
     state = _load_checkpoint(path)
     now = datetime.now(UTC)
-    start = now - WINDOW
     collector = LiveNewsCollector(cache_root=artifact_root, scheduled_rss=True)
     async with _BoundedSourceFetcher(
         timeout_seconds=5, max_concurrent=4, fetch_cache=collector.fetch_cache,
     ) as fetcher:
-        if not state.get("pending"):
-            results = await asyncio.gather(
-                discover_cafef(fetcher, start, now),
-                discover_vnexpress(fetcher, start, now),
-            )
-            by_source = {source: result[0] for source, result in zip(
-                ("cafef", "vnexpress"), results, strict=True,
-            )}
+        if not state.get("pending") and "discovery" not in state:
             state = {
                 "version": CHECKPOINT_VERSION,
                 "indexed_at": now.isoformat(),
-                "window_start": start.isoformat(),
-                "discovered": {source: len(items) for source, items in by_source.items()},
-                "index_errors": {source: result[1] for source, result in zip(
-                    by_source, results, strict=True,
-                ) if result[1]},
-                "pending": order_candidates(by_source),
+                "window_start": (now - WINDOW).isoformat(),
+                "discovery": {
+                    source: {"next_page": 1, "candidates": {}, "errors": [], "complete": False}
+                    for source in ("cafef", "vnexpress")
+                },
+                "pending": [],
                 "retry": [],
                 "saved": 0,
                 "already_saved": 0,
@@ -93,14 +127,18 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
                 "rejected": 0,
             }
             _checkpoint(path, state)
+        if "discovery" in state:
+            await _discover_archive(fetcher, path, state)
 
+        start = datetime.fromisoformat(state["window_start"])
+        end = datetime.fromisoformat(state["indexed_at"])
         pending = state["pending"]
         known = set()
         if pending:
             with factory() as db:
                 known = set(db.scalars(select(SourceDocumentRecord.canonical_url).where(
                     SourceDocumentRecord.canonical_url.in_(pending),
-                    SourceDocumentRecord.published_at.between(start, now),
+                    SourceDocumentRecord.published_at.between(start, end),
                 )).all())
         queue = [url for url in pending if url not in known]
         batch, remaining = queue[:max_articles], queue[max_articles:]
@@ -115,7 +153,7 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
                 failed += 1
             else:
                 retry.append(url)
-        elif result and result.published_at and start <= result.published_at <= datetime.now(UTC):
+        elif result and result.published_at and start <= result.published_at <= end:
             stored.append(result)
         else:
             rejected += 1

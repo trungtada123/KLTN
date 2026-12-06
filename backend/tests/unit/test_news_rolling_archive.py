@@ -1,11 +1,11 @@
+import asyncio
+import json
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
+from types import SimpleNamespace
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
-
 from app.contexts.news.infrastructure.models import SourceDocumentRecord
 from app.contexts.news.infrastructure.rolling_archive import (
     cafef_sitemaps,
@@ -14,6 +14,8 @@ from app.contexts.news.infrastructure.rolling_archive import (
 )
 from app.db.models import Base
 from app.workers import news_archive
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
 
 def test_cafef_archive_ignores_lastmod_and_combines_end_of_month():
@@ -56,11 +58,11 @@ async def test_archive_resumes_without_refetching_committed_url(tmp_path, monkey
     outside_url = "https://vnexpress.net/fpt-kinh-doanh-123457.html"
     requests = []
 
-    async def cafef(*_):
-        return {}, None
+    async def cafef(*_, **kwargs):
+        return None
 
-    async def vnexpress(*_):
-        return {valid_url: published.date(), outside_url: published.date()}, None
+    async def vnexpress(*_, save_page, **kwargs):
+        save_page({valid_url: published.date(), outside_url: published.date()})
 
     def handler(request):
         if request.url.path == "/robots.txt":
@@ -93,6 +95,13 @@ async def test_archive_resumes_without_refetching_committed_url(tmp_path, monkey
         state = news_archive._load_checkpoint(checkpoint)
         state["pending"].insert(0, valid_url)  # Simulate a crash after commit, before checkpoint.
         news_archive._checkpoint(checkpoint, state)
+
+        class RestartClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return (now + timedelta(days=2)).astimezone(tz)
+
+        monkeypatch.setattr(news_archive, "datetime", RestartClock)
         second = await news_archive.refresh_archive(**arguments)
         assert second["status"] == "ok" and second["rejected"] == 1
         assert second["already_saved"] == 1
@@ -102,5 +111,80 @@ async def test_archive_resumes_without_refetching_committed_url(tmp_path, monkey
             assert record.canonical_url == valid_url and record.retention == "excerpt"
             assert record.published_at.date() == published.date()
             assert record.available_at.replace(tzinfo=UTC) >= now
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_archive_resumes_index_discovery_after_timeout(tmp_path, monkeypatch):
+    published_at = datetime.now(UTC) - timedelta(days=29)
+    old_at = published_at - timedelta(days=2)
+    listings = []
+    downloads = []
+    cafef_url = "https://cafef.vn/co-phieu-188261130121212123.chn"
+    first_url = "https://vnexpress.net/fpt-123456.html"
+    second_url = "https://vnexpress.net/fpt-123457.html"
+    deadline = None
+
+    async def cafef(*_, next_page, save_page):
+        assert next_page == 1
+        save_page({cafef_url: published_at.date()}, "ReadTimeout")
+
+    class Fetcher:
+        def __init__(self, **_):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def get(self, url, *_args, **_kwargs):
+            listings.append(url)
+            first_page = not url.endswith(("-p2", "-p3"))
+            if deadline is not None and url.endswith("-p2"):
+                deadline.reschedule(asyncio.get_running_loop().time())
+                await asyncio.Future()
+            stamp = old_at if url.endswith("-p3") else published_at
+            article = {
+                "url": first_url if first_page else second_url,
+                "datePublished": stamp.isoformat(),
+            }
+            graph = {"@graph": [{"mainEntity": {"itemListElement": [{"item": article}]}}]}
+            body = f'<script type="application/ld+json">{json.dumps(graph)}</script>'
+            return SimpleNamespace(body=body.encode())
+
+    async def download(_collector, _fetcher, url):
+        downloads.append(url)
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(news_archive, "discover_cafef", cafef)
+    monkeypatch.setattr(news_archive, "_BoundedSourceFetcher", Fetcher)
+    monkeypatch.setattr(news_archive, "_download", download)
+    arguments = dict(
+        directory=tmp_path, artifact_root=tmp_path, factory=sessionmaker(engine), max_articles=3,
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(None) as deadline:
+                await news_archive.refresh_archive(**arguments)
+        checkpoint = news_archive._load_checkpoint(tmp_path / "archive-state.json")
+        assert checkpoint["discovery"]["vnexpress"]["next_page"] == 2
+        assert list(checkpoint["discovery"]["vnexpress"]["candidates"]) == [first_url]
+        assert checkpoint["discovery"]["cafef"]["complete"]
+        assert downloads == []
+
+        deadline = None
+        result = await news_archive.refresh_archive(**arguments)
+        assert listings == [
+            f"https://vnexpress.net/kinh-doanh{page}" for page in ("", "-p2", "-p2", "-p3")
+        ]
+        assert sorted(downloads) == sorted([cafef_url, first_url, second_url])
+        assert result["indexed_at"] == checkpoint["indexed_at"]
+        assert result["discovered"] == {"cafef": 1, "vnexpress": 2}
+        assert result["index_errors"] == {"cafef": "ReadTimeout"}
+        assert result["status"] == "partial"
     finally:
         engine.dispose()

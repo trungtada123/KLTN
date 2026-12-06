@@ -2,10 +2,21 @@ from datetime import date
 
 import pytest
 from app.integrations.financial_report_selection import (
+    catalog_report_scope,
     filter_requested_report_editions,
     requested_edition_dates,
     select_report,
 )
+
+
+@pytest.mark.parametrize("requested", ["riêng", "công ty mẹ"])
+def test_parent_metadata_remains_selectable_through_existing_nonconsolidated_query_scope(requested):
+    report = dict(document_id="parent", ticker="FPT", status="ready",
+                  period="Báo cáo công ty mẹ quý 1 2025", report_scope="parent")
+    assert catalog_report_scope(report["period"], report["report_scope"]) == "separate"
+    assert select_report([report], f"Theo BCTC {requested} quý 1/2025 của FPT", None) == (
+        "parent", False, None,
+    )
 
 
 def test_explicit_full_year_does_not_use_a_quarterly_report():
