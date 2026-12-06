@@ -1756,19 +1756,8 @@ class LiveNewsCollector:
                             ))
                 _collection_stat("discovered_candidates", len(discovered))
                 if documents:
-                    referenced, reference_warnings = await self._backfill_references(
-                        fetcher,
-                        documents,
-                        existing_documents,
-                        reference_sink,
-                        deadline,
-                    )
-                    documents.extend(referenced)
-                    warnings.extend(reference_warnings)
-                    documents = self._relink_documents(
-                        documents,
-                        existing_documents,
-                        reference_sink,
+                    documents = await self._backfill_and_relink(
+                        fetcher, documents, existing_documents, reference_sink, warnings, deadline,
                     )
                     self._store_artifacts(documents)
         except (httpx.HTTPError, NewsProviderError, UnapprovedNewsSourceError) as error:
@@ -2045,19 +2034,8 @@ class LiveNewsCollector:
                     if document is not None:
                         documents.append(document)
                 if documents:
-                    referenced, reference_warnings = await self._backfill_references(
-                        fetcher,
-                        documents,
-                        existing_documents,
-                        reference_sink,
-                        deadline,
-                    )
-                    documents.extend(referenced)
-                    warnings.extend(reference_warnings)
-                    documents = self._relink_documents(
-                        documents,
-                        existing_documents,
-                        reference_sink,
+                    documents = await self._backfill_and_relink(
+                        fetcher, documents, existing_documents, reference_sink, warnings, deadline,
                     )
                     self._store_artifacts(documents)
         except (httpx.HTTPError, NewsProviderError, UnapprovedNewsSourceError) as error:
@@ -2538,6 +2516,22 @@ class LiveNewsCollector:
         ):
             return latest
         return None
+
+    async def _backfill_and_relink(
+        self,
+        fetcher: _BoundedSourceFetcher,
+        documents: list[NewsDocument],
+        existing_documents: Sequence[NewsDocument],
+        reference_sink: dict[str, _Fetched],
+        warnings: list[str],
+        deadline: float,
+    ) -> list[NewsDocument]:
+        referenced, reference_warnings = await self._backfill_references(
+            fetcher, documents, existing_documents, reference_sink, deadline,
+        )
+        documents.extend(referenced)
+        warnings.extend(reference_warnings)
+        return self._relink_documents(documents, existing_documents, reference_sink)
 
     async def _backfill_references(
         self,
