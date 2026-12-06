@@ -69,17 +69,17 @@ for the five-symbol pilot, migration, one-shot collector and reproducibility che
 backend/       FastAPI modular monolith, domain contexts, migrations, workers
 frontend/      React application organized by user-facing feature
 contracts/     API and JSON schemas shared by backend/frontend/tests
-data/          Small committed fixtures and immutable snapshot manifests
-experiments/   Evaluation datasets/configs; generated runs are ignored
-artifacts/     Exported evaluation/ingestion outputs; ignored by default
+data/          Committed fixtures, dataset manifests and News evaluation cases
+experiments/   Notes for local experiment inputs and outputs
+artifacts/     Local evaluation and ingestion outputs, created by the tools
 docs/          Architecture, ADRs, research notes, runbooks and plan
-infra/         Compose profiles, Dockerfiles, Prometheus and Grafana config
+infra/         Compose profiles, Dockerfiles and SearxNG configuration
 scripts/       Cross-platform bootstrap and structure checks
 ```
 
 ## Profiles
 
-`core` is the default local profile: API, PostgreSQL and frontend. `full` adds Valkey worker, Qdrant and MinIO for P0b/P1 work. Airflow, RabbitMQ and live crawlers are intentionally not core dependencies.
+`core` runs the API, PostgreSQL and frontend. `full` adds Valkey, Qdrant and MinIO. For the Docker Compose setup with Admin, Telegram and the ETL services, see the [Astro Fi deployment guide](HUONG_DAN_SU_DUNG_ASTRO_FI.md).
 
 ## Start here
 

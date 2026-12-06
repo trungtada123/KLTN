@@ -61,6 +61,13 @@ có quy trình riêng ở runbook news.
 
 ## Theo dõi và phục hồi
 
+Sau khi cài backend, bạn có thể kiểm tra cấu hình SSI từ thư mục `backend`. Lệnh đầu kiểm cách đọc `.env` ở gốc repo. Lệnh sau gọi SSI v3 để kiểm tra xác thực và chỉ in kết quả chẩn đoán.
+
+```powershell
+uv run --locked python scripts/check_ssi_env.py
+uv run --locked python scripts/check_ssi_auth.py
+```
+
 | Hiện tượng | Cách xử lý |
 |---|---|
 | `waiting_configuration` | Kiểm hai khóa SSI và các biến live/v3; Stop rồi Start sau khi sửa `.env`. |

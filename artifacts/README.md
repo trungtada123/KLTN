@@ -1,3 +1,3 @@
 # Artifacts
 
-Generated backtest, evaluation and ingestion exports live here locally. They are ignored by Git to avoid committing secrets, large data or mutable outputs. A release report should reference immutable object-store URIs and hashes instead.
+QA, evaluation and ingestion tools write local outputs under this directory. Create an output subdirectory when you first need it. Git ignores generated files. A release report should reference immutable artifact locations and hashes.
