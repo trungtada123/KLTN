@@ -1,12 +1,12 @@
 """Durable whole-market discovery, checkpoints, manifests and quote projection."""
 
-import hashlib
 import json
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.contexts.shared.fingerprints import canonical_payload_sha256
 from app.db.models import (
     DatasetSnapshotRecord,
     InstrumentRecord,
@@ -42,9 +42,7 @@ def utc(value):
 
 
 def fingerprint(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode()
-    ).hexdigest()
+    return canonical_payload_sha256(value)
 
 
 def known_stocks(engine, closed_day):

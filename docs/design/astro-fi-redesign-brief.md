@@ -293,7 +293,7 @@ Tiêu chí đánh giá: người mới biết bắt đầu ở đâu; câu trả
 - `frontend/src/app/App.tsx`, `frontend/index.html`, `frontend/package.json`
 - `frontend/src/features/chat/ChatConversationPage.tsx`, `frontend/src/features/chat/queryProgress.ts`
 - `frontend/src/features/connections/ConnectionsPage.tsx`
-- `frontend/src/features/market/MarketDashboard.tsx`, `frontend/src/features/asset/AssetPage.tsx`
+- `frontend/src/features/market/FullMarketDashboard.tsx`, `frontend/src/features/asset/AssetPage.tsx`
 - `frontend/src/features/news/NewsLibraryPage.tsx`, `frontend/src/features/news/ClaimEvidence.tsx`
 - `frontend/src/features/portfolio/PortfolioPage.tsx`, `frontend/src/features/portfolio/portfolioPresentation.ts`
 - `frontend/src/features/evidence/EvidencePage.tsx`, `frontend/src/features/backtest/BacktestPage.tsx`
