@@ -159,10 +159,9 @@ input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 1
 .rail-nav a.active { color: var(--brand-primary); background: transparent; border-color: transparent; box-shadow: none; font-weight: 600; }
 .rail-nav a svg { flex-shrink: 0; opacity: .85; }
 .rail-bottom { margin-top: auto; padding: 26px 0 0; border: 0; gap: 8px; }
-.theme-toggle-btn, .motion-toggle-btn, .rail-collapse-button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 42px; padding: 10px 12px; border: 0; border-radius: 8px; color: var(--text-secondary); background: none; text-align: left; cursor: pointer; font-size: 12px; }
-.theme-toggle-btn svg, .motion-toggle-btn svg, .rail-collapse-button svg { flex-shrink: 0; }
-.theme-toggle-btn:hover, .motion-toggle-btn:hover, .rail-collapse-button:hover { background: var(--bg-subtle); color: var(--text-main); }
-.motion-toggle-btn[aria-pressed="true"] { color: var(--brand-primary); background: var(--brand-primary-light); }
+.theme-toggle-btn, .rail-collapse-button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 42px; padding: 10px 12px; border: 0; border-radius: 8px; color: var(--text-secondary); background: none; text-align: left; cursor: pointer; font-size: 12px; }
+.theme-toggle-btn svg, .rail-collapse-button svg { flex-shrink: 0; }
+.theme-toggle-btn:hover, .rail-collapse-button:hover { background: var(--bg-subtle); color: var(--text-main); }
 .rail-source-mark { display: block; border-top: 1px solid var(--border-main); margin: 12px 8px 0; padding: 16px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.8; }
 .app-content, #research-content, .route-surface { min-width: 0; }
 .app-content { transition: margin-right var(--motion-duration-panel) var(--motion-ease-standard); }
@@ -191,8 +190,6 @@ input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 1
 .rail-collapsed .side-rail { padding-inline: 8px; }
 .rail-collapsed .rail-brand-block { padding-inline: 8px; }
 .rail-collapsed .brand-text-wrap, .rail-collapsed .rail-section-label, .rail-collapsed .rail-nav a span, .rail-collapsed .theme-toggle-btn span, .rail-collapsed .rail-collapse-button span, .rail-collapsed .rail-source-mark { display: none; }
-.rail-collapsed .motion-toggle-btn span { display: none; }
-.rail-collapsed .motion-toggle-btn { justify-content: center; padding-inline: 0; }
 .rail-collapsed .rail-nav a, .rail-collapsed .theme-toggle-btn, .rail-collapsed .rail-collapse-button { justify-content: center; padding-inline: 0; }
 .rail-collapsed .rail-nav + .rail-nav { margin-top: 24px; }
 
@@ -230,8 +227,6 @@ input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 1
   .concept-shell .side-rail { display: flex; padding-inline: 8px; }
   .concept-shell .rail-brand-block { padding-inline: 8px; }
   .concept-shell .brand-text-wrap, .concept-shell .rail-section-label, .concept-shell .rail-nav a span, .concept-shell .theme-toggle-btn span, .concept-shell .rail-collapse-button, .concept-shell .rail-source-mark { display: none; }
-  .concept-shell .motion-toggle-btn span { display: none; }
-  .concept-shell .motion-toggle-btn { justify-content: center; padding-inline: 0; }
   .concept-shell .rail-nav a, .concept-shell .theme-toggle-btn { justify-content: center; padding-inline: 0; }
   .concept-shell .rail-nav + .rail-nav { margin-top: 24px; }
   .concept-shell .topbar-context { display: flex; }
@@ -271,7 +266,6 @@ input::placeholder, textarea::placeholder { color: var(--text-muted); opacity: 1
   .ui-overlay-sheet { padding: 0; align-items: flex-end; }
   .ui-dialog-sheet { --dialog-enter-y: 28px; --dialog-enter-scale: 1; width: 100%; border-radius: 20px 20px 0 0; padding-bottom: env(safe-area-inset-bottom); max-height: 85dvh; }
 }
-html[data-reduced-motion="true"] *, html[data-reduced-motion="true"] *::before, html[data-reduced-motion="true"] *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
