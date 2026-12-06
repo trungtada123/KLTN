@@ -153,6 +153,18 @@ function providerReceiptLabel(endpoint: string): string {
   return labels[endpoint] ?? "Phản hồi SSI";
 }
 
+function ProviderReceiptTimes({ receivedAt }: { receivedAt: PortfolioSnapshot["provider_received_at"] }) {
+  const receiptTimes = Object.entries(receivedAt ?? {})
+    .map(([endpoint, value]) => ({ endpoint, formatted: formattedTimestamp(value) }))
+    .filter((item): item is { endpoint: string; formatted: string } => Boolean(item.formatted));
+  if (receiptTimes.length === 0) return null;
+  return (
+    <p className="muted portfolio-receipt-times">
+      SSI phản hồi: {receiptTimes.map(({ endpoint, formatted }) => `${providerReceiptLabel(endpoint)} lúc ${formatted}`).join(" · ")}
+    </p>
+  );
+}
+
 function providerSource(snapshot: PortfolioSnapshot, field: string): string {
   return snapshot.field_provenance?.[field] ?? "SSI chưa ghi nhận đường dẫn nguồn";
 }
@@ -537,9 +549,6 @@ export function PortfolioPage() {
   if (isDerivative) {
     const derivative = snapshot.derivative;
     const provenance = derivative?.field_provenance ?? {};
-    const receiptTimes = Object.entries(snapshot.provider_received_at ?? {})
-      .map(([endpoint, value]) => ({ endpoint, formatted: formattedTimestamp(value) }))
-      .filter((item): item is { endpoint: string; formatted: string } => Boolean(item.formatted));
     const limitations = derivative?.valuation_limitations ?? [];
     return (
       <main className="page-shell portfolio-page concept-page concept-portfolio-page">
@@ -549,11 +558,7 @@ export function PortfolioPage() {
             <p className="muted">
               Tiểu khoản <strong>{account}</strong> · đọc dữ liệu lúc {formattedTimestamp(snapshot.collected_at ?? snapshot.as_of) ?? "SSI chưa ghi nhận"}
             </p>
-            {receiptTimes.length > 0 && (
-              <p className="muted portfolio-receipt-times">
-                SSI phản hồi: {receiptTimes.map(({ endpoint, formatted }) => `${providerReceiptLabel(endpoint)} lúc ${formatted}`).join(" · ")}
-              </p>
-            )}
+            <ProviderReceiptTimes receivedAt={snapshot.provider_received_at} />
           </div>
           <span className="status-pill"><span className="status-dot" />SSI Trading · chỉ xem</span>
         </div>
@@ -638,9 +643,6 @@ export function PortfolioPage() {
     advancedCashT0: "advanced_cash_t0", advancedCashT1: "advanced_cash_t1", holdSubscription: "hold_subscription",
   };
   const holdingReportedValues = snapshot.holdings.filter((holding) => holding.provider_market_value != null);
-  const receiptTimes = Object.entries(snapshot.provider_received_at ?? {})
-    .map(([endpoint, value]) => ({ endpoint, formatted: formattedTimestamp(value) }))
-    .filter((item): item is { endpoint: string; formatted: string } => Boolean(item.formatted));
   const collectedAt = formattedTimestamp(snapshot.collected_at ?? snapshot.as_of);
 
   return (
@@ -658,11 +660,7 @@ export function PortfolioPage() {
           <p className="concept-page-subtitle">
             Tiểu khoản <strong>{account || accountNo}</strong> · dữ liệu đọc lúc {collectedAt ?? "SSI chưa ghi nhận"}
           </p>
-          {receiptTimes.length > 0 && (
-            <p className="muted portfolio-receipt-times">
-              SSI phản hồi: {receiptTimes.map(({ endpoint, formatted }) => `${providerReceiptLabel(endpoint)} lúc ${formatted}`).join(" · ")}
-            </p>
-          )}
+          <ProviderReceiptTimes receivedAt={snapshot.provider_received_at} />
         </div>
         <span className="status-pill">
           <span className="status-dot" />

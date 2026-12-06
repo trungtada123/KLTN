@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 
-def _utc(value: datetime) -> datetime:
+def market_utc(value: datetime) -> datetime:
     """Treat timezone-naive database values as UTC at the persistence boundary."""
 
     if value.tzinfo is None:
@@ -77,11 +77,11 @@ def publish_market_snapshot(
         raise LookupError("published market feature build is required")
     if feature_build.input_revision_set_hash != revision.content_hash:
         raise ValueError("feature build does not belong to the selected market revision")
-    if _utc(revision.retrieved_at) > normalized_as_of:
+    if market_utc(revision.retrieved_at) > normalized_as_of:
         raise ValueError("market revision was retrieved after snapshot as_of")
     if (
         feature_build.published_at is not None
-        and _utc(feature_build.published_at) > normalized_as_of
+        and market_utc(feature_build.published_at) > normalized_as_of
     ):
         raise ValueError("market feature build was published after snapshot as_of")
     content_hash = _snapshot_hash(
@@ -136,7 +136,7 @@ def snapshot_as_of(session: Session, snapshot_id: str) -> datetime:
     snapshot = session.get(DatasetSnapshotRecord, snapshot_id)
     if snapshot is None or snapshot.status != "published":
         raise LookupError("published dataset snapshot was not found")
-    return _utc(snapshot.as_of)
+    return market_utc(snapshot.as_of)
 
 
 def snapshot_feature_build_ids(session: Session, snapshot_id: str) -> set[str]:

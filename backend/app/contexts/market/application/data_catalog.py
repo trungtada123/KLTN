@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.contexts.market.application.snapshots import (
+    market_utc,
     snapshot_as_of,
     snapshot_feature_build_ids,
     snapshot_revision_ids,
@@ -438,12 +439,6 @@ def validate_database_schema(bind: Engine | Connection) -> dict[str, Any]:
     }
 
 
-def _utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
 @dataclass(frozen=True, slots=True)
 class MarketDataScope:
     as_of: datetime
@@ -489,7 +484,7 @@ def resolve_market_scope(
     )
     if not selected_providers:
         raise ValueError("At least one explicit provider is required")
-    cutoff = _utc(as_of or datetime.now(UTC))
+    cutoff = market_utc(as_of or datetime.now(UTC))
     snapshot_revisions: set[str] | None = None
     snapshot_builds: set[str] | None = None
     if snapshot_id is not None:
@@ -654,7 +649,7 @@ def market_coverage(
         ).all()
         bars: dict[datetime, PriceBarRecord] = {}
         for row in bar_rows:
-            bars.setdefault(_utc(row.ts), row)
+            bars.setdefault(market_utc(row.ts), row)
         quote_revision_condition = QuoteEventRecord.revision_id.in_(scope.revision_ids)
         fundamental_revision_condition = MarketFundamentalRecord.revision_id.in_(scope.revision_ids)
         if scope.include_unrevisioned_observations:
@@ -721,7 +716,7 @@ def market_coverage(
         features = [
             feature
             for feature, input_hash in feature_rows
-            if (bar := bars.get(_utc(feature.ts))) is not None
+            if (bar := bars.get(market_utc(feature.ts))) is not None
             and revision_hashes.get(bar.revision_id) == input_hash
         ]
 
@@ -737,7 +732,7 @@ def market_coverage(
         feature_matches_latest_bar = bool(
             latest_bar is not None
             and latest_feature is not None
-            and _utc(latest_feature.ts) == _utc(latest_bar.ts)
+            and market_utc(latest_feature.ts) == market_utc(latest_bar.ts)
         )
         latest_quote = quotes[0] if quotes else None
         items.append(
@@ -752,7 +747,7 @@ def market_coverage(
                 "raw_revision_bar_count": len(bar_rows),
                 "bar_start": min(bars).isoformat() if bars else None,
                 "bar_end": max(bars).isoformat() if bars else None,
-                "latest_bar_received_at": _utc(latest_bar.available_at).isoformat()
+                "latest_bar_received_at": market_utc(latest_bar.available_at).isoformat()
                 if latest_bar
                 else None,
                 "required_bars": required_bars,
@@ -760,7 +755,7 @@ def market_coverage(
                 if required_bars is not None
                 else bool(bars),
                 "quote_count": len(quotes),
-                "latest_quote_at": _utc(latest_quote.event_time).isoformat()
+                "latest_quote_at": market_utc(latest_quote.event_time).isoformat()
                 if latest_quote
                 else None,
                 "latest_quote_channel": latest_quote.channel if latest_quote else None,
@@ -770,10 +765,10 @@ def market_coverage(
                     features if feature_matches_latest_bar else (), "market_features"
                 ),
                 "feature_build_id": latest_feature.feature_build_id if latest_feature else None,
-                "latest_feature_at": _utc(latest_feature.ts).isoformat()
+                "latest_feature_at": market_utc(latest_feature.ts).isoformat()
                 if latest_feature
                 else None,
-                "latest_feature_received_at": _utc(latest_feature.available_at).isoformat()
+                "latest_feature_received_at": market_utc(latest_feature.available_at).isoformat()
                 if latest_feature
                 else None,
                 "feature_matches_latest_bar": feature_matches_latest_bar,
