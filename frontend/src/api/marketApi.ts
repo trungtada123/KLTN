@@ -2,7 +2,7 @@ import type { AssetDetail, MarketBar, MarketQuotes, MarketUniverse, PortfolioOve
 import type { FullMarketHistory, FullMarketList, FullMarketStatus, MarketSnapshot } from "../types/api";
 
 import { apiBase } from "./apiBase";
-import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath } from "./privateSession";
+import { assertPrivateSessionCurrent, ensurePrivateSession, isPrivatePath, type PrivateSession } from "./privateSession";
 
 class ApiRequestError extends Error {
   constructor(message: string, readonly status: number) {
@@ -10,14 +10,7 @@ class ApiRequestError extends Error {
   }
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const privateRequest = isPrivatePath(path);
-  const privateSession = privateRequest ? await ensurePrivateSession() : null;
-  const response = await fetch(`${apiBase}${path}`, {
-    headers: privateRequest ? undefined : { "X-User-ID": "demo-user" },
-    credentials: privateRequest ? "include" : "same-origin",
-    signal,
-  });
+async function readMarketResponse<T>(response: Response, privateSession: PrivateSession | null): Promise<T> {
   if (privateSession) assertPrivateSessionCurrent(privateSession);
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))) as { detail?: string };
@@ -29,6 +22,17 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   const data = await response.json() as T;
   if (privateSession) assertPrivateSessionCurrent(privateSession);
   return data;
+}
+
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const privateRequest = isPrivatePath(path);
+  const privateSession = privateRequest ? await ensurePrivateSession() : null;
+  const response = await fetch(`${apiBase}${path}`, {
+    headers: privateRequest ? undefined : { "X-User-ID": "demo-user" },
+    credentials: privateRequest ? "include" : "same-origin",
+    signal,
+  });
+  return readMarketResponse<T>(response, privateSession);
 }
 
 async function withTradingRefresh<T>(sessionId: string, request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -122,17 +126,7 @@ async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promi
     body: JSON.stringify(body),
     signal,
   });
-  if (privateSession) assertPrivateSessionCurrent(privateSession);
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => ({}))) as { detail?: string };
-    throw new ApiRequestError(
-      detail.detail ?? `Request failed with status ${response.status}`,
-      response.status,
-    );
-  }
-  const data = await response.json() as T;
-  if (privateSession) assertPrivateSessionCurrent(privateSession);
-  return data;
+  return readMarketResponse<T>(response, privateSession);
 }
 
 async function fcdataGet<T>(sessionId: string, path: (id: string) => string): Promise<T> {
