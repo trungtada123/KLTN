@@ -16,6 +16,7 @@ from app.contexts.query.infrastructure.query_interpreter import (
     _schema_error_summary,
     interpret_question,
     interpreter_context,
+    resolve_plan_news_source_modes,
 )
 
 CATALOG = {
@@ -68,6 +69,69 @@ def test_news_source_control_does_not_confirm_other_proposals():
     )
     with pytest.raises(InterpretationError, match=r"\[time_scope\]"):
         _ground_plan(plan, {"snapshot_id": "news-study-snapshot"})
+
+
+def test_news_source_can_search_web_when_saved_articles_are_only_comparison_context():
+    original = "Tìm tin mới về AAA trên web, đối chiếu với bài đã lưu. Đồng thời cho xem giá AAA."
+    plan = _news_with_proposed_source_mode(original)
+    news = plan.tasks[0]
+    news.interpreted_question = "Tìm tin mới về AAA trên web."
+    plan.tasks.append(QueryTask(
+        task_id="price", service="market", operation="quote", interpreted_question="Giá AAA",
+    ))
+
+    resolve_plan_news_source_modes(plan, {"source_mode": "live"})
+
+    assert news.constraints.source_mode == "live"
+    assert plan.tasks[1].constraints.source_mode == "auto"
+
+
+@pytest.mark.parametrize(("question", "web_task", "ticker", "expected"), [
+    (
+        "Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tách riêng: chỉ trong kho tin đã lưu, tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới FPT trong 7 ngày qua.",
+        "FPT",
+        "live",
+    ),
+    (
+        "Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tách riêng: chỉ trong kho tin đã lưu, tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới HPG trong 7 ngày qua.",
+        "HPG",
+        "saved",
+    ),
+    (
+        "Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tách riêng: chỉ trong kho tin đã lưu, tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới FPT trong 7 ngày qua.",
+        "HPG",
+        "saved",
+    ),
+    (
+        "Chỉ đọc kho tin đã lưu. Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới FPT trong 7 ngày qua.",
+        "FPT",
+        "saved",
+    ),
+])
+def test_news_source_keeps_only_user_authorized_web_task(question, web_task, ticker, expected):
+    plan = _news_with_proposed_source_mode(question)
+    plan.tasks[0] = QueryTask.model_validate({
+        **plan.tasks[0].model_dump(), "interpreted_question": web_task,
+        "entities": [{"mention": ticker, "ticker": ticker}],
+    })
+    plan.tasks.append(QueryTask(
+        task_id="archive", service="news", operation="latest",
+        interpreted_question="Tìm bài HPG đăng ngày 08/04/2025.",
+        constraints={"source_mode": "live", "refresh": True},
+    ))
+
+    resolve_plan_news_source_modes(plan, {"source_mode": "live"})
+
+    assert [task.constraints.source_mode for task in plan.tasks] == [expected, "saved"]
+    assert not plan.tasks[1].constraints.refresh
 
 
 @pytest.mark.parametrize(("question", "metrics", "related_lookups", "corrected"), [

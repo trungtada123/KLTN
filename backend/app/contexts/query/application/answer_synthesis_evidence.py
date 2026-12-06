@@ -386,13 +386,17 @@ def _financial(section, task):
 
 def _news(section, task):
     context = _context(task)
-    for claim in _items(section.get("claims"), 16):
+    groups = []
+    for index, claim in enumerate(_items(section.get("claims"), 16)):
         if not isinstance(claim, dict) or claim.get("claim_type") != "fact":
             continue
         status = claim.get("support_status")
         if status not in ("confirmed", "reported", "disputed"):
             continue
+        priority = status == "disputed" or claim.get("event_status") in ("retracted", "cancelled")
         ticker = _symbol(claim.get("ticker")) or context.get("ticker")
+        entries = []
+        seen = set()
         for evidence in _items(claim.get("evidence"), _MAX_PER_TASK):
             evidence = _dict(evidence)
             quote = _text(evidence.get("quote"), _MAX_EXCERPT)
@@ -400,12 +404,50 @@ def _news(section, task):
             name = _text(evidence.get("source"))
             if not (quote and published and name):
                 continue
-            identity = (name, published, quote, ticker, status)
-            yield identity, _present(
+            identity = (index, name, published, quote, ticker, status)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            entries.append((identity, _present(
                 kind="passage", ticker=ticker, operation=context.get("operation"),
+                news_claim=index, full_quote=True if priority else None,
                 text=quote, support_status=status, published_at=published,
                 event_time=_iso(claim.get("event_time")), source={"name": name},
-            )
+            )))
+        if entries:
+            groups.append((priority, entries))
+    # Give each claim a representative before adding corroborating sources.
+    # Local ordinals keep distinct claims separate without exposing private IDs.
+    groups.sort(key=lambda group: not group[0])
+    for position in range(_MAX_PER_TASK):
+        for _priority, entries in groups:
+            if position < len(entries):
+                yield entries[position]
+
+
+def news_claims_covered(sections, evidence):
+    """Refuse synthesis if its budgets excluded an eligible News claim entirely."""
+    covered = {(row["task_id"], row["news_claim"]) for row in evidence
+               if row.get("service") == "news" and "news_claim" in row}
+    for section in _items(sections, 16):
+        if (not isinstance(section, dict) or section.get("service") != "news"
+                or section.get("status") not in _USABLE):
+            continue
+        claims = section.get("claims")
+        if isinstance(claims, (list, tuple)) and len(claims) > 16:
+            return False
+        # Unscanned evidence may contain a correction even when the claim's
+        # support label is confirmed. Keep the branch answer in that case.
+        if any(isinstance(claim, dict) and claim.get("claim_type") == "fact"
+               and claim.get("support_status") in ("confirmed", "reported", "disputed")
+               and isinstance(claim.get("evidence"), (list, tuple))
+               and len(claim["evidence"]) > _MAX_PER_TASK
+               for claim in _items(claims, 16)):
+            return False
+        for _key, fields in _news(section, _dict(section.get("task"))):
+            if (section.get("task_id"), fields["news_claim"]) not in covered:
+                return False
+    return True
 
 
 def _general(section, task):
@@ -463,6 +505,16 @@ def summary_is_limited(sections, evidence):
         claims = section.get("claims")
         if isinstance(claims, list) and len(claims) > _MAX_PER_TASK:
             return True
+        if section.get("service") == "news":
+            available = sum(row.get("service") == "news"
+                            and row.get("task_id") == section.get("task_id") for row in evidence)
+            if sum(1 for _ in _news(section, _dict(section.get("task")))) > available:
+                return True
+            # The projector itself bounds claims and evidence scanning.
+            if any(isinstance(claim, dict) and isinstance(claim.get("evidence"), (list, tuple))
+                   and len(claim["evidence"]) > _MAX_PER_TASK
+                   for claim in _items(claims, 16)):
+                return True
         if section.get("service") == "market":
             available = sum(row.get("task_id") == section.get("task_id") for row in evidence)
             seen = set()

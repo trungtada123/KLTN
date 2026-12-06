@@ -19,6 +19,151 @@ def _draft(*blocks):
     return json.dumps({"paragraphs": blocks})
 
 
+def _news_correction_sections(count=2):
+    claims = []
+    for index in range(count):
+        quote = ("Profit increased in the quarter." if index == 0
+                 else f"Correction {index}: profit declined in the quarter.")
+        claims.append({
+            "claim_type": "fact",
+            "support_status": "confirmed" if index == 0 else "disputed",
+            "evidence": [
+                {"source": f"Publisher {source}", "published_at": "2026-11-08T10:30:00+07:00",
+                 "quote": quote}
+                for source in range(8 if index == 0 else 1)
+            ],
+        })
+    return [{"service": "news", "task_id": "news", "status": "complete", "claims": claims},
+            {"service": "market", "task_id": "market", "status": "complete",
+             "task": {"operation": "query"}, "market_query": {"columns": [], "rows": []}}]
+
+
+@pytest.mark.parametrize("omit", [True, False])
+async def test_news_correction_cannot_be_silently_omitted_from_mixed_summary(omit):
+    sections = _news_correction_sections()
+
+    class Gateway:
+        def _allow(self, *args, **kwargs):
+            pass
+
+        async def _generate(self, prompt, **kwargs):
+            payload = json.loads(prompt.rsplit("\n", 1)[1])
+            assert payload["coverage_limited"] is True
+            assert any("Correction" in row.get("text", "") for row in payload["evidence"])
+            chosen = {}
+            for row in payload["evidence"]:
+                if omit and row.get("support_status") == "disputed":
+                    continue
+                chosen.setdefault((row["task_id"], row.get("news_claim")), row)
+            return _draft(*[{"kind": "excerpt", "refs": [row["ref"]], "excerpt": row["text"]}
+                            for row in chosen.values()])
+
+    result, warning = await synthesis.synthesize_answer(
+        "News and market", sections, Gateway(), user_id="owner", deadline=monotonic()+2,
+    )
+    if omit:
+        assert result is None and warning == "query_synthesis_rejected"
+    else:
+        assert warning is None
+        assert "Correction" in result["answer"]
+        assert "Phần tổng hợp chỉ trình bày một phần dữ kiện" in result["answer"]
+
+
+@pytest.mark.parametrize("status,event", [("disputed", None), ("reported", "cancelled")])
+def test_news_correction_cannot_be_reduced_to_an_unrelated_excerpt(status, event):
+    section = _news_correction_sections()[0]
+    correction = section["claims"][1]
+    preface = "The company published an update."
+    correction.update(support_status=status, event_status=event)
+    correction["evidence"][0]["quote"] = preface + " The announced plan was cancelled."
+    section["claims"] = [correction]
+    [evidence] = synthesis.synthesis_evidence([section])
+    block = {"kind": "excerpt", "refs": [evidence["ref"]]}
+
+    with pytest.raises(ValueError, match="truncated a disputed or corrected News quotation"):
+        synthesis._render_draft(_draft({**block, "excerpt": preface}), [evidence])
+    result = synthesis._render_draft(_draft({**block, "excerpt": evidence["text"]}), [evidence])
+    assert "The announced plan was cancelled." in result["answer"]
+
+
+def test_news_coverage_is_per_claim_and_task_and_allows_alternative_sources():
+    evidence = synthesis.synthesis_evidence(_news_correction_sections(3))
+    rows = [row for row in evidence if row.get("news_claim") != 2]
+    with pytest.raises(ValueError, match="News claim"):
+        synthesis._render_draft(_draft(*[
+            {"kind": "excerpt", "refs": [row["ref"]], "excerpt": row["text"]}
+            for row in rows
+        ]), evidence)
+    # One corroborating source per claim is sufficient, regardless of ref order.
+    selected = {}
+    for row in reversed(evidence):
+        selected.setdefault((row["task_id"], row.get("news_claim")), row)
+    synthesis._render_draft(_draft(*[
+        {"kind": "excerpt", "refs": [row["ref"]], "excerpt": row["text"]}
+        for row in selected.values()
+    ]), evidence)
+
+
+async def test_news_claims_exceeding_projection_budget_preserve_branch_fallback():
+    class Gateway:
+        def _allow(self, *args, **kwargs):
+            raise AssertionError("must fall back before provider call")
+
+    assert await synthesis.synthesize_answer(
+        "News", _news_correction_sections(10), Gateway(), user_id="owner", deadline=monotonic()+2,
+    ) == (None, "query_synthesis_rejected")
+
+
+async def test_news_claim_excluded_by_global_budget_preserves_branch_fallback():
+    sections = _news_correction_sections()
+    positive = sections[0]["claims"][0]
+    preceding = [{"service": "news", "task_id": f"news{i}", "status": "complete",
+                  "claims": [positive]} for i in range(4)]
+    evidence = synthesis.synthesis_evidence([*preceding, *sections])
+    assert len(evidence) == 32
+    assert not any(row["task_id"] == "news" for row in evidence)
+    assert await synthesis.synthesize_answer(
+        "News", [*preceding, *sections], object(), user_id="owner", deadline=monotonic()+2,
+    ) == (None, "query_synthesis_rejected")
+
+
+@pytest.mark.parametrize("prefix", ["ineligible", "duplicate"])
+async def test_news_raw_claim_scan_cap_cannot_hide_a_later_correction(prefix):
+    sections = _news_correction_sections()
+    positive, correction = sections[0]["claims"]
+    first = {**positive, "claim_type": "hypothesis"} if prefix == "ineligible" else positive
+    sections[0]["claims"] = [first] * 16 + [correction]
+    assert await synthesis.synthesize_answer(
+        "News", sections, object(), user_id="owner", deadline=monotonic()+2,
+    ) == (None, "query_synthesis_rejected")
+
+
+@pytest.mark.parametrize("status", ["disputed", "confirmed", "reported"])
+async def test_news_evidence_scan_cap_cannot_hide_a_correction_within_one_claim(status):
+    sections = _news_correction_sections()
+    positive, correction = sections[0]["claims"]
+    sections[0]["claims"] = [{**positive, "support_status": status,
+                               "evidence": positive["evidence"] + correction["evidence"]}]
+    evidence = synthesis.synthesis_evidence(sections)
+    assert len([row for row in evidence if row["service"] == "news"]) == 8
+    assert not any("Correction" in row["text"] for row in evidence)
+    assert await synthesis.synthesize_answer(
+        "News", sections, object(), user_id="owner", deadline=monotonic()+2,
+    ) == (None, "query_synthesis_rejected")
+
+
+def test_news_claim_coverage_cannot_be_satisfied_by_same_ordinal_in_other_task():
+    evidence = synthesis.synthesis_evidence(_news_correction_sections())
+    correction = next(row for row in evidence if row.get("support_status") == "disputed")
+    other = {**correction, "ref": "E10", "task_id": "other_news"}
+    rows = [row for row in evidence if row != correction] + [other]
+    with pytest.raises(ValueError, match="News claim"):
+        synthesis._render_draft(_draft(*[
+            {"kind": "excerpt", "refs": [row["ref"]], "excerpt": row["text"]}
+            for row in rows
+        ]), [*evidence, other])
+
+
 @pytest.mark.parametrize("kind,unit,expected", [
     ("market_column_compare", "cổ phiếu", "BBB cao hơn AAA 15 cổ phiếu"),
     ("market_magnitude_compare", "%", "AAA có mức biến động lớn hơn BBB"),

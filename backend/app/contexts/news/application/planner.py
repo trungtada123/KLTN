@@ -869,6 +869,17 @@ def explicit_web_news_requested(question: str) -> bool:
     return bool(_EXPLICIT_WEB_NEWS.search(source_text) and not _SAVED_NEWS_ONLY.search(source_text))
 
 
+def web_news_before_saved_restriction(question: str) -> tuple[str, ...]:
+    """Keep separate explicit web requests that precede an archive restriction."""
+    clauses = []
+    for clause in _NEWS_SOURCE_BOUNDARY.split(question):
+        if saved_only_news_requested(clause):
+            break
+        if explicit_web_news_requested(clause):
+            clauses.append(clause)
+    return tuple(clauses)
+
+
 def news_saved_reporting_quarter(question: str) -> tuple[date, date] | None:
     """A reporting quarter may be discussed in a story published after it closes."""
     folded = _fold(question)

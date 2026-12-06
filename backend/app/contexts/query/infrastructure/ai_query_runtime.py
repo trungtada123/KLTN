@@ -15,6 +15,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
+from app.contexts.news.application.planner import saved_only_news_requested
 from app.contexts.query.application.answer_synthesis import (
     market_dated_close_conclusion, market_difference_conclusion, market_intraday_conclusion,
     synthesize_answer,
@@ -1279,8 +1280,8 @@ async def execute_owned_ai_query(
         recover_financial_equality(plan)
         if interpreted_by_ai and financial_clause is None:
             plan = require_financial_scope_choice(plan, context)
-        if not recovered_independent:
-            resolve_plan_news_source_modes(plan, context)
+        if not recovered_independent or saved_only_news_requested(request.question):
+            resolve_plan_news_source_modes(plan, context, request_question=request.question)
         # The channel's explicit refresh control must not depend on whether
         # the planner repeated that request in its natural-language rewrite.
         # Fixed-source replay and saved-only requests retain their boundaries.

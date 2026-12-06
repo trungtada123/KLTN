@@ -1205,6 +1205,55 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(
         assert sections["financial"]["status"] == "source_limited"
 
 
+@pytest.mark.parametrize("provider_mode", ["live", "saved"])
+def test_mixed_market_news_respects_literal_saved_only(
+    client, monkeypatch, tmp_path, provider_mode,
+):
+    from app.contexts.query.infrastructure.query_interpreter import interpret_question
+
+    browser, market, _ = client
+    settings = query.get_settings().model_copy(update={
+        "news_artifact_dir": str(tmp_path), "news_retrieval": "bm25", "news_llm_ranking": False,
+    })
+    monkeypatch.setattr(news_query, "get_settings", lambda: settings)
+    monkeypatch.setattr(runtime, "interpret_question", interpret_question)
+
+    class Planner:
+        def _allow(self, *_args, **_kwargs):
+            pass
+
+        async def _generate(self, *_args, **_kwargs):
+            return json.dumps({
+                "action": "execute", "tasks": [{
+                    "task_id": "n", "service": "news", "operation": "latest",
+                    "interpreted_question": "Tin mới nhất của AAA là gì?",
+                    "entities": [{"mention": "AAA", "ticker": "AAA", "entity_id": "AAA"}],
+                    "constraints": {"source_mode": provider_mode, "refresh": True},
+                    "field_provenance": [
+                        {"field": "constraints.source_mode", "source": "proposal"},
+                    ],
+                }, market_task()],
+            })
+
+    def forbid_discovery(*_args, **_kwargs):
+        pytest.fail("An explicit saved-only question cannot start News discovery")
+
+    monkeypatch.setattr(query, "gemini_text_to_sql", Planner())
+    monkeypatch.setattr(news_query, "collector", forbid_discovery)
+    response = ask(
+        browser, new_conversation(browser),
+        "Chỉ đọc kho tin đã lưu: tin mới nhất của AAA là gì? Đồng thời cho xem giá AAA.",
+        options={"news_mode": "live"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    news = next(task for task in body["query_plan"]["tasks"] if task["service"] == "news")
+    assert news["constraints"]["source_mode"] == "saved"
+    assert not news["constraints"]["refresh"]
+    assert news["field_provenance"][0]["source"] == "explicit_user"
+    assert len(market.calls) == 1
+
+
 @pytest.mark.parametrize("client", [True], indirect=True)
 @pytest.mark.parametrize("available", [True, False])
 def test_exact_past_close_uses_verified_source_without_a_model_call(client, monkeypatch, available):
