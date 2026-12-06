@@ -10,7 +10,7 @@ from app.contexts.market.application.price_request import parse_price_request
 from app.contexts.query.application.query_plan import FINANCIAL_FACTOR_PATTERN
 
 _USABLE = ("complete", "partial", "source_limited")
-_MAX_REFS = 32
+MAX_SYNTHESIS_REFERENCES = 32
 _MAX_PER_TASK = 8
 _MAX_SESSIONS = 64
 _MAX_EXCERPT = 1000
@@ -490,7 +490,7 @@ def synthesis_evidence(sections) -> list[dict]:
             local_refs[key] = ref
             emitted[(service, task_id, key)] = ref
             refs.append({"ref": ref, "task_id": task_id, "service": service, **fields})
-            if len(refs) >= _MAX_REFS:
+            if len(refs) >= MAX_SYNTHESIS_REFERENCES:
                 return refs
             if len(local_refs) >= _MAX_PER_TASK:
                 break

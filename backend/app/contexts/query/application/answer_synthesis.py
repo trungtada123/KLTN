@@ -10,6 +10,7 @@ from time import monotonic
 
 from app.contexts.market.application.price_request import fold_price_text, parse_price_request
 from app.contexts.query.application.answer_synthesis_evidence import (
+    MAX_SYNTHESIS_REFERENCES,
     news_claims_covered,
     summary_is_limited,
     synthesis_evidence,
@@ -26,6 +27,8 @@ _SCHEMA = {
     "properties": {
         "paragraphs": {
             "type": "ARRAY",
+            "minItems": 1,
+            "maxItems": MAX_SYNTHESIS_REFERENCES,
             "items": {
                 "type": "OBJECT",
                 "required": ["kind", "refs"],
@@ -469,6 +472,8 @@ def _sign_change(fact: dict, by_ref: dict[str, dict]) -> tuple[str, list[dict]]:
 
 
 def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict:
+    if not 1 <= len(evidence) <= MAX_SYNTHESIS_REFERENCES:
+        raise ValueError("invalid synthesis evidence count")
     by_ref = {row["ref"]: row for row in evidence}
     folded_question = fold_price_text(question)
     rank_increases = bool(
@@ -478,7 +483,7 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
     if not isinstance(payload, dict) or set(payload) != {"paragraphs"}:
         raise ValueError("invalid synthesis response")
     blocks = payload["paragraphs"]
-    if not isinstance(blocks, list) or not 1 <= len(blocks) <= 10:
+    if not isinstance(blocks, list) or not 1 <= len(blocks) <= MAX_SYNTHESIS_REFERENCES:
         raise ValueError("invalid synthesis paragraph count")
     used, paragraphs, seen = [], [], set()
     covered_numbers = set()
@@ -486,6 +491,7 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
     market_rows = {}
     market_conclusions = []
     market_change_refs = set()
+    numeric_display_chars = 0
     for block in blocks:
         if not isinstance(block, dict) or set(block) - {"kind", "refs", "excerpt"}:
             raise ValueError("invalid synthesis paragraph")
@@ -583,6 +589,8 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
             market_rows[row][cell["ref"]] = cell
         if line:
             paragraphs.append(line)
+            if kind not in {"excerpt", "explanation"}:
+                numeric_display_chars += len(line) + 2
     if {by_ref[ref]["task_id"] for ref in used} != {row["task_id"] for row in evidence}:
         raise ValueError("synthesis omitted a task with verified evidence")
     if {row["ref"] for row in evidence if row["kind"] == "number"} - covered_numbers:
@@ -602,9 +610,14 @@ def _render_draft(raw: str, evidence: list[dict], *, question: str = "") -> dict
         if isinstance(paragraph, str):
             rendered.append(paragraph)
         elif cells := [fact for ref, fact in market_rows[paragraph].items() if ref not in market_change_refs]:
-            rendered.append(_market_sql_row(cells))
+            row_text = _market_sql_row(cells)
+            rendered.append(row_text)
+            numeric_display_chars += len(row_text) + 2
     answer = "\n\n".join(rendered)
-    if len(answer) > 2200:
+    # Verified numbers are rendered locally, not generated prose. Reserve their
+    # exact display size so covering the bounded evidence cannot exhaust the
+    # quotation/explanation budget or force the model to omit a required figure.
+    if len(answer) > 2200 + numeric_display_chars:
         raise ValueError("synthesis exceeds display budget")
     result = {"answer": answer, "source_refs": list(dict.fromkeys(used))}
     if market_conclusions:
@@ -661,7 +674,8 @@ async def synthesize_answer(
         async with asyncio.timeout(remaining):
             attempted = True
             gateway._allow(user_id, calls=1)
-            options = {"response_schema": _SCHEMA, "max_output_tokens": 1200}
+            options = {"response_schema": _SCHEMA,
+                       "max_output_tokens": max(1200, 64 * len(evidence))}
             if market_editor is None:
                 draft = await gateway._generate(prompt, **options)
             else:

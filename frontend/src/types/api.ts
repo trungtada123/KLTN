@@ -298,7 +298,7 @@ export type MarketQuote = {
 
 export type MarketQuotes = MarketUniverse & {
   channel: string;
-  freshness: string;
+  freshness: string | null;
   events: MarketQuote[];
 };
 

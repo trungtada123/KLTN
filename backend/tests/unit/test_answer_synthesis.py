@@ -19,6 +19,90 @@ def _draft(*blocks):
     return json.dumps({"paragraphs": blocks})
 
 
+def _independent_numeric_sections(count):
+    market_count = 3 if count == 11 else 8
+    sections = [{
+        "service": "market", "task_id": "market", "status": "complete",
+        "task": {"operation": "lookup"},
+        "claims": [{
+            "claim_type": "market_metric", "support_status": "supported", "ticker": "HPG",
+            "metric": f"metric{index}", "value": {
+                "value": str(index + 1), "unit": "vnd",
+                "inputs": [{"date": "2026-11-06", "value": str(index + 1)}],
+            },
+        } for index in range(market_count)],
+    }]
+    for start in range(market_count, count, 8):
+        sections.append({
+            "service": "financial", "task_id": f"financial{start}", "status": "complete",
+            "task": {"operation": "lookup", "entities": [{"ticker": "HPG"}]},
+            "verified_numerics": [{
+                "document_id": "report", "source_id": f"cell{index}", "value": str(index + 1),
+                "unit": "vnd", "day": "2026-09-30", "page": 10,
+                "label": f"Chỉ tiêu {index} " + "đã được xác minh " * 8,
+                "report_title": "Báo cáo tài chính " * 8,
+            } for index in range(start, min(start + 8, count))],
+        })
+    return sections
+
+
+@pytest.mark.parametrize("count", [11, 32])
+@pytest.mark.parametrize("omit", [False, True])
+async def test_gateway_can_cover_bounded_independent_figures_without_omitting_one(count, omit):
+    sections = _independent_numeric_sections(count)
+    evidence = synthesis.synthesis_evidence(sections)
+    assert len(evidence) == count
+    # Real projected labels and locators previously exhausted the display cap as
+    # well as the ten-block cap, even though the draft contains only references.
+    assert sum(len(synthesis._number(row)) for row in evidence) > 2200
+
+    class Gateway:
+        def _allow(self, *args, **kwargs):
+            pass
+
+        async def _generate(self, prompt, **kwargs):
+            payload = json.loads(prompt.rsplit("\n", 1)[1])
+            assert payload["evidence"] == evidence
+            schema = kwargs["response_schema"]["properties"]["paragraphs"]
+            assert schema["minItems"] == 1 and schema["maxItems"] == 32
+            assert 64 * count <= kwargs["max_output_tokens"] <= 2048
+            selected = payload["evidence"][:-1] if omit else payload["evidence"]
+            return _draft(*[{"kind": "number", "refs": [row["ref"]]} for row in selected])
+
+    result, warning = await synthesis.synthesize_answer(
+        "Các số thị trường và chỉ tiêu BCTC", sections, Gateway(),
+        user_id="owner", deadline=monotonic() + 2,
+    )
+    if omit:
+        assert result is None and warning == "query_synthesis_rejected"
+    else:
+        assert warning is None
+        assert result["source_refs"] == [row["ref"] for row in evidence]
+        assert result["answer"] == "\n\n".join(synthesis._number(row) for row in evidence)
+
+
+def test_numeric_capacity_remains_bounded_by_the_projector():
+    evidence = [_number(f"E{index}", metric=f"metric{index}") for index in range(33)]
+    blocks = [{"kind": "number", "refs": [row["ref"]]} for row in evidence]
+    with pytest.raises(ValueError, match="paragraph count"):
+        synthesis._render_draft(_draft(*blocks), evidence[:32])
+    with pytest.raises(ValueError, match="evidence count"):
+        synthesis._render_draft(_draft(*blocks), evidence)
+
+
+def test_numeric_display_allowance_does_not_expand_the_excerpt_budget():
+    evidence = [_number("E1")]
+    for index in range(6):
+        evidence.append({"ref": f"E{index + 2}", "task_id": "market", "service": "news",
+                         "kind": "passage", "text": str(index) + "x" * 399})
+    blocks = [{"kind": "number", "refs": ["E1"]}] + [
+        {"kind": "excerpt", "refs": [row["ref"]], "excerpt": row["text"]}
+        for row in evidence[1:]
+    ]
+    with pytest.raises(ValueError, match="display budget"):
+        synthesis._render_draft(_draft(*blocks), evidence)
+
+
 def _news_correction_sections(count=2):
     claims = []
     for index in range(count):

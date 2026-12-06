@@ -575,8 +575,9 @@ def quotes() -> dict[str, object]:
         result["channel"] = (
             "realtime_fixture" if provider.provider_name == "fixture" else "realtime"
         )
-        result["freshness"] = provider.as_of
-        result["events"] = [asdict(provider.latest(item["ticker"])) for item in result["items"]]
+        events = [provider.latest(item["ticker"]) for item in result["items"]]
+        result["freshness"] = max((event.available_at for event in events), default=None)
+        result["events"] = [asdict(event) for event in events]
         return result
     except (LookupError, IndexError, SQLAlchemyError) as exc:
         raise HTTPException(status_code=503, detail="market snapshot is not ready") from exc
