@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import date, datetime
 import re
 import unicodedata
+from zoneinfo import ZoneInfo
+
+from app.contexts.news.application.planner import explicit_web_news_requested
+from app.contexts.news.infrastructure.sources import source_for_url
 
 _INTERRUPTION_MARKERS = (
     "discovery failed",
@@ -158,6 +163,38 @@ def source_status_lines(
     if status == "partial":
         return ["Một số nguồn chưa đọc được; kết quả dựa trên các nguồn đã dẫn."]
     return []
+
+
+def dated_publisher_answer_supported(
+    result: Mapping, *, source_ids: Sequence[str], requested_day: date | None,
+    question: str, force_refresh: bool,
+) -> bool:
+    """A supported article lookup can finish even if supplementary discovery failed."""
+    if (
+        len(source_ids) != 1 or requested_day is None or force_refresh
+        or explicit_web_news_requested(question) or _requested_freshness(question)
+        or result.get("status") != "success"
+    ):
+        return False
+    urls = set()
+    for claim in result.get("claims", []):
+        for evidence in claim.get("evidence", []):
+            url = evidence.get("source_url") or evidence.get("url")
+            published = evidence.get("published_at")
+            if not url or not published or not evidence.get("quote"):
+                continue
+            try:
+                publisher = source_for_url(url)
+                stamp = datetime.fromisoformat(published) if isinstance(published, str) else published
+            except ValueError:
+                continue
+            if (
+                publisher.id == source_ids[0] and stamp.tzinfo is not None
+                and stamp.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date() == requested_day
+                and url in result.get("answer", "")
+            ):
+                urls.add(url)
+    return len(urls) == 1
 
 
 def ingestion_progress(counts: Mapping[str, int]) -> str:

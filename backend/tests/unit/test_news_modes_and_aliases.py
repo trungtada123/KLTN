@@ -227,7 +227,12 @@ def test_presentation_cleanup_preserves_topics_new_questions_and_publication_fil
 
 
 def _configure_mode_client(monkeypatch, *, default_mode="live"):
-    settings = Settings(news_mode=default_mode, llm_enabled=False, ssi_live_enabled=False)
+    settings = Settings(
+        news_mode=default_mode,
+        news_retrieval="bm25",
+        llm_enabled=False,
+        ssi_live_enabled=False,
+    )
     monkeypatch.setattr(news_query, "get_settings", lambda: settings)
     monkeypatch.setattr(query, "get_settings", lambda: settings)
     monkeypatch.setattr(query.gemini_text_to_sql, "enabled", lambda: False)

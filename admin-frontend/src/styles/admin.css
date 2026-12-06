@@ -103,7 +103,7 @@
 .admin-etl-controls h3 { margin: 0 0 14px; }
 .admin-etl-controls > p { margin: 12px 0 0; }
 .admin-catalog-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.admin-catalog-update-link { margin-inline-start: auto; }
+.admin-etl-nav { margin-bottom: 18px; }
 .admin-queue-activity, .admin-queue-counts { color: var(--text-secondary); font-size: 13px; }
 .admin-queue-counts { display: inline-block; margin-inline-start: 10px; }
 .admin-etl-settings { margin-bottom: 0; }

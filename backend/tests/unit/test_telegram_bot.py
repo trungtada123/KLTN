@@ -357,6 +357,32 @@ async def test_portfolio_menu_and_command_open_the_same_private_web_routes(bot):
     assert not any(call[0].startswith("/api/") for call in channel.calls)
 
 
+@pytest.mark.asyncio
+async def test_portfolio_news_keeps_private_question_out_of_public_query(bot, monkeypatch):
+    channel = Channel()
+    question = "Phân tích danh mục hiện tại của tôi và đưa ra tin tức liên uan đi"
+    intake = bot._safe_update(update(question))
+    assert intake["message"]["text"] == "/portfolio_agent"
+    assert bot._safe_update(update("/portfolio_news 14"))["message"]["text"] == "/portfolio_news 14"
+    assert "message" not in bot._safe_update(update(question, kind="group"))
+
+    def transport(request):
+        if request.url.path.endswith("/portfolio-agent"):
+            assert request.headers.get("X-Astrofi-Telegram-Key")
+            assert json.loads(request.content) == {"chat_id": 42, "question": question}
+            return httpx.Response(200, json={
+                "status": "ready", "result": {"answer": "Tin liên quan đến danh mục"},
+            })
+        return channel.handle(request)
+
+    monkeypatch.setattr("app.integrations.telegram_bot.portfolio_link_available", lambda _: True)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        await bot.handle_update(client, intake)
+    assert channel.questions == []
+    assert channel.calls[-1][2]["protect_content"] is True
+    assert channel.calls[-1][2]["text"] == "Tin liên quan đến danh mục"
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -587,6 +613,28 @@ async def test_news_menu_waits_for_ticker_and_requires_explicit_live_choice(bot)
     query = next(call[2] for call in channel.calls if call[0] == "/api/v1/query/stream")
     assert query["options"]["news_mode"] == "live"
     assert "trên web" in query["question"] and "FPT" in query["question"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subject,guided", [
+    ("FPT", False), ("FPT VCB", False), ("Tin ngân hàng hôm nay", False),
+    ("FPT", True), ("F P T", True),
+])
+async def test_news_live_subject_reaches_backend_with_explicit_mode(bot, subject, guided):
+    channel = Channel()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(channel.handle)) as client:
+        if guided:
+            await bot.handle_update(client, update("/news live"))
+            assert not channel.questions
+            await bot.handle_update(client, update(subject, update_id=2))
+        else:
+            await bot.handle_update(client, update(f"/news@AstroFiBot live {subject}"))
+
+    queries = [call[2] for call in channel.calls if call[0] == "/api/v1/query/stream"]
+    assert len(queries) == 1
+    assert queries[0]["options"]["news_mode"] == "live"
+    expected_subject = "FPT" if subject == "F P T" else subject
+    assert queries[0]["question"] == f"Tìm trên web giúp tôi các tin tức mới nhất về {expected_subject}."
 
 
 @pytest.mark.asyncio

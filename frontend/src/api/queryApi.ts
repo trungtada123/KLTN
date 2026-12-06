@@ -1,4 +1,4 @@
-import type { NewsLibraryResponse, PlanFollowup, QueryProgressEvent, QueryResponse } from "../types/api";
+import type { NewsLibraryResponse, PlanFollowup, QueryProgressEvent, QueryResponse, SsiAccount } from "../types/api";
 
 import { apiBase } from "./apiBase";
 import { conversationKeyHeader } from "./conversationApi";
@@ -12,6 +12,7 @@ type QueryStreamOptions = ConversationQueryOptions & {
   financialNewQuestion?: true;
   financialDocumentId?: string;
   planFollowup?: PlanFollowup;
+  portfolioAccount?: string;
 };
 
 function queryHeaders(conversation?: ConversationQueryOptions, accept?: string) {
@@ -29,6 +30,29 @@ function conversationFields(conversation?: ConversationQueryOptions) {
 }
 
 export const queryApi = {
+  async portfolioConsent(): Promise<{ allowed: boolean }> {
+    const response = await fetch(`${apiBase}/portfolio/chat/consent`, {
+      credentials: "include", cache: "no-store",
+    });
+    if (!response.ok) throw new Error("Chưa kiểm tra được quyền chia sẻ danh mục.");
+    return response.json();
+  },
+  async setPortfolioConsent(accountId: string, allowed: boolean): Promise<{ allowed: boolean }> {
+    const response = await fetch(`${apiBase}/portfolio/chat/consent`, {
+      method: "PUT", credentials: "include", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-AstroFi-Expected-Account": accountId },
+      body: JSON.stringify({ allowed }),
+    });
+    if (!response.ok) throw new Error("Chưa lưu được lựa chọn. Bạn thử lại nhé.");
+    return response.json();
+  },
+  async portfolioAccounts(signal?: AbortSignal): Promise<{ source: "live" | "saved"; accounts: SsiAccount[] }> {
+    const response = await fetch(`${apiBase}/portfolio/chat/accounts`, {
+      credentials: "include", cache: "no-store", signal,
+    });
+    if (!response.ok) throw new Error("Chưa tải được tiểu khoản SSI.");
+    return response.json();
+  },
   async geminiStatus(): Promise<{ enabled: boolean; model: string; requests_per_minute: number; requests_per_day: number }> {
     const response = await fetch(`${apiBase}/query/gemini/status`);
     if (!response.ok) throw new Error(`Chưa kiểm tra được trạng thái AI (${response.status}).`);
@@ -77,6 +101,7 @@ export const queryApi = {
           financial_followup: options.financialFollowup,
           financial_new_question: options.financialNewQuestion,
           plan_followup: options.planFollowup,
+          portfolio_account: options.portfolioAccount,
         },
         ...conversationFields(options),
       }),

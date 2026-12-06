@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { marketNumber, marketTime } from "../../../frontend/src/features/market/marketPresentation";
 import { adminApi, type AdminFinancialCatalog, type AdminFinancialScope, type AdminNewsObservation } from "../api/adminApi";
-import { AdminFinancialEtlControls, AdminRssControls, ReportEvidence, useAdminFinancialEtl } from "./AdminEtlControls";
+import { AdminRssControls, ReportEvidence, useAdminFinancialEtl } from "./AdminEtlControls";
 
 const scopes: Record<AdminFinancialScope, string> = {
   "": "Tất cả", separate: "Riêng", consolidated: "Hợp nhất", combined: "Tổng hợp", unknown: "Chưa xác nhận",
@@ -28,6 +28,11 @@ const labels: Record<string, string> = {
   verified: "Đã xác minh", incomplete: "Chưa hoàn tất", work_pending: "Còn việc cần xử lý",
   no_new_reports: "Chưa có báo cáo mới", coalesced: "Dùng kết quả lượt đang chạy",
   no_results: "Chưa có kết quả", no_articles: "Chưa có bài", degraded: "Một phần nguồn bị lỗi",
+  offline: "Chưa thấy worker hoạt động", polling: "Đang nhận tin nhắn",
+  reconnecting: "Đang kết nối lại", unauthorized: "Xác thực thất bại",
+  conflict: "Trùng phiên nhận tin", webhook_conflict: "Trùng cấu hình webhook",
+  running: "Đang chạy", completed: "Hoàn tất", cancelled: "Đã hủy", crashed: "Bị gián đoạn",
+  scheduled: "Đã lên lịch", rss_idle: "Đang chờ lượt thu",
 };
 const warningLabels: Record<string, string> = {
   provider_failed: "Nguồn phản hồi lỗi", provider_timeout: "Nguồn hết thời gian",
@@ -40,10 +45,13 @@ const serviceErrors: Record<string, string> = {
   provider_unavailable: "Dịch vụ phản hồi lỗi", rate_limited: "Giới hạn lượt gọi", timeout: "Hết thời gian",
   invalid_output: "Kết quả chưa qua kiểm tra", configuration: "Lỗi cấu hình", request_rejected: "Yêu cầu bị từ chối",
 };
+const financialRunSources = {
+  deployment: "Lượt theo deployment", direct: "Lượt chạy trực tiếp", receipt: "Biên nhận ETL",
+};
 
 function Status({ value }: { value: string | null | undefined }) {
-  const tone = ["failed", "error", "unavailable", "timeout", "rate_limited"].includes(value ?? "") ? "alert"
-    : ["published", "ready", "receiving", "ok", "success", "confirmed", "serving"].includes(value ?? "")
+  const tone = ["failed", "error", "unavailable", "timeout", "rate_limited", "offline", "unauthorized", "conflict", "webhook_conflict", "crashed"].includes(value ?? "") ? "alert"
+    : ["published", "ready", "receiving", "ok", "success", "confirmed", "serving", "polling", "completed"].includes(value ?? "")
       ? "good" : "neutral";
   return <span className={"admin-source-status " + tone}>{labels[value ?? ""] ?? "Chưa xác nhận"}</span>;
 }
@@ -101,7 +109,7 @@ function NewsCheck({ value, configured }: { value: AdminNewsObservation | undefi
   </>;
 }
 
-export function AdminFinancialPanel({ csrf }: { csrf: string }) {
+export function AdminFinancialPanel({ openEtl }: { openEtl: () => void }) {
   const [draft, setDraft] = useState({ ticker: "", period: "", scope: "" as AdminFinancialScope });
   const [filters, setFilters] = useState(draft);
   const [offset, setOffset] = useState(0);
@@ -119,7 +127,7 @@ export function AdminFinancialPanel({ csrf }: { csrf: string }) {
       <div className="admin-catalog-heading">
         {data.release && <strong>{marketNumber(data.release.document_count)} báo cáo trong kho</strong>}
         <Status value={data.catalog_status} />
-        {etl.data && <a className="admin-catalog-update-link" href="#admin-financial-update">Đến phần cập nhật</a>}
+        <button type="button" className="secondary-button" onClick={openEtl}>Xem ETL báo cáo tài chính</button>
       </div>
       <form className="admin-source-filters" onSubmit={event => { event.preventDefault(); setOffset(0); setFilters(draft); }}>
         <label>Mã doanh nghiệp<input value={draft.ticker} maxLength={16} placeholder="Ví dụ HPG"
@@ -175,28 +183,46 @@ export function AdminFinancialPanel({ csrf }: { csrf: string }) {
         </dl>}
       </details>
     </>}
-    <AdminFinancialEtlControls csrf={csrf} query={etl} />
   </section>;
 }
 
-export function AdminNewsPanel({ csrf }: { csrf: string }) {
+export function AdminNewsEtlPanel({ csrf }: { csrf: string }) {
+  const query = useQuery({ queryKey: ["admin", "news", 0], queryFn: () => adminApi.newsSources(0),
+    refetchInterval: 15_000, retry: false });
+  const data = query.data;
+  return <section className="panel admin-source-panel" aria-label="ETL tin tức">
+    <PanelHeader title="ETL tin tức" description="Theo dõi lượt thu RSS, trích nội dung và lưu phiên bản bài báo."
+      busy={query.isFetching} refresh={() => void query.refetch()} />
+    <AdminRssControls csrf={csrf} />
+    {query.isError && <ReadError label="biên nhận thu RSS" />}
+    {data && <div className="admin-source-summary">
+      <div><h3>Lượt thu gần nhất</h3><Status value={data.rss.status} /><Observed time={data.rss.completed_at} /></div>
+      <div><h3>Kết quả lưu kho</h3>
+        <p>{marketNumber(data.rss.new_urls)} URL mới · {marketNumber(data.rss.new_versions)} phiên bản đã lưu · {marketNumber(data.rss.rejected_articles)} bài bị loại</p>
+        {data.rss.warning_codes.length > 0 && <ul>{data.rss.warning_codes.map(code =>
+          <li key={code}>{warningLabels[code] ?? code}</li>)}</ul>}
+      </div>
+      <div><h3>Nguồn thu định kỳ</h3>
+        <ul>{data.sources.filter(source => source.rss_scheduled).map(source =>
+          <li key={source.source_id}>{source.name} · {marketNumber(source.article_count)} bài trong kho</li>)}</ul>
+      </div>
+    </div>}
+  </section>;
+}
+
+export function AdminNewsPanel({ openEtl }: { openEtl: () => void }) {
   const [offset, setOffset] = useState(0);
   const query = useQuery({ queryKey: ["admin", "news", offset], queryFn: () => adminApi.newsSources(offset),
     placeholderData: keepPreviousData, retry: false });
   const data = query.data;
   return <section className="panel admin-source-panel" aria-label="Nguồn Tin tức">
-    <PanelHeader title="Nguồn Tin tức" description="Theo dõi kho tin đã lưu, lượt thu RSS và tìm kiếm trên web."
+    <PanelHeader title="Nguồn Tin tức" description="Xem bài đã lưu theo nguồn và trạng thái tìm kiếm khi người dùng hỏi."
       busy={query.isFetching} refresh={() => void query.refetch()} />
-    <AdminRssControls csrf={csrf} />
+    <button type="button" className="secondary-button" onClick={openEtl}>Xem ETL tin tức</button>
     {query.isPending && <p role="status">Đang đọc thống kê nguồn…</p>}
     {query.isError && <ReadError label="thống kê Tin tức" />}
     {data && <>
       <div className="admin-source-summary news">
-        <div><h3>Lượt thu RSS gần nhất</h3><Status value={data.rss.status} /><Observed time={data.rss.completed_at} />
-          {data.rss.next_due_at && <small>Lịch dự kiến theo biên bản {marketTime(data.rss.next_due_at)}</small>}</div>
-        <div><h3>Kết quả thu RSS</h3><p>{marketNumber(data.rss.new_urls)} bài mới · {marketNumber(data.rss.rejected_articles)} bài bị loại</p>
-          {data.rss.warning_codes.length > 0 && <ul>{data.rss.warning_codes.map(code =>
-            <li key={code}>{warningLabels[code] ?? code}</li>)}</ul>}</div>
         <div><h3>Tìm web theo câu hỏi</h3><Status value={data.web_search.status === "unknown" && data.web_search.observed_at ? "stale" : data.web_search.status} />
           <Observed time={data.web_search.observed_at} />
           {data.web_search_providers?.length ? <ul>
@@ -215,7 +241,7 @@ export function AdminNewsPanel({ csrf }: { csrf: string }) {
           <tbody>{data.sources.map(source => <tr key={source.source_id}>
             <td><strong>{source.name}</strong></td><td>{marketNumber(source.article_count)}</td>
             <td>{marketTime(source.latest_ingested_at)}</td><td>{marketTime(source.latest_published_at)}</td>
-            <td><NewsCheck value={source.rss_worker} configured={source.rss_configured} /></td>
+            <td>{source.rss_scheduled ? <NewsCheck value={source.rss_worker} /> : <small>Không thu định kỳ</small>}</td>
             <td><NewsCheck value={source.live_rss} configured={source.rss_configured} /></td>
           </tr>)}</tbody>
         </table>
@@ -242,6 +268,26 @@ export function AdminServicesPanel() {
         <div><h3>SSI realtime</h3><Status value={data.ssi.realtime.status} /><Observed time={data.ssi.realtime.observed_at} />
           <small>Giao dịch gần nhất {marketTime(data.ssi.realtime.last_trade_at)}</small></div>
         <div><h3>Bộ đọc BCTC</h3><WorkerStatus worker={data.financial} /></div>
+        <div><h3>Prefect ETL báo cáo tài chính</h3>
+          <Status value={data.prefect.configured ? data.prefect.runner : "not_configured"} />
+          <Observed time={data.prefect.last_polled_at} />
+          {data.prefect.schedule && <small>Lịch {data.prefect.schedule.time} giờ Việt Nam · {data.prefect.schedule.enabled ? "Đang bật" : "Đang tắt"}</small>}
+          {data.prefect.schedule?.enabled && <small>Lượt kế tiếp {data.prefect.schedule.next_run_at
+            ? marketTime(data.prefect.schedule.next_run_at) : "đang chờ Prefect xếp lịch"}</small>}
+          {data.prefect.latest_run && <>
+            <small>{financialRunSources[data.prefect.latest_run.source ?? "receipt"]} gần nhất · {marketTime(data.prefect.latest_run.at)}</small>
+            <Status value={data.prefect.latest_run.state.toLowerCase()} />
+          </>}
+        </div>
+        <div><h3>Telegram</h3><Status value={data.telegram.status} /><Observed time={data.telegram.observed_at} />
+          {data.telegram.active_updates != null && <small>{marketNumber(data.telegram.active_updates)} lượt đang xử lý</small>}
+          {data.telegram.failed_updates != null && <small>{marketNumber(data.telegram.failed_updates)} lượt thất bại trong lịch sử lưu giữ</small>}
+        </div>
+        <div><h3>Worker thu RSS</h3><Status value={data.rss.status === "idle" ? "rss_idle" : data.rss.status} />
+          <Observed time={data.rss.heartbeat_at} />
+          {data.rss.interval_seconds != null && <small>Chu kỳ {marketNumber(data.rss.interval_seconds / 60)} phút</small>}
+          {data.rss.next_due_at && <small>Lượt kế tiếp dự kiến {marketTime(data.rss.next_due_at)}</small>}
+        </div>
         <div><h3>Gemini</h3><Status value={data.gemini.status} /><Observed time={data.gemini.observed_at} />
           <small>Model chính {data.gemini.model ?? "Chưa xác nhận"}</small>
           {data.gemini.config_observed_at && <small>Cấu hình ghi nhận {marketTime(data.gemini.config_observed_at)}</small>}

@@ -20,7 +20,12 @@ from typing import Any, Protocol, get_args
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.contexts.news.application.event_scope import asks_dividend_revision
-from app.contexts.news.application.planner import infer_news_mode, saved_only_news_requested
+from app.contexts.news.application.planner import (
+    explicit_web_news_requested,
+    infer_news_mode,
+    saved_only_news_requested,
+    web_news_before_saved_restriction,
+)
 from app.contexts.query.application.clarification_reply import (
     merge_clarification_reply,
     pending_clarification,
@@ -1560,12 +1565,30 @@ def _previous_news_source_mode(context: Mapping[str, Any], task) -> str | None:
     return None
 
 
-def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) -> None:
+def resolve_plan_news_source_modes(
+    plan: QueryPlan, context: Mapping[str, Any], *, request_question: str | None = None,
+) -> None:
     """Apply the user's source boundary to each News task before it can fetch."""
-    for task in plan.tasks:
-        if task.service != "news":
-            continue
-        if task.constraints.news_scope is not None:
+    news_tasks = [task for task in plan.tasks if task.service == "news"]
+    web_exceptions = [
+        web_news_before_saved_restriction(text) if len(news_tasks) > 1 else ()
+        for text in dict.fromkeys((plan.original_question, request_question))
+        if text and saved_only_news_requested(text)
+    ]
+    for task in news_tasks:
+        # A second News task may search only if the user separately requested
+        # that search. The planner's rewording alone never grants web access.
+        stated_web = explicit_web_news_requested(task.interpreted_question) and all(
+            _contains(task.interpreted_question, entity.mention)
+            or (entity.ticker and _contains(task.interpreted_question, entity.ticker))
+            for entity in task.entities
+        )
+        allowed_web = stated_web and all(
+            any(_contains(clause, task.interpreted_question) for clause in clauses)
+            for clauses in web_exceptions
+        )
+        saved_only = bool(web_exceptions) and not allowed_web
+        if task.constraints.news_scope is not None and not saved_only:
             # These scopes are server-owned. The split already applied the original
             # request's source controls before the clauses were separated.
             continue
@@ -1575,6 +1598,9 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         proposed = task.constraints.source_mode
         if context.get("snapshot_id") or context.get("as_of"):
             mode = "snapshot"
+        elif saved_only:
+            # A rewrite or live channel preference cannot widen a user restriction.
+            mode = "snapshot" if proposed == "snapshot" else "saved"
         elif saved_only_news_requested(question) or dated_archived_article_requested(question):
             mode = "saved"
         elif configured in {"live", "saved", "snapshot"}:
@@ -1590,6 +1616,34 @@ def resolve_plan_news_source_modes(plan: QueryPlan, context: Mapping[str, Any]) 
         else:
             mode = proposed
         task.constraints.source_mode = "live" if mode == "auto" else mode
+        if saved_only:
+            task.constraints.refresh = False
+
+
+def _ground_news_source_control(plan: QueryPlan, context: Mapping[str, Any]) -> None:
+    if context.get("snapshot_id"):
+        evidence = "Yêu cầu đã chọn dataset_snapshot_id."
+    elif context.get("as_of"):
+        evidence = "Yêu cầu đã chọn context.as_of."
+    elif saved_only_news_requested(plan.original_question):
+        evidence = "Câu hỏi yêu cầu chỉ đọc kho tin đã lưu."
+    elif context.get("source_mode") in {"live", "saved", "snapshot"}:
+        evidence = "Yêu cầu đã chọn chế độ nguồn News."
+    else:
+        return
+    resolve_plan_news_source_modes(plan, context)
+    for task in plan.tasks:
+        if task.service != "news" or task.constraints.news_scope is not None:
+            continue
+        for item in task.field_provenance:
+            if item.field == "constraints.source_mode":
+                item.source = "explicit_user"
+                item.evidence = (
+                    "Câu hỏi yêu cầu tra web riêng cho tác vụ này."
+                    if task.constraints.source_mode == "live"
+                    and saved_only_news_requested(plan.original_question)
+                    else evidence
+                )
 
 
 def _apply_metric_ambiguities(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
@@ -3101,6 +3155,7 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     }
     history_text = _trusted_history_text(context)
     original = plan.original_question
+    _ground_news_source_control(plan, context)
     selected = context.get("selected_report")
     selected_doc = (
         documents.get(selected.get("document_id"))
@@ -3568,6 +3623,7 @@ _SAFE_PLAN_SCHEMA_MESSAGES = frozenset({
     "Comparison scope needs at least two intervals",
     "Unspecified time cannot contain an inferred period",
     "A field cannot have contradictory duplicate provenance",
+    "Only a Market task may request a quote kind",
     "An aggregation must remain aggregate or compare",
     "Task cannot depend on itself",
     "A scalar factor requires a financial multiplication",
@@ -4500,7 +4556,15 @@ def _interpreted_plan(
         return plan if relation is None else plan.model_copy(update={"request_relation": relation})
     except ValidationError as exc:
         summary = _schema_error_summary(exc)
-        if "Relative/calendar scope needs its requested expression" in summary:
+        invalid_news_task = isinstance(tasks, list) and any(
+            len(location := item["loc"]) >= 2 and location[0] == "tasks"
+            and isinstance(index := location[1], int) and 0 <= index < len(tasks)
+            and isinstance(tasks[index], dict) and tasks[index].get("service") == "news"
+            for item in exc.errors(include_url=False, include_context=False, include_input=False)
+        )
+        if error is InterpretationError and (
+            invalid_news_task or "Relative/calendar scope needs its requested expression" in summary
+        ):
             error = QueryPlanCorrection
         raise error(f"Interpreter returned an invalid request: plan schema: {summary}") from None
     except ValueError:

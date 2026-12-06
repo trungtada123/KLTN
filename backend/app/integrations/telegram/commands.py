@@ -12,6 +12,8 @@ CommandKind = Literal[
     "prompt",
     "financial_catalog",
     "saved_news",
+    "portfolio_news",
+    "portfolio_agent",
     "status",
     "source",
     "chart",
@@ -83,6 +85,7 @@ class CommandResult:
     menu_section: MenuSection | None = None
     pending_command: str | None = None
     news_mode: Literal["live"] | None = None
+    news_days: int | None = None
 
 
 def _error(command: str, usage: str) -> CommandResult:
@@ -103,14 +106,18 @@ def standalone_quote(text: str) -> CommandResult | None:
     return None
 
 
-def _query(command: str, text: str, *, force_refresh: bool = False) -> CommandResult:
+def _query(
+    command: str, text: str, *, force_refresh: bool = False,
+    news_mode: Literal["live"] | None = None,
+) -> CommandResult:
     normalized = text.strip()
     if not normalized:
         return _error(command, f"Hãy nhập nội dung sau {command}.")
     if len(normalized) > _MAX_QUERY_LENGTH:
         return _error(command, "Câu hỏi quá dài. Vui lòng rút gọn dưới 4.000 ký tự.")
     return CommandResult(
-        kind="query", command=command, query=normalized, force_refresh=force_refresh
+        kind="query", command=command, query=normalized, force_refresh=force_refresh,
+        news_mode=news_mode,
     )
 
 
@@ -151,8 +158,16 @@ def parse_command(text: str) -> CommandResult:
         return CommandResult(kind="status" if command == "/status" else "source", command=command)
     if command == "/portfolio":
         if argument:
-            return _error(command, "Dùng /portfolio để xem Danh mục SSI.")
+            return CommandResult(kind="portfolio_agent", command=command, query=argument)
         return CommandResult(kind="menu", command=command, menu_section="portfolio")
+    if command == "/portfolio_news":
+        if argument and (not re.fullmatch(r"[1-9]\d?", argument) or int(argument) > 30):
+            return _error(
+                command, "Dùng /portfolio_news hoặc /portfolio_news 14 để xem tin theo số ngày.",
+            )
+        return CommandResult(kind="portfolio_news", command=command, news_days=int(argument or "7"))
+    if command == "/portfolio_agent":
+        return CommandResult(kind="portfolio_agent", command=command)
     if command == "/cancel":
         if argument:
             return _error(command, "Dùng /cancel để dừng câu hỏi đang chạy.")
@@ -259,7 +274,9 @@ def parse_command(text: str) -> CommandResult:
         return _query(command, "So sánh " + ", ".join(tokens))
 
     if command == "/news":
-        mode, _, value = argument.partition(" ")
+        parts = argument.split(maxsplit=1)
+        mode = parts[0] if parts else ""
+        value = parts[1] if len(parts) > 1 else ""
         mode = mode.casefold()
         if mode in {"saved", "live"}:
             if not value.strip():
@@ -273,11 +290,10 @@ def parse_command(text: str) -> CommandResult:
                 if not symbol:
                     return _error(command, "Dùng /news saved FPT để xem tin đã lưu của một mã.")
                 return CommandResult(kind="saved_news", command=command, ticker=symbol)
-            if symbol:
-                return CommandResult(
-                    kind="query", command=command, news_mode="live",
-                    query=f"Tìm trên web giúp tôi các tin tức mới nhất về {symbol}.",
-                )
+            return _query(
+                command, f"Tìm trên web giúp tôi các tin tức mới nhất về {symbol or value}.",
+                news_mode="live",
+            )
         question = argument or "Tin tức thị trường chứng khoán Việt Nam mới nhất"
         if not re.search(r"\b(?:news|tin|tức|tuc|báo|bao)\b", question, re.IGNORECASE):
             question = f"Tin tức mới nhất về {question}"

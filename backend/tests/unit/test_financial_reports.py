@@ -168,6 +168,27 @@ def ask(client, question="clear", headers=OWNER, **other):
     )
 
 
+@pytest.mark.parametrize("scope_label", ["riêng", "công ty mẹ"])
+def test_parent_disclosure_remains_selectable_from_normal_api_catalog(demo, scope_label):
+    client, _, settings, startups = demo
+    path = (
+        settings.financial_reports_bundle
+        / "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
+    )
+    manifest = json.loads(path.read_text(encoding="utf8"))
+    manifest["documents"][DOC]["display_name"] = "HPG · Báo cáo công ty mẹ 6 tháng 2025"
+    manifest["documents"][DOC]["disclosure"] = {"source": "cafef", "report_scope": "parent"}
+    path.write_text(json.dumps(manifest), encoding="utf8")
+    response = client.get(BASE, headers=OWNER)
+    assert response.status_code == 200
+    documents = response.json()["documents"]
+    assert documents[0]["catalog_scope"] == "separate"
+    assert select_report(documents, f"Theo BCTC {scope_label} HPG 6 tháng 2025", None) == (
+        DOC, False, None,
+    )
+    assert not startups
+
+
 @pytest.mark.parametrize(("proof_status", "expected_date"), [
     ("valid", "2025-06-30"),
     ("explicit_date", "2025-03-31"),

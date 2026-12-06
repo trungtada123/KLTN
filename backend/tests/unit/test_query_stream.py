@@ -162,6 +162,7 @@ def test_discovery_limits_are_visible_while_stored_evidence_is_used(
     client, _, _ = news_client
     settings = Settings(
         news_mode="live",
+        news_retrieval="bm25",
         llm_enabled=False,
         ssi_live_enabled=False,
         news_artifact_dir=str(tmp_path / "artifacts"),

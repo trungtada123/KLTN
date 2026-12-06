@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.price_request import parse_price_request
-from app.contexts.market.infrastructure.fixture_provider import UNIVERSE
+from app.contexts.market.infrastructure.fixture_provider import INSTRUMENT_CATALOG
 from app.contexts.news.application.disclosure_intent import (
     corporate_disclosure_requested,
     dividend_time_is_event_schedule,
@@ -22,6 +22,7 @@ from app.contexts.news.application.research_intent import (
 )
 from app.contexts.news.application.search_focus import bind_scoped_event
 from app.contexts.news.domain.models import NewsQuery, NewsQueryFocus, NewsWindowBasis
+from app.contexts.news.infrastructure.sources import requested_media_sources
 
 VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _DEFAULT_WINDOW = timedelta(days=7)
@@ -39,7 +40,7 @@ def _slug(value: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", _fold(value)))
 
 
-_UNIVERSE_ROWS = tuple(UNIVERSE)
+_UNIVERSE_ROWS = INSTRUMENT_CATALOG
 _TICKER_NAMES = {ticker.upper(): name for ticker, _exchange, name, _sector in _UNIVERSE_ROWS}
 _TICKER_NAMES.update({
     "BSR": "Lọc hóa dầu Bình Sơn",
@@ -64,6 +65,7 @@ _COMPANY_ALIASES.update(
         "nha thuoc long chau": "FRT",
         "hcm securities": "HCM",
         "vietcombank": "VCB",
+        "vndirect": "VND",
         "ngoai thuong": "VCB",
         "ngan hang ngoai thuong viet nam": "VCB",
         "hoa phat": "HPG",
@@ -287,10 +289,40 @@ def is_catalog_ticker(value: str) -> bool:
     return value.upper() in _TICKER_NAMES
 
 
+_VND_TOKEN = re.compile(r"(?<![A-Za-z0-9])VND(?![A-Za-z0-9])", re.IGNORECASE)
+_VND_INSTRUMENT_PREFIX = re.compile(
+    r"\b(?:ma(?: co phieu| chung khoan)?|co phieu|chung khoan|ticker|stock|shares|equity)"
+    r"[\s:(-]+$"
+)
+_VND_INSTRUMENT_SUFFIX = re.compile(r"^[\s:(-]+(?:stock|shares?|ticker|equity|co phieu)\b")
+_VND_RATE_OR_CURRENCY_PREFIX = re.compile(
+    r"\b(?:lai suat(?: cho vay| tien gui| huy dong| lien ngan hang| qua dem)?"
+    r"|ty gia|ngoai hoi|tien te|tien gui|dong tien|tien dong|dong|noi te|bang"
+    r"|(?:nguon )?von|(?:nhu cau )?su dung|nhu cau|(?:usd|eur|ngoai te) sang"
+    r"|(?:interest|deposit|lending|exchange) rates?|currency)\s*$"
+)
+_OTHER_CURRENCY = r"(?:usd|eur|gbp|jpy|cny|krw|thb|sgd|hkd|aud|cad|chf)"
+_VND_CURRENCY_PAIR_SUFFIX = re.compile(
+    r"^\s*(?:[/–-]\s*|(?:(?:tang(?: gia)?|giam(?: gia)?|manh|yeu|len gia|mat gia)"
+    rf"(?: hon)?\s+)?(?:so voi|voi|against)\s+){_OTHER_CURRENCY}\b"
+)
+_VND_CURRENCY_PAIR_PREFIX = re.compile(rf"\b{_OTHER_CURRENCY}\s*[/–-]\s*$")
+
+
 def _is_vnd_currency_occurrence(question: str, start: int, end: int) -> bool:
-    before = _slug(question[max(0, start - 64) : start])
-    after = _slug(question[end : end + 64])
-    if re.match(r"\s*\d", question[end : end + 64]):
+    prefix = _fold(question[max(0, start - 64) : start])
+    suffix = _fold(question[end : end + 64])
+    if _VND_INSTRUMENT_PREFIX.search(prefix) or _VND_INSTRUMENT_SUFFIX.match(suffix):
+        return False
+    if any((
+        _VND_RATE_OR_CURRENCY_PREFIX.search(prefix),
+        _VND_CURRENCY_PAIR_PREFIX.search(prefix),
+        _VND_CURRENCY_PAIR_SUFFIX.match(suffix),
+    )):
+        return True
+    before = _slug(prefix)
+    after = _slug(suffix)
+    if re.match(r"\s*\d", suffix):
         return True
     if re.search(r"\d[\d.,]*(?:\s*(?:billion|million|bn|mn|ty|trieu))?\s*$", before):
         return True
@@ -303,6 +335,14 @@ def _is_vnd_currency_occurrence(question: str, start: int, end: int) -> bool:
     return bool(re.match(r"\s*(?:currency|denominated|equivalent|balance|value)\b", after))
 
 
+def has_vnd_currency_mention(text: str) -> bool:
+    """Check whether the text uses VND as a currency at least once."""
+    return any(
+        _is_vnd_currency_occurrence(text, match.start(), match.end())
+        for match in _VND_TOKEN.finditer(text)
+    )
+
+
 def _is_explicit_vnd_instrument(question: str, start: int, end: int) -> bool:
     context = _slug(question[max(0, start - 48) : end + 48])
     return bool(
@@ -310,6 +350,13 @@ def _is_explicit_vnd_instrument(question: str, start: int, end: int) -> bool:
             r"\b(?:stock|shares|share|ticker|listed|equity|co phieu|ma chung khoan)\b",
             context,
         )
+    )
+
+
+def _has_local_instrument_cue(text: str, start: int, end: int) -> bool:
+    return bool(
+        _VND_INSTRUMENT_PREFIX.search(_fold(text[max(0, start - 64):start]))
+        or _VND_INSTRUMENT_SUFFIX.match(_fold(text[end:end + 64]))
     )
 
 
@@ -330,7 +377,7 @@ def _extract_entities(
     )
     hcm_city_mention = bool(
         re.search(
-            r"\b(?:tp|thanh pho)\s+(?:ho chi minh|hcm)\b|"
+            r"(?:\b|(?<=\d))(?:tp|thanh pho)\s+(?:ho chi minh\b|hcm)|"
             r"\bho chi minh(?: city)?\b|\bhcm city\b|\btphcm\b",
             folded,
         )
@@ -341,6 +388,13 @@ def _extract_entities(
     standalone_hcm = re.search(r"(?<!tp )(?<!thanh pho )\bhcm\b(?! city)", folded)
     suppress_hcm = hcm_city_mention and not (hcm_securities_mention or standalone_hcm)
     tickers: list[str] = []
+    currency_article = not user_query and has_vnd_currency_mention(question)
+
+    def exclude_vnd(start: int, end: int) -> bool:
+        return _is_vnd_currency_occurrence(question, start, end) or (
+            currency_article and not _has_local_instrument_cue(question, start, end)
+        )
+
     supplied = (context_ticker or "").strip().upper()
     preferred = _known_ticker(supplied)
     if not preferred and re.fullmatch(r"[A-Z][A-Z0-9]{2,5}", supplied):
@@ -350,14 +404,11 @@ def _extract_entities(
     if preferred and not (
         (preferred == "FPT" and suppress_parent_fpt) or (preferred == "HCM" and suppress_hcm)
     ):
-        vnd_mentions = list(
-            re.finditer(r"(?<![A-Za-z0-9])VND(?![A-Za-z0-9])", question, re.IGNORECASE)
-        )
+        vnd_mentions = list(_VND_TOKEN.finditer(question))
         if preferred != "VND" or not (
             vnd_mentions
             and all(
                 _is_vnd_currency_occurrence(question, match.start(), match.end())
-                and not _is_explicit_vnd_instrument(question, match.start(), match.end())
                 for match in vnd_mentions
             )
         ):
@@ -370,6 +421,13 @@ def _extract_entities(
     flags = re.IGNORECASE if user_query else 0
     for match in re.finditer(ticker_pattern, question, flags):
         candidate = _known_ticker(match.group(0))
+        if candidate == "CEO" and not (
+            folded == "ceo" and user_query
+            or re.search(r"\b(?:tap doan ceo|ceo group)\b", folded)
+            or _VND_INSTRUMENT_PREFIX.search(_fold(question[:match.start()]))
+            or _VND_INSTRUMENT_SUFFIX.match(_fold(question[match.end():]))
+        ):
+            continue
         if (
             candidate in AMBIGUOUS_TICKER_WORDS
             and not match.group(0).isupper()
@@ -380,7 +438,7 @@ def _extract_entities(
             continue
         if candidate == "HCM" and suppress_hcm:
             continue
-        if candidate == "VND" and _is_vnd_currency_occurrence(question, match.start(), match.end()):
+        if candidate == "VND" and exclude_vnd(match.start(), match.end()):
             continue
         if candidate:
             tickers.append(candidate)
@@ -393,9 +451,7 @@ def _extract_entities(
             continue
         if candidate == "HCM" and suppress_hcm:
             continue
-        if candidate == "VND" and _is_vnd_currency_occurrence(
-            question, match.start(1), match.end(1)
-        ):
+        if candidate == "VND" and exclude_vnd(match.start(1), match.end(1)):
             continue
         if candidate:
             tickers.append(candidate)
@@ -411,10 +467,10 @@ def _extract_entities(
         if pattern.search(issuer_text):
             tickers.append(ticker)
 
-    for match in re.finditer(r"(?<![A-Za-z0-9])vnd(?![A-Za-z0-9])", question, re.IGNORECASE):
+    for match in _VND_TOKEN.finditer(question):
         if _is_explicit_vnd_instrument(
             question, match.start(), match.end()
-        ) and not _is_vnd_currency_occurrence(question, match.start(), match.end()):
+        ) and not exclude_vnd(match.start(), match.end()):
             tickers.append("VND")
 
     topics: list[str] = []
@@ -540,6 +596,10 @@ def _historical_month_bounds(question: str, as_of: datetime) -> tuple[datetime, 
 
 
 _NEWS_DATE = r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4})(?!\d)"
+_COMPACT_NEWS_RANGE = re.compile(
+    r"(?<![\d/-])(\d{1,2})(?:/(\d{1,2}))?\s*(?:den|toi|[-–—])\s*(?:ngay\s+)?"
+    r"(\d{1,2})/(\d{1,2})/(\d{4})(?![\d/-])"
+)
 
 
 def _parsed_news_dates(question: str) -> list[date]:
@@ -561,8 +621,24 @@ def news_knowledge_boundary(day: date, clock: datetime) -> datetime:
     return min(clock, next_day.astimezone(UTC) - timedelta(microseconds=1))
 
 
-def news_requested_day(question: str) -> date | None:
+def news_compact_date_range(question: str) -> tuple[date, date] | None:
+    """Resolve a shared month/year in a Vietnamese publication or activity range."""
     if dividend_time_is_event_schedule(question) or news_knowledge_day(question):
+        return None
+    match = _COMPACT_NEWS_RANGE.search(_fold(question))
+    if not match:
+        return None
+    first, first_month, last, last_month, year = match.groups()
+    start = date(int(year), int(first_month or last_month), int(first))
+    end = date(int(year), int(last_month), int(last))
+    if end < start:
+        raise ValueError("The requested news date range ends before it starts.")
+    return start, end
+
+
+def news_requested_day(question: str) -> date | None:
+    if (dividend_time_is_event_schedule(question) or news_knowledge_day(question)
+            or news_compact_date_range(question)):
         return None
     dates = _parsed_news_dates(question)
     return dates[0] if len(dates) == 1 else None
@@ -608,9 +684,10 @@ def _date_bounds(
         [] if dividend_time_is_event_schedule(question) or news_knowledge_day(question)
         else _parsed_news_dates(question)
     )
+    date_range = news_compact_date_range(question)
     has_range_phrase = any(term in text for term in (" tu ", " den ", " to ", "between ", " from "))
-    if len(parsed_dates) >= 2 and has_range_phrase:
-        start_day, end_day = parsed_dates[0], parsed_dates[1]
+    if date_range or (len(parsed_dates) >= 2 and has_range_phrase):
+        start_day, end_day = date_range or parsed_dates[:2]
         if end_day < start_day:
             raise ValueError("The requested news date range ends before it starts.")
         start_local = datetime.combine(start_day, time.min, tzinfo=VIETNAM_TZ)
@@ -657,6 +734,9 @@ def _date_bounds(
         end_local = datetime.combine(this_monday, time.min, tzinfo=VIETNAM_TZ)
         return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
 
+    if reporting_quarter := news_saved_reporting_quarter(question):
+        start_local = datetime.combine(reporting_quarter[0], time.min, tzinfo=VIETNAM_TZ)
+        return min(start_local.astimezone(UTC), as_of), as_of, True
     if period_text:
         # Unknown explicit period values stay bounded to the default lane but are
         # marked explicit, so retrieval cannot widen a user-selected filter.
@@ -669,7 +749,8 @@ _ROLLING_NEWS_HOURS = re.compile(
 )
 _NEWS_PUBLICATION_FRAMING = re.compile(
     r"\b(?:dang (?:dung )?(?:ngay|hom nay|hom qua|trong)"
-    r"(?! (?:ky|nhap))|(?:published|posted) (?:on|between|today|yesterday))\b"
+    r"(?! (?:ky|nhap))|theo ngay (?:cong bo|dang(?! (?:ky|nhap)))"
+    r"|(?:published|posted) (?:on|between|today|yesterday))\b"
 )
 _NEWS_UPDATE_FRAMING = re.compile(
     r"\b(?:bai (?:bao |viet )?(?:moi |vua )?(?:cap nhat|dinh chinh)"
@@ -701,6 +782,10 @@ def news_window_basis(question: str, *, explicit: bool) -> NewsWindowBasis:
 _SAVED_NEWS_PHRASES = (
     r"\b(?:da luu|duoc luu|trong kho(?: tin)?|kho tin|thu vien(?: tin)?|"
     r"saved(?: only)?|stored(?: only)?)\b"
+)
+_SAVED_REPORTING_QUARTER = re.compile(
+    r"\b(?:ket qua(?: kinh doanh)?|bao cao(?: tai chinh)?|bctc|doanh thu|loi nhuan)"
+    r"\s+(?:cua\s+)?quy\s+([1-4]|iv|iii|ii|i)\s*(?:[/–-]\s*|nam\s+)?(20\d{2})\b"
 )
 _LIVE_NEWS_PHRASES = r"\b(?:live|moi nhat|cap nhat|latest|up to date|fresh)\b"
 _NEWS_SOURCE_CONTEXT = re.compile(
@@ -782,6 +867,32 @@ def explicit_web_news_requested(question: str) -> bool:
     """Recognize a direct web request apart from words about recency."""
     source_text = _news_source_intent_text(question)
     return bool(_EXPLICIT_WEB_NEWS.search(source_text) and not _SAVED_NEWS_ONLY.search(source_text))
+
+
+def web_news_before_saved_restriction(question: str) -> tuple[str, ...]:
+    """Keep separate explicit web requests that precede an archive restriction."""
+    clauses = []
+    for clause in _NEWS_SOURCE_BOUNDARY.split(question):
+        if saved_only_news_requested(clause):
+            break
+        if explicit_web_news_requested(clause):
+            clauses.append(clause)
+    return tuple(clauses)
+
+
+def news_saved_reporting_quarter(question: str) -> tuple[date, date] | None:
+    """A reporting quarter may be discussed in a story published after it closes."""
+    folded = _fold(question)
+    if not re.search(_SAVED_NEWS_PHRASES, _slug(question)) or explicit_web_news_requested(question):
+        return None
+    match = _SAVED_REPORTING_QUARTER.search(folded)
+    if not match:
+        return None
+    label, year_text = match.groups()
+    quarter = int(label) if label.isdecimal() else ("i", "ii", "iii", "iv").index(label) + 1
+    year = int(year_text)
+    month = quarter * 3
+    return date(year, month - 2, 1), date(year, month, calendar.monthrange(year, month)[1])
 
 
 def resolve_news_mode(
@@ -912,6 +1023,7 @@ def plan_news_query(
         tickers=tickers,
         topics=topics,
         keywords=keywords,
+        source_ids=requested_media_sources(question),
         as_of=as_of,
         window_start=window_start,
         window_end=window_end,

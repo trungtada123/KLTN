@@ -64,7 +64,7 @@ RSS chỉ phủ vài ngày; lịch sử dài hơn phải thu thập dần hoặc
 
 ## Cấu hình
 
-Các biến `NEWS_*` có trong `.env.example`. `NEWS_RETRIEVAL=bm25` là mặc định. `NEWS_SEARXNG_URL` có thể để trống nếu chỉ muốn RSS. `NEWS_LLM_RANKING=true` chỉ dùng gateway đã được cấu hình để sắp xếp ID của các đoạn đã lưu; model không được tạo URL, ngày hay tin mới. Khi gateway/model/search lỗi, trả bằng chứng đã có cùng warning.
+Các biến `NEWS_*` có trong `.env.example`. Mặc định `NEWS_RETRIEVAL=semantic` dùng Gemini xếp hạng các bài đã lưu. Truy vấn thường lọc theo nguồn, mã cổ phiếu và mốc thời gian trước khi xếp hạng, không loại bài theo từ khóa chủ đề. Lượt xếp hạng lấy tối đa 32 bài đủ điều kiện, ưu tiên bài mới khi vượt giới hạn và ghi rõ số ứng viên trong trace. Gateway chỉ trả ID đã có. Khi xếp hạng không khả dụng, hệ thống báo giới hạn và yêu cầu có bằng chứng trước khi trả lời. Có thể đặt `NEWS_RETRIEVAL=bm25` để chạy đối chứng cũ. `NEWS_SEARXNG_URL` có thể để trống nếu chỉ muốn RSS.
 
 Adapter nâng cao hỗ trợ `dense`, `hybrid` (BM25 + dense qua RRF), `hybrid_reranker`; `NEWS_USE_QDRANT=true` dùng Qdrant của profile full. Qdrant query luôn hạn chế vào ID đã qua bộ lọc thời gian và truy vấn. Mô hình chỉ đọc cache local; không tự tải weights khi người dùng hỏi. Cài `uv sync --project backend --extra research --extra news --extra dev`, chuẩn bị model cache riêng và benchmark trước khi bật. CPU là mặc định; GPU 4 GB cần batch nhỏ và không giữ nhiều mô hình nặng đồng thời.
 

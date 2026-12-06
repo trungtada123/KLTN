@@ -32,4 +32,4 @@ try {
     & $taskPnpm.Source install --frozen-lockfile
     if ($LASTEXITCODE -ne 0) { throw 'Locked frontend dependency installation failed.' }
 } finally { Pop-Location }
-Write-Host 'Setup complete. Configure SSI_FCDATA_API_KEY and SSI_FCDATA_API_SECRET in .env, then run .\Start.ps1.'
+Write-Host 'Setup complete. Configure SSI_FCDATA_API_KEY and SSI_FCDATA_API_SECRET in .env, then run .\Start.ps1 -DisableFinancialReports for Market, or configure the financial worker before enabling it.'

@@ -279,6 +279,7 @@ class NewsQuery(BaseModel):
     tickers: list[str] = Field(default_factory=list)
     topics: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
+    source_ids: tuple[str, ...] = ()
     as_of: datetime
     window_start: datetime
     window_end: datetime
@@ -297,6 +298,7 @@ class NewsQuery(BaseModel):
     compare_previous: bool = False
     unverified_hints: list[str] = Field(default_factory=list)
     search_focus: NewsQueryFocus | None = None
+    semantic_ranking: bool = False
 
     @field_validator("as_of", "window_start", "window_end", mode="after")
     @classmethod

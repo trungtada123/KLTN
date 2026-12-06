@@ -1,9 +1,7 @@
 use_default_settings:
   engines:
     keep_only:
-      - duckduckgo
-      - google
-      - google news
+      - bing news
 
 general:
   instance_name: FinAgent News Discovery
@@ -24,10 +22,9 @@ server:
   image_proxy: false
 
 engines:
-  - name: duckduckgo
+  # The publisher feeds remain independent of this secondary search channel.
+  # The former three engines returned access denied or CAPTCHA on this profile.
+  - name: bing news
     disabled: false
-  - name: google
-    disabled: false
-  - name: google news
-    disabled: false
+    categories: [general, news]
 

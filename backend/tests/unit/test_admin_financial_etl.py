@@ -143,9 +143,9 @@ def test_schedule_status_separates_worker_and_receipt_and_filters_secrets(enviro
     assert data["runner"] == "ready"
     assert data["schedule"] == {
         "time": "20:00", "enabled": True, "timezone": "Asia/Ho_Chi_Minh",
-        "next_run_at": (now + timedelta(hours=10)).isoformat(),
+        "next_run_at": (now + timedelta(hours=10)).isoformat(), "scan_only": False,
     }
-    assert data["latest_run"] == {"state": "failed", "at": now.isoformat()}
+    assert data["latest_run"] == {"state": "failed", "at": now.isoformat(), "source": "deployment"}
     assert data["latest_result"] == "work_pending" and data["latest_result_at"] == now.isoformat()
     assert data["ready_for_processing"] == 1
     assert data["last_collection"] == {
@@ -401,6 +401,7 @@ def test_operator_schedule_update_confirms_prefect_and_records_before_after(envi
     assert response.status_code == 200
     assert response.json() == {
         "enabled": False, "time": "21:17", "timezone": "Asia/Ho_Chi_Minh", "next_run_at": None,
+        "scan_only": False,
     }
     with Session(engine) as db:
         row = db.scalar(select(AdminAuditRecord).where(AdminAuditRecord.outcome == "applied"))

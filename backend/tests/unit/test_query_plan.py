@@ -1,9 +1,17 @@
 """Contract tests with a fake transport; these are not AI-accuracy measurements."""
 
 import json
+from copy import deepcopy
 
 import pytest
-from app.contexts.query.application.query_plan import PLAN_VERSION, QueryPlan, TimeScope
+from app.contexts.query.application.query_plan import (
+    PLAN_VERSION,
+    QueryPlan,
+    SourceConstraints,
+    TaskParameters,
+    TimeInterval,
+    TimeScope,
+)
 from app.contexts.query.infrastructure.query_interpreter import (
     QUERY_PLAN_PROVIDER_SCHEMA,
     QUERY_PLAN_RESPONSE_SCHEMA,
@@ -1092,3 +1100,117 @@ async def test_news_verification_recency_and_timeline_intents_remain_distinct(
     assert plan.tasks[0].operation == operation
     assert plan.tasks[0].time_scope.kind == kind
     assert plan.tasks[0].unverified_hints == hints
+
+MALFORMED_NORMALIZATION_SLOTS = [
+    pytest.param({"metrics": [42]}, ("metrics", 0), id="numeric-indicator-metric"),
+    pytest.param({"metrics": 42}, ("metrics",), id="numeric-metrics-container"),
+    pytest.param({"metrics": None}, ("metrics",), id="null-metrics-container"),
+    pytest.param({"metrics": {"rsi14": 1}}, ("metrics",), id="mapping-metrics-container"),
+    pytest.param({"parameters": [42]}, ("parameters",), id="list-parameters"),
+    pytest.param({"parameters": None}, ("parameters",), id="null-parameters"),
+    pytest.param({"time_scope": [42]}, ("time_scope",), id="list-time-scope"),
+    pytest.param({"time_scope": None}, ("time_scope",), id="null-time-scope"),
+    pytest.param(
+        {"time_scope": {"intervals": 42}}, ("time_scope", "intervals"), id="numeric-intervals"
+    ),
+    pytest.param(
+        {"time_scope": {"intervals": [42]}}, ("time_scope", "intervals", 0), id="numeric-interval"
+    ),
+    pytest.param({"constraints": [42]}, ("constraints",), id="list-constraints"),
+    pytest.param({"operation": []}, ("operation",), id="list-operation"),
+    pytest.param({"quote_kind": []}, ("quote_kind",), id="list-quote-kind"),
+    pytest.param({"time_scope": {"kind": []}}, ("time_scope", "kind"), id="list-scope-kind"),
+    pytest.param(
+        {"constraints": {"topics": 42}}, ("constraints", "topics"), id="numeric-news-topics"
+    ),
+    pytest.param(
+        {"constraints": {"topics": [{}]}}, ("constraints", "topics", 0), id="mapping-news-topic"
+    ),
+]
+
+
+@pytest.mark.parametrize("changes,field_path", MALFORMED_NORMALIZATION_SLOTS)
+@pytest.mark.parametrize(
+    "service,operation",
+    [("market", "indicator"), ("financial", "lookup"), ("news", "latest")],
+)
+def test_malformed_normalization_slots_are_typed_validation_errors(
+    changes, field_path, service, operation
+):
+    raw = market_task(service=service, operation=operation, metrics=["rsi14"])
+    raw.update(changes)
+    original = deepcopy(raw)
+    with pytest.raises(ValidationError) as error:
+        QueryPlan.model_validate({**payload(tasks=[raw]), "original_question": "request"})
+    assert any(item["loc"] == ("tasks", 0, *field_path) for item in error.value.errors())
+    assert raw == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes,field_path", MALFORMED_NORMALIZATION_SLOTS)
+async def test_interpreter_rejects_malformed_normalization_slots(changes, field_path):
+    task = market_task(operation="indicator", metrics=["rsi14"])
+    task.update(changes)
+    with pytest.raises(InterpretationError, match="invalid request"):
+        await interpret_question("RSI AAA", CONTEXT, "owner", FakeGateway(payload(tasks=[task])))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"operation": "quote", "metrics": ["close"], "quote_kind": []},
+        {"operation": "compare", "time_scope": {"kind": []}},
+        {"parameters": {"period": []}},
+        {
+            "service": "news", "operation": "compare_previous_read",
+            "constraints": {"compare_previous": True}, "time_scope": {"kind": []},
+        },
+    ],
+)
+def test_unhashable_scalar_slots_cannot_crash_matching_normalization_branches(changes):
+    raw = market_task(operation="indicator", metrics=["rsi14"])
+    raw.update(changes)
+    with pytest.raises(ValidationError):
+        QueryPlan.model_validate({**payload(tasks=[raw]), "original_question": "request"})
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_canonicalization_accepts_typed_models_and_tuple_sequences(typed):
+    parameters = {"period": 14}
+    scope = {"kind": "latest_available"}
+    constraints = {"table": "market_features", "column": "rsi14"}
+    raw = market_task(
+        operation="indicator", metrics=("rsi14",),
+        parameters=TaskParameters(**parameters) if typed else parameters,
+        time_scope=TimeScope(**scope) if typed else scope,
+        constraints=SourceConstraints(**constraints) if typed else constraints,
+    )
+    result = QueryPlan.model_validate({**payload(tasks=[raw]), "original_question": "request"})
+    task = result.tasks[0]
+    assert task.metrics == ["rsi"]
+    assert task.parameters.period == 14
+    assert task.constraints.table is None
+    assert task.constraints.column is None
+    task.time_scope = TimeScope(kind="date", date="2024-02-09")
+    assert isinstance(task.parameters, TaskParameters)
+    assert isinstance(task.constraints, SourceConstraints)
+    financial = market_task(
+        service="financial", operation="fundamental",
+        parameters=TaskParameters(), time_scope=TimeScope(), constraints=SourceConstraints(),
+    )
+    result = QueryPlan.model_validate(
+        {**payload(tasks=[financial]), "original_question": "request"}
+    )
+    assert result.tasks[0].operation == "lookup"
+    news = market_task(
+        service="news", operation="latest", metrics=("earnings",),
+        constraints={"topics": ("results",)},
+    )
+    result = QueryPlan.model_validate({**payload(tasks=[news]), "original_question": "request"})
+    assert result.tasks[0].constraints.topics == ["results", "earnings"]
+    previous = market_task(
+        operation="return", parameters={"baseline": "previous_trading_session"},
+        time_scope={"kind": "comparison", "intervals": (TimeInterval(date="2024-02-09"),)},
+    )
+    result = QueryPlan.model_validate({**payload(tasks=[previous]), "original_question": "request"})
+    assert result.tasks[0].time_scope.kind == "date"

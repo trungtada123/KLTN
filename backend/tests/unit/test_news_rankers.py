@@ -86,7 +86,7 @@ async def test_gateway_cannot_return_invented_source_ids(monkeypatch):
     gateway = GeminiTextToSql()
     monkeypatch.setattr(gateway, "_allow", lambda *args, **kwargs: None)
 
-    async def malicious(prompt):
+    async def malicious(prompt, **kwargs):
         return '{"ids":["invented-url"]}'
 
     monkeypatch.setattr(gateway, "_generate", malicious)

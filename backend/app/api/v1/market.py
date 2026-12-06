@@ -462,7 +462,10 @@ async def ssi_ohlc(
     try:
         client = SsiFcDataClient(token)
         payload = await client.ohlc(ticker, start, end, normalized_timeframe)
-        bars = normalize_ohlc(payload, ticker=ticker, available_at=datetime.now(UTC))
+        if isinstance(payload, dict) and payload.get("code") == 204 and payload.get("data") == []:
+            bars = []
+        else:
+            bars = normalize_ohlc(payload, ticker=ticker, available_at=datetime.now(UTC))
     except SsiPayloadError as exc:
         raise HTTPException(status_code=502, detail="SSI OHLC response is invalid") from exc
     except Exception as exc:
@@ -572,8 +575,9 @@ def quotes() -> dict[str, object]:
         result["channel"] = (
             "realtime_fixture" if provider.provider_name == "fixture" else "realtime"
         )
-        result["freshness"] = provider.as_of
-        result["events"] = [asdict(provider.latest(item["ticker"])) for item in result["items"]]
+        events = [provider.latest(item["ticker"]) for item in result["items"]]
+        result["freshness"] = max((event.available_at for event in events), default=None)
+        result["events"] = [asdict(event) for event in events]
         return result
     except (LookupError, IndexError, SQLAlchemyError) as exc:
         raise HTTPException(status_code=503, detail="market snapshot is not ready") from exc

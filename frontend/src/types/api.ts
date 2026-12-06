@@ -29,13 +29,20 @@ export type FullMarketItem = {
   rejected_count?:number;
   price: number | null; volume: number | null; event_time: string | null;
   available_at: string | null; channel: string | null; change_pct: number | null;
+  change_reference_pct: number | null;
 };
 export type FullMarketList = {items: FullMarketItem[]; total: number; offset:number;limit:number;universe_id:string|null};
 export type FullMarketHistory = {ticker:string;company_name:string;exchange:string;asset_type:string;
   history_status:string;error_code:string|null;last_success_at:string|null;revision_id:string|null;
   quality?:{rejected_count?:number;status?:string;reason?:string};
-  quote:Pick<FullMarketItem,'price'|'volume'|'event_time'|'available_at'|'channel'|'change_pct'>;
-  bars:MarketBar[];technicals:Record<string,number|null>|null;technical_as_of:string|null;note:string};
+  quote:Pick<FullMarketItem,'price'|'volume'|'event_time'|'available_at'|'channel'|'change_pct'|'change_reference_pct'> & {
+    reference_price: number | null; previous_close: number | null; previous_close_date: string | null;
+    change_previous_close_pct: number | null;
+  };
+  bars:MarketBar[];technicals:Record<string,number|null>|null;technical_as_of:string|null;note:string;
+  technical_version:string|null;
+  liquidity_20:{trading_date:string;session_volume:number;average_previous_20:number;relative_volume:number|null}|null;
+};
 export type MarketEtlRun = {
   id: string; provider: string; status: string; started_at: string; finished_at: string | null;
   requested_start: string; requested_end: string; requested_tickers: string[];
@@ -45,6 +52,37 @@ export type MarketEtlRun = {
 };
 
 export type QueryResponse = {
+  portfolio?: {
+    insight?: string;
+    model?: string;
+    plan?: {
+      scope: "all" | "top" | "ticker";
+      intents: string[];
+      news_days: number;
+      market_metric?: string;
+      financial_metric?: string;
+    };
+    status: "complete" | "partial" | "clarify" | "source_limited" | "unavailable";
+    answer: string;
+    source?: "live" | "saved";
+    as_of?: string;
+    notice?: string;
+    news?: {
+      status: "ready" | "empty" | "unavailable";
+      holding_count?: number;
+      reviewed_count?: number;
+      window_start?: string;
+      window_end?: string;
+      items: Array<{
+        title: string;
+        url: string;
+        source: string;
+        published_at: string;
+        tickers: string[];
+        evidence?: string;
+      }>;
+    };
+  };
   trace_id: string;
   status: "success" | "partial" | "insufficient_evidence" | "error" | string;
   answer: string;
@@ -157,7 +195,8 @@ export type NewsEvidence = {
 
 export type QueryProgressEvent = {
   sequence: number;
-  stage: "routing" | "general" | "news_storage" | "news_discovery" | "news_verification" | "market" | "financial" | "synthesis" | "trace";
+  stage: "routing" | "general" | "news_storage" | "news_discovery" | "news_verification" | "market" | "financial" | "synthesis" | "trace"
+    | "portfolio_plan" | "portfolio" | "portfolio_news" | "portfolio_synthesis";
   state: "running" | "completed" | "warning";
   label: string;
   detail?: string;
@@ -259,7 +298,7 @@ export type MarketQuote = {
 
 export type MarketQuotes = MarketUniverse & {
   channel: string;
-  freshness: string;
+  freshness: string | null;
   events: MarketQuote[];
 };
 

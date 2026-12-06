@@ -10,10 +10,15 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time as wall_time
 from zoneinfo import ZoneInfo
 
-from app.contexts.market.application.data_catalog import build_data_catalog, resolve_market_scope
+from app.contexts.market.application.data_catalog import (
+    MarketDataScope,
+    build_data_catalog,
+    resolve_market_scope,
+)
+from app.contexts.market.infrastructure.full_market_store import FULL_SNAPSHOT_SLUG, RECONCILED_SNAPSHOT_SLUG
 from app.contexts.market.infrastructure.sql_projections import build_market_projection_sql
 from app.contexts.query.infrastructure.market_query_execution import MarketQueryResultLimit, execute_market_query
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable, GeminiRateLimitError
@@ -28,11 +33,16 @@ from app.core.gemini_pool_budget import remaining_budget
 from app.db.models import (
     DatasetSnapshotRecord,
     InstrumentRecord,
+    MarketDataRevisionRecord,
+    MarketFeatureBuildRecord,
     MarketFullSnapshotRecord,
     MarketRuntimeRecord,
     MarketSymbolSyncRecord,
+    PriceBarRecord,
+    UniverseMembershipRecord,
+    UniverseVersionRecord,
 )
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
 
@@ -40,6 +50,44 @@ VN = ZoneInfo("Asia/Ho_Chi_Minh")
 _REFRESH_SECONDS = 20
 _MAX_HISTORY_DAYS = 3660
 
+
+def _latest_collector_snapshot(db, slug, boundary):
+    return db.scalar(
+        select(MarketFullSnapshotRecord)
+        .join(DatasetSnapshotRecord, DatasetSnapshotRecord.id == MarketFullSnapshotRecord.snapshot_id)
+        .where(DatasetSnapshotRecord.status == "published",
+               DatasetSnapshotRecord.slug == slug,
+               DatasetSnapshotRecord.as_of <= boundary)
+        .order_by(DatasetSnapshotRecord.as_of.desc(), DatasetSnapshotRecord.version.desc())
+        .limit(1)
+    )
+
+
+def _collector_history(db, boundary, lookup=None):
+    full = _latest_collector_snapshot(db, FULL_SNAPSHOT_SLUG, boundary)
+    if (
+        lookup is None or lookup.operation != "quote" or lookup.quote_kind != "daily_close"
+        or lookup.time_scope.kind != "date" or len(lookup.entities) != 1
+        or lookup.metrics != ["price_bars.close"] or lookup.parameters.adjustment == "adjusted"
+        or lookup.parameters.top_n is not None
+        or lookup.constraints.source_mode not in {"auto", "live"}
+    ):
+        return full, ()
+    ticker = lookup.entities[0].ticker
+    day = lookup.time_scope.date
+    if not ticker or (full and full.manifest.get("history_end", "") >= day.isoformat()):
+        return full, ()
+    reconciled = _latest_collector_snapshot(db, RECONCILED_SNAPSHOT_SLUG, boundary)
+    if reconciled and reconciled.manifest["history_end"] >= day.isoformat():
+        member = reconciled.manifest["symbols"].get(ticker, {})
+        if (
+            member.get("status") == "ready" and member.get("asset_type") == "Stock"
+            and member.get("start") and member.get("end")
+            and datetime.fromisoformat(member["start"]).astimezone(VN).date()
+            <= day <= datetime.fromisoformat(member["end"]).astimezone(VN).date()
+        ):
+            return reconciled, (ticker,)
+    return full, ()
 
 @dataclass
 class _RefreshSlot:
@@ -133,6 +181,59 @@ def _history_days(task: QueryTask, now: datetime) -> int:
     return max(days, padding)
 
 
+def _fresh_history_scope(
+    session: Session, refresh: dict, boundary: datetime, tickers: tuple[str, ...],
+) -> MarketDataScope | None:
+    revision = session.scalar(select(MarketDataRevisionRecord).where(
+        MarketDataRevisionRecord.id == refresh["revision_id"],
+        MarketDataRevisionRecord.provider == refresh["provider"],
+        MarketDataRevisionRecord.retrieved_at <= boundary,
+        MarketDataRevisionRecord.status == "published",
+    ))
+    if revision is None:
+        return None
+    # A universe supplies instrument identities only. Every requested ticker
+    # must be present in the exact SSI revision before we let SQL see it.
+    universe_id = session.scalar(
+        select(UniverseVersionRecord.id)
+        .join(UniverseMembershipRecord,
+              UniverseMembershipRecord.universe_version_id == UniverseVersionRecord.id)
+        .join(InstrumentRecord, InstrumentRecord.id == UniverseMembershipRecord.instrument_id)
+        .join(PriceBarRecord, PriceBarRecord.instrument_id == InstrumentRecord.id)
+        .where(
+            UniverseVersionRecord.status == "published",
+            UniverseVersionRecord.effective_at <= boundary,
+            InstrumentRecord.ticker.in_(tickers),
+            PriceBarRecord.revision_id == revision.id,
+            PriceBarRecord.timeframe == "1D",
+            PriceBarRecord.adjustment_type == "unadjusted",
+            PriceBarRecord.ts <= boundary,
+            PriceBarRecord.available_at <= boundary,
+        )
+        .group_by(UniverseVersionRecord.id, UniverseVersionRecord.effective_at)
+        .having(func.count(func.distinct(InstrumentRecord.ticker)) == len(tickers))
+        .order_by(UniverseVersionRecord.effective_at.desc(), UniverseVersionRecord.id)
+        .limit(1)
+    )
+    if universe_id is None:
+        return None
+    feature_build_id = session.scalar(select(MarketFeatureBuildRecord.id).where(
+        MarketFeatureBuildRecord.id == refresh.get("feature_build_id"),
+        MarketFeatureBuildRecord.input_revision_set_hash == revision.content_hash,
+        MarketFeatureBuildRecord.published_at <= boundary,
+        MarketFeatureBuildRecord.status == "published",
+    ))
+    return MarketDataScope(
+        as_of=boundary,
+        providers=(revision.provider,),
+        revision_ids=(revision.id,),
+        feature_build_ids=(feature_build_id,) if feature_build_id else (),
+        universe_id=universe_id,
+        # The refresh publication excludes unrelated unrevisioned observations.
+        snapshot_id=refresh["dataset_snapshot_id"],
+    )
+
+
 class MarketTaskService:
     def __init__(
         self,
@@ -209,7 +310,7 @@ class MarketTaskService:
                             .where(InstrumentRecord.ticker.in_(tickers))
                         ).all()
                         for state in states:
-                            state.last_history_end = None
+                            state.quality = {**(state.quality or {}), "refresh_requested": True}
                             state.next_retry_at = self.now()
                             queued += 1
                         db.commit()
@@ -315,6 +416,8 @@ class MarketTaskService:
                             "attempted": True,
                             "received_at": received.isoformat(),
                             "revision_id": outcome.get("revision_id"),
+                            "feature_build_id": outcome.get("feature_build_id"),
+                            "dataset_snapshot_id": outcome.get("dataset_snapshot_id"),
                             "provider": provider,
                             "protocol": protocol,
                             "source_kind": source_kind,
@@ -361,6 +464,7 @@ class MarketTaskService:
         session_range: bool = False,
         audit_sink: dict | None = None,
         endpoint_contract: MarketReturnWinnerDependency | None = None,
+        collector_lookup: QueryTask | None = None,
     ) -> dict:
         if as_of is not None and as_of.tzinfo is None:
             raise ValueError("Market knowledge boundary must be timezone-aware")
@@ -384,6 +488,7 @@ class MarketTaskService:
                     session_range,
                     endpoint_contract,
                     time.monotonic() + budget if endpoint_contract is not None else None,
+                    collector_lookup,
                 )
         except TimeoutError:
             if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
@@ -456,11 +561,12 @@ class MarketTaskService:
         session_range=False,
         endpoint_contract=None,
         deadline=None,
+        collector_lookup=None,
     ):
         if task.operation == "query" or session_range:
             return await self._execute_question(
                 task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
-                endpoint_contract, deadline,
+                endpoint_contract, deadline, collector_lookup,
             )
         if self.pinned_scope is not None:
             pin = self.pinned_scope
@@ -484,7 +590,7 @@ class MarketTaskService:
             # Until a versioned universe pin exists, never resolve today's (or a
             # backdated replacement) universe under an old snapshot's name.
             full_snapshot = False
-            if snapshot_id and snapshot_id.startswith("market-full-v3-"):
+            if snapshot_id and snapshot_id.startswith((FULL_SNAPSHOT_SLUG + "-", RECONCILED_SNAPSHOT_SLUG + "-")):
                 with Session(self.sync_engine) as db:
                     full_snapshot = db.get(MarketFullSnapshotRecord, snapshot_id) is not None
             if (
@@ -516,17 +622,11 @@ class MarketTaskService:
                 # Heartbeats can temporarily lose their pointer during backfill.
                 # Publication records, rather than worker state, own history.
                 with Session(self.sync_engine) as current:
-                    candidate = current.scalar(
-                        select(MarketFullSnapshotRecord.snapshot_id)
-                        .join(DatasetSnapshotRecord,
-                              DatasetSnapshotRecord.id == MarketFullSnapshotRecord.snapshot_id)
-                        .where(DatasetSnapshotRecord.status == "published",
-                               DatasetSnapshotRecord.slug == "market-full-v3",
-                               DatasetSnapshotRecord.as_of <= (as_of or self.now()))
-                        .order_by(DatasetSnapshotRecord.as_of.desc(),
-                                  DatasetSnapshotRecord.version.desc())
-                        .limit(1)
-                    )
+                    candidate, tickers = _collector_history(current, as_of or self.now(), task if as_of is None else None)
+                    if candidate is not None:
+                        snapshot_id = candidate.snapshot_id
+                if tickers:
+                    refresh.update(mode="collector_reconciled_history", history_tickers=list(tickers))
                 if candidate is None and collector_enabled:
                     return {
                         "status": "source_limited",
@@ -535,7 +635,7 @@ class MarketTaskService:
                         "source_update": refresh,
                     }
                 if candidate is not None:
-                    snapshot_id, full_snapshot = candidate, True
+                    full_snapshot = True
             from app.workers.market import _protocol, _provider
 
             async with AsyncSession(self.async_engine) as db:
@@ -592,30 +692,62 @@ class MarketTaskService:
 
     async def _execute_question(
         self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
-        endpoint_contract=None, deadline=None,
+        endpoint_contract=None, deadline=None, collector_lookup=None,
     ):
-        """Resolve the public snapshot for generated SQL or a bound calculation."""
+        """Use a bounded SSI refresh or the public scope for generated SQL."""
         explicit_snapshot = snapshot_id is not None or self.pinned_scope is not None
-        if (
+        refresh_requested = (
             not explicit_snapshot and as_of is None
             and task.constraints.refresh and task.constraints.source_mode in {"auto", "live"}
             and task.entities and len(task.metrics) == 1
-        ):
+        )
+        targeted_history = bool(
+            refresh_requested
+            and not getattr(self.settings, "market_auto_enabled", False)
+            and task.parameters.top_n is None and endpoint_contract is None
+            and requested_metric(task)[0] in {"price_bars", "market_features"}
+        )
+        if refresh_requested:
             refresh.update(await self._refresh(task, progress=refresh))
         boundary = as_of or self.now()
-        if self.pinned_scope is not None:
+        tickers = ()
+        if targeted_history:
+            if refresh["mode"] != "updated" or not all(refresh.get(key) for key in (
+                "attempted", "coverage_complete", "provider", "revision_id", "dataset_snapshot_id",
+            )):
+                return {
+                    "status": "unavailable" if refresh.get("attempted") else "source_limited",
+                    "reason": "market_live_history_unavailable",
+                    "answer": "Chưa xác minh được dữ liệu lịch sử từ SSI trong lượt cập nhật này.",
+                    "source_update": refresh,
+                }
+            tickers = tuple(sorted({entity.ticker for entity in task.entities if entity.ticker}))
+            with Session(self.sync_engine) as db:
+                scope = _fresh_history_scope(db, refresh, boundary, tickers)
+            if scope is None:
+                return {
+                    "status": "source_limited",
+                    "reason": "market_live_history_scope_unavailable",
+                    "answer": "Lịch sử SSI vừa nhận chưa đủ phạm vi các mã được yêu cầu.",
+                    "source_update": refresh,
+                }
+        elif self.pinned_scope is not None:
             scope = self.pinned_scope
             if snapshot_id not in {None, scope.snapshot_id} or (as_of and as_of != scope.as_of):
                 raise ValueError("Pinned Market source context mismatch")
         else:
             with Session(self.sync_engine) as db:
                 if snapshot_id is None:
-                    snapshot_id = db.scalar(select(MarketFullSnapshotRecord.snapshot_id)
-                        .join(DatasetSnapshotRecord, DatasetSnapshotRecord.id == MarketFullSnapshotRecord.snapshot_id)
-                        .where(DatasetSnapshotRecord.status == "published",
-                               DatasetSnapshotRecord.slug == "market-full-v3",
-                               DatasetSnapshotRecord.as_of <= boundary)
-                        .order_by(DatasetSnapshotRecord.as_of.desc(), DatasetSnapshotRecord.version.desc()).limit(1))
+                    lookup = collector_lookup if (
+                        as_of is None and not refresh_requested and not session_range and endpoint_contract is None
+                        and task.parameters.adjustment != "adjusted"
+                        and task.constraints.source_mode in {"auto", "live"}
+                    ) else None
+                    candidate, tickers = _collector_history(db, boundary, lookup)
+                    if candidate is not None:
+                        snapshot_id = candidate.snapshot_id
+                    if tickers:
+                        refresh.update(mode="collector_reconciled_history", history_tickers=list(tickers))
                 if snapshot_id is None:
                     if refresh["mode"] == "not_started":
                         refresh.update(mode="collector_waiting", attempted=False)
@@ -635,8 +767,18 @@ class MarketTaskService:
                     }
         with Session(self.sync_engine) as db:
             schema = db.scalar(text("SELECT current_schema()"))
-        projections = build_market_projection_sql(scope, schema=schema)
-        if not explicit_snapshot:
+        projection_limits = {"tickers": tickers} if tickers else {}
+        reconciled_day = (
+            collector_lookup.time_scope.date
+            if refresh["mode"] == "collector_reconciled_history" else None
+        )
+        if reconciled_day:
+            projection_limits.update(
+                start=datetime.combine(reconciled_day, wall_time.min, VN),
+                end=datetime.combine(reconciled_day, wall_time.max, VN),
+            )
+        projections = build_market_projection_sql(scope, schema=schema, **projection_limits)
+        if not explicit_snapshot and not tickers:
             # Historical bars retain the publication pin. Live observation tables
             # use the request cutoff, and are explicitly reported separately.
             observation_scope = replace(scope, as_of=boundary, snapshot_id=None)
@@ -674,8 +816,17 @@ class MarketTaskService:
         result["source_context"] = {"history_snapshot_id": scope.snapshot_id,
             "history_as_of": scope.as_of.isoformat(), "observation_as_of":
                 (scope.as_of if explicit_snapshot else boundary).isoformat(),
-            "observations_immutable": explicit_snapshot}
-        complete = not session_range or result["rows"][0]["used_sessions"] == task.time_scope.count
+            "observations_immutable": explicit_snapshot or bool(tickers)}
+        if targeted_history:
+            result["source_context"].update(
+                history_revision_id=refresh["revision_id"], provider=refresh["provider"],
+                tickers=list(tickers),
+            )
+        if reconciled_day:
+            result["source_context"].update(trading_date=reconciled_day.isoformat(), tickers=list(tickers))
+        complete = bool(result["rows"]) and (
+            not session_range or result["rows"][0]["used_sessions"] == task.time_scope.count
+        )
         return {"status": "complete" if complete else "source_limited",
                 "market_query": result, "claims": [],
                 "sql_trace": trace, "source_update": refresh,

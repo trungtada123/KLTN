@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import time
 import unicodedata
 from collections import deque
@@ -21,6 +22,7 @@ import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.contexts.identity.application.telegram_link import TelegramAlreadyLinked
+from app.contexts.market.application.price_request import fold_price_text
 from app.core.config import Settings
 from app.integrations.telegram.backend_client import (
     BackendQueryError,
@@ -44,6 +46,7 @@ from app.integrations.telegram.menu import COMMANDS, menu_content
 from app.integrations.telegram.portfolio import (
     cash_message,
     create_portfolio_link,
+    portfolio_agent_message,
     portfolio_link_available,
     read_linked_cash,
 )
@@ -68,6 +71,7 @@ from app.integrations.telegram.report_catalog import (
 )
 from app.integrations.telegram.security import (
     contains_credentials,
+    portfolio_service_key,
     protect_telegram_logs,
     valid_bot_token,
 )
@@ -173,6 +177,19 @@ def _private_question(text: str) -> bool:
     )
 
 
+def _portfolio_agent_question(text: str) -> bool:
+    """Separate the private channel without picking any tools for the model."""
+    folded = fold_price_text(text)
+    return bool(re.search(
+        r"\b(?:danh muc(?: dau tu)?(?: hien tai)?(?: cua)? (?:toi|minh|tui|em)|"
+        r"(?:toi|minh|tui|em) dang (?:nam|giu)|"
+        r"(?:dang (?:nam|giu)|co) trong danh muc|"
+        r"tai can bang (?:lai )?danh muc|"
+        r"vi the(?: cua)? (?:toi|minh|tui|em))\b",
+        folded,
+    ))
+
+
 class TelegramBot:
     def __init__(
         self,
@@ -210,9 +227,11 @@ class TelegramBot:
         bot_id = self.token.partition(":")[0]
         suffix = f"-{bot_id}" if bot_id.isdigit() else ""
         self.state_path = state_path.with_name(state_path.stem + suffix + state_path.suffix)
+        self._status_snapshot: dict[str, object] | None = None
         self._transport: TelegramTransport | None = None
         self._slots = asyncio.Semaphore(settings.telegram_concurrency)
         self._busy: set[int] = set()
+        self._private_questions: dict[tuple[int, int], str] = {}
         self._active: dict[int, tuple[asyncio.Task, str]] = {}
         self._cancelled: set[str] = set()
         self._progress_messages: dict[str, int] = {}
@@ -327,6 +346,57 @@ class TelegramBot:
             await self._menu(client, chat_id, "portfolio", offer_portfolio_link=True)
             return
         await self._send(client, chat_id, cash_message(summary), markup=buttons, protect=summary.status == "ok")
+
+    async def _ask_portfolio_agent(
+        self, client: httpx.AsyncClient, chat_id: int, question: str | None,
+    ) -> None:
+        if not portfolio_link_available(self.settings):
+            await self._menu(client, chat_id, "portfolio")
+            return
+        cancel_guided(self.state, chat_id)
+        if not question:
+            await self._send(client, chat_id, "Bạn gửi lại câu hỏi về danh mục để mình xử lý nhé.")
+            return
+        if len(question) > 1000:
+            await self._send(client, chat_id, "Bạn rút gọn câu hỏi dưới 1.000 ký tự nhé.")
+            return
+        try:
+            response = await client.post(
+                f"{self._api_root}/api/v1/integrations/telegram/portfolio-agent",
+                headers={"X-Astrofi-Telegram-Key": portfolio_service_key(self.token)},
+                json={"chat_id": chat_id, "question": question},
+                timeout=self.settings.telegram_query_timeout_seconds,
+                follow_redirects=False,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError, TimeoutError) as exc:
+            logger.warning("Telegram portfolio agent failed: %s", type(exc).__name__)
+            await self._send(client, chat_id, "Chưa xử lý được câu hỏi danh mục. Bạn thử lại sau.")
+            return
+        if payload.get("status") == "unlinked":
+            await self._menu(client, chat_id, "portfolio", offer_portfolio_link=True)
+            return
+        if payload.get("status") == "consent_required":
+            await self._send(
+                client, chat_id,
+                "Để Gemini phân tích danh mục, bạn mở Chat Astro Fi, bật "
+                "“Dùng danh mục của tôi” và xác nhận cho phép gửi mã, tỷ trọng khi cần. "
+                "Lựa chọn áp dụng cho cả Web và chat riêng này.",
+                markup={"inline_keyboard": [[{
+                    "text": "Mở Chat Astro Fi", "url": self.web_url + "/chat",
+                }]]},
+            )
+            return
+        _, buttons = menu_content(self.web_url, "portfolio")
+        if payload.get("status") == "account_required":
+            await self._send(
+                client, chat_id, "Telegram cần một tiểu khoản Cash hoặc một bản lưu SSI duy nhất. "
+                "Bạn có thể chọn tiểu khoản trên Web.", markup=buttons,
+            )
+            return
+        text = portfolio_agent_message(payload["result"])
+        await self._send(client, chat_id, text, markup=buttons, protect=True)
 
     async def _link_portfolio(self, client: httpx.AsyncClient, chat_id: int) -> None:
         if not portfolio_link_available(self.settings):
@@ -766,8 +836,10 @@ class TelegramBot:
             )
             return
         command = parse_command(text)
+        if command.kind == "query" and _portfolio_agent_question(text):
+            command = parse_command("/portfolio " + text)
         document_id = None
-        if command.kind not in {"cancel", "new", "reset"}:
+        if command.kind not in {"cancel", "new", "reset", "portfolio_news", "portfolio_agent"}:
             expanded, document_id = resolve_interaction(self.state, chat_id, text)
             if expanded:
                 command = parse_command(expanded)
@@ -826,6 +898,17 @@ class TelegramBot:
                 await self._menu(client, chat_id, command.menu_section)
         elif command.kind == "financial_catalog":
             await self._show_report_catalog(client, chat_id, command.query or "")
+        elif command.kind == "portfolio_news":
+            days = command.news_days or 7
+            await self._ask_portfolio_agent(
+                client, chat_id, f"Phân tích danh mục của tôi và tìm tin liên quan trong {days} ngày qua",
+            )
+        elif command.kind == "portfolio_agent":
+            await self._ask_portfolio_agent(
+                client, chat_id, command.query or self._private_questions.pop(
+                    (chat_id, update.get("update_id")), None,
+                ),
+            )
         elif command.kind == "chart":
             await self._send(
                 client, chat_id, command.reply or "Mở biểu đồ trên Astro Fi.",
@@ -1172,11 +1255,21 @@ class TelegramBot:
             await self._send(client, chat_id, text)
 
     def _status(self, state: str, **extra: object) -> None:
+        self._status_snapshot = {"state": state, "updated_at": datetime.now(UTC).isoformat(), **extra}
+        self._publish_status()
+
+    def _publish_status(self) -> None:
+        if self._status_snapshot is None:
+            return
+        try:
+            failed_updates = self.state.failed_count()
+        except sqlite3.Error:
+            failed_updates = None
         path = self.state_path.with_suffix(".status.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(
-            json.dumps({"state": state, "updated_at": datetime.now(UTC).isoformat(), **extra}),
+            json.dumps({**self._status_snapshot, "failed_updates": failed_updates}),
             encoding="utf-8",
         )
         tmp.replace(path)
@@ -1208,8 +1301,21 @@ class TelegramBot:
         text = message.get("text")
         if isinstance(text, str) and contains_credentials(text):
             text = "OTP: 000000"  # Marker only; original secret is never persisted.
-        elif isinstance(text, str) and _private_question(text):
-            text = "/portfolio"  # Personal-account prose is not stored in the intake queue.
+        elif isinstance(text, str):
+            command = parse_command(text)
+            if command.kind == "portfolio_news" or command.command == "/portfolio_news":
+                days = command.news_days
+                text = f"/portfolio_news {days or 0}"
+            elif command.kind == "portfolio_agent" or _portfolio_agent_question(text):
+                # Durable intake contains only a marker. After restart the user can resend.
+                if len(self._private_questions) >= self.settings.telegram_queue_size:
+                    self._private_questions.pop(next(iter(self._private_questions)))
+                self._private_questions[(chat_id, update["update_id"])] = (
+                    command.query or text
+                )[:1001]
+                text = "/portfolio_agent"
+            elif _private_question(text):
+                text = "/portfolio"  # Personal-account prose is not stored in the intake queue.
         return {
             "update_id": update["update_id"],
             "message": {
@@ -1219,17 +1325,23 @@ class TelegramBot:
             },
         }
 
+    def _record_failed_update(self, update_id: int, code: str) -> None:
+        self.state.fail_update(update_id, code)
+        # A handler outcome does not advance the polling heartbeat.
+        with contextlib.suppress(OSError):
+            self._publish_status()
+
     async def _dispatch(self, client: httpx.AsyncClient, record: Any) -> None:
         try:
             await self.handle_update(client, record.payload)
         except asyncio.CancelledError:
-            self.state.fail_update(record.update_id, "interrupted")
+            self._record_failed_update(record.update_id, "interrupted")
             raise
         except TelegramDeliveryUnknown:
-            self.state.fail_update(record.update_id, "delivery_unknown")
+            self._record_failed_update(record.update_id, "delivery_unknown")
             logger.warning("Telegram delivery uncertain; update will not be replayed")
         except Exception as exc:
-            self.state.fail_update(record.update_id, type(exc).__name__)
+            self._record_failed_update(record.update_id, type(exc).__name__)
             logger.warning("Telegram handler failed: %s", type(exc).__name__)
         else:
             self.state.complete_update(record.update_id)

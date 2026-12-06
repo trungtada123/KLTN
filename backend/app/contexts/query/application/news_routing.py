@@ -31,6 +31,7 @@ from app.contexts.news.application.planner import (
 )
 from app.contexts.news.application.research_intent import news_research_intent
 from app.contexts.news.application.search_focus import fold_text
+from app.contexts.news.infrastructure.sources import requested_media_sources
 from app.contexts.query.application.query_plan import (
     EntityReference,
     QueryPlan,
@@ -78,6 +79,43 @@ _CURRENT_EFFECT = re.compile(
 _DEPENDENT_NEWS = re.compile(
     r"\b(?:tin|bai|su kien) (?:nay|do|vua neu|vua tim)|\b(?:dua vao|dua tren|tie[p] theo cua)\b"
 )
+
+
+_CLAUSE_JOIN = re.compile(r"\s+(?:và|còn|đồng thời|ngoài ra)\s+|[;\n]+|(?<=[?.!])\s+", re.I)
+_CITATION_TAIL = re.compile(
+    r"(?<=[?.!])\s+(?:vui lòng\s+)?(?:dẫn|ghi|nêu|kèm)\s+(?:riêng\s+)?"
+    r"(?:nguồn|link|bài gốc|đường dẫn|đơn vị)\b[^?.!]*[?.!]?\s*$", re.I,
+)
+_ARTICLE_DEAL_AMOUNT = re.compile(
+    r"\b(?:mua lai|chuyen nhuong|thau tom|mua sam|ban lai|ky hop dong|dau tu)\b"
+    r"[^?.!]{0,160}\b(?:voi gia|tri gia|gia bao nhieu|het bao nhieu|bao nhieu tien)\b"
+)
+_MARKET_OBSERVATION = re.compile(
+    r"\b(?:gia co phieu|gia chung khoan|gia thi truong|gia dong cua|gia mo cua|"
+    r"gia cao nhat|gia thap nhat|khoi luong giao dich|ohlc|macd|rsi|p [eb])\b"
+)
+
+
+def mixed_publisher_news_clause(question: str, task: QueryTask) -> str | None:
+    """Recover one dated publisher clause from independent user requests."""
+    if len(requested_media_sources(question)) != 1 or task.depends_on or task.missing_fields:
+        return None
+    question = _CITATION_TAIL.sub("", question)
+    for boundary in _CLAUSE_JOIN.finditer(question):
+        left, right = question[:boundary.start()].strip(), question[boundary.end():].strip()
+        for news, market in ((left, right), (right, left)):
+            if (
+                not requested_media_sources(news) or requested_media_sources(market)
+                or requires_market(news) or not requires_market(market)
+            ):
+                continue
+            day = news_requested_day(news)
+            if day and (
+                task.time_scope.kind == "unspecified"
+                or task.time_scope.kind == "date" and task.time_scope.date == day
+            ):
+                return news
+    return None
 
 
 def archived_evidence_lookup(question: str) -> bool:
@@ -246,13 +284,20 @@ def bounded_news_plan(
     explicit_project = saved_project_history(question)
     disclosure = corporate_disclosure_requested(question)
     dated_article = dated_archived_article_requested(question)
+    dated_publisher = (
+        len(requested_media_sources(question)) == 1 and news_requested_day(question) is not None
+        and not _CROSS_EVENT.search(folded)
+    )
+    article_deal_amount = (
+        dated_publisher and _ARTICLE_DEAL_AMOUNT.search(folded) and not _MARKET_OBSERVATION.search(folded)
+    )
     if (
         len(question) > 2000
         or context.get("selected_report")
-        or requires_market(question)
+        or (requires_market(question) and not article_deal_amount)
         or classify_financial_intent(question) != "ordinary"
         or _SENSITIVE_OR_DEPENDENT.search(folded)
-        or not (explicit_project or disclosure or dated_article or _NEWS_REQUEST.search(folded)
+        or not (explicit_project or disclosure or dated_article or dated_publisher or _NEWS_REQUEST.search(folded)
                 or saved_only_news_requested(question))
     ):
         return None

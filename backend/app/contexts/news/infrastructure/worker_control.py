@@ -107,16 +107,18 @@ def _close_request(row: NewsWorkerRuntimeRecord, now: datetime, outcome: str) ->
 class WorkerCycle:
     scheduled: bool
     request_id: str | None
+    archive: bool = False
 
 
 class NewsWorkerControl:
     def __init__(self, factory: sessionmaker, interval_seconds: int, cycle_timeout_seconds: float):
         self.factory = factory
         self.interval_seconds = interval_seconds
+        self.cycle_timeout_seconds = cycle_timeout_seconds
         self.cycle_lease_seconds = cycle_timeout_seconds + IDLE_LEASE_SECONDS
         self.worker_id = uuid4().hex
 
-    def tick(self, seconds_until_due: float) -> WorkerCycle | None:
+    def tick(self, seconds_until_due: float, archive_due: bool = False) -> WorkerCycle | None:
         """Refresh the lease and claim a compatible periodic or manual cycle."""
         with self.factory.begin() as db:
             row = _locked(db)
@@ -143,6 +145,11 @@ class NewsWorkerControl:
             )
             if not scheduled and not (manual and manual_window and cooled_down):
                 row.next_due_at = now + timedelta(seconds=seconds_until_due)
+                if archive_due and not manual and seconds_until_due >= min(
+                    self.cycle_timeout_seconds, self.interval_seconds / 2
+                ):
+                    row.lease_until = now + timedelta(seconds=self.cycle_lease_seconds)
+                    return WorkerCycle(False, None, archive=True)
                 row.lease_until = now + timedelta(seconds=IDLE_LEASE_SECONDS)
                 return None
 

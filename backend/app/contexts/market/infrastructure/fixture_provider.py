@@ -76,6 +76,7 @@ _EXTRA_METADATA = {
 }
 _metadata = {row[0]: row[1:] for row in _LEGACY_UNIVERSE}
 _metadata.update(_EXTRA_METADATA)
+INSTRUMENT_CATALOG = tuple((ticker, *metadata) for ticker, metadata in _metadata.items())
 UNIVERSE: tuple[tuple[str, str, str, str], ...] = tuple(
     (ticker, *_metadata[ticker]) for ticker in POPULAR_SYMBOLS if ticker in _metadata
 )

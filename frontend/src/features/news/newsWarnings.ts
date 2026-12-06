@@ -7,6 +7,8 @@ const labels: Record<string, string> = {
   news_window_expanded_to_30_days: "Cửa sổ mặc định được mở rộng từ 7 lên 30 ngày vì ít tin phù hợp.",
   no_citable_news_evidence: "Chưa có tin phù hợp với nguồn và thời điểm để dẫn chứng.",
   news_snapshot_not_found: "Không tìm thấy bộ dữ liệu đã chốt được yêu cầu.",
+  news_semantic_ranking_unavailable: "Tạm thời chưa xếp hạng được các bài theo câu hỏi.",
+  news_semantic_candidate_limit: "Hệ thống đã xếp hạng trong giới hạn số bài của lượt tra cứu này.",
   conditional_impact_hypothesis_unverified: "Kênh ảnh hưởng là giả thuyết có điều kiện, chưa có bằng chứng xác nhận tác động thực tế.",
   news_semantic_model_unavailable_using_bm25: "Mô hình truy hồi nâng cao chưa sẵn sàng; đã dùng cách tìm theo từ khóa.",
   news_llm_ranking_unavailable_using_saved_evidence: "Mô hình sắp xếp tin chưa sẵn sàng; vẫn giữ bằng chứng đã lưu.",

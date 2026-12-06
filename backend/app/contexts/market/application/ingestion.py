@@ -6,18 +6,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.contexts.market.application.ports import MarketDataProvider
-from app.contexts.market.application.service import calculate_technicals
+from app.contexts.market.application.technical_series import technical_series
 from app.contexts.market.domain.models import PriceBar
+from app.contexts.market.infrastructure.feature_builds import get_feature_build
 from app.db.models import (
     InstrumentRecord,
     MarketDataRevisionRecord,
-    MarketFeatureBuildRecord,
     MarketFeatureRecord,
     MarketFundamentalRecord,
     PriceBarRecord,
     QuoteEventRecord,
 )
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 
@@ -43,6 +44,30 @@ def _sqlite_id(session: Session, model: type[object]) -> int | None:
         return None
     current = session.scalar(select(func.max(model.id)))  # type: ignore[attr-defined]
     return int(current or 0) + 1
+
+
+def _insert_daily_rows(
+    session: Session,
+    model: type[PriceBarRecord] | type[MarketFeatureRecord],
+    rows: list[dict[str, object]],
+) -> int:
+    if not rows:
+        return 0
+    table = model.__table__
+    if session.get_bind().dialect.name == "postgresql":
+        scope = "revision_id" if model is PriceBarRecord else "feature_build_id"
+        # Let PostgreSQL resolve timestamp equivalence using its session time zone.
+        statement = pg_insert(table).on_conflict_do_nothing(
+            index_elements=[scope, "instrument_id", "timeframe", "ts"],
+        ).returning(table.c.id)
+        return len(session.scalars(statement, rows).all())
+
+    first_id = _sqlite_id(session, model)
+    if first_id is not None:
+        for row_id, row in enumerate(rows, start=first_id):
+            row["id"] = row_id
+    session.execute(insert(table), rows)
+    return len(rows)
 
 
 def ingest_market_snapshot(
@@ -114,40 +139,29 @@ def ingest_market_snapshot(
     fundamentals_inserted = 0
     quote_events_inserted = 0
     features_inserted = 0
-    feature_config_hash = _content_hash({"feature_set_version": "technical-v1"})
-    feature_build = session.scalar(
-        select(MarketFeatureBuildRecord).where(
-            MarketFeatureBuildRecord.feature_set_version == "technical-v1",
-            MarketFeatureBuildRecord.input_revision_set_hash == source_hash,
-            MarketFeatureBuildRecord.config_hash == feature_config_hash,
-        )
-    )
-    if feature_build is None:
-        feature_build = MarketFeatureBuildRecord(
-            id="mfb_"
-            + _content_hash({"revision": source_hash, "config": feature_config_hash})[:28],
-            feature_set_version="technical-v1",
-            input_revision_set_hash=source_hash,
-            config_hash=feature_config_hash,
-            code_commit="market-service-v1",
-            status="published",
-            published_at=retrieved,
-        )
-        session.add(feature_build)
-        session.flush()
+    feature_build = get_feature_build(session, source_hash, retrieved, published=True)
+    sqlite = session.get_bind().dialect.name == "sqlite"
+
+    def timestamp_key(value: datetime) -> datetime:
+        # SQLite's DateTime binding stores local wall-clock values without an offset.
+        return value.replace(tzinfo=None) if sqlite else value
+
     for ticker, instrument in instruments.items():
-        for bar in histories[ticker]:
-            exists = session.scalar(
-                select(PriceBarRecord.id).where(
-                    PriceBarRecord.revision_id == revision.id,
-                    PriceBarRecord.instrument_id == instrument.id,
-                    PriceBarRecord.timeframe == "1D",
-                    PriceBarRecord.ts == bar.timestamp,
-                )
+        bars = histories[ticker]
+        stored_bars = set(session.scalars(
+            select(PriceBarRecord.ts).where(
+                PriceBarRecord.revision_id == revision.id,
+                PriceBarRecord.instrument_id == instrument.id,
+                PriceBarRecord.timeframe == "1D",
             )
-            if exists is not None:
+        ))
+        bar_rows: list[dict[str, object]] = []
+        for bar in bars:
+            key = timestamp_key(bar.timestamp)
+            if key in stored_bars:
                 continue
-            values: dict[str, object] = {
+            stored_bars.add(key)
+            bar_rows.append({
                 "revision_id": revision.id,
                 "instrument_id": instrument.id,
                 "timeframe": "1D",
@@ -159,30 +173,24 @@ def ingest_market_snapshot(
                 "volume": bar.volume,
                 "value": bar.value,
                 "available_at": bar.available_at,
-            }
-            sqlite_id = _sqlite_id(session, PriceBarRecord)
-            if sqlite_id is not None:
-                values["id"] = sqlite_id
-            session.add(PriceBarRecord(**values))
-            bars_inserted += 1
+            })
+        bars_inserted += _insert_daily_rows(session, PriceBarRecord, bar_rows)
 
-        # Persist deterministic, versioned indicators alongside the bars. The
-        # prefix calculation preserves point-in-time semantics for every row.
-        for index, bar in enumerate(histories[ticker]):
-            if (
-                session.scalar(
-                    select(MarketFeatureRecord.id).where(
-                        MarketFeatureRecord.feature_build_id == feature_build.id,
-                        MarketFeatureRecord.instrument_id == instrument.id,
-                        MarketFeatureRecord.timeframe == "1D",
-                        MarketFeatureRecord.ts == bar.timestamp,
-                    )
-                )
-                is not None
-            ):
+        stored_features = set(session.scalars(
+            select(MarketFeatureRecord.ts).where(
+                MarketFeatureRecord.feature_build_id == feature_build.id,
+                MarketFeatureRecord.instrument_id == instrument.id,
+                MarketFeatureRecord.timeframe == "1D",
+            )
+        ))
+        feature_rows: list[dict[str, object]] = []
+        # Each result depends only on the bars up to that point in provider order.
+        for bar, technicals in zip(bars, technical_series(bars), strict=True):
+            key = timestamp_key(bar.timestamp)
+            if key in stored_features:
                 continue
-            technicals = calculate_technicals(histories[ticker][: index + 1])
-            values = {
+            stored_features.add(key)
+            feature_rows.append({
                 "feature_build_id": feature_build.id,
                 "instrument_id": instrument.id,
                 "timeframe": "1D",
@@ -196,12 +204,8 @@ def ingest_market_snapshot(
                 "return_1d": technicals.return_1d,
                 "volatility20": technicals.volatility20,
                 "available_at": bar.available_at,
-            }
-            sqlite_id = _sqlite_id(session, MarketFeatureRecord)
-            if sqlite_id is not None:
-                values["id"] = sqlite_id
-            session.add(MarketFeatureRecord(**values))
-            features_inserted += 1
+            })
+        features_inserted += _insert_daily_rows(session, MarketFeatureRecord, feature_rows)
 
         fundamental = provider.fundamentals(ticker)
         fundamental_hash = _content_hash(

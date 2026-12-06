@@ -44,7 +44,7 @@ SECTIONS = {
         icon_label("portfolio", "Danh mục SSI"),
         "Mở Danh mục trên Astro Fi và đăng nhập tài khoản của bạn. "
         "Nếu chưa kết nối SSI, nhập API Key và API Secret tại trang Kết nối SSI. "
-        "Nhập OTP trên trang đó khi SSI yêu cầu.",
+        "Nhập OTP trên trang đó khi SSI yêu cầu. Dùng /portfolio_news để xem tin về các mã đang giữ.",
     ),
     "price": ("Giá phiên gần nhất", "Bạn muốn xem giá mã nào? Gửi mã, ví dụ FPT."),
     "chart": ("Biểu đồ", "Bạn muốn xem biểu đồ mã nào? Gửi FPT hoặc FPT 3m."),

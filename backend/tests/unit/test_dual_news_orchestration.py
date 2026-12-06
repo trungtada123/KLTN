@@ -132,11 +132,26 @@ def test_http_dual_news_keeps_separate_windows_and_verified_sections(
     actual_news = news_query.answer_news_request
     seen = []
 
-    async def run_news(request, db, user_id, *, planned_query):
+    async def run_news(
+        request,
+        db,
+        user_id,
+        *,
+        planned_query,
+        force_refresh=False,
+        ranking_question=None,
+    ):
         seen.append(planned_query)
         if old_case == "outage" and planned_query.prior_publication_cutoff is not None:
             return news_query.unavailable(request, "news_storage_unavailable", stage="news_storage")
-        return await actual_news(request, db, user_id, planned_query=planned_query)
+        return await actual_news(
+            request,
+            db,
+            user_id,
+            planned_query=planned_query,
+            force_refresh=force_refresh,
+            ranking_question=ranking_question,
+        )
 
     monkeypatch.setattr(news_query, "answer_news_request", run_news)
     recent_request = f"Tóm tắt tin tức {ticker} tuần này"

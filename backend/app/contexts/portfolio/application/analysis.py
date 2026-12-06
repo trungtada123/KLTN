@@ -111,6 +111,68 @@ def analyze_portfolio(value: Mapping[str, object]) -> dict[str, Any]:
     }
 
 
+def rebalance_portfolio(
+    analysis: Mapping[str, Any],
+    *,
+    ticker: str | None,
+    target_percent: Decimal | None,
+) -> tuple[str, str]:
+    """Simulate an explicit target against the current stock sleeve in percentage points."""
+    rows = [
+        (str(row["ticker"]), weight)
+        for row in analysis.get("holdings", [])
+        if row.get("ticker") and (weight := _decimal(row.get("weight"))) is not None and weight > 0
+    ]
+    if not analysis.get("valuation_complete") or not rows:
+        return "source_limited", "Chưa đủ giá và số lượng để tính tỷ trọng trước khi tái cân bằng."
+    rows.sort(key=lambda row: (-row[1], row[0]))
+    chosen = next((row for row in rows if row[0] == ticker), None) if ticker else rows[0]
+    if chosen is None:
+        return (
+            "clarify",
+            f"{ticker} chưa có trong phần cổ phiếu đang nắm. Bạn muốn mô phỏng mã nào?",
+        )
+    symbol, current = chosen
+    current *= 100
+    concentration = (
+        f"{symbol} hiện chiếm {_format(current)}% giá trị phần cổ phiếu. "
+        f"Các mã còn lại chiếm {_format(100 - current)}%."
+    )
+    if target_percent is None:
+        return "clarify", (
+            f"{concentration}\n\nBạn muốn đưa {symbol} về bao nhiêu phần trăm? "
+            "Mình có thể tính mức thay đổi tỷ trọng và mô phỏng phân bổ lại giữa các mã đang giữ."
+        )
+    delta = target_percent - current
+    if abs(delta) < Decimal("0.005"):
+        return "complete", f"{concentration} Tỷ trọng hiện tại đã ở mức mục tiêu sau khi làm tròn."
+    other_weights = [(name, weight) for name, weight in rows if name != symbol]
+    other_total = sum((weight for _, weight in other_weights), Decimal(0))
+    if not other_total and target_percent < 100:
+        return "clarify", (
+            f"{concentration}\n\nBạn muốn phần phân bổ còn lại giữ bằng tiền "
+            "hay mô phỏng thêm một mã khác?"
+        )
+    direction = "tăng" if delta > 0 else "giảm"
+    lines = [
+        concentration,
+        f"Mô phỏng {symbol} về {_format(target_percent)}% tương ứng {direction} "
+        f"{_format(abs(delta))} điểm phần trăm.",
+    ]
+    if other_total:
+        lines.append(
+            "Giả định tổng giá trị phần cổ phiếu giữ nguyên và các mã còn lại giữ tỷ lệ với nhau."
+        )
+        targets = [
+            f"{name}: {_format(weight * 100)}% → "
+            f"{_format(weight / other_total * (100 - target_percent))}%."
+            for name, weight in other_weights
+        ]
+        lines.append("\n".join(targets))
+    lines.append("Tỷ trọng mô phỏng chưa tính phí, thuế và lô giao dịch.")
+    return "complete", "\n\n".join(lines)
+
+
 def price_scenario(
     value: Mapping[str, object],
     ticker: str,

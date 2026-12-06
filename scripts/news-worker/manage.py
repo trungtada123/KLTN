@@ -96,6 +96,9 @@ def manage(mode, current, cfg, directory):
         latest = directory / "latest.json"
         if latest.exists():
             result["latest_cycle"] = json.loads(latest.read_text())
+        archive = directory / "archive-latest.json"
+        if archive.exists():
+            result["latest_archive"] = json.loads(archive.read_text())
         print(json.dumps(result, ensure_ascii=False))
         return
     if mode == "stop":
@@ -119,7 +122,8 @@ def manage(mode, current, cfg, directory):
     with lock(directory):
         pass
     if not current.news_enabled:
-        raise RuntimeError("News is disabled in application configuration")
+        print(json.dumps({"running": False, "status": "disabled"}))
+        return
     os.umask(0o077)
     started_path = directory / "started.json"
     started_path.unlink(missing_ok=True)
@@ -160,7 +164,7 @@ def manage(mode, current, cfg, directory):
                         "pid": process.pid,
                         "interval_seconds": current.news_worker_interval_seconds,
                         "gemini_calls": 0,
-                        "rss_only": True,
+                        "rolling_archive_enabled": current.news_worker_archive_enabled,
                     }
                 )
             )

@@ -28,11 +28,13 @@ describe("private SSI Trading connection", () => {
       onSave: async () => undefined,
     }));
     expect(markup.match(/type="password"/g)).toHaveLength(2);
+    expect(markup.match(/<input\b/g)).toHaveLength(2);
+    expect(markup).not.toContain("Thông tin bổ sung");
     expect(markup).toContain("lưu theo tài khoản Astro Fi của bạn");
     expect(markup).not.toContain("Đã lưu kết nối SSI của bạn");
   });
 
-  it("provides masked key inputs and explains the separate OTP action", () => {
+  it("provides masked key inputs and describes where the connection is stored", () => {
     const markup = renderToStaticMarkup(createElement(TradingCredentialsForm, {
       configured: false,
       encryptionConfigured: true,
@@ -41,7 +43,6 @@ describe("private SSI Trading connection", () => {
     expect(markup.match(/type="password"/g)).toHaveLength(2);
     expect(markup).toContain("autoComplete=\"off\"");
     expect(markup).toContain("Lưu kết nối Trading");
-    expect(markup).toContain("Sau khi lưu, bấm");
     expect(markup).toContain("phiên riêng của trình duyệt này");
   });
 
@@ -53,9 +54,7 @@ describe("private SSI Trading connection", () => {
     }));
     expect(markup).toContain("bật mã hóa thông tin kết nối");
     expect(markup).toContain("disabled=\"\">Lưu kết nối Trading");
-    expect(markup).toMatch(/id="ssi-trading-api-key"[^>]*disabled=""/);
-    expect(markup).toMatch(/id="ssi-trading-api-secret"[^>]*disabled=""/);
-    expect(markup).toMatch(/id="ssi-trading-consumer-id"[^>]*disabled=""/);
+    expect(markup).toMatch(/<fieldset[^>]*disabled=""/);
   });
 
   it("saves only to the current browser owner's vault without requesting OTP", async () => {
@@ -69,7 +68,8 @@ describe("private SSI Trading connection", () => {
     const { saveTradingCredentials } = await import("../../src/features/connections/ConnectionsPage");
     const controller = new AbortController();
 
-    const status = await saveTradingCredentials({ api_key: "fake-test-key", api_secret: "fake-test-secret" }, controller.signal);
+    const credentials = { api_key: "fake-test-key", api_secret: "fake-test-secret", consumer_id: "unused" };
+    const status = await saveTradingCredentials(credentials, controller.signal);
 
     expect(status.configured).toBe(true);
     expect(fetchMock.mock.calls).toHaveLength(2);

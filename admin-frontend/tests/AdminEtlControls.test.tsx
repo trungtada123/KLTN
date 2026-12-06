@@ -15,7 +15,7 @@ function renderFinancial(data: AdminFinancialEtl, catalog?: AdminFinancialCatalo
   client.setQueryData(["admin", "financial-etl"], data);
   if (catalog) client.setQueryData(["admin", "financial", { ticker: "", period: "", scope: "" }, 0], catalog);
   return renderToStaticMarkup(<QueryClientProvider client={client}>
-    {catalog ? <AdminFinancialPanel csrf="test-csrf" /> : <FinancialControls />}
+    {catalog ? <AdminFinancialPanel openEtl={() => {}} /> : <FinancialControls />}
   </QueryClientProvider>);
 }
 
@@ -31,7 +31,7 @@ describe("ETL operator controls", () => {
   it("shows an enabled financial schedule independently of a runner that is not ready", () => {
     const html = renderFinancial({
       configured: true, runner: "offline",
-      schedule: { enabled: true, time: "20:00", timezone: "Asia/Ho_Chi_Minh", next_run_at: null },
+      schedule: { enabled: true, time: "20:00", timezone: "Asia/Ho_Chi_Minh", next_run_at: null, scan_only: true },
       latest_run: { state: "crashed", at: null },
       last_collection: { tickers: ["PMS", "FPT"], complete: true, new_jobs: 0, scan_only: true },
       pending_review: { count: 1, items: [{ ticker: "HPG", observed_at: null }] },
@@ -39,6 +39,8 @@ describe("ETL operator controls", () => {
     });
     expect(html).toContain("Worker chưa sẵn sàng");
     expect(html).toContain("20:00 mỗi ngày · Đang bật");
+    expect(html).toContain("Đang chờ Prefect xếp lịch");
+    expect(html).toContain("Thu và kiểm tra PDF");
     expect(html).toContain("HPG");
     expect(html).toContain("PMS, FPT");
     expect(html).toContain("0 hồ sơ mới");
@@ -61,7 +63,7 @@ describe("ETL operator controls", () => {
     const ptx = { document_id: "ptx", ticker: "PTX", title: "PTX · Quý III", period_end: "2026-09-30",
       period: null, scope: "combined", provenance: "cafef", sha256: "a".repeat(64),
       pdf_url: "/api/v1/admin/financial/documents/ptx/pdf", index_state: "confirmed", current: true };
-    const html = renderFinancial({
+    const data: AdminFinancialEtl = {
       configured: true, runner: "ready", schedule: null, latest_run: null,
       pending_review: { count: 1, items: [{ ticker: "ACB", observed_at: null }] },
       ready_for_processing: 1,
@@ -71,12 +73,14 @@ describe("ETL operator controls", () => {
         matched_catalog: "serving", pdf_url: "/other-reference/pdf",
         identity_evidence: { scope: { value: "combined", page: 9 } } }] },
       active_scan: null, can_scan: true, can_edit_schedule: false,
-    }, {
+    };
+    const catalog = renderFinancial(data, {
       observed_at: "2026-11-25T01:05:00Z", catalog_status: "serving", release: null,
       worker: { status: "ready", observed_at: null, startup_status: "ready" }, update: null,
       items: [ptx, { ...ptx, document_id: "ptx-other", title: "PTX · Quý II", sha256: "b".repeat(64) }],
       total: 2, offset: 0, limit: 25,
     });
+    const html = renderFinancial(data);
     expect(html).toContain("1 hồ sơ quét được đã có trong kho.");
     expect(html).toContain("1 cần kiểm tra · 1 chờ đưa vào kho");
     expect(html).toContain("Cần kiểm tra");
@@ -84,8 +88,8 @@ describe("ETL operator controls", () => {
     expect(html).not.toContain("Hồ sơ đã xác minh PDF");
     expect(html).not.toContain("Hồ sơ đã khớp với kho");
     expect(html).toContain("Quý 3/2026");
-    expect(html.match(/href="\/api\/v1\/admin\/financial\/documents\/ptx\/pdf#page=9"/g)).toHaveLength(1);
-    expect(html).not.toContain("/other-reference/pdf");
+    expect(catalog.match(/href="\/api\/v1\/admin\/financial\/documents\/ptx\/pdf#page=9"/g)).toHaveLength(1);
+    expect(catalog).not.toContain("/other-reference/pdf");
   });
 
   it("uses the verified reporting period in the queue and keeps the source title in the details", () => {

@@ -391,7 +391,20 @@ def _select_quotes(
     spans = [span for span in _quote_spans(document.text) if not is_related_story_span(span[2])]
     focus = query_news_focus(query)
     focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
+    semantic_passages = (
+        query.semantic_ranking
+        and not (focused or focus.verification or focus.event_anchors or query.compare_previous)
+        and query.prior_publication_cutoff is None
+        and query_news_intent(query).mode == "latest"
+    )
+    require_topic_passage = focus.require_topic_passage and not semantic_passages
     requirements = _answer_evidence_targets(coverage_requirements(query.question))
+    if "loan_amount" in requirements and spans:
+        start, end, quote = spans[0]
+        prefix = f"{document.title} "
+        body = quote.removeprefix(prefix)
+        if body != quote and matching_news_answer_targets(requirements, body, question=query.question):
+            spans[0] = (start + len(prefix), end, body)
     details = requested_excerpt_details(query.question) if not focused else ()
     publication_digest = (
         len(query.tickers) == 1 and query.explicit_window
@@ -411,7 +424,10 @@ def _select_quotes(
             if not span[2].rstrip().endswith(("...", "…"))
             and passage_matches_ticker(document, span[2], query.tickers[0], query.question)
         ]
-    detail_matches = _excerpt_detail_matches(query, document, spans, details) if details else {}
+    if details and semantic_passages:
+        detail_matches = {start: matching_excerpt_details(details, text) for start, _, text in spans}
+    else:
+        detail_matches = _excerpt_detail_matches(query, document, spans, details) if details else {}
     mentioned_amounts = (
         (*focus.amount_literals, *re.findall(
             r"\b\d[\d.,]*\s*(?:đồng|vnd|usd|dollars?)\b", query.question, re.IGNORECASE,
@@ -423,7 +439,7 @@ def _select_quotes(
                 detail_matches[start] = detail_matches.get(start, frozenset()) | {"quoted_amount"}
         details = ("quoted_amount", *details)
     offering = any(target.startswith(("offering_", "placement_")) for target in requirements)
-    terms_only = offering or "bond_vote_record_date" in requirements or (
+    terms_only = offering or bool({"bond_vote_record_date", "loan_amount"}.intersection(requirements)) or (
         requirements == ("dividend_amount",) and asks_final_dividend_amount(query.question)
     )
     target_matches = {
@@ -434,7 +450,7 @@ def _select_quotes(
         )
         for span in spans
     } if requirements else {}
-    if focus.require_topic_passage:
+    if require_topic_passage:
         supported = scoped_topic_passages(focus, document.title, [span[2] for span in spans])
         # The relevant article already matched the requested offering. A clause
         # headed "registration period" can use the issuer from that headline.
@@ -451,6 +467,7 @@ def _select_quotes(
                     or is_offering_term_continuation(span[2])
                 )
             )
+            or ("loan_amount" in target_matches.get(span[0], ()) and issuer_in_title)
         ]
     elif focused:
         spans = [span for span in spans if focus_match(focus, span[2])]
@@ -465,10 +482,12 @@ def _select_quotes(
         ]
     if terms_only:
         spans = [span for span in spans if target_matches.get(span[0])]
+    if details == ("category",) and not requirements:
+        spans = [span for span in spans if "category" in detail_matches.get(span[0], ())]
     if not spans:
         return []
     question_text = _fold(query.question).replace("đ", "d")
-    if not requirements and re.search(
+    if not (requirements or semantic_passages and details) and re.search(
         r"\b(?:ai|ten gi|khi nao|bao nhieu|the nao|ra sao|hieu luc|nguoi nao)\b", question_text,
     ):
         context = _short_article_context(document, spans, limit)
@@ -482,6 +501,7 @@ def _select_quotes(
     status_quote = document.event_status_quote
     if (
         status_span and status_quote and (not focused or focus_match(focus, status_quote))
+        and (not semantic_passages or document.event_status in {"cancelled", "retracted"})
         and (not details or document.event_status != "unknown")
         and (
             not (requirements or details) or document.event_status in {"cancelled", "retracted"}
@@ -489,7 +509,7 @@ def _select_quotes(
         )
         and requested_event_clause_matches(query.question, status_quote) is not False
         and event_anchors_match(focus, status_quote, excerpt=True)
-        and (not focus.require_topic_passage or bool(
+        and (not require_topic_passage or bool(
             scoped_topic_passages(focus, document.title, [status_quote])
         ))
         and not is_related_story_span(status_quote)
@@ -503,11 +523,20 @@ def _select_quotes(
     if len(selected) >= limit:
         return selected
 
-    ranked = sorted(
-        spans,
-        key=lambda span: (
-            len(target_matches.get(span[0], ())),
-            len(detail_matches.get(span[0], ())),
+    def evidence_priority(span: tuple[int, int, str]) -> tuple:
+        targets_found = len(target_matches.get(span[0], ()))
+        details_found = len(detail_matches.get(span[0], ()))
+        if semantic_passages:
+            # The model already ranked the article. Prefer checkable requested details
+            # and evidence naming the issuer, then use the article's own lead order.
+            issuer_in_passage = any(
+                passage_matches_ticker(document, span[2], ticker, query.question)
+                for ticker in query.tickers
+            )
+            return (targets_found, details_found, issuer_in_passage, -span[0])
+        return (
+            targets_found,
+            details_found,
             sum(
                 any(phrase_in(_fold(span[2]).replace("đ", "d"), phrase) for phrase in group)
                 for group in focus.required_topic_groups
@@ -518,9 +547,9 @@ def _select_quotes(
             -span[0] if live_issuer_digest else 0,
             _quote_span_score(span, query, prioritize_content=bool(details)),
             -span[0],
-        ),
-        reverse=True,
-    )
+        )
+
+    ranked = sorted(spans, key=evidence_priority, reverse=True)
     preferred = []
     if requirements:
         # Give each requested item a chance before filling the budget with
@@ -557,8 +586,9 @@ def _select_quotes(
                     excerpt_detail_position(key, item[2])
                     if key in {"profit_after_tax", "profit_before_tax", "accounting_method"}
                     else 0,
-                    -len(_tokens(item[2] if key == "shares" else detail_context[item[0]])
-                         & detail_terms[key]),
+                    0 if semantic_passages else -len(
+                        _tokens(item[2] if key == "shares" else detail_context[item[0]]) & detail_terms[key]
+                    ),
                     excerpt_detail_position(key, item[2]),
                 ), default=None,
             )) is not None
@@ -1541,6 +1571,10 @@ class NewsService:
                 ),
                 None,
             )
+            if query.semantic_ranking and query.tickers and ticker is None:
+                # A stored ticker tag alone is not evidence that the retained article
+                # supports a claim about the requested issuer.
+                continue
             if not query.tickers:
                 text_verified = [
                     candidate

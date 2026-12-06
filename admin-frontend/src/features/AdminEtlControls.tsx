@@ -40,6 +40,14 @@ export function useAdminFinancialEtl() {
   return useQuery({ queryKey: financialEtlKey, queryFn: adminApi.financialEtl, refetchInterval: 10_000, retry: false });
 }
 
+export function AdminFinancialEtlPanel({ csrf }: ControlsProps) {
+  const query = useAdminFinancialEtl();
+  return <section className="panel" aria-label="ETL báo cáo tài chính">
+    <h2>ETL báo cáo tài chính</h2>
+    <AdminFinancialEtlControls csrf={csrf} query={query} />
+  </section>;
+}
+
 function verifiedPeriodLabel(period: AdminFinancialEtlReport["verified_period"]) {
   if (!period) return null;
   if (period.frequency === "quarterly") return `Quý ${period.quarter}/${period.year}`;
@@ -195,13 +203,16 @@ export function AdminFinancialEtlControls({ csrf, query }: ControlsProps & { que
     </p>
     <FinancialReports review={review} ready={data.ready_reports}
       readyCount={data.ready_for_processing ?? data.ready_reports?.count ?? null} />
-    <details className="admin-source-release admin-etl-settings">
-      <summary>Lịch quét và lần chạy gần nhất</summary>
+    <div className="admin-etl-settings">
+      <h4>Lịch Prefect</h4>
       <dl className="admin-etl-metrics">
         <div><dt>Tiến trình quét</dt><dd>{runnerLabel}</dd></div>
         <div><dt>Lịch tự động</dt><dd>{schedule ? `${schedule.time} mỗi ngày · ${schedule.enabled ? "Đang bật" : "Đã tạm dừng"}` : "Chưa xác nhận lịch"}</dd></div>
-        <div><dt>Lượt kế tiếp</dt><dd>{schedule?.enabled ? marketTime(schedule.next_run_at) : "—"}</dd></div>
+        <div><dt>Lượt kế tiếp</dt><dd>{schedule?.enabled ? schedule.next_run_at ? marketTime(schedule.next_run_at) : "Đang chờ Prefect xếp lịch" : "—"}</dd></div>
+        <div><dt>Chế độ</dt><dd>{schedule?.scan_only === true ? "Thu và kiểm tra PDF"
+          : schedule?.scan_only === false ? "Thu và xử lý BCTC" : "Chưa xác nhận"}</dd></div>
       </dl>
+      {schedule?.scan_only === true && <p>PDF mới được đưa vào hàng chờ kiểm tra hoặc xử lý. Lịch này không thay đổi kho BCTC đang phục vụ Chat.</p>}
       {collection?.tickers.length ? <p>Phạm vi lượt gần nhất · {collection.tickers.join(", ")}</p> : null}
       {data.already_in_catalog?.count != null && <p>{data.already_in_catalog.count} hồ sơ quét được đã có trong kho.</p>}
       {schedule && <form className="admin-etl-actions" onSubmit={event => {
@@ -220,7 +231,7 @@ export function AdminFinancialEtlControls({ csrf, query }: ControlsProps & { que
           {schedule.enabled ? "Tạm dừng lịch" : "Bật lại lịch"}
         </button>
       </form>}
-    </details>
+    </div>
     {message && <p role="status">{message}</p>}
     {(scan.error || update.error) && <p role="alert" className="notice error">{errorLabel(scan.error ?? update.error)}</p>}
   </section>;

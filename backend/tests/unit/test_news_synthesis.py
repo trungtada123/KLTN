@@ -423,13 +423,61 @@ def test_editor_accepts_grounded_paraphrase_for_semantic_review():
     assert len(accepted) == 2
 
 
-def test_editor_rejects_claim_that_archive_lacks_link_for_cited_article():
+@pytest.mark.parametrize("denial", [
+    "Kho tin lưu trữ không chứa liên kết nguồn gốc (link gốc) của bài viết.",
+    "Hệ thống không lưu trữ hoặc cung cấp đường dẫn liên kết ngoài.",
+    "The system cannot provide an external link to the article.",
+])
+def test_editor_rejects_claim_that_archive_lacks_link_for_cited_article(denial):
     facts = evidence_facts(result())
     paragraphs = [{"text": fact["statement"], "fact_ids": [fact["id"]], "role": "answer"}
                   for fact in facts]
-    paragraphs[0]["text"] += " Kho tin lưu trữ không chứa liên kết nguồn gốc (link gốc) của bài viết."
+    paragraphs[0]["text"] += f" {denial}"
     with pytest.raises(ValueError, match="conflicts with an attached source link"):
         _validate_edit({"paragraphs": paragraphs}, facts)
+
+
+def test_focused_reported_impact_does_not_require_conditional_analysis():
+    fact = {"id": "f0", "statement": "Theo doanh nghiệp, rà soát các hạng mục không ảnh hưởng lịch bàn giao."}
+    answer = {"text": "Doanh nghiệp cho biết lịch bàn giao được giữ nguyên.", "fact_ids": ["f0"],
+              "role": "answer"}
+    edit = {"paragraphs": [answer]}
+    question = "Việc rà soát có ảnh hưởng đến lịch bàn giao không?"
+    assert _validate_edit(edit, [fact], question=question, required_answer_ids=frozenset({"f0"})) == [answer]
+
+
+def test_general_editor_accepts_published_local_date_only_as_source_metadata():
+    data = result()
+    claim = data["claims"][0]
+    claim["evidence"][0]["published_at"] = "2026-09-30T17:00:00+00:00"
+    facts = _localized_publication_facts(evidence_facts({**data, "claims": [claim]}))
+    assert facts[0]["evidence"][0]["publication_date"] == "01/10/2026"
+    assert not facts[0]["mandatory"]
+    answer = {"text": "Bài đăng ngày 01/10/2026 nêu doanh thu FPT đạt 100 tỷ đồng.",
+              "fact_ids": ["f0"], "role": "answer"}
+    assert _validate_edit({"paragraphs": [answer]}, facts) == [answer]
+    for text in ("Bài đăng ngày 30/09/2026 nêu doanh thu FPT đạt 100 tỷ đồng.",
+                 "FPT đạt doanh thu 100 tỷ đồng vào ngày 01/10/2026."):
+        with pytest.raises(ValueError):
+            _validate_edit({"paragraphs": [{**answer, "text": text}]}, facts)
+
+
+def test_named_publication_date_is_checked_against_the_named_cited_source():
+    data = result()
+    data["claims"][1]["evidence"][0]["published_at"] = "2026-10-03T10:00:00+00:00"
+    facts = _localized_publication_facts(evidence_facts(data))
+    first = {"text": "Theo bài CafeF đăng ngày 02/10/2026, FPT đạt 100 tỷ đồng doanh thu.",
+             "fact_ids": ["f0"], "role": "answer"}
+    second = {"text": "Theo bài viết của VnExpress đăng ngày 03/10/2026, FPT mở rộng hoạt động công nghệ.",
+              "fact_ids": ["f1"], "role": "answer"}
+    assert _validate_edit({"paragraphs": [first, second]}, facts) == [first, second]
+    for text in (
+        "Theo bài CafeF đăng ngày 03/10/2026, FPT đạt 100 tỷ đồng doanh thu.",
+        "Theo bài Vietstock đăng ngày 02/10/2026, FPT đạt 100 tỷ đồng doanh thu.",
+        "FPT đạt 100 tỷ đồng doanh thu ngày 02/10/2026.",
+    ):
+        with pytest.raises(ValueError, match="invented time"):
+            _validate_edit({"paragraphs": [{**first, "text": text, "fact_ids": ["f0", "f1"]}, second]}, facts)
 
 
 @pytest.mark.asyncio
@@ -564,7 +612,7 @@ def test_editor_cannot_group_distinct_events_or_drop_an_article():
 
 
 def test_synthesis_cache_prompt_version_is_bumped_for_new_contract():
-    assert PROMPT_VERSION == "news-final-v11-requested-items"
+    assert PROMPT_VERSION == "news-final-v14-attributed-publication-dates"
 
 
 def test_conditional_analysis_is_topic_specific_and_does_not_call_every_share_story_a_price_story():

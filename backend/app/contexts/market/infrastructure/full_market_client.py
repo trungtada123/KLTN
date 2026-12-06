@@ -125,6 +125,8 @@ class FullMarketClient:
             if response.status_code >= 500 and attempt < 2:
                 await asyncio.sleep(2**attempt)
                 continue
+            if response.status_code == 204:
+                return {"code": "204", "data": None}
             if response.status_code != 200:
                 raise FullMarketSourceError("http_" + str(response.status_code))
             try:
@@ -149,9 +151,13 @@ class FullMarketClient:
 
     async def daily_master(self, day):
         """Return complete same-session (board, symbol) pairs, without inferring asset type."""
+        return set(await self.daily_master_rows(day))
+
+    async def daily_master_rows(self, day):
+        """Read complete daily master data, including date-scoped SSI reference prices."""
         wire_day = day.strftime("%Y/%m/%d")
         page_size, max_pages = 1000, 20
-        pairs = set()
+        entries = {}
         pagination = None
         for index in range(1, max_pages + 1):
             payload = await self._get(
@@ -180,19 +186,36 @@ class FullMarketClient:
             for row in rows:
                 if not isinstance(row, dict) or row.get("tradingDate") != wire_day:
                     raise FullMarketSourceError("invalid_daily_master_row")
-                board = row.get("board")
+                board = row.get("board") or row.get("exchange")
                 ticker = row.get("symbol")
                 if not isinstance(board, str) or not isinstance(ticker, str):
                     raise FullMarketSourceError("invalid_daily_master_row")
                 pair = (board.strip().upper(), ticker.strip().upper())
-                if not all(pair) or pair in pairs:
+                if not all(pair) or pair in entries:
                     raise FullMarketSourceError("invalid_daily_master_row")
-                pairs.add(pair)
+                entries[pair] = row
             if index == pages:
-                if len(pairs) != items:
+                if len(entries) != items:
                     raise FullMarketSourceError("incomplete_daily_master")
-                return pairs
+                return entries
         raise FullMarketSourceError("incomplete_daily_master")
+
+    async def has_trading_session(self, day):
+        wire_day = day.strftime("%Y/%m/%d")
+        payload = await self._get(
+            self.endpoints.index_summary_path,
+            params={"index": "VNINDEX", "tradingDate": wire_day},
+        )
+        if isinstance(payload, dict) and str(payload.get("code")) == "204":
+            return False
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            raise FullMarketSourceError("invalid_session_summary")
+        if not rows:
+            return False
+        if any(not isinstance(row, dict) or row.get("tradingDate") != wire_day for row in rows):
+            raise FullMarketSourceError("unexpected_session_summary_date")
+        return True
 
     async def index_list(self):
         return await self._get(self.endpoints.index_list_path, params={})

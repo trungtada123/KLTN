@@ -42,6 +42,25 @@ def disclosure(digest, **extra):
     }
 
 
+def test_release_verification_rejects_a_build_missing_a_served_pdf(tmp_path, monkeypatch):
+    reference = tmp_path / "release.json"
+    config = config_for(tmp_path, reference_release=reference)
+    bundle = tmp_path / "releases" / "new"
+    for root in (config.base_bundle, bundle):
+        source = root / recurring.SOURCE_MANIFEST
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps({"documents": {"kept": {"pdf_sha256": "a" * 64}}}))
+    monkeypatch.setattr(recurring, "_reference_catalog", lambda path: (
+        "manifest-sha", {"missing": {"pdf_sha256": "b" * 64}},
+    ))
+
+    with pytest.raises(ValueError, match="lost a PDF from the serving release"):
+        recurring.verify_release.fn(
+            config, tmp_path, tmp_path / "index.json",
+            {"bundle": str(bundle)}, {}, config.base_bundle,
+        )
+
+
 def test_manifest_sync_deduplicates_preserves_served_and_holds_review(tmp_path):
     config = config_for(tmp_path)
     a, b, c = (letter * 64 for letter in "abc")

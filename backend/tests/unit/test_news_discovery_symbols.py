@@ -2,13 +2,49 @@
 
 import httpx
 import pytest
+from datetime import UTC, datetime
+from app.contexts.news.domain.models import NewsQuery
 from app.contexts.news.infrastructure.providers import (
     DiscoveryResult,
+    LiveNewsCollector,
     SearxNGSearchProvider,
     _query_tickers,
     _relevance,
 )
 from app.contexts.news.infrastructure.sources import SOURCE_BY_ID
+
+
+@pytest.mark.parametrize("question", [
+    "Tìm bài viết trên CafeF đăng ngày 03/12/2026 về việc FPT mua lại tòa nhà ABC "
+    "với giá bao nhiêu và cung cấp link bài gốc.",
+    "Theo bài CafeF đăng ngày 03/12/2026, FPT mua lại tòa nhà ABC. Cho mình link bài gốc.",
+])
+def test_publisher_date_lookup_searches_the_subject_without_answer_framing(question):
+    now = datetime(2026, 12, 3, 15, tzinfo=UTC)
+    query = NewsQuery(
+        question=question, as_of=now, window_start=now.replace(hour=0), window_end=now,
+        explicit_window=True, source_ids=["cafef"], mode="live", tickers=["FPT"],
+        request_operation="latest",
+    )
+    assert LiveNewsCollector._search_queries(query, question + " FPT fpt", []) == [
+        "FPT mua lại tòa nhà ABC",
+    ]
+
+
+def test_publisher_impact_lookup_keeps_the_event_and_elides_redundant_ticker():
+    question = (
+        "Theo bài CafeF đăng ngày 03/12/2026, tìm tin về việc FPT Retail (FRT) mở trung tâm mới. "
+        "Kế hoạch này ảnh hưởng gì đến khách hàng? Cho mình link bài gốc."
+    )
+    now = datetime(2026, 12, 3, 15, tzinfo=UTC)
+    query = NewsQuery(
+        question=question, as_of=now, window_start=now.replace(hour=0), window_end=now,
+        explicit_window=True, source_ids=["cafef"], mode="live", tickers=["FRT"],
+        request_operation="impact",
+    )
+    assert LiveNewsCollector._search_queries(query, question + " FRT frt", []) == [
+        "FPT Retail mở trung tâm mới",
+    ]
 
 
 @pytest.mark.parametrize("question", [

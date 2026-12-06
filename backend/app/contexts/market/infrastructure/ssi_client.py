@@ -417,12 +417,21 @@ class SsiFcDataClient(_SsiHttpClient):
                     "pageSize": page_size,
                 },
             )
-            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            # SSI v3 can send HTTP 200 with provider code 204 for an empty
+            # history window. A later empty page cannot certify its completeness.
+            if not isinstance(payload, dict):
                 raise SsiContractError("SSI OHLC response did not contain data rows")
-            page = payload["data"]
+            page = payload.get("data")
+            pages_count = payload.get("pagesCount")
+            if (
+                page_index == 1 and str(payload.get("code")) == "204" and page is None
+                and (pages_count is None or type(pages_count) is int and pages_count in (0, 1))
+            ):
+                return {"code": 204, "data": []}
+            if not isinstance(page, list):
+                raise SsiContractError("SSI OHLC response did not contain data rows")
             if any(not isinstance(row, dict) for row in page):
                 raise SsiContractError("SSI OHLC response contained an invalid row")
-            pages_count = payload.get("pagesCount")
             if pages_count is not None and (
                 isinstance(pages_count, bool) or not isinstance(pages_count, int)
                 or pages_count < 1 or pages_count > max_pages

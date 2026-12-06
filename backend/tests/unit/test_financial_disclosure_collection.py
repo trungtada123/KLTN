@@ -14,6 +14,7 @@ from app.contexts.ingestion.infrastructure.cafef_discovery import (
     CafeFDiscovery,
     DiscoveryError,
     DiscoveryRecord,
+    _hints,
 )
 from app.contexts.ingestion.infrastructure.cafef_pdf import _read_identity, inspect_report
 from scripts import download_financial_disclosures
@@ -34,6 +35,61 @@ def _pdf(*, explicit_period=False):
         if explicit_period:
             p.insert_text((36, 91), "Ket thuc ngay 30 thang 09 nam 2026")
         return document.tobytes()
+
+
+@pytest.mark.parametrize(("label", "scope", "other"), [
+    ("cong ty me", "parent", "separate"), ("rieng", "separate", "parent"),
+])
+def test_pdf_primary_scope_is_not_overwritten_by_source_hint(label, scope, other):
+    company = "Cong ty co phan Sao Mai"
+    page = f"{company}\nBao cao tai chinh {label} quy I nam 2025\nTai ngay 31 thang 03 nam 2025"
+    hints = {"year": 2025, "quarter": 1, "report_frequency": "quarterly"}
+    for supplied in (None, scope):
+        result = _read_identity([(1, page)], company, {**hints, "report_scope": supplied})
+        assert result["verification"] == "verified"
+        assert result["report_scope"] == scope
+        assert result["identity_evidence"]["scope"]["value"] == scope
+    result = _read_identity([(1, page)], company, {**hints, "report_scope": other})
+    assert result["verification"] == "review"
+    assert result["observations"] == ["page 1: scope disagrees with source"]
+
+
+@pytest.mark.parametrize("report_type", ["M", "MS"])
+def test_type_only_nonconsolidated_hint_can_be_refined_by_pdf_parent_label(report_type):
+    company = "Cong ty co phan Sao Mai"
+    page = f"{company}\nBao cao tai chinh cong ty me quy I nam 2025\nTai ngay 31 thang 03 nam 2025"
+    generic = _hints("BCTC quý 1/2025", "report.pdf", report_type)
+    assert generic["report_scope_from_type"] is True
+    result = _read_identity([(1, page)], company, generic)
+    assert result["verification"] == "verified"
+    assert result["report_scope"] == "parent"
+    explicit = _hints("BCTC riêng quý 1/2025", "report.pdf", report_type)
+    assert not explicit.get("report_scope_from_type")
+    assert _read_identity([(1, page)], company, explicit)["verification"] == "review"
+
+
+@pytest.mark.parametrize(("label", "scope", "other"), [
+    ("cong ty me", "parent", "separate"), ("rieng", "separate", "parent"),
+])
+def test_pdf_notes_scope_uses_the_same_parent_identity_as_primary_heading(label, scope, other):
+    company = "Cong ty co phan Sao Mai"
+    with pymupdf.open() as pdf:
+        for index in range(4):
+            page = pdf.new_page()
+            if index == 0:
+                page.insert_text((30, 50), f"{company}\nBao cao tai chinh")
+            elif index == 1:
+                page.insert_text((30, 50), "Bang can doi ke toan\nTai ngay 31 thang 03 nam 2025")
+            elif index == 3:
+                page.insert_text((30, 50), f"Co so lap bao cao tai chinh {label}\n"
+                                 f"Bao cao tai chinh {label} cua cong ty duoc lap theo chuan muc")
+        source = pdf.tobytes()
+    hints = {"year": 2025, "quarter": 1, "report_frequency": "quarterly"}
+    result = inspect_report(source, company, {**hints, "report_scope": scope})
+    assert result["report_scope"] == scope
+    mismatch = inspect_report(source, company, {**hints, "report_scope": other})
+    assert mismatch["verification"] == "review"
+    assert mismatch["observations"] == ["page 4: scope disagrees with source or PDF"]
 
 
 class Discovery:
@@ -68,6 +124,7 @@ def _run(client, directory, discovery, end=DAY_ONE, *, start=DAY_ONE, overlap=3,
     ("hợp nhất quý III năm 2026", "2026-Q3", "quarterly", 3),
     ("bán niên năm 2026 (hợp nhất)", "2026-H1", "semiannual", None),
     ("hợp nhất năm 2026", "2026", "annual", None),
+    ("công ty mẹ quý I năm 2026", "2026-Q1", "quarterly", 1),
 ])
 def test_complete_cafef_disclosure_skips_content_and_upgrades_saved_pdf(
     tmp_path, monkeypatch, title, period, frequency, quarter,
@@ -128,6 +185,9 @@ def test_complete_cafef_disclosure_skips_content_and_upgrades_saved_pdf(
         assert row["verification_method"] == "cafef_disclosure"
         assert row["identity_evidence"]["period"] == {"value": period, "page": None}
         assert row["report_frequency"] == frequency
+        scope = "parent" if "công ty mẹ" in title else "consolidated"
+        assert row["report_scope"] == scope
+        assert row["identity_evidence"]["scope"] == {"value": scope, "page": None}
         assert row["fiscal_quarter"] == quarter
         assert row["period_end"] is None and row["page_count"] == 1
 

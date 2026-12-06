@@ -236,3 +236,32 @@ def test_long_history_summary_is_explicitly_limited_instead_of_implying_full_cov
     short = _section("market", "short", operation="history",
                     claims=[_market_claim("HPG", inputs[:2], "0")])
     assert not summary_is_limited([short], synthesis_evidence([short]))
+
+
+def test_news_correction_gets_a_reference_before_repeated_positive_sources():
+    from app.contexts.query.application.answer_synthesis_evidence import summary_is_limited
+
+    def claim(status, count):
+        quote = "Profit increased." if status == "confirmed" else "Correction: profit declined."
+        return {"claim_type": "fact", "support_status": status, "evidence": [
+            {"source": f"Publisher {i}", "published_at": "2026-11-08T10:30:00+07:00", "quote": quote}
+            for i in range(count)
+        ]}
+
+    section = _section("news", "news", claims=[claim("confirmed", 8), claim("disputed", 1)])
+    rows = synthesis_evidence([section])
+    assert len(rows) == 8
+    assert rows[0]["support_status"] == "disputed"
+    assert {row["news_claim"] for row in rows} == {0, 1}
+    assert summary_is_limited([section], rows)
+    short = _section("news", "news", claims=[claim("confirmed", 1), claim("disputed", 1)])
+    assert not summary_is_limited([short], synthesis_evidence([short]))
+
+
+def test_news_claim_identity_keeps_identical_sources_for_distinct_claims():
+    claim = {"claim_type": "fact", "support_status": "disputed", "id": "private-claim",
+             "evidence": [{"source": "Publisher", "published_at": "2026-11-08T10:30:00+07:00",
+                           "quote": "A source reports conflicting information."}]}
+    rows = synthesis_evidence([_section("news", "news", claims=[claim, claim])])
+    assert [row["news_claim"] for row in rows] == [0, 1]
+    assert "private-claim" not in json.dumps(rows)

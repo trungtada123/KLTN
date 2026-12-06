@@ -75,17 +75,36 @@ def test_market_only_uses_grounded_finalizer_and_persists_same_result(news_clien
         }
 
     monkeypatch.setattr(query, "synthesize_news_result", compose)
+
+    def unexpected_news_source(*_args, **_kwargs):
+        raise AssertionError("A Market-only turn does not need to resolve a News source")
+
+    monkeypatch.setattr(query, "resolve_news_mode", unexpected_news_source)
     response = client.post("/api/v1/query", json={"question": "Giá FPT hiện tại"})
     assert response.status_code == 200
     data = response.json()
     assert market.await_args.kwargs["finalize"] is False
     assert calls[0][1]["market_answer"] == raw["answer"]
+    assert "news_mode" not in calls[0][1]["interpretation_context"]
     assert data["answer"] == "Kết quả cuối từ SSI, đã đối chiếu bằng chứng."
     assert data["claims"][0]["value"] == 120000
     assert data["claims"][0]["source"] == "SSI FCData"
     assert "news_final_synthesis_llm" in data["warnings"]
     query.service._traces.clear()
     assert client.get("/api/v1/traces/tr_market_final").json() == data
+
+
+@pytest.mark.parametrize(("configured", "expected"), [
+    ("fixture", "snapshot"),
+    ("snapshot", "snapshot"),
+    ("live", "live"),
+])
+def test_news_source_setting_accepts_legacy_fixture_without_enabling_web(
+    monkeypatch, configured, expected,
+):
+    monkeypatch.setenv("NEWS_MODE", configured)
+    settings = Settings(_env_file=None)
+    assert settings.news_mode == expected
 
 
 def test_news_snapshot_mixed_query_never_fetches_current_ssi(news_client, monkeypatch):

@@ -601,6 +601,67 @@
 .concept-portfolio-page .portfolio-reconciliation-grid > div { min-height: 80px; padding: 12px 13px; border: 1px solid var(--border-main); border-radius: 9px; background: var(--bg-canvas); }
 .concept-portfolio-page .portfolio-reconciliation-grid > div > span { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
 .concept-portfolio-page .portfolio-reconciliation-grid > div > strong { margin-top: 7px; font-size: 15px; }
+.portfolio-assets,
+.portfolio-pnl-current { margin: 16px 0; }
+.portfolio-assets .panel-heading,
+.portfolio-pnl-current .panel-heading { margin-bottom: 14px; }
+.portfolio-assets .panel-heading svg,
+.portfolio-pnl-current .panel-heading svg { color: var(--brand-primary); }
+.portfolio-asset-summary {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr 1fr;
+  gap: 10px;
+  margin: 0;
+}
+.portfolio-asset-summary > div {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-main);
+  border-radius: 10px;
+  background: var(--bg-canvas);
+}
+.portfolio-asset-summary > div:first-child {
+  border-color: var(--brand-primary-border);
+  background: var(--brand-primary-light);
+}
+.portfolio-asset-summary dt { color: var(--text-secondary); font-size: 13px; }
+.portfolio-asset-summary dd { margin: 6px 0 0; font-size: clamp(15px, 2vw, 21px); }
+.portfolio-asset-summary strong,
+.portfolio-asset-facts strong,
+.portfolio-settlement-table strong { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.portfolio-asset-breakdown {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+  margin-top: 18px;
+}
+.portfolio-asset-breakdown > div { min-width: 0; }
+.portfolio-asset-breakdown > div + div { padding-inline-start: 20px; border-inline-start: 1px solid var(--border-subtle); }
+.portfolio-asset-breakdown h3 { margin: 0 0 6px; font-size: 14px; }
+.portfolio-asset-facts { margin: 0; }
+.portfolio-asset-facts > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px 12px;
+  align-items: baseline;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.portfolio-asset-facts dt { color: var(--text-secondary); font-size: 13px; }
+.portfolio-asset-facts dd { margin: 0; font-size: 14px; text-align: right; }
+.portfolio-settlement-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+.portfolio-settlement-table th,
+.portfolio-settlement-table td { padding: 9px 4px; border-bottom: 1px solid var(--border-subtle); text-align: right; }
+.portfolio-settlement-table th { color: var(--text-secondary); font-weight: 600; }
+.portfolio-settlement-table th:first-child { width: 48px; padding-inline-start: 0; text-align: left; }
+.portfolio-asset-note { margin: 10px 0 0; font-size: 12px; line-height: 1.55; }
+.portfolio-products { margin-top: 10px; }
+@media (max-width: 640px) {
+  .portfolio-asset-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .portfolio-asset-summary > div:first-child { grid-column: 1 / -1; }
+  .portfolio-asset-breakdown { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .portfolio-asset-breakdown > div + div { padding-inline-start: 0; border-inline-start: 0; }
+}
 .concept-portfolio-page .allocation-plane,
 .concept-portfolio-page .holdings-plane { margin-top: 26px; }
 .concept-portfolio-page .allocation-plane > .panel-heading,

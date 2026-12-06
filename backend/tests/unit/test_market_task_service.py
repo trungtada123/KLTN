@@ -96,7 +96,8 @@ def harness(monkeypatch):
         state.writes.append(kwargs)
         successes = sorted(kwargs["histories"])
         state.persist_done.set()
-        return {"revision_id": "mdr-test", "coverage_complete": not state.persist_partial,
+        return {"revision_id": "mdr-test", "feature_build_id": "mfb-test",
+                "dataset_snapshot_id": "market-ssi-v3-test", "coverage_complete": not state.persist_partial,
                 "failed_tickers": kwargs["failed_tickers"], "successful_tickers": successes}
 
     async def quotes(_engine, _client, tickers, *, provider):
@@ -143,6 +144,58 @@ def harness(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_explicit_live_history_uses_only_refreshed_revision_and_requested_tickers(harness, monkeypatch):
+    observed = {}
+    scoped = module.MarketDataScope(
+        NOW, ("ssi-fcdata-v3",), ("mdr-test",), ("mfb-test",), "catalog-scope", "market-ssi-v3-test",
+    )
+
+    def bind(_db, refresh, boundary, tickers):
+        assert refresh["provider"] == "ssi-fcdata-v3" and refresh["mode"] == "updated"
+        assert refresh["revision_id"] == "mdr-test" and boundary == NOW
+        assert tickers == ("AAA", "BBB")
+        return scoped
+
+    def projections(scope, *, schema, tickers):
+        assert scope is scoped and schema == "public" and tickers == ("AAA", "BBB")
+        assert not scope.include_unrevisioned_observations
+        return {"price_bars": "CURRENT_SSI_REVISION"}
+
+    async def query(**kwargs):
+        observed.update(kwargs)
+        return {"rows": [], "row_count": 0}
+
+    monkeypatch.setattr(module, "_fresh_history_scope", bind)
+    monkeypatch.setattr(module, "build_market_projection_sql", projections)
+    monkeypatch.setattr(module, "execute_market_query", query)
+    request = task(("BBB", "AAA"), constraints={"source_mode": "live", "refresh": True})
+    result = await harness.build().execute(request.model_copy(update={"operation": "query"}), user_id="tester")
+
+    assert result["status"] == "source_limited", result
+    assert observed["projections"] == {"price_bars": "CURRENT_SSI_REVISION"}
+    assert result["market_query"]["source_context"]["history_revision_id"] == "mdr-test"
+    assert result["market_query"]["source_context"]["tickers"] == ["AAA", "BBB"]
+    assert harness.fetches[0][0] == ("AAA", "BBB")
+
+
+@pytest.mark.asyncio
+async def test_failed_explicit_live_history_cannot_read_published_old_scope(harness, monkeypatch):
+    harness.fetch_error = RuntimeError("provider_failed")
+
+    def old_scope(*_args, **_kwargs):
+        raise AssertionError("Explicit SSI refresh failure must not read only the stored scope")
+
+    monkeypatch.setattr(module, "_fresh_history_scope", old_scope)
+    monkeypatch.setattr(module, "load_market_query_scope", old_scope)
+    request = task(constraints={"source_mode": "live", "refresh": True})
+    result = await harness.build().execute(request.model_copy(update={"operation": "query"}), user_id="tester")
+
+    assert result["status"] == "unavailable" and result["reason"] == "market_live_history_unavailable"
+    assert result["source_update"]["mode"] == "refresh_failed" and result["source_update"]["attempted"] is True
+    assert not harness.sql
+
+
+@pytest.mark.asyncio
 async def test_question_led_dispatch_replays_existing_durable_market_scope(harness, monkeypatch):
     requested_at = NOW - timedelta(days=40)
     snapshot_id = "market-sql-existing-scope"
@@ -168,7 +221,7 @@ async def test_question_led_dispatch_replays_existing_durable_market_scope(harne
         task(operation="query"), user_id="tester", snapshot_id=snapshot_id,
     )
 
-    assert result["status"] == "complete" and result["dataset_snapshot_id"] == snapshot_id
+    assert result["status"] == "source_limited" and result["dataset_snapshot_id"] == snapshot_id
     assert result["market_query"]["source_context"] == {
         "history_snapshot_id": snapshot_id, "history_as_of": requested_at.isoformat(),
         "observation_as_of": requested_at.isoformat(), "observations_immutable": True,
@@ -594,7 +647,7 @@ async def test_autonomous_history_reuses_published_snapshot_but_live_quotes_do_n
     monkeypatch.setattr(Session, "get", lambda self, model, identity:
                         runtime if model is module.MarketRuntimeRecord else object(), raising=False)
 
-    monkeypatch.setattr(Session, "scalar", lambda self, statement: sid, raising=False)
+    monkeypatch.setattr(module, "_latest_collector_snapshot", lambda *args: SimpleNamespace(snapshot_id=sid, manifest={}))
 
     def resolve(_db, **kwargs):
         harness.providers.append(kwargs)
@@ -661,7 +714,9 @@ async def test_backfilling_uses_last_published_history_or_reports_waiting_not_ro
     service.settings.market_auto_enabled = True
     runtime = SimpleNamespace(data={"phase": "backfilling", "snapshot_id": None}, heartbeat_at=NOW)
     monkeypatch.setattr(Session, "get", lambda self, model, key: runtime, raising=False)
-    monkeypatch.setattr(Session, "scalar", lambda self, statement: published, raising=False)
+    monkeypatch.setattr(module, "_latest_collector_snapshot", lambda *args: (
+        SimpleNamespace(snapshot_id=published, manifest={}) if published else None
+    ))
 
     def resolve(_db, **kwargs):
         harness.providers.append(kwargs)
@@ -683,7 +738,9 @@ async def test_recovered_exact_close_uses_published_history_with_collector_off(h
     service = harness.build()
     service.settings.market_auto_enabled = False
     snapshot_id = "market-full-v3-existing"
-    monkeypatch.setattr(Session, "scalar", lambda self, statement: snapshot_id)
+    monkeypatch.setattr(module, "_latest_collector_snapshot", lambda _db, slug, _boundary: (
+        SimpleNamespace(snapshot_id=snapshot_id, manifest={}) if slug == module.FULL_SNAPSHOT_SLUG else None
+    ))
 
     def resolve(_db, **kwargs):
         harness.providers.append(kwargs)
@@ -697,3 +754,23 @@ async def test_recovered_exact_close_uses_published_history_with_collector_off(h
     assert result["source_update"] == {"mode": "historical", "attempted": False}
     assert not harness.fetches
     assert harness.sql[0][1]["prefer_scoped_sql"]
+
+
+def test_reconciled_publication_serves_named_stock_at_vietnam_session_boundary(monkeypatch):
+    whole = SimpleNamespace(manifest={"history_end": "2026-11-20"})
+    reconciled = SimpleNamespace(manifest={
+        "history_end": "2026-12-04",
+        "symbols": {
+            "AAA": {"status": "ready", "asset_type": "Stock", "start": "2026-11-19T17:00:00+00:00",
+                    "end": "2026-12-03T17:00:00+00:00"},
+        },
+    })
+    snapshots = {module.FULL_SNAPSHOT_SLUG: whole, module.RECONCILED_SNAPSHOT_SLUG: reconciled}
+    monkeypatch.setattr(module, "_latest_collector_snapshot", lambda _db, slug, _boundary: snapshots[slug])
+    lookup = task(
+        quote_kind="daily_close", time_scope={"kind": "date", "date": "2026-12-04"},
+    )
+    assert module._collector_history(None, NOW, lookup) == (reconciled, ("AAA",))
+    assert module._collector_history(None, NOW) == (whole, ())
+    missing = lookup.model_copy(update={"entities": task(("BBB",)).entities})
+    assert module._collector_history(None, NOW, missing) == (whole, ())

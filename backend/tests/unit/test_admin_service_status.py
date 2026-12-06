@@ -4,14 +4,68 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
+import pytest
+
 from app.api.v1 import admin_services
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
 from app.core import operations_status
 from app.core.config import Settings
 from app.db.models import Base, DatasetSnapshotRecord, MarketFullSnapshotRecord
 from app.integrations.financial_reports import FinancialReports
+from app.integrations.telegram_bot import TelegramBot
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
+
+
+def test_telegram_observation_returns_only_fresh_public_state(tmp_path):
+    now = datetime.now(UTC)
+    state = tmp_path / "state-123456789.status.json"
+    state.write_text(json.dumps({
+        "state": "polling", "updated_at": now.isoformat(),
+        "active_updates": 2, "failed_updates": True, "chat_id": 654321, "token": "private-value",
+    }))
+    (tmp_path / "state-private.status.json").write_text(json.dumps({
+        "state": "failed", "updated_at": (now + timedelta(seconds=1)).isoformat(),
+    }))
+
+    assert admin_services.telegram_observation(tmp_path, now + timedelta(seconds=2)) == {
+        "status": "polling", "observed_at": now, "active_updates": 2, "failed_updates": None,
+    }
+    assert admin_services.telegram_observation(tmp_path, now + timedelta(minutes=3)) == {
+        "status": "stale", "observed_at": now, "active_updates": None, "failed_updates": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_terminal_telegram_failure_is_visible_without_refreshing_polling_heartbeat(tmp_path, monkeypatch):
+    bot = TelegramBot(Settings(
+        _env_file=None,
+        telegram_bot_token="12345678:" + "x" * 35,
+        telegram_state_path=str(tmp_path / "state.sqlite3"),
+    ), pace_outbound=False)
+    bot.state.enqueue_update(99, {"update_id": 99, "message": {"text": "/news FPT"}})
+    bot._status("polling", active_updates=0)
+    initial = admin_services.telegram_observation(tmp_path, datetime.now(UTC))
+    assert initial["failed_updates"] == 0
+
+    async def failed_handler(client, payload):
+        raise ValueError("private diagnostic marker")
+
+    monkeypatch.setattr(bot, "handle_update", failed_handler)
+    async with httpx.AsyncClient() as client:
+        await bot._dispatch(client, bot.state.claim_next())
+
+    record = bot.state.get_update(99)
+    assert (record.status, record.failure_code, record.payload) == ("failed", "ValueError", {})
+    assert bot.state.claim_next() is None
+    assert admin_services.telegram_observation(tmp_path, datetime.now(UTC)) == {
+        **initial, "failed_updates": 1,
+    }
+    assert admin_services.telegram_observation(tmp_path, initial["observed_at"] + timedelta(minutes=3)) == {
+        **initial, "status": "stale", "active_updates": None, "failed_updates": None,
+    }
+    assert "private diagnostic marker" not in bot.state_path.with_suffix(".status.json").read_text()
 
 
 def test_runtime_receipt_keeps_only_evidence_and_masks_stale_observations(tmp_path, monkeypatch):

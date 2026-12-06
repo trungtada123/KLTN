@@ -581,6 +581,11 @@ def verify_release(
     current = _read_json(bundle / SOURCE_MANIFEST)["documents"]
     if any(current.get(key) != entry for key, entry in original.items()):
         raise ValueError("New catalog lost a previously verified document")
+    if config.reference_release is not None:
+        _, served_documents = _reference_catalog(config.reference_release)
+        if any(current.get(key, {}).get("pdf_sha256") != entry["pdf_sha256"]
+               for key, entry in served_documents.items()):
+            raise ValueError("New catalog lost a PDF from the serving release")
     release = {
         "run_id": str(flow_run.id),
         "bundle": str(bundle),

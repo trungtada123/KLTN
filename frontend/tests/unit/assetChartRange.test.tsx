@@ -72,7 +72,7 @@ describe("asset chart link range", () => {
       </QueryClientProvider>,
     );
     expect(html).toContain('aria-pressed="true">3M</button>');
-    expect(html).toContain("Phiên trên biểu đồ</dt><dd>3</dd>");
+    expect(html).toContain("3 nến trong khoảng xem");
     expect(html).toContain("fixed-hash");
   });
 });

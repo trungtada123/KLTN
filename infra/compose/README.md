@@ -18,7 +18,7 @@ Copy-Item infra/compose/.env.stack.example .env.stack
 | SSI | `ASTROFI_SSI_ENV_FILE` chứa `SSI_FCDATA_API_KEY` và `SSI_FCDATA_API_SECRET`. Người dùng kết nối SSI Trading và xác thực OTP trên Astro Fi khi cần mở Cash. |
 | Telegram | `ASTROFI_TELEGRAM_ENV_FILE` chứa `TELEGRAM_BOT_TOKEN`. `ASTROFI_TELEGRAM_WEB_URL` là URL HTTPS mà điện thoại mở được. Dùng một worker cho mỗi token. Nếu dùng Cash, đặt cùng `CREDENTIAL_ENCRYPTION_KEY` cho API và bot, cùng `SSI_LIVE_ENABLED=true` trong env Telegram. |
 | BCTC | Giải nén gói kho đã nghiệm thu, trỏ `BCTC_RELEASE_DIR` vào thư mục `release` và `BCTC_R2_WORKER_DIR` vào thư mục `worker`. Lần đầu Compose có thể tải cache BGE-M3 và tokenizer. Có thể gắn cache đã có như phần Báo cáo tài chính bên dưới. |
-| ETL BCTC | Lịch Prefect mặc định tạm dừng. Trong Admin, dùng **Quét nguồn ngay** hoặc bật lịch khi muốn quét định kỳ. Mặc định không gửi OCR mới. Khi cần xử lý toàn văn, đặt `ASTROFI_ETL_ENV_FILE` tới tệp chứa `LANDINGAI_API_KEY` và `FINANCIAL_REPORTS_GEMINI_API_KEY`, rồi đặt `ASTROFI_ETL_MAX_NEW_OCR` theo ngân sách. Việc đưa ứng viên vào kho phục vụ cần kiểm biên bản và chuyển bản phát hành riêng. |
+| ETL BCTC | Trỏ `BCTC_ETL_BUILD_DIR` tới thư mục có `BUNDLE_MANIFEST.json` và `workspace/` của kho gốc dùng để dựng chỉ mục, trước bước bổ sung bộ đo token cho worker. `BCTC_RELEASE_DIR` cung cấp danh mục phục vụ để đối chiếu. Lịch Prefect mặc định tạm dừng. Trong Admin, dùng **Quét nguồn ngay** hoặc bật lịch khi muốn quét định kỳ. Mặc định không gửi OCR mới. Khi cần xử lý toàn văn, đặt `ASTROFI_ETL_ENV_FILE` tới tệp chứa `LANDINGAI_API_KEY` và `FINANCIAL_REPORTS_GEMINI_API_KEY`, rồi đặt `ASTROFI_ETL_MAX_NEW_OCR` theo ngân sách. Việc đưa ứng viên vào kho phục vụ cần kiểm biên bản và chuyển bản phát hành riêng. |
 
 ```powershell
 docker compose --env-file .env.stack config --services
@@ -27,6 +27,8 @@ docker compose --env-file .env.stack ps
 ```
 
 Mở Web tại `http://127.0.0.1:5173/chat` và Admin tại `http://127.0.0.1:5174`. Kiểm `/api/v1/health` và `/api/v1/ready` qua cổng Web. Kho giá thật cần thời gian đồng bộ hoặc khôi phục snapshot trước khi `/ready` báo sẵn sàng. Chạy `docker compose --env-file .env.stack logs --tail 80 rss-worker financial-etl` để đọc kết quả của hai worker. Prefect và dữ liệu ETL dùng volume riêng.
+
+Khi cập nhật mã nguồn, chạy lại `up -d --build --wait` với cùng file môi trường và tên project. Compose dựng image backend qua dịch vụ `api` và dùng cùng image cho `market-init`. Dùng `up` ở chế độ tạo lại mặc định để container cũ nhận image mới. Nếu trước đó dùng `restart` hoặc `--no-recreate` và init báo thiếu revision, chạy `docker compose --env-file .env.stack rm --stop --force market-init` rồi chạy lại lệnh `up` ở trên. Lệnh này chỉ gỡ container khởi tạo và giữ volume PostgreSQL.
 
 Để chạy một lượt ETL xử lý toàn văn theo ngân sách đã đặt, dùng lệnh dưới đây trong container. Khi lịch đã tồn tại, Prefect giữ giờ và trạng thái mà Admin đã lưu. **Quét nguồn ngay** luôn chỉ thu thập và xác minh hồ sơ.
 

@@ -107,10 +107,10 @@ async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-export function saveTradingCredentials(credentials: TradingCredentials, signal?: AbortSignal): Promise<ConnectionStatus> {
+export function saveTradingCredentials({ api_key, api_secret }: TradingCredentials, signal?: AbortSignal): Promise<ConnectionStatus> {
   return jsonRequest<ConnectionStatus>("/connections/ssi/credentials/trading", {
     method: "PUT",
-    body: JSON.stringify(credentials),
+    body: JSON.stringify({ api_key, api_secret }),
     signal,
   });
 }
@@ -406,7 +406,7 @@ export function ConnectionsPage() {
         if (result.status === "authenticated") {
           setNotice({
             tone: sessionStored ? "success" : "warning",
-            text: `SSI đã xác thực phiên Trading. Trạng thái này không xác nhận luồng dữ liệu realtime đang hoạt động.${sessionStored ? "" : " Trình duyệt không lưu được phiên để dùng khi mở Danh mục."}`,
+            text: sessionStored ? "Đã xác thực SSI. Bạn có thể mở Danh mục." : "Đã xác thực SSI, nhưng trình duyệt chưa lưu được phiên để mở Danh mục.",
           });
         } else {
           setNotice({
@@ -509,7 +509,6 @@ export function ConnectionsPage() {
   }
 
   const fcdataCredential = credentialPresentation(requestLoadState, statuses.fcdata);
-  const tradingCredential = credentialPresentation(requestLoadState, statuses.trading);
   const sessionStatus = session ? sessionPresentation(session, verifyState) : null;
   const canStartSession = statuses.trading?.configured === true
     && requestLoadState !== "loading"
@@ -525,18 +524,18 @@ export function ConnectionsPage() {
         <div>
           <p className="section-kicker">Tài khoản &amp; dữ liệu</p>
           <h1 id="connections-page-title">Kết nối SSI</h1>
-          <p className="connections-lede">
-            Dữ liệu giá FCData dùng cấu hình chung của hệ thống. Xác thực SSI Trading để đọc tiểu khoản và danh mục.
-          </p>
+          <p className="connections-lede">Liên kết tài khoản SSI để xem số dư và vị thế trong Danh mục.</p>
         </div>
         <button
           className="connections-refresh"
           type="button"
           onClick={() => void refresh()}
           disabled={requestLoadState === "loading"}
+          aria-label={requestLoadState === "loading" ? "Đang tải trạng thái" : "Làm mới trạng thái"}
+          title="Làm mới trạng thái"
         >
           <RefreshCw size={16} aria-hidden="true" />
-          {requestLoadState === "loading" ? "Đang tải" : "Làm mới trạng thái"}
+          <span>{requestLoadState === "loading" ? "Đang tải" : "Làm mới trạng thái"}</span>
         </button>
       </header>
 
@@ -569,6 +568,102 @@ export function ConnectionsPage() {
       )}
 
       <div className="connections-sections" aria-busy={requestLoadState === "loading"}>
+        <section className="connections-section" aria-labelledby="connections-trading-title">
+          <div className="connections-section-header">
+            <div className="connections-section-title">
+              <span className="connections-section-icon" aria-hidden="true"><ShieldCheck size={20} /></span>
+              <div>
+                <h2 id="connections-trading-title">SSI Trading</h2>
+                <p>Kết nối danh mục ở chế độ chỉ xem.</p>
+              </div>
+            </div>
+          </div>
+
+          {auth.enabled !== false && !auth.user ? (
+            <div className="connections-session-empty">
+              <p>Đăng nhập Astro Fi để lưu kết nối SSI và xem danh mục của bạn.</p>
+              <Link className="connections-portfolio-link" to={loginPath("/connections")}>Đăng nhập <ArrowRight size={15} aria-hidden="true" /></Link>
+            </div>
+          ) : (
+            <>
+              {liveStatus?.trading_configured_from_env ? (
+                <p className="connections-section-note">
+                  Đã nạp khóa SSI Trading từ máy chủ.
+                </p>
+              ) : statuses.trading && (
+                <TradingCredentialsForm
+                  accountMode={auth.enabled === true}
+                  configured={statuses.trading.configured}
+                  encryptionConfigured={statuses.trading.encryption_configured}
+                  onSave={savePrivateTradingCredentials}
+                />
+              )}
+
+              <div className="connections-otp-step">
+                <div className="connections-credential-heading">
+                  <span className="connections-credential-icon"><ShieldCheck size={21} aria-hidden="true" /></span>
+                  <div>
+                    <h3>Xác thực OTP</h3>
+                    <p>{statuses.trading?.configured === false ? "Lưu cặp khóa SSI để mở bước này." : "Xác thực với SSI để mở phiên đọc danh mục."}</p>
+                  </div>
+                </div>
+                {session && (
+                  <div className={`connections-session-state connections-session-${sessionStatus?.tone ?? "neutral"}`} role="status">
+                    {session.status === "authenticated" ? <CheckCircle2 size={18} aria-hidden="true" /> : <Clock3 size={18} aria-hidden="true" />}
+                    <div>
+                      <strong>{sessionStatus?.label}</strong>
+                      {session.status === "authenticated" && (
+                        <p>Phiên SSI đã xác thực, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
+                      )}
+                      {session.status === "authenticated_fixture" && (
+                        <p>Phiên thử nghiệm do máy chủ mở, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>. Đây chưa phải phiên SSI live.</p>
+                      )}
+                      {session.status === "otp_required" && verifyState === "unknown" && (
+                        <p>SSI có thể vẫn xử lý yêu cầu đã gửi. Không thể xác nhận kết quả từ trang này; phiên hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
+                      )}
+                      {session.status === "otp_required" && verifyState !== "unknown" && (
+                        <>
+                          <p>Phiên chờ OTP, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
+                          <button ref={resumeOtpRef} type="button" className="connections-inline-button" onClick={openOtpDialog}>
+                            Tiếp tục nhập OTP <ArrowRight size={14} aria-hidden="true" />
+                          </button>
+                        </>
+                      )}
+                      {session.status === "expired" && <p>Phiên không còn hiệu lực. Bạn có thể bắt đầu phiên mới nếu cấu hình đã sẵn sàng.</p>}
+                      {session.status === "locked" && <p>SSI đã khóa lượt thử của phiên này. Hãy bắt đầu lại sau khi kiểm tra phương thức OTP.</p>}
+                    </div>
+                  </div>
+                )}
+                <div className="connections-trading-actions">
+                  {isAuthenticated(session) && (
+                    <Link className="connections-primary-button connections-button-link" to="/portfolio">
+                      Mở Danh mục <ArrowRight size={16} aria-hidden="true" />
+                    </Link>
+                  )}
+                  {session?.status !== "otp_required" && (
+                    <button
+                      ref={startSessionButtonRef}
+                      className={isAuthenticated(session) ? "connections-secondary-button" : "connections-primary-button"}
+                      type="button"
+                      onClick={() => void startSession()}
+                      disabled={!canStartSession}
+                    >
+                      <ShieldCheck size={16} aria-hidden="true" />
+                      {sessionStarting ? "Đang mở phiên…" : isAuthenticated(session) ? "Xác thực lại" : "Bắt đầu xác thực OTP"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {statuses.trading?.configured && (
+                <button type="button" className="connections-inline-button connections-disconnect" disabled={disconnecting || credentialsSaving || sessionStarting || verifyState === "verifying"} onClick={() => void disconnectTrading()}>
+                  {disconnecting ? "Đang ngắt SSI…" : "Ngắt kết nối SSI"}
+                </button>
+              )}
+            </>
+          )}
+        </section>
+
         <section className="connections-section" aria-labelledby="connections-market-title">
           <div className="connections-section-header">
             <div className="connections-section-title">
@@ -605,133 +700,13 @@ export function ConnectionsPage() {
             Trạng thái cấu hình không xác nhận phiên FCData đang mở hoặc luồng dữ liệu đang hoạt động. Khóa API do quản trị viên cấu hình phía máy chủ.
           </p>
         </section>
-
-        <section className="connections-section" aria-labelledby="connections-trading-title">
-          <div className="connections-section-header">
-            <div className="connections-section-title">
-              <span className="connections-section-icon" aria-hidden="true"><ShieldCheck size={20} /></span>
-              <div>
-                <h2 id="connections-trading-title">Tài khoản · SSI Trading</h2>
-                <p>Dùng OTP để mở phiên đọc thông tin tài khoản và danh mục.</p>
-              </div>
-            </div>
-            {sessionStatus && (
-              <span className={`connections-status connections-status-${sessionStatus.tone}`}>
-                {sessionStatus.label}
-              </span>
-            )}
-          </div>
-
-          {auth.enabled !== false && !auth.user ? (
-            <div className="connections-session-empty">
-              <p>Đăng nhập Astro Fi để lưu kết nối SSI và xem danh mục của bạn.</p>
-              <Link className="connections-portfolio-link" to={loginPath("/connections")}>Đăng nhập <ArrowRight size={15} aria-hidden="true" /></Link>
-            </div>
-          ) : <>
-          <dl className="connections-facts">
-            <div>
-              <dt>Khóa SSI Trading</dt>
-              <dd>{tradingCredential.label}</dd>
-            </div>
-            <div>
-              <dt>Chế độ SSI live</dt>
-              <dd>{liveStatus ? (liveStatus.live_enabled ? "Đang bật" : "Đang tắt") : "Chưa tải được"}</dd>
-            </div>
-            <div>
-              <dt>Điều kiện cấu hình live</dt>
-              <dd>
-                {liveStatus
-                  ? liveStatus.ready_for_trading ? "Đủ điều kiện cấu hình" : "Còn thiếu điều kiện"
-                  : "Chưa tải được"}
-              </dd>
-            </div>
-          </dl>
-
-          {liveStatus?.trading_configured_from_env ? (
-            <p className="connections-section-note">
-              Đã nạp khóa SSI Trading từ cấu hình máy. Bấm bắt đầu xác thực để nhập OTP.
-            </p>
-          ) : (
-            <TradingCredentialsForm
-              accountMode={auth.enabled === true}
-              configured={statuses.trading?.configured === true}
-              encryptionConfigured={statuses.trading?.encryption_configured === true}
-              onSave={savePrivateTradingCredentials}
-            />
-          )}
-
-          {session && (
-            <div className={`connections-session-state connections-session-${sessionStatus?.tone ?? "neutral"}`} role="status">
-              {session.status === "authenticated" ? <CheckCircle2 size={18} aria-hidden="true" /> : <Clock3 size={18} aria-hidden="true" />}
-              <div>
-                <strong>{sessionStatus?.label}</strong>
-                {session.status === "authenticated" && (
-                  <p>Phiên SSI đã xác thực, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
-                )}
-                {session.status === "authenticated_fixture" && (
-                  <p>Phiên thử nghiệm do máy chủ mở, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>. Đây chưa phải phiên SSI live.</p>
-                )}
-                {session.status === "otp_required" && verifyState === "unknown" && (
-                  <p>SSI có thể vẫn xử lý yêu cầu đã gửi. Không thể xác nhận kết quả từ trang này; phiên hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
-                )}
-                {session.status === "otp_required" && verifyState !== "unknown" && (
-                  <>
-                    <p>Phiên chờ OTP, hết hạn lúc <time dateTime={session.expires_at}>{formatDateTime(session.expires_at)}</time>.</p>
-                    <button ref={resumeOtpRef} type="button" className="connections-inline-button" onClick={openOtpDialog}>
-                      Tiếp tục nhập OTP <ArrowRight size={14} aria-hidden="true" />
-                    </button>
-                  </>
-                )}
-                {session.status === "expired" && <p>Phiên không còn hiệu lực. Bạn có thể bắt đầu phiên mới nếu cấu hình đã sẵn sàng.</p>}
-                {session.status === "locked" && <p>SSI đã khóa lượt thử của phiên này. Hãy bắt đầu lại sau khi kiểm tra phương thức OTP.</p>}
-              </div>
-            </div>
-          )}
-          {!session && requestLoadState === "loaded" && (
-            <p className="connections-session-empty">Chưa tạo phiên xác thực Trading trong trang này.</p>
-          )}
-
-          <div className="connections-trading-actions">
-            <button
-              ref={startSessionButtonRef}
-              className="connections-primary-button"
-              type="button"
-              onClick={() => void startSession()}
-              disabled={!canStartSession}
-            >
-              <ShieldCheck size={16} aria-hidden="true" />
-              {sessionStarting ? "Đang mở phiên…" : isAuthenticated(session) ? "Bắt đầu phiên mới" : "Bắt đầu xác thực Trading"}
-            </button>
-            <p>
-              {statuses.trading?.configured === false
-                ? "Lưu API Key và API Secret Trading của bạn ở trên, rồi bắt đầu bước OTP."
-                : session?.status === "otp_required"
-                  ? verifyState === "unknown"
-                    ? "Đang giữ phiên này đến khi hết hạn vì SSI có thể vẫn xử lý yêu cầu trước đó."
-                    : "Hoàn tất hoặc đóng bước OTP hiện tại trước khi tạo phiên khác."
-                  : "Phiên xác thực và trạng thái luồng dữ liệu realtime được theo dõi riêng."}
-            </p>
-          </div>
-
-          {isAuthenticated(session) && (
-            <Link className="connections-portfolio-link" to="/portfolio">
-              Mở Danh mục <ArrowRight size={15} aria-hidden="true" />
-            </Link>
-          )}
-          {statuses.trading?.configured && (
-            <button type="button" className="connections-inline-button" disabled={disconnecting || credentialsSaving || sessionStarting || verifyState === "verifying"} onClick={() => void disconnectTrading()}>
-              {disconnecting ? "Đang ngắt SSI…" : "Ngắt kết nối SSI"}
-            </button>
-          )}
-          </>}
-        </section>
       </div>
 
       <AccessibleDialog
         open={otpDialogOpen && session?.status === "otp_required"}
         onClose={closeOtpDialog}
-        title="Xác thực phiên Trading"
-        description="Lấy mã hiện tại theo phương thức xác thực SSI đang dùng cho tài khoản của bạn, rồi nhập hoặc dán mã vào ô bên dưới."
+        title="Xác thực OTP của SSI"
+        description="Nhập mã từ phương thức xác thực đang dùng trên tài khoản SSI của bạn."
         className="connections-otp-dialog"
         initialFocusRef={otpInputRef}
         returnFocusRef={session?.status === "otp_required" ? resumeOtpRef : startSessionButtonRef}
@@ -767,7 +742,7 @@ export function ConnectionsPage() {
               }}
             />
             <p id="ssi-trading-otp-help" className="connections-otp-help">
-              Nhập từ 4 đến 8 chữ số. Bạn có thể dán mã bằng tính năng dán thông thường của thiết bị.
+              Mã gồm 4 đến 8 chữ số.
             </p>
 
             {verifyState === "verifying" && (

@@ -24,6 +24,7 @@ class NewsSource:
     issuer_tickers: tuple[str, ...] = ()
     subject_aliases: tuple[str, ...] = ()
     country: str = "VN"
+    scheduled_rss: bool = False
 
     def __post_init__(self) -> None:
         if self.source_type not in {"primary", "media"}:
@@ -46,6 +47,7 @@ NEWS_SOURCES: tuple[NewsSource, ...] = (
         origin_group="fpt-group",
         domains=("vnexpress.net",),
         feed_urls=("https://vnexpress.net/rss/kinh-doanh.rss",),
+        scheduled_rss=True,
     ),
     NewsSource(
         id="cafef",
@@ -59,6 +61,7 @@ NEWS_SOURCES: tuple[NewsSource, ...] = (
             "https://cafef.vn/tai-chinh-ngan-hang.rss",
             "https://cafef.vn/vi-mo-dau-tu.rss",
         ),
+        scheduled_rss=True,
     ),
     NewsSource(
         id="vietstock",
@@ -141,6 +144,26 @@ NEWS_SOURCES: tuple[NewsSource, ...] = (
 )
 
 SOURCE_BY_ID = {source.id: source for source in NEWS_SOURCES}
+
+
+def requested_media_sources(question: str) -> tuple[str, ...]:
+    """Resolve explicit publisher references independently of article topics."""
+    framing = (
+        r"\b(?:theo(?:\s+(?:bài(?:\s+(?:báo|viết))?|báo|tin)(?:\s+của)?)?"
+        r"|(?:bài(?:\s+(?:báo|viết))?|tin)\s+(?:trên|của|từ))\s+(?:báo\s+)?"
+    )
+    return tuple(
+        source.id for source in NEWS_SOURCES
+        if source.source_type == "media"
+        and any(
+            re.search(
+                rf"{framing}{re.escape(alias)}\b"
+                rf"|\bđược\s+(?:báo\s+)?{re.escape(alias)}\s+(?:nêu|đăng|đưa\s+tin|đề\s+cập)\b",
+                question, re.IGNORECASE,
+            )
+            for alias in {source.id, source.name}
+        )
+    )
 
 
 def host_is_allowed(host: str, source: NewsSource) -> bool:

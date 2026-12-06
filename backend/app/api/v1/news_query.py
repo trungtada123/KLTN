@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
@@ -10,11 +10,16 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.contexts.news.application.planner import news_knowledge_day, plan_news_query, resolve_news_mode
+from app.contexts.news.application.planner import (
+    explicit_web_news_requested,
+    news_knowledge_day,
+    plan_news_query,
+    resolve_news_mode,
+)
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.application.source_status import discovery_outcome, ingestion_progress
-from app.contexts.news.domain.models import NewsQuery
-from app.contexts.news.infrastructure.llm_ranking import prepare_news_ranker
+from app.contexts.news.domain.models import NewsDocument, NewsQuery
+from app.contexts.news.infrastructure.llm_ranking import prepare_news_ranker, prepare_semantic_news_ranker
 from app.contexts.news.infrastructure.operations_observations import NewsObservationBatch
 from app.contexts.news.infrastructure.providers import LiveNewsCollector
 from app.contexts.news.infrastructure.repository import (
@@ -35,6 +40,24 @@ logger = logging.getLogger(__name__)
 def collector(searxng_url: str, max_articles: int, cache_root: str) -> LiveNewsCollector:
     return LiveNewsCollector(
         searxng_url=searxng_url, max_articles=max_articles, cache_root=cache_root
+    )
+
+
+async def _has_current_saved_answer(
+    query: NewsQuery, documents: list[NewsDocument], refresh_interval: int,
+) -> bool:
+    recent_cutoff = query.as_of - timedelta(seconds=2 * refresh_interval)
+    recent_ids = {
+        document.id for document in documents
+        if recent_cutoff <= document.ingested_at <= query.as_of
+    }
+    if not recent_ids:
+        return False
+    # Confirm the actual request can be answered before deciding to skip discovery.
+    preview = await asyncio.to_thread(NewsService().answer, query, documents)
+    return preview["status"] == "success" and any(
+        evidence.get("source_document_id") in recent_ids
+        for claim in preview["claims"] for evidence in claim["evidence"]
     )
 
 
@@ -85,6 +108,8 @@ async def answer_news_request(
     user_id: str = "demo-user",
     *,
     planned_query: NewsQuery | None = None,
+    force_refresh: bool = False,
+    ranking_question: str | None = None,
 ) -> dict[str, object]:
     report_progress("news_storage", "running", "News Agent đang đọc kho tin đã lưu")
     active_stage = "news_storage"
@@ -130,6 +155,7 @@ async def answer_news_request(
     repository = SqlAlchemyNewsRepository(db, artifact_root=artifact_root)
     warnings: list[str] = []
     mode = query.mode
+    use_semantic_ranking = settings.news_retrieval == "semantic"
     historical = bool(
         request.dataset_snapshot_id or request.context.as_of is not None
         or news_knowledge_day(query.question)
@@ -146,7 +172,15 @@ async def answer_news_request(
             "Các phiên bản sẽ tiếp tục được lọc theo thời điểm phân tích.",
             counts={"documents": len(documents)},
         )
-        if mode == "live":
+        use_saved_answer = (
+            mode == "live" and not force_refresh
+            and request.options.news_mode != "live"
+            and not explicit_web_news_requested(request.question)
+            and (use_semantic_ranking or await _has_current_saved_answer(
+                query, documents, settings.news_worker_interval_seconds,
+            ))
+        )
+        if mode == "live" and not use_saved_answer:
             active_stage = "news_discovery"
             report_progress(
                 "news_discovery",
@@ -239,6 +273,13 @@ async def answer_news_request(
                     mode=mode,
                     period=request.context.period,
                 )
+        elif use_saved_answer:
+            report_progress(
+                "news_discovery",
+                "completed",
+                "Đã chọn kho tin đã lưu",
+                "Kiểm tra mức liên quan và bằng chứng từ các phiên bản trong kho.",
+            )
         else:
             report_progress(
                 "news_discovery",
@@ -262,25 +303,40 @@ async def answer_news_request(
         # snapshot/upsert lock across that await can block a second request's
         # synchronous PostgreSQL call and stall the event loop for both turns.
         db.commit()
-        ranker = SafeFallbackRanker(
-            make_ranker(
-                settings.news_retrieval,
-                model=settings.news_embedding_model,
-                reranker=settings.news_reranker_model,
-                device=settings.news_model_device,
-                qdrant_url=settings.qdrant_url if settings.news_use_qdrant else "",
+        ranking_trace = None
+        fallback_warnings = []
+        if use_semantic_ranking:
+            query = query.model_copy(update={"semantic_ranking": True})
+            answer_ranker, ranking_warnings, ranking_trace = await prepare_semantic_news_ranker(
+                query, documents, gemini_text_to_sql, user_id=user_id,
+                question=ranking_question or request.question,
             )
-        )
-        answer_ranker = ranker
-        if settings.news_llm_ranking and gemini_text_to_sql.enabled():
-            answer_ranker, ranking_warnings = await prepare_news_ranker(
-                query, documents, ranker, gemini_text_to_sql, user_id=user_id
-            )
+            if ranking_trace["method"] == "gemini_semantic":
+                ranking_trace["model"] = settings.gemini_model
             warnings.extend(ranking_warnings)
+        else:
+            ranker = SafeFallbackRanker(
+                make_ranker(
+                    settings.news_retrieval,
+                    model=settings.news_embedding_model,
+                    reranker=settings.news_reranker_model,
+                    device=settings.news_model_device,
+                    qdrant_url=settings.qdrant_url if settings.news_use_qdrant else "",
+                )
+            )
+            fallback_warnings = ranker.warnings
+            answer_ranker = ranker
+            if settings.news_llm_ranking and gemini_text_to_sql.enabled():
+                answer_ranker, ranking_warnings = await prepare_news_ranker(
+                    query, documents, ranker, gemini_text_to_sql, user_id=user_id,
+                )
+                warnings.extend(ranking_warnings)
         result = await asyncio.to_thread(
             NewsService(answer_ranker).answer, query, documents, snapshot_id, warnings,
             include_trace=request.options.include_trace,
         )
+        if "news_semantic_ranking_unavailable" in warnings:
+            result["answer"] = "Tạm thời chưa xếp hạng được các bài trong kho theo câu hỏi này."
         # Internal handoff only: the final model needs the resolved boundary,
         # including a pinned snapshot's date when the client omitted as_of.
         result["_news_query_context"] = {
@@ -288,6 +344,7 @@ async def answer_news_request(
             "window_start": query.window_start.isoformat(),
             "window_end": query.window_end.isoformat(),
             "window_basis": query.window_basis,
+            "source_ids": list(query.source_ids),
             "requested_day": query.requested_day.isoformat() if query.requested_day else None,
             "explicit_window": query.explicit_window,
             "mode": query.mode,
@@ -305,9 +362,11 @@ async def answer_news_request(
                 "total": len(selected),
             }
         result["_news_discovery"] = discovery
+        if request.options.include_trace and ranking_trace is not None:
+            result["_news_ranking"] = ranking_trace
         if isinstance(result.get("_news_research"), dict):
             result["_news_research"]["source_status"] = discovery
-        result["warnings"] = list(dict.fromkeys([*result["warnings"], *ranker.warnings]))
+        result["warnings"] = list(dict.fromkeys([*result["warnings"], *fallback_warnings]))
         report_progress(
             "news_verification",
             "completed" if selected else "warning",

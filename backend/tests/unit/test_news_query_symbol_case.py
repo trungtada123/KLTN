@@ -2,7 +2,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from app.contexts.news.application.planner import plan_news_query, resolve_tickers
+from app.contexts.news.application.planner import has_vnd_currency_mention, plan_news_query, resolve_tickers
 from app.contexts.news.domain.models import NewsDocument
 from app.contexts.news.infrastructure.retrieval import eligible_documents
 
@@ -34,6 +34,38 @@ def test_lowercase_ordinary_words_do_not_create_issuer_evidence(text):
 ])
 def test_query_case_preserves_existing_ambiguity_guards(text, expected):
     assert plan_news_query(text, context_as_of=AS_OF).tickers == expected
+
+
+@pytest.mark.parametrize('text', [
+    'Lãi suất VND qua đêm tăng trở lại.',
+    'Lãi suất cho vay VND và thanh khoản liên ngân hàng.',
+    'Ngân hàng điều chỉnh lãi suất tiền gửi VND.',
+    'Tỷ giá EUR/VND tăng trong ngày.',
+    'VND mạnh hơn so với USD.',
+    'Cổ phiếu chịu ảnh hưởng khi lãi suất VND tăng.',
+])
+def test_vnd_currency_context_does_not_create_an_issuer(text):
+    assert has_vnd_currency_mention(text)
+    assert resolve_tickers(text) == []
+    assert plan_news_query(text, context_as_of=AS_OF).tickers == []
+    assert plan_news_query(text, context_as_of=AS_OF, context_ticker='VND').tickers == []
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('Cổ phiếu FPT chịu tác động khi lãi suất VND tăng.', ['FPT']),
+    ('Cổ phiếu VND 12.000 đồng khi lãi suất VND tăng.', ['VND']),
+    ('Mã VND tăng dù tỷ giá USD/VND đi ngang.', ['VND']),
+    ('Lãi suất VND tăng, cổ phiếu VNDirect vẫn đi ngang.', ['VND']),
+])
+def test_vnd_currency_and_instrument_can_appear_in_the_same_text(text, expected):
+    assert has_vnd_currency_mention(text)
+    assert resolve_tickers(text) == expected
+    assert plan_news_query(text, context_as_of=AS_OF).tickers == expected
+
+
+def test_vnd_explicit_instrument_is_not_a_currency_mention():
+    assert not has_vnd_currency_mention('Cổ phiếu VND 12.000 đồng.')
+    assert resolve_tickers('VND stock') == ['VND']
 
 
 def test_lowercase_multi_issuer_query_keeps_explicit_secondary_company():

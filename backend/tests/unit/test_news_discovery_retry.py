@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from app.contexts.news.domain.models import NewsDocument, NewsQuery, NewsQueryFocus
-from app.contexts.news.infrastructure.providers import DiscoveryResult, LiveNewsCollector
+from app.contexts.news.infrastructure.providers import DiscoveryResult, LiveNewsCollector, _collection_stat
 
 NOW = datetime(2026, 11, 13, 9, tzinfo=UTC)
 PRIMARY_QUERY = "VCCI kiến nghị nghĩa vụ tái chế điện thoại"
@@ -77,6 +77,23 @@ def make_collector(monkeypatch, articles, *, max_articles=5):
     monkeypatch.setattr(collector, "_feed_candidates", feeds)
     monkeypatch.setattr(collector, "_download_candidate", download)
     return collector, searched, downloaded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["reused_cached", "article_text_verified", None])
+async def test_discovery_distinguishes_readable_articles_from_extraction_failure(monkeypatch, evidence):
+    collector, _, _ = make_collector(monkeypatch, {}, max_articles=1)
+
+    async def download(*args, **kwargs):
+        _collection_stat("article_requests")
+        if evidence:
+            _collection_stat(evidence)
+        return None
+
+    monkeypatch.setattr(collector, "_download_candidate", download)
+    documents, warnings = await collector.collect(news_query())
+    assert not documents
+    assert any("no permitted full article text" in warning for warning in warnings) is (evidence is None)
 
 
 @pytest.mark.asyncio

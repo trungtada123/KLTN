@@ -1,9 +1,4 @@
-x-backend: &backend
-  image: ${COMPOSE_PROJECT_NAME:-astrofi}-backend
-  build:
-    context: ../..
-    dockerfile: infra/docker/api/Dockerfile
-    target: runtime
+x-backend-image: &backend-image ${COMPOSE_PROJECT_NAME:-astrofi}-backend
 
 x-database: &database
   DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
@@ -11,6 +6,7 @@ x-database: &database
 services:
   postgres:
     image: postgres:18-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: finagent
       POSTGRES_USER: finagent
@@ -24,7 +20,11 @@ services:
       retries: 10
 
   api:
-    <<: *backend
+    image: *backend-image
+    build:
+      context: ../..
+      dockerfile: infra/docker/api/Dockerfile
+      target: runtime
     env_file:
       - path: ${ASTROFI_API_ENV_FILE:-./.env.docker-api}
         required: false
@@ -40,7 +40,7 @@ services:
       MARKET_DATA_MODE: database
       MARKET_AUTO_ENABLED: "false"
       MARKET_DATA_SNAPSHOT_ID: ${ASTROFI_MARKET_SNAPSHOT_ID-market-fixture-2026-09-09-v1}
-      NEWS_MODE: ${ASTROFI_NEWS_MODE:-fixture}
+      NEWS_MODE: ${ASTROFI_NEWS_MODE:-snapshot}
       NEWS_ARTIFACT_DIR: /app/.runtime/news
       # Portfolio database mode is enabled only after a user imports an SSI
       # snapshot; the core profile keeps the deterministic demo available.
@@ -63,7 +63,8 @@ services:
         condition: service_completed_successfully
 
   market-init:
-    <<: *backend
+    image: *backend-image
+    pull_policy: never
     environment:
       <<: *database
       ASTROFI_SEED_MARKET: ${ASTROFI_SEED_MARKET:-true}

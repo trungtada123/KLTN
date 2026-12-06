@@ -597,7 +597,7 @@ async def test_listing_changes_are_automatic_and_partial_discovery_cannot_remove
 @pytest.mark.parametrize(
     "daily_available,mixed_types", [(True, False), (False, False), (True, True)]
 )
-async def test_untyped_boards_update_known_prices_without_publishing_partial_universe(
+async def test_untyped_boards_publish_only_daily_master_reconciled_history(
     engine, daily_available, mixed_types,
 ):
     from app.api.v1.market_full import full_history, read_market_status
@@ -668,7 +668,16 @@ async def test_untyped_boards_update_known_prices_without_publishing_partial_uni
         assert status["discovery_state"] == "limited"
         assert status["universe_published_at"]
         assert status["snapshot_id"] == original_snapshot
-        assert len(db.scalars(select(MarketFullSnapshotRecord)).all()) == 1
+        reconciled = status.get("reconciled_snapshot_id")
+        assert bool(reconciled) == daily_available
+        assert len(db.scalars(select(MarketFullSnapshotRecord)).all()) == 1 + int(daily_available)
+        if reconciled:
+            pin = db.get(MarketFullSnapshotRecord, reconciled)
+            assert pin.universe_id != original_universe
+            assert pin.manifest["coverage"] == "verified_stocks_reconciled_with_daily_master"
+            assert set(pin.manifest["symbols"]) == {"AAA", "BBB", "CCC"}
+            new_revision = pin.manifest["symbols"]["AAA"]["revision_id"]
+            assert store.old_history(engine, "AAA", new_revision)[-1].close == 104
         active_tickers = db.scalars(select(InstrumentRecord.ticker).where(InstrumentRecord.active))
         assert set(active_tickers) == set(original.mapping)
         history = full_history("AAA", db)
@@ -679,7 +688,7 @@ async def test_untyped_boards_update_known_prices_without_publishing_partial_uni
         previous_history = store.old_history(engine, "AAA", previous_revision)
         assert previous_history[-1].close == 100
         receipt = db.get(MarketEtlRunRecord, collector.status["run_id"])
-        assert receipt.status == "partial" and receipt.snapshot_id is None
+        assert receipt.status == "partial" and receipt.snapshot_id == reconciled
 
     source.typed = True
     await collector.discovery()
@@ -1134,9 +1143,42 @@ def test_corrected_historical_close_can_reduce_volume_without_leaving_stale_quot
         store.upsert_latest(db, [trade])
         db.commit()
         store.upsert_latest(db, [{**correction, "volume": 2000}])
+        store.upsert_latest(db, [{**trade, "event_time": trade["event_time"] + timedelta(minutes=1)}])
+        db.commit()
+        db.refresh(latest)
+        assert latest.channel == "historical_close" and latest.price == 98
+        next_trade = {**trade, "event_time": trade["event_time"] + timedelta(days=1)}
+        store.upsert_latest(db, [next_trade])
         db.commit()
         db.refresh(latest)
         assert latest.channel == "ssi_v3_trade" and latest.price == 101
+
+
+def test_index_session_is_not_enough_to_publish_when_daily_prices_are_delayed(engine):
+    from decimal import Decimal
+
+    from app.contexts.market.domain.models import PriceBar
+    from app.workers.full_market import VN
+
+    instant = datetime(2026, 11, 13, 17, tzinfo=VN)
+    end = closed_cutoff(instant)
+    universe_id, mapping = store.save_discovery(engine, master("AAA"), instant)
+    price = Decimal("100")
+    prev_day = (end - timedelta(days=1)).replace(hour=0, minute=0, second=0)
+    old = PriceBar("AAA", prev_day, price, price, price, price, 100, instant)
+    current_day = end.replace(hour=0, minute=0, second=0)
+    fresh = PriceBar("AAA", current_day, price, price, price, price, 100, instant)
+
+    store.store_symbol(
+        engine, "AAA", mapping["AAA"], [old], end, instant,
+        full=True, quality={"asset_type": "Stock"}, history_days=1780,
+    )
+    assert store.publish_full(engine, universe_id, mapping, end, require_session=True) is None
+    store.store_symbol(
+        engine, "AAA", mapping["AAA"], [old, fresh], end, instant,
+        full=False, quality={"asset_type": "Stock"}, history_days=1780,
+    )
+    assert store.publish_full(engine, universe_id, mapping, end, require_session=True)
 
 
 @pytest.mark.parametrize("operation", ["discovery", "failure_checkpoint"])

@@ -50,6 +50,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ${BCTC_ETL_BUILD_DIR:?Set BCTC_ETL_BUILD_DIR to the financial build bundle}
+        target: /srv/financial/build-bundle
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "python", "/opt/astrofi-etl/runtime.py", "health"]
       interval: 5s
@@ -66,6 +72,7 @@ services:
     environment:
       PREFECT_API_URL: http://prefect:4200/api
       ADMIN_FINANCIAL_PREFECT_API_URL: http://prefect:4200/api
+      ADMIN_FINANCIAL_PREFECT_DEPLOYMENT_NAME: financial-etl-recurring/docker
       ADMIN_FINANCIAL_ETL_STATE_DIR: /var/lib/astrofi/financial-etl
       ADMIN_FINANCIAL_ETL_ARCHIVE: /var/lib/astrofi/financial-etl/archive
     volumes:

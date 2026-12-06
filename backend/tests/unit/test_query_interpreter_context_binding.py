@@ -16,6 +16,7 @@ from app.contexts.query.infrastructure.query_interpreter import (
     _schema_error_summary,
     interpret_question,
     interpreter_context,
+    resolve_plan_news_source_modes,
 )
 
 CATALOG = {
@@ -24,6 +25,113 @@ CATALOG = {
         {"id": "BBB", "ticker": "BBB", "name": "Beta", "services": ["financial", "news"]},
     ]
 }
+
+
+def _news_with_proposed_source_mode(question):
+    return QueryPlan(
+        original_question=question, action="execute",
+        tasks=[{
+            "task_id": "news", "service": "news", "operation": "latest",
+            "interpreted_question": question,
+            "time_scope": {"kind": "date", "date": "2026-09-25"},
+            "constraints": {"source_mode": "live"},
+            "field_provenance": [{"field": "constraints.source_mode", "source": "proposal"}],
+        }],
+    )
+
+
+def test_news_source_control_is_bound_before_proposal_validation():
+    cases = (
+        ("Theo VnExpress, đọc tin đăng ngày 25/09/2026 về năng lượng tái tạo.",
+         {"snapshot_id": "news-study-snapshot"}, "snapshot"),
+        ("Theo Vietstock, đọc bài đăng ngày 25/09/2026 về chính sách tín dụng.",
+         {"as_of": "2026-09-25T12:00:00+00:00"}, "snapshot"),
+        ("Theo CafeF, đọc bài đăng ngày 25/09/2026 về chi phí logistics.",
+         {"source_mode": "saved"}, "saved"),
+    )
+    for question, context, expected in cases:
+        plan = _ground_plan(_news_with_proposed_source_mode(question), context)
+        [task] = plan.tasks
+        assert task.constraints.source_mode == expected
+        assert task.time_scope.date.isoformat() == "2026-09-25"
+        assert task.interpreted_question == question
+        [source] = task.field_provenance
+        assert source.field == "constraints.source_mode" and source.source == "explicit_user"
+
+
+def test_news_source_control_does_not_confirm_other_proposals():
+    question = "Tìm tin đăng ngày 25/09/2026 về thị trường vốn."
+    plan = _news_with_proposed_source_mode(question)
+    with pytest.raises(InterpretationError, match=r"constraints\.source_mode"):
+        _ground_plan(plan.model_copy(deep=True), {"source_mode": "auto"})
+    plan.tasks[0].field_provenance.append(
+        plan.tasks[0].field_provenance[0].model_copy(update={"field": "time_scope"})
+    )
+    with pytest.raises(InterpretationError, match=r"\[time_scope\]"):
+        _ground_plan(plan, {"snapshot_id": "news-study-snapshot"})
+
+
+def test_news_source_can_search_web_when_saved_articles_are_only_comparison_context():
+    original = "Tìm tin mới về AAA trên web, đối chiếu với bài đã lưu. Đồng thời cho xem giá AAA."
+    plan = _news_with_proposed_source_mode(original)
+    news = plan.tasks[0]
+    news.interpreted_question = "Tìm tin mới về AAA trên web."
+    plan.tasks.append(QueryTask(
+        task_id="price", service="market", operation="quote", interpreted_question="Giá AAA",
+    ))
+
+    resolve_plan_news_source_modes(plan, {"source_mode": "live"})
+
+    assert news.constraints.source_mode == "live"
+    assert plan.tasks[1].constraints.source_mode == "auto"
+
+
+@pytest.mark.parametrize(("question", "web_task", "ticker", "expected"), [
+    (
+        "Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tách riêng: chỉ trong kho tin đã lưu, tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới FPT trong 7 ngày qua.",
+        "FPT",
+        "live",
+    ),
+    (
+        "Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tách riêng: chỉ trong kho tin đã lưu, tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới HPG trong 7 ngày qua.",
+        "HPG",
+        "saved",
+    ),
+    (
+        "Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tách riêng: chỉ trong kho tin đã lưu, tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới FPT trong 7 ngày qua.",
+        "HPG",
+        "saved",
+    ),
+    (
+        "Chỉ đọc kho tin đã lưu. Tìm trên web tin mới FPT trong 7 ngày qua. "
+        "Tìm bài HPG đăng ngày 08/04/2025.",
+        "Tìm trên web tin mới FPT trong 7 ngày qua.",
+        "FPT",
+        "saved",
+    ),
+])
+def test_news_source_keeps_only_user_authorized_web_task(question, web_task, ticker, expected):
+    plan = _news_with_proposed_source_mode(question)
+    plan.tasks[0] = QueryTask.model_validate({
+        **plan.tasks[0].model_dump(), "interpreted_question": web_task,
+        "entities": [{"mention": ticker, "ticker": ticker}],
+    })
+    plan.tasks.append(QueryTask(
+        task_id="archive", service="news", operation="latest",
+        interpreted_question="Tìm bài HPG đăng ngày 08/04/2025.",
+        constraints={"source_mode": "live", "refresh": True},
+    ))
+
+    resolve_plan_news_source_modes(plan, {"source_mode": "live"})
+
+    assert [task.constraints.source_mode for task in plan.tasks] == [expected, "saved"]
+    assert not plan.tasks[1].constraints.refresh
 
 
 @pytest.mark.parametrize(("question", "metrics", "related_lookups", "corrected"), [
@@ -1498,6 +1606,20 @@ async def test_financial_interval_schema_correction_explains_conflict_before_ret
     assert result.tasks[0].parameters.operands == expected
     assert all((item.date is None) == duration for item in result.tasks[0].time_scope.intervals)
     assert gateway.debits == [("owner", 1), ("owner", 1)]
+
+
+@pytest.mark.asyncio
+async def test_invalid_news_task_gets_one_schema_correction():
+    question = "Theo bài CafeF ngày 29/11/2026, FPT mở văn phòng mới ở đâu?"
+    corrected = {"task_id": "news", "service": "news", "operation": "latest",
+                 "interpreted_question": question, "time_scope": {"kind": "date", "date": "2026-11-29"}}
+    gateway = CorrectionGateway({**corrected, "quote_kind": "daily_close"}, corrected)
+
+    plan = await interpret_question(question, CATALOG, "owner", gateway)
+
+    assert plan.tasks[0].service == "news" and plan.tasks[0].quote_kind == "unspecified"
+    assert "Only a Market task may request a quote kind" in gateway.inputs[1]["plan_correction"]
+    assert len(gateway.inputs) == 2
 
 
 def test_unrecognized_schema_validator_message_is_not_exposed_to_plan_correction():

@@ -25,7 +25,9 @@ def news_client(monkeypatch):
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
     Base.metadata.create_all(engine)
-    settings = Settings(news_mode="snapshot", llm_enabled=False, ssi_live_enabled=False)
+    settings = Settings(
+        news_mode="snapshot", news_retrieval="bm25", llm_enabled=False, ssi_live_enabled=False
+    )
     monkeypatch.setattr(news_query, "get_settings", lambda: settings)
     monkeypatch.setattr(query, "get_settings", lambda: settings)
     monkeypatch.setattr(query.service, "_traces", {})
@@ -312,7 +314,9 @@ def test_explicit_news_mode_routes_terse_topic_without_discovery(news_client, mo
 
 def test_live_mixed_query_keeps_each_agent_provenance(news_client, monkeypatch):
     client, snapshot, _ = news_client
-    settings = Settings(news_mode="live", llm_enabled=False, ssi_live_enabled=False)
+    settings = Settings(
+        news_mode="live", news_retrieval="bm25", llm_enabled=False, ssi_live_enabled=False
+    )
     monkeypatch.setattr(query, "get_settings", lambda: settings)
 
     async def news(*args, **kwargs):
@@ -355,7 +359,9 @@ def test_mixed_query_stores_one_final_trace_without_reusing_intermediate_claim_i
     from sqlalchemy import func, select
 
     client, _, engine = news_client
-    settings = Settings(news_mode="live", llm_enabled=False, ssi_live_enabled=False)
+    settings = Settings(
+        news_mode="live", news_retrieval="bm25", llm_enabled=False, ssi_live_enabled=False
+    )
     monkeypatch.setattr(query, "get_settings", lambda: settings)
     monkeypatch.setenv("MARKET_DATA_MODE", "fixture")
     monkeypatch.setenv("QUERY_TRACE_MODE", "database")

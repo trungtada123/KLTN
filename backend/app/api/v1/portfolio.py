@@ -9,6 +9,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import exists, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1.conversation_access import PrivateConversationRoute
@@ -18,6 +19,10 @@ from app.contexts.identity.application.credential_vault import (
     InMemoryCredentialVault,
     ProviderService,
     SqlAlchemyCredentialVault,
+)
+from app.contexts.identity.application.portfolio_ai_consent import (
+    portfolio_ai_allowed,
+    set_portfolio_ai_consent,
 )
 from app.contexts.market.infrastructure.ssi_client import SsiTradingClient
 from app.contexts.portfolio.application.analysis import (
@@ -45,8 +50,10 @@ from app.contexts.portfolio.infrastructure.ssi_capture import (
     read_capture,
 )
 from app.contexts.portfolio.infrastructure.ssi_quotes import collect_ssi_quotes
+from app.core.account_identity import account_user_id
 from app.core.config import get_settings
 from app.core.session_identity import get_private_user, private_response_headers
+from app.db.models import PortfolioRecord, PortfolioSnapshotRecord
 from app.db.session import _session_factory, get_db
 
 router = APIRouter(
@@ -355,6 +362,68 @@ async def ssi_accounts(
         return _normalize_ssi_accounts(payload)
     except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/chat/accounts")
+async def portfolio_chat_accounts(
+    request: Request,
+    response: Response,
+    vault: Vault = Depends(request_vault),  # noqa: B008
+    user_id: str = Depends(get_private_user),  # noqa: B008
+    db=Depends(get_db),  # noqa: B008
+) -> dict:
+    private_response_headers(response)
+    if account_user_id(request, db) != user_id:
+        raise HTTPException(401, "Đăng nhập Astro Fi để dùng danh mục.")
+    session_id = vault.latest_authenticated_session_id(user_id, ProviderService.TRADING)
+    if session_id:
+        accounts = await ssi_accounts(response, session_id, vault, user_id)
+        return {"source": "live", "accounts": [
+            row for row in accounts if (row.account_type or "").upper() in {"CASH", "MARGIN"}
+        ]}
+    return {"source": "saved", "accounts": [
+        SsiAccount(account_no=number) for number in saved_ssi_account_numbers(db, user_id)
+    ]}
+
+
+class PortfolioConsent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    allowed: bool = Field(strict=True)
+
+
+@router.get("/chat/consent", response_model=PortfolioConsent)
+def portfolio_chat_consent(
+    request: Request, user_id: str = Depends(get_private_user), db=Depends(get_db),  # noqa: B008
+) -> PortfolioConsent:
+    if account_user_id(request, db) != user_id:
+        raise HTTPException(401, "Đăng nhập Astro Fi để quản lý quyền phân tích danh mục.")
+    return PortfolioConsent(allowed=portfolio_ai_allowed(db, user_id))
+
+
+@router.put("/chat/consent", response_model=PortfolioConsent)
+def update_portfolio_chat_consent(
+    body: PortfolioConsent,
+    request: Request, user_id: str = Depends(get_private_user), db=Depends(get_db),  # noqa: B008
+) -> PortfolioConsent:
+    if account_user_id(request, db) != user_id:
+        raise HTTPException(401, "Đăng nhập Astro Fi để quản lý quyền phân tích danh mục.")
+    if request.headers.get("X-AstroFi-Expected-Account") != user_id:
+        raise HTTPException(409, "Phiên đăng nhập đã thay đổi. Bạn mở lại hộp xác nhận.")
+    set_portfolio_ai_consent(db, user_id, body.allowed)
+    return body
+
+
+def saved_ssi_account_numbers(db, user_id: str) -> list[str]:
+    return list(db.scalars(
+        select(PortfolioRecord.provider_account_no).where(
+            PortfolioRecord.user_id == user_id,
+            PortfolioRecord.provider_account_no.is_not(None),
+            exists().where(
+                PortfolioSnapshotRecord.portfolio_id == PortfolioRecord.id,
+                PortfolioSnapshotRecord.as_of <= datetime.now(UTC),
+            ),
+        ).distinct().order_by(PortfolioRecord.provider_account_no)
+    ))
 
 
 @router.post("/import/ssi")

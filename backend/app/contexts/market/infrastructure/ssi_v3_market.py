@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -45,7 +45,7 @@ def _market_timestamp(value: object) -> str:
         except ValueError:
             pass
     if parsed is None:
-        for pattern in ("%Y/%m/%d", "%Y-%m-%d", "%d/%m/%Y"):
+        for pattern in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d", "%Y-%m-%d", "%d/%m/%Y"):
             try:
                 parsed = datetime.strptime(raw, pattern)
                 break
@@ -127,8 +127,11 @@ class SsiV3MarketDataAdapter:
         end: datetime,
         timeframe: str = "1d",
     ) -> dict[str, Any]:
-        if timeframe.lower() not in {"1d", "1day", "day_1"}:
-            raise ValueError("SSI v3 ingestion adapter supports daily OHLC only")
+        interval = timeframe.lower()
+        if interval in {"1day", "day_1"}:
+            interval = "1d"
+        if interval not in {"1d", "1m"}:
+            raise ValueError("SSI v3 ingestion adapter supports daily and 1-minute OHLC")
         symbol = ticker.strip().upper()
         self.history_received_counts[symbol] = 0
         if not symbol:
@@ -148,7 +151,7 @@ class SsiV3MarketDataAdapter:
                     "symbol": symbol,
                     "from": _date_param(start),
                     "to": _date_param(end),
-                    "timeFrame": "1d",
+                    "timeFrame": interval,
                     "pageIndex": page,
                     "pageSize": self.page_size,
                 },
@@ -204,6 +207,9 @@ class SsiV3MarketDataAdapter:
                 trading_date = row.get("tradingDate", row.get("TradingDate"))
                 normalized = dict(row)
                 normalized["timestamp"] = _market_timestamp(trading_date)
+                observed_time = datetime.fromisoformat(normalized["timestamp"]).time()
+                if interval == "1m" and observed_time == time.min:
+                    raise SsiV3MarketContractError("SSI intraday row is missing its market time.")
                 rows.append(normalized)
 
             if pages is not None:

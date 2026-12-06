@@ -5,8 +5,42 @@ import pytest
 from app.contexts.ingestion.infrastructure.cafef_discovery import (
     CafeFDiscovery,
     DiscoveryError,
+    _explicit_report_hints,
+    _hints,
+    _issuer_hints,
 )
 from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
+
+
+@pytest.mark.parametrize(("label", "scope"), [
+    ("công ty mẹ", "parent"), ("parent company", "parent"),
+    ("riêng", "separate"), ("separate", "separate"),
+])
+def test_disclosure_scope_preserves_explicit_parent_identity(label, scope):
+    title = f"BCTC quý 1/2025 {label}"
+    assert _explicit_report_hints(title, "FPT")["report_scope"] == {scope}
+    assert _hints(title, "report.pdf", "M")["report_scope"] == scope
+
+
+@pytest.mark.parametrize(("filename", "scope"), [
+    ("FPT_BaoCaoTaiChinhMe.pdf", "parent"),
+    ("FPT_CongTyMe.pdf", "parent"),
+    ("FPT_ParentCompany.pdf", "parent"),
+    ("FPT_BaoCaoTaiChinhRieng.pdf", "separate"),
+])
+def test_attachment_scope_preserves_parent_and_detects_separate_conflicts(filename, scope):
+    title = "BCTC quý 1/2025 công ty mẹ"
+    hints = _issuer_hints("FPT", title, title, None, filename)
+    assert hints["disclosure_scope"] == ("parent" if scope == "parent" else None)
+    assert hints["metadata_conflicts"] == (None if scope == "parent" else "report_scope")
+
+
+@pytest.mark.parametrize("report_type", ["M", "MS"])
+def test_nonconsolidated_type_code_remains_compatible_with_explicit_scope(report_type):
+    assert _hints("BCTC quý 1/2025", "report.pdf", report_type)["report_scope"] == "separate"
+    assert _hints("BCTC quý 1/2025 riêng", "report.pdf", report_type)["report_scope"] == "separate"
+    parent = _hints("BCTC quý 1/2025 công ty mẹ", "report.pdf", report_type)
+    assert parent["report_scope"] == "parent"
 
 
 def _row(key, timestamp, *, ticker="FPT", report_type="H", filename="report.pdf"):

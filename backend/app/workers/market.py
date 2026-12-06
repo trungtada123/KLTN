@@ -35,6 +35,7 @@ from app.contexts.identity.application.credential_vault import (
 )
 from app.contexts.market.application.service import calculate_technicals
 from app.contexts.market.application.technical_series import technical_series
+from app.contexts.market.infrastructure.feature_builds import get_feature_build
 from app.contexts.market.application.etl_runs import begin_run, finish_run
 from app.contexts.market.application.snapshots import publish_market_snapshot
 from app.contexts.market.domain.models import PriceBar, QuoteEvent
@@ -66,7 +67,6 @@ from app.db.models import (
     DatasetSnapshotRecord,
     InstrumentRecord,
     MarketDataRevisionRecord,
-    MarketFeatureBuildRecord,
     MarketFeatureRecord,
     MarketEtlRunRecord,
     PriceBarRecord,
@@ -81,10 +81,6 @@ logger = logging.getLogger(__name__)
 _VN = ZoneInfo("Asia/Ho_Chi_Minh")
 _PROVIDER = "ssi-fcdata-v2"
 _V3_PROVIDER = "ssi-fcdata-v3"
-_FEATURE_SET_VERSION = "technical-v1"
-_FEATURE_CONFIG_HASH = hashlib.sha256(
-    json.dumps({"feature_set_version": _FEATURE_SET_VERSION}, sort_keys=True).encode()
-).hexdigest()
 _DEFAULT_STATUS_PATH = Path(__file__).resolve().parents[3] / ".runtime" / "ssi-market-status.json"
 
 
@@ -820,28 +816,7 @@ def _persist_history(
         session.add(revision)
         session.flush()
 
-    feature_build = session.scalar(
-        select(MarketFeatureBuildRecord).where(
-            MarketFeatureBuildRecord.feature_set_version == _FEATURE_SET_VERSION,
-            MarketFeatureBuildRecord.input_revision_set_hash == source_hash,
-            MarketFeatureBuildRecord.config_hash == _FEATURE_CONFIG_HASH,
-        )
-    )
-    if feature_build is None:
-        feature_build_id = (
-            "mfb_" + _content_hash({"revision": source_hash, "config": _FEATURE_CONFIG_HASH})[:28]
-        )
-        feature_build = MarketFeatureBuildRecord(
-            id=feature_build_id,
-            feature_set_version=_FEATURE_SET_VERSION,
-            input_revision_set_hash=source_hash,
-            config_hash=_FEATURE_CONFIG_HASH,
-            code_commit="ssi-market-worker-v1",
-            status="published" if complete else "staged",
-            published_at=retrieved_at if complete else None,
-        )
-        session.add(feature_build)
-        session.flush()
+    feature_build = get_feature_build(session, source_hash, retrieved_at, published=complete)
 
     instrument_ids = [instruments[ticker].id for ticker in successful_tickers]
     bar_rows = session.execute(

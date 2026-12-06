@@ -2,10 +2,6 @@ import { FormEvent, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
-  Wallet,
-  Banknote,
-  TrendingUp,
-  TrendingDown,
   PieChart,
   ShieldCheck,
   RefreshCw,
@@ -21,6 +17,7 @@ import { portfolioAnalysisApi, type PortfolioAnalysisSource, type SampleCase } f
 import type { Holding, PortfolioSnapshot, PortfolioValue, SsiAccount } from "../../types/api";
 import { numericValue, portfolioSummary, quoteDateLabel, quoteSourceLabel, unitPricePresentation } from "./portfolioPresentation";
 import { PortfolioAnalysisPanel } from "./PortfolioAnalysisPanel";
+import { PortfolioAssets } from "./PortfolioAssets";
 import { restoreTradingSession } from "../../api/ssiSessionApi";
 import { useAuth } from "../auth/AuthSession";
 
@@ -604,8 +601,6 @@ export function PortfolioPage() {
   const summary = portfolioSummary(snapshot);
   const coverage = summary.coverage;
   const stockWeightBasisVerified = snapshot.weight_basis === "priced_equity_positions";
-  const pnlValue = numericValue(summary.unrealizedPnl);
-  const isPnlPositive = pnlValue != null && pnlValue >= 0;
   const reportedMarketValue = snapshot.reported_market_value;
   const pricedMarketValue = snapshot.priced_market_value;
   const equityDifference = snapshot.reconciliation?.calculated_minus_reported_total_equity;
@@ -688,53 +683,7 @@ export function PortfolioPage() {
         </div>
       )}
 
-      {(sampleCase || hasSsiSelection || hasSavedSelection) && <PortfolioAnalysisPanel
-        key={JSON.stringify([actorId, analysisSource])}
-        source={analysisSource}
-        initialResult={analysisQuery.data}
-        onResult={(result) => queryClient.setQueryData(analysisKey, result)}
-        loading={analysisQuery.isFetching}
-        loadError={analysisQuery.error}
-        onRetry={() => void analysisQuery.refetch()}
-      />}
-
-      <div className="market-overview portfolio-metrics">
-        <div className="overview-card overview-primary">
-          <span>
-            <Wallet size={15} /> {summary.equity.source === "calculated" ? "Equity ròng tự tính (ước tính)" : summary.equity.source === "ssi" ? "TotalEquity SSI" : "Equity chưa có nguồn"}
-          </span>
-          <strong title={rawValueTitle(summary.equity.value)}>{summary.equity.value == null && summary.equity.source === "ssi" ? "SSI chưa cung cấp" : formattedMoney(summary.equity.value)}</strong>
-          <em>{summary.equity.source === "calculated" ? "Ước tính từ dữ liệu đầy đủ; không phải số SSI báo cáo" : summary.equity.source === "ssi" ? `Trường TotalEquity SSI · ${providerSource(snapshot, "total_equity")}` : "SSI chưa cung cấp TotalEquity; chưa đủ dữ liệu tính equity ròng"}</em>
-        </div>
-
-        <div className="overview-card">
-          <span>
-            <Banknote size={15} /> {sampleCase ? "Số dư tiền mẫu" : "Số dư tiền SSI"}
-          </span>
-          <strong title={rawValueTitle(snapshot.cash)}>{formattedProviderMoney(snapshot.cash)}</strong>
-          <em>AccountBalance endpoint · {providerSource(snapshot, "cash")}; khác số được rút và sức mua</em>
-        </div>
-
-        <div className="overview-card">
-          <span><Banknote size={15} /> Sức mua SSI</span>
-          <strong title={rawValueTitle(summary.purchasingPower)}>{formattedProviderMoney(summary.purchasingPower)}</strong>
-          <em>Số SSI trả riêng; buy T0 không thay thế sức mua</em>
-        </div>
-
-        <div className="overview-card">
-          <span>
-            {pnlValue == null ? <AlertCircle size={15} /> : isPnlPositive ? <TrendingUp size={15} /> : <TrendingDown size={15} />} Lãi/lỗ chưa thực hiện (ước tính)
-          </span>
-          <strong title={rawValueTitle(summary.unrealizedPnl)} className={summary.pnlComplete ? (isPnlPositive ? "positive" : "negative") : ""}>
-            {coverage.total === 0
-              ? "Không có vị thế"
-              : summary.pnlComplete && pnlValue != null
-                ? `${isPnlPositive ? "+" : ""}${money.format(pnlValue)}`
-                : `Chưa đủ giá/vốn (${coverage.costed}/${coverage.total} mã)`}
-          </strong>
-          <em>Ước tính trên giá và giá vốn có đủ; không gồm lãi đã thực hiện</em>
-        </div>
-      </div>
+      <PortfolioAssets snapshot={snapshot} sample={provider === "sample" || provider === "fixture"} />
 
       <div className="portfolio-coverage-strip">
         <strong>Vị thế đủ dữ liệu ước tính giá trị: {coverage.valuationReady}/{coverage.total}</strong>
@@ -756,16 +705,12 @@ export function PortfolioPage() {
             Giá cổ phiếu có thể thuộc phiên hoặc thời điểm khác với số dư SSI. Số hiển thị được định dạng để dễ đọc; phép tính đối soát giữ độ chính xác đầy đủ từ dữ liệu nguồn. Chênh lệch được giữ nguyên để đối chiếu, không tự điều chỉnh.
           </p>
           <div className="portfolio-reconciliation-grid">
-            <div><span>LMV SSI báo cáo <small>{providerSource(snapshot, "reported_market_value")}</small></span><strong title={rawValueTitle(reportedMarketValue)}>{formattedProviderMoney(reportedMarketValue)}</strong></div>
+            <div><span>Giá trị chứng khoán SSI báo <small>{providerSource(snapshot, "reported_market_value")}</small></span><strong title={rawValueTitle(reportedMarketValue)}>{formattedProviderMoney(reportedMarketValue)}</strong></div>
             <div><span>Giá trị toàn bộ vị thế theo giá (ước tính)</span><strong title={rawValueTitle(snapshot.market_value)}>{summary.valuationComplete ? formattedMoney(snapshot.market_value) : "Chưa đủ dữ liệu để tính tổng"}</strong></div>
             <div><span>Chênh lệch giá trị ước tính − LMV SSI</span><strong title={rawValueTitle(marketValueDifference)}>{formattedDifference(marketValueDifference)}</strong></div>
-            <div><span>TotalEquity SSI <small>{providerSource(snapshot, "total_equity")}</small></span><strong title={rawValueTitle(snapshot.total_equity)}>{formattedProviderMoney(snapshot.total_equity)}</strong></div>
-            <div><span>Equity ròng tự tính (ước tính)</span><strong title={rawValueTitle(snapshot.calculated_net_value)}>{formattedMoney(snapshot.calculated_net_value)}</strong></div>
-            <div><span>Chênh lệch equity ước tính − SSI</span><strong title={rawValueTitle(equityDifference)}>{formattedDifference(equityDifference)}</strong></div>
-            <div><span>Tổng tài sản SSI <small>{providerSource(snapshot, "total_assets")}</small></span><strong title={rawValueTitle(snapshot.total_assets)}>{formattedProviderMoney(snapshot.total_assets)}</strong></div>
-            {snapshot.investment_asset != null && (
-              <div><span>Tài sản đầu tư tách riêng theo SSI</span><strong title={rawValueTitle(snapshot.investment_asset)}>{formattedProviderMoney(snapshot.investment_asset)}</strong></div>
-            )}
+            <div><span>Tài sản ròng SSI báo <small>{providerSource(snapshot, "total_equity")}</small></span><strong title={rawValueTitle(snapshot.total_equity)}>{formattedProviderMoney(snapshot.total_equity)}</strong></div>
+            <div><span>Tài sản ròng ước tính</span><strong title={rawValueTitle(snapshot.calculated_net_value)}>{formattedMoney(snapshot.calculated_net_value)}</strong></div>
+            <div><span>Chênh lệch tài sản ròng ước tính − SSI</span><strong title={rawValueTitle(equityDifference)}>{formattedDifference(equityDifference)}</strong></div>
           </div>
           <details style={{ marginTop: 16 }}>
             <summary>Chi tiết số dư ({accountBalanceProvidedCount} trường có dữ liệu)</summary>
@@ -812,6 +757,16 @@ export function PortfolioPage() {
           )}
         </section>
       )}
+
+      {(sampleCase || hasSsiSelection || hasSavedSelection) && <PortfolioAnalysisPanel
+        key={JSON.stringify([actorId, analysisSource])}
+        source={analysisSource}
+        initialResult={analysisQuery.data}
+        onResult={(result) => queryClient.setQueryData(analysisKey, result)}
+        loading={analysisQuery.isFetching}
+        loadError={analysisQuery.error}
+        onRetry={() => void analysisQuery.refetch()}
+      />}
 
       {/* Form đồng bộ SSI */}
       {!sampleCase && <form className="panel import-form" onSubmit={submitImport}>

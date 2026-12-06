@@ -22,7 +22,7 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 const sessionStorageEventKey = "astrofi_account_changed";
 const privateQueries = new Set([
   "conversation-history", "trace", "portfolio-private-session", "portfolio-overview",
-  "portfolio-analysis", "portfolio-trading-session", "ssi-accounts", "ssi-shell-status",
+  "portfolio-analysis", "portfolio-trading-session", "ssi-accounts", "ssi-shell-status", "chat-portfolio-accounts",
 ]);
 
 function announceAccountChange() {

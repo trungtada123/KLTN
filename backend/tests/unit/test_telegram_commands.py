@@ -1,3 +1,5 @@
+import pytest
+
 from app.integrations.telegram.commands import parse_callback_data, parse_command
 
 
@@ -60,6 +62,48 @@ def test_news_without_a_ticker_waits_for_the_users_subject() -> None:
     assert result.pending_command == "/news"
     assert result.query is None
     assert "SSI" not in result.reply
+
+
+@pytest.mark.parametrize("argument,subject", [
+    ("live FPT", "FPT"),
+    ("live f p t", "FPT"),
+    ("live FPT VCB", "FPT VCB"),
+    ("LIVE\tFPT, VCB", "FPT, VCB"),
+    ("live Tin ngân hàng hôm nay", "Tin ngân hàng hôm nay"),
+    ("live FPT livestream tuần này", "FPT livestream tuần này"),
+])
+@pytest.mark.parametrize("command", ["/news", "/news@AstroFiBot"])
+def test_news_live_keeps_explicit_mode_for_every_subject(command, argument, subject):
+    result = parse_command(f"{command} {argument}")
+
+    assert result.kind == "query"
+    assert result.news_mode == "live"
+    assert result.query == f"Tìm trên web giúp tôi các tin tức mới nhất về {subject}."
+
+
+@pytest.mark.parametrize("mode", ["live", "LIVE", "saved"])
+def test_news_mode_alone_preserves_guided_input(mode):
+    result = parse_command(f"/news@AstroFiBot {mode}")
+
+    assert result.kind == "prompt"
+    assert result.pending_command == f"/news {mode.lower()}"
+    assert result.query is None
+
+
+def test_news_live_still_enforces_query_length_limit():
+    assert parse_command("/news live " + "x" * 4001).kind == "error"
+
+
+def test_news_modes_do_not_change_ordinary_news_or_saved_validation():
+    ordinary = parse_command("/news@AstroFiBot FPT VCB")
+    assert ordinary.query == "Tin tức mới nhất về FPT VCB"
+    assert ordinary.news_mode is None
+    prose = parse_command("/news Tin về live stream FPT")
+    assert prose.query == "Tin về live stream FPT"
+    assert prose.news_mode is None
+    saved = parse_command("/news@AstroFiBot saved f p t")
+    assert (saved.kind, saved.ticker) == ("saved_news", "FPT")
+    assert parse_command("/news saved FPT VCB").kind == "error"
 
 
 def test_market_and_top_queries_describe_available_data_without_promising_an_index() -> None:

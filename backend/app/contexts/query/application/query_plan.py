@@ -12,7 +12,7 @@ from copy import deepcopy
 from datetime import date as CalendarDate
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 PLAN_VERSION = "finagent-query-plan-v1"
 Service = Literal["market", "news", "financial", "general"]
@@ -336,7 +336,7 @@ class QueryTask(PlanModel):
 
     @model_validator(mode="before")
     @classmethod
-    def canonical_request_vocabulary(cls, value):
+    def canonical_request_vocabulary(cls, value, info: ValidationInfo):
         """Normalize equivalent typed requests without interpreting user prose.
 
         Aggregating historical rows is one aggregate request, and a field
@@ -344,7 +344,9 @@ class QueryTask(PlanModel):
         derivations use model slots plus the public data contract; they cannot
         supply an omitted date, company, operation parameter or source fact.
         """
-        if not isinstance(value, dict):
+        if not isinstance(value, dict) or info.field_name in cls.model_fields:
+            # Assignment validates only its target field; dumping other nested
+            # models here would replace them with unvalidated dictionaries.
             return value
         data = deepcopy(value)
         service = data.get("service")
@@ -364,10 +366,49 @@ class QueryTask(PlanModel):
                         time_scope={}, quote_kind="unspecified", constraints={},
                         field_provenance=[], unverified_hints=[])
             return data
-        metrics = data.get("metrics") or []
-        constraints = data.setdefault("constraints", {})
-        if not isinstance(constraints, dict):
+        # Normalization runs before Pydantic has checked these slots. Leave
+        # malformed shapes untouched so the declared fields report validation
+        # errors instead of normalizer attribute/type errors (or dropping them).
+        for field, model in (
+            ("constraints", SourceConstraints),
+            ("parameters", TaskParameters),
+            ("time_scope", TimeScope),
+        ):
+            if isinstance(data.get(field), model):
+                data[field] = data[field].model_dump()
+        metrics = data.get("metrics", [])
+        if isinstance(metrics, tuple):
+            metrics = data["metrics"] = list(metrics)
+        constraints = data.get("constraints", {})
+        parameters = data.get("parameters", {})
+        scope = data.get("time_scope", {})
+        if (
+            not isinstance(metrics, list)
+            or any(not isinstance(metric, str) for metric in metrics)
+            or not isinstance(constraints, dict)
+            or not isinstance(parameters, dict)
+            or not isinstance(scope, dict)
+        ):
             return data
+        intervals = scope.get("intervals", [])
+        topics = constraints.get("topics", [])
+        if isinstance(intervals, tuple):
+            intervals = scope["intervals"] = list(intervals)
+        if isinstance(intervals, list):
+            intervals = scope["intervals"] = [
+                interval.model_dump() if isinstance(interval, TimeInterval) else interval
+                for interval in intervals
+            ]
+        if isinstance(topics, tuple):
+            topics = constraints["topics"] = list(topics)
+        if (
+            not isinstance(intervals, list)
+            or any(not isinstance(interval, dict) for interval in intervals)
+            or not isinstance(topics, list)
+            or any(not isinstance(topic, str) for topic in topics)
+        ):
+            return data
+        constraints = data.setdefault("constraints", {})
         if service == "market":
             if data.get("operation") == "indicator" and len(metrics) == 1:
                 family = re.fullmatch(
@@ -376,7 +417,7 @@ class QueryTask(PlanModel):
                 if family:
                     parameters = data.setdefault("parameters", {})
                     period = int(family.group(2))
-                    if parameters.get("period") not in {None, period}:
+                    if parameters.get("period") not in (None, period):
                         raise ValueError("Indicator label and explicit period disagree")
                     parameters["period"] = period
                     data["metrics"] = [family.group(1)]
@@ -429,28 +470,30 @@ class QueryTask(PlanModel):
             if (
                 data.get("operation") == "compare"
                 and data.get("aggregation", "none") == "none"
-                and scope.get("kind") in {"date_range", "calendar_period"}
+                and scope.get("kind") in ("date_range", "calendar_period")
                 and len(metrics) == 1
             ):
                 metric = metrics[0].rsplit(".", 1)[-1]
                 if metric in {"high", "low"}:
                     data["aggregation"] = "max" if metric == "high" else "min"
             if (
-                data.get("operation") in {"history", "quote"}
+                data.get("operation") in ("history", "quote")
                 and data.get("aggregation", "none") != "none"
             ):
                 data["operation"] = "aggregate"
             bound_daily_close = metrics == ["price_bars.close"] or (
                 metrics == ["close"] and constraints.get("table") == "price_bars"
             )
-            if bound_daily_close and data.get("quote_kind", "unspecified") in {
+            if bound_daily_close and data.get("quote_kind", "unspecified") in (
                 "unspecified",
                 "latest_available",
-            }:
+            ):
                 data["quote_kind"] = "daily_close"
         elif service == "financial":
             aliases = {"fundamental": "lookup", "verify": "narrative"}
-            data["operation"] = aliases.get(data.get("operation"), data.get("operation"))
+            operation = data.get("operation")
+            if isinstance(operation, str):
+                data["operation"] = aliases.get(operation, operation)
         elif service == "news":
             # `query` is the Market SQL operation. A generic news search
             # still goes through news grounding and its explicit source scope.
@@ -464,11 +507,9 @@ class QueryTask(PlanModel):
                 )
                 data["metrics"] = []
             scope = data.setdefault("time_scope", {})
-            if (
-                data.get("operation") == "latest"
-                and isinstance(scope, dict)
-                and scope.get("kind", "unspecified") == "unspecified"
-            ):
+            if data.get("operation") == "latest" and "kind" not in scope:
+                # A grounded plan can explicitly leave publication time open,
+                # for example when the date in a dividend question is a payment date.
                 scope["kind"] = "latest_available"
             if (
                 constraints.get("compare_previous")
@@ -477,10 +518,10 @@ class QueryTask(PlanModel):
                 constraints["compare_previous"] = True
                 data["operation"] = "compare_previous_read"
                 scope = data.setdefault("time_scope", {})
-                if isinstance(scope, dict) and scope.get("kind", "unspecified") in {
+                if isinstance(scope, dict) and scope.get("kind", "unspecified") in (
                     "unspecified",
                     "latest_available",
-                }:
+                ):
                     scope["kind"] = "since_previous_read"
         return data
 

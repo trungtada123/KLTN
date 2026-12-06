@@ -26,7 +26,7 @@ _QUARTER = re.compile(r"\bquy (iv|iii|ii|i|[1-4])(?: nam)? (20\d{2})\b")
 _OCR_QUARTER = re.compile(r"\bquy (ill|lll) nam (20\d{2})\b")
 _YEARS = re.compile(r"\b20\d{2}\b")
 LOCAL_OCR_METHOD = "local_ocr"
-IDENTITY_VERSION = 5
+IDENTITY_VERSION = 6
 _SCOPE_LABEL = r"hop nhat|tong hop|cong ty me|rieng"
 _HALF_YEAR_COVER_RANGE = re.compile(
     rf"(?:{_SCOPE_LABEL}) (?:giua nien do|ban nien)(?: da duoc soat xet)?"
@@ -297,6 +297,18 @@ def _notes_scope(text):
     return None
 
 
+def _scope_matches_hint(scope, hints):
+    scope_hint = hints.get("report_scope")
+    # M/MS alone denotes a non-consolidated feed category. An explicit PDF
+    # parent-company label can refine it, but an explicit separate label cannot.
+    advisory_parent = (
+        scope == "parent" and scope_hint == "separate"
+        and hints.get("report_scope_from_type") is True
+        and hints.get("report_type") in {"M", "MS"}
+    )
+    return scope_hint in (None, scope) or advisory_parent
+
+
 def _verify_notes_scope(pdf, facts, hints, *, ocr=None):
     if facts["verification"] != "review" or facts["observations"]:
         return facts
@@ -332,7 +344,7 @@ def _verify_notes_scope(pdf, facts, hints, *, ocr=None):
         return facts
     page, scope = scope_hits[0]
     if any(label != scope for _, label in scope_hits) or (
-        hints.get("report_scope") not in (None, scope)
+        not _scope_matches_hint(scope, hints)
     ):
         return {**facts, "observations": [f"page {page}: scope disagrees with source or PDF"]}
     return {
@@ -348,7 +360,6 @@ def _read_heading(heading, title, hints):
     year_hint = str(hints.get("year") or "")
     frequency_hint = hints.get("report_frequency")
     quarter_hint = hints.get("quarter")
-    scope_hint = hints.get("report_scope")
     heading = heading.strip()
     if not heading:
         return None
@@ -370,8 +381,6 @@ def _read_heading(heading, title, hints):
                 value for word, value in _SCOPES.items()
                 if re.match(rf"{word}\b", after_period)
             ), None)
-    if scope in {"separate", "parent"} and scope_hint in {"separate", "parent"}:
-        scope = scope_hint
     quarter = _QUARTER.search(heading[:220])
     scanned_quarter = _OCR_QUARTER.search(heading[:160]) if quarter_hint == 3 else None
     observed_year = next(
@@ -438,7 +447,7 @@ def _read_heading(heading, title, hints):
         return "period or frequency disagrees with source"
     if quarter_hint and frequency == "quarterly" and report_quarter != quarter_hint:
         return "quarter disagrees with source"
-    if scope and scope_hint and scope_hint != scope:
+    if scope and not _scope_matches_hint(scope, hints):
         return "scope disagrees with source"
     if not scope and not (
         quarter or re.match(r"(?:ban nien|6 thang|sau thang|ca nam|nam tai chinh)\b", heading)

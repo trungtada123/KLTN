@@ -43,7 +43,13 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
 )
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-PROMPT_VERSION = "news-final-v11-requested-items"
+PROMPT_VERSION = "news-final-v14-attributed-publication-dates"
+_DENIES_SOURCE_LINK = re.compile(
+    r"\b(?:(?:khong|chua|cannot|can not|does not|do not|unable to) (?:the )?"
+    r"(?:co|chua|luu|cung cap|hien thi|chia se|truy cap|lay|dinh kem|"
+    r"have|store|contain|provide|display|share|access|retrieve|find|show|attach)\b"
+    r"[^.!?;\n]{0,55}|no)\s+(?:duong dan|links?|urls?|lien ket(?! (?:giua|voi)\b))\b"
+)
 MAX_SYNTHESIS_FACTS = MAX_NEWS_SYNTHESIS_FACTS
 MAX_SYNTHESIS_INPUT_CHARS = MAX_NEWS_SYNTHESIS_INPUT_CHARS
 MAX_SYNTHESIS_PARAGRAPHS = 24
@@ -116,11 +122,20 @@ _MONTH_YEAR = re.compile(
     r"(?P<iso_year>(?:19|20)\d{2})-(?P<iso_month>0[1-9]|1[0-2])"
     r")(?![\w/-]|\.\d)"
 )
+_PUBLICATION_DATE = (
+    r"(?P<date>(?:ngay\s+)?\d{1,2}/\d{1,2}/(?:19|20)\d{2}"
+    r"|thang\s+\d{1,2}(?:/|\s+(?:nam\s+)?)(?:19|20)\d{2})\b"
+)
 _PUBLICATION_DATE_MENTION = re.compile(
     r"\b(?:theo\s+)?(?:bai (?:dang|viet|bao|cong bo)|thong cao|ban tin)"
     r"(?:\s+(?:duoc )?(?:dang|cong bo))?\s+(?:vao\s+)?"
-    r"(?P<date>(?:ngay\s+)?\d{1,2}/\d{1,2}/(?:19|20)\d{2}"
-    r"|thang\s+\d{1,2}(?:/|\s+(?:nam\s+)?)(?:19|20)\d{2})\b"
+    + _PUBLICATION_DATE
+)
+_NAMED_PUBLICATION_DATE_MENTION = re.compile(
+    r"\b(?:theo\s+)?(?:bai(?: bao| viet)?|bao|thong cao|ban tin)\s+"
+    r"(?:cua\s+|tren\s+)?(?P<publisher>[^\W\d_][\w .&-]{0,55}?)"
+    r"\s+(?:duoc\s+)?(?:dang|cong bo)\s+(?:vao\s+)?"
+    + _PUBLICATION_DATE
 )
 _MISSING_EVIDENCE_ASSERTION = re.compile(
     r"\b(?:nguon|bai viet|bai bao|bao cao|tai lieu|trich doan|kho tin)\b[^.;?!]{0,55}"
@@ -206,7 +221,7 @@ def _date(value: object) -> str:
         return "chưa rõ ngày đăng"
 
 
-def _localized_publication_facts(facts: list[dict]) -> list[dict]:
+def _localized_publication_facts(facts: list[dict], *, mandatory: bool = False) -> list[dict]:
     """Use the same local calendar date in the model input and on source links."""
     localized = []
     for fact in facts:
@@ -223,7 +238,7 @@ def _localized_publication_facts(facts: list[dict]) -> list[dict]:
                     item["published_at"] = local_time.isoformat()
                     item["publication_date"] = local_time.strftime("%d/%m/%Y")
             evidence.append(item)
-        localized.append({**fact, "mandatory": True, "evidence": evidence})
+        localized.append({**fact, "mandatory": mandatory or fact.get("mandatory", False), "evidence": evidence})
     return localized
 
 
@@ -790,12 +805,15 @@ def _requested_news_answer(coverage: dict, facts: list[dict], question: str) -> 
             if dates:
                 date = min(dates) if target == "dividend_original_plan" else max(dates)
                 matching = [item for item in matching if _fact_publication(item) == date]
-        fact = min(matching, key=lambda item: (
-            target == "dividend_amount"
-            and not matches_dividend_fiscal_year(question, item["statement"]),
-            target == "dividend_amount" and len(_number_tokens(item["statement"])),
-            len(item["statement"]),
-        ))
+        if target == "handover_schedule_impact":
+            fact = matching[0]
+        else:
+            fact = min(matching, key=lambda item: (
+                target == "dividend_amount"
+                and not matches_dividend_fiscal_year(question, item["statement"]),
+                target == "dividend_amount" and len(_number_tokens(item["statement"])),
+                len(item["statement"]),
+            ))
         selected_targets[target] = fact
         by_passage.setdefault(fact["id"], (fact, []))[1].append(label)
     lines = []
@@ -1191,12 +1209,18 @@ def _synthesis_date_tokens(value: str) -> set[str]:
 
 
 def _remove_verified_publication_mentions(text: str, facts: list[dict]) -> str:
-    published = {
-        _date(item.get("published_at"))
-        for fact in facts for item in fact.get("evidence", [])
-    } - {""}
+    published_by_source: dict[str, set[str]] = {}
+    for fact in facts:
+        for item in fact.get("evidence", []):
+            if item.get("published_at"):
+                publisher = " ".join(_fold_synthesis(str(item.get("source") or "")).split())
+                published_by_source.setdefault(publisher, set()).add(_date(item["published_at"]))
+    all_publication_dates = set().union(*published_by_source.values())
 
     def replace(match: re.Match) -> str:
+        publisher = match.groupdict().get("publisher")
+        published = (published_by_source.get(" ".join(publisher.split()), set())
+                     if publisher else all_publication_dates)
         mention = match["date"]
         if month := _MONTH_YEAR.search(mention):
             year, month_number = _month_year(month)
@@ -1207,7 +1231,8 @@ def _remove_verified_publication_mentions(text: str, facts: list[dict]) -> str:
             raise ValueError("invented time: publication date not in cited sources")
         return " "
 
-    return _PUBLICATION_DATE_MENTION.sub(replace, text)
+    text = _PUBLICATION_DATE_MENTION.sub(replace, text)
+    return _NAMED_PUBLICATION_DATE_MENTION.sub(replace, text)
 
 
 def _month_year(match: re.Match[str]) -> tuple[int, int]:
@@ -1327,6 +1352,7 @@ def _validate_edit(
     if not isinstance(paragraphs, list) or not 1 <= len(paragraphs) <= MAX_SYNTHESIS_PARAGRAPHS:
         raise ValueError("invalid synthesis length")
     by_id = {str(fact["id"]): fact for fact in facts}
+    has_source_links = any(item.get("source_url") for fact in facts for item in fact.get("evidence", []))
     covered: set[str] = set()
     answered: set[str] = set()
     direct_text_by_id: dict[str, list[str]] = {}
@@ -1354,12 +1380,9 @@ def _validate_edit(
         source = "\n".join(_support_text(fact, market_answer) for fact in cited)
         folded_text = _fold_synthesis(text)
         folded_source = _fold_synthesis(source)
-        if re.search(
-            r"\bkho(?: tin)?(?: luu tru| da luu)? (?:khong|chua) (?:co|chua|luu) "
-            r"(?:lien ket|duong dan|link) (?:nguon )?goc\b", folded_text,
-        ) and any(item.get("source_url") for fact in cited for item in fact.get("evidence", [])):
+        if has_source_links and _DENIES_SOURCE_LINK.search(folded_text):
             raise ValueError("generated citation notice conflicts with an attached source link")
-        dated_text = _remove_verified_publication_mentions(folded_text, cited) if required_answer_ids else folded_text
+        dated_text = _remove_verified_publication_mentions(folded_text, cited)
         _check_month_years(dated_text, folded_source)
         if has_missing_items and _MISSING_EVIDENCE_ASSERTION.search(folded_text):
             raise ValueError("unsupported evidence scope")
@@ -1420,7 +1443,9 @@ def _validate_edit(
         covered.update(ids)
     if output_size > MAX_SYNTHESIS_OUTPUT_CHARS or "answer" not in roles:
         raise ValueError("missing direct answer or synthesis exceeds output budget")
-    if _requires_impact_analysis(question) and facts and "conditional_analysis" not in roles:
+    # Focused answer items ask for reported evidence. The focused prompt allows
+    # only direct answers, including when the question asks about a reported effect.
+    if not required_answer_ids and _requires_impact_analysis(question) and "conditional_analysis" not in roles:
         raise ValueError("impact question requires a conditional analysis paragraph")
 
     required_docs = {document_id for fact in facts for document_id in _fact_documents(fact)}
@@ -1724,7 +1749,7 @@ async def synthesize_news_result(
             and not any(key.startswith("project_") for key in resolved)
         )
         if cited_ids and can_edit and not wants_exact_quote:
-            facts = _localized_publication_facts(evidence_facts(result))
+            facts = _localized_publication_facts(evidence_facts(result), mandatory=True)
             required_answer_ids = frozenset(fact["id"] for fact in facts)
             ids_by_claim = {claim["id"]: fact["id"] for claim, fact in zip(result["claims"], facts, strict=True)}
             for claim, fact in zip(result["claims"], facts, strict=True):
@@ -1758,6 +1783,8 @@ async def synthesize_news_result(
             "Câu trả lời dùng bằng chứng đã kiểm tra trong lượt này.",
         )
         return _final_source_status(result, question=question)
+    if not required_answer_ids:
+        facts = _localized_publication_facts(facts)
     payload = {
         "version": PROMPT_VERSION,
         "question": question,
