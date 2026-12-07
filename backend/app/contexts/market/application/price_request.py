@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from calendar import monthrange
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 _DATE_TOKEN = re.compile(
     r"(?<!\d)(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{4})(?!\d)"
@@ -130,3 +132,34 @@ def parse_price_request(question: str) -> PriceRequest:
         requires_history=requires_history,
         is_price_request=is_price_request,
     )
+
+
+_ROLLING_MONTH = re.compile(
+    r"\b(?:(?:trong|suot|vong) (?:(?:mot|1) )?thang (?:qua|gan day)"
+    r"|(?:mot|1) thang (?:qua|gan day)|(?:the )?past (?:one )?month)\b"
+)
+_MARKET_MEASURES = re.compile(
+    r"\b(?:gia|khoi luong|thanh khoan|bien dong|dong cua|mo cua|price|volume|liquidity|return)\b"
+)
+_ADDITIONAL_WINDOW = re.compile(
+    r"\b(?:(?:thang|tuan|quy) (?:nay|truoc|sau|\d{1,2})|ky truoc|cung ky|phien truoc|"
+    r"truoc va sau|sau va truoc|ngay truoc|ngay sau|truoc khi|sau khi|previous|prior|before|after|"
+    r"(?:sma|ema|rsi|macd|atr|vwap)\d*|bollinger|chi bao|trung binh (?:dong|truot)|moving average)\b"
+    r"|(?<!\d)(?:\d{1,2}/\d{4}|\d{4}-\d{1,2})(?!\d)"
+)
+VN_MARKET_ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def market_calendar_month(question: str, calendar_anchor: datetime) -> tuple[date, date] | None:
+    """Recognize an unambiguous one-month window without additional lookback."""
+    original = question.split("\n\nNgữ cảnh yêu cầu Market:", 1)[0]
+    folded = fold_price_text(original)
+    if (
+        calendar_anchor.utcoffset() is None or not _ROLLING_MONTH.search(folded)
+        or not _MARKET_MEASURES.search(folded)
+        or _ADDITIONAL_WINDOW.search(folded) or parse_price_request(original).date_tokens
+    ):
+        return None
+    end = calendar_anchor.astimezone(VN_MARKET_ZONE).date()
+    year, month = (end.year, end.month - 1) if end.month > 1 else (end.year - 1, 12)
+    return date(year, month, min(end.day, monthrange(year, month)[1])), end

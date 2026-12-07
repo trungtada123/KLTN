@@ -8,7 +8,6 @@ session. Missing credentials keep the worker idle and never activate fixtures.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -62,6 +61,7 @@ from app.contexts.market.infrastructure.ssi_v3_market import (
     SsiV3MarketContractError,
     SsiV3MarketDataAdapter,
 )
+from app.contexts.shared.fingerprints import canonical_payload_sha256
 from app.core.config import Settings
 from app.db.models import (
     DatasetSnapshotRecord,
@@ -97,8 +97,7 @@ class MarketWorkerDataError(RuntimeError):
 
 
 def _content_hash(value: object) -> str:
-    canonical = json.dumps(value, default=str, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical_payload_sha256(value)
 
 
 def _status_path(value: str | Path | None) -> Path:

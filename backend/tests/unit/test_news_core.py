@@ -555,8 +555,8 @@ def test_international_article_needs_explicit_vietnam_or_ticker_link():
 
 
 def test_ticker_resolution_disambiguates_fpt_telecom_and_vnd_currency():
-    assert resolve_tickers("FPT Telecom news") == []
-    assert resolve_tickers("FPT Telecom news", context_ticker="FPT") == []
+    assert resolve_tickers("FPT Telecom news") == ["FOX"]
+    assert resolve_tickers("FPT Telecom news", context_ticker="FPT") == ["FOX"]
     assert resolve_tickers("FPT Corporation news") == ["FPT"]
     assert resolve_tickers("100 tỷ VND") == []
     assert resolve_tickers("100 billion VND") == []
@@ -584,7 +584,26 @@ def test_fpt_telecom_source_cannot_match_parent_company_query():
     telecom_query = plan_news_query("FPT Telecom news", context_as_of=AS_OF)
     result = retrieve_news(telecom_query, [telecom, parent])
     assert [document.id for document in result.documents] == ["telecom"]
-    assert "news_instrument_unresolved" in result.warnings
+    assert telecom_query.tickers == ["FOX"]
+
+
+def test_parent_digest_excludes_subsidiary_only_article_and_instrument_passage():
+    parent = "FPT công bố kế hoạch mở trung tâm dữ liệu mới."
+    subsidiary = "CTCP Viễn thông FPT (mã FOX) thông báo kế hoạch trả cổ tức bằng tiền."
+    mixed = synthetic_doc("mixed-issuers", f"{parent} {subsidiary}").model_copy(
+        update={"title": "Tin doanh nghiệp trong phiên"},
+    )
+    subsidiary_only = synthetic_doc("subsidiary-only", subsidiary, tickers=("FPT",)).model_copy(
+        update={"title": "Lịch cổ tức trong tuần"},
+    )
+    query = plan_news_query(
+        "Tóm tắt các bài về FPT theo ngày đăng trong 7 ngày gần nhất.",
+        context_as_of=AS_OF,
+    )
+    assert retrieve_news(query, [mixed, subsidiary_only]).documents == [mixed]
+    assert all("cổ tức" not in span[2] for span in _select_quotes(mixed, query))
+    assert resolve_tickers("Viễn thông FPT (FPT Telecom - mã FOX)") == ["FOX"]
+    assert set(resolve_tickers("Viễn thông FPT và Tập đoàn FPT hợp tác.")) == {"FPT", "FOX"}
 
 
 def test_validator_rejects_negated_paraphrase_and_service_filters_invalid_candidate(monkeypatch):

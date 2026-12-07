@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, time as wall_time
+from datetime import UTC, date, datetime, time as wall_time
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import (
@@ -63,31 +63,64 @@ def _latest_collector_snapshot(db, slug, boundary):
     )
 
 
+def _covers_stock_history(manifest, ticker, start, end):
+    member = manifest.get("symbols", {}).get(ticker, {})
+    return (
+        member.get("status") == "ready" and member.get("asset_type") == "Stock"
+        and member.get("start") and member.get("end")
+        and datetime.fromisoformat(member["start"]).astimezone(VN).date() <= start
+        and datetime.fromisoformat(member["end"]).astimezone(VN).date() >= end
+    )
+
+
 def _collector_history(db, boundary, lookup=None):
     full = _latest_collector_snapshot(db, FULL_SNAPSHOT_SLUG, boundary)
     if (
-        lookup is None or lookup.operation != "quote" or lookup.quote_kind != "daily_close"
-        or lookup.time_scope.kind != "date" or len(lookup.entities) != 1
-        or lookup.metrics != ["price_bars.close"] or lookup.parameters.adjustment == "adjusted"
-        or lookup.parameters.top_n is not None
+        lookup is None or lookup.metrics != ["price_bars.close"]
+        or lookup.parameters.adjustment == "adjusted" or lookup.parameters.top_n is not None
         or lookup.constraints.source_mode not in {"auto", "live"}
     ):
         return full, ()
-    ticker = lookup.entities[0].ticker
-    day = lookup.time_scope.date
-    if not ticker or (full and full.manifest.get("history_end", "") >= day.isoformat()):
+    scope = lookup.time_scope
+    tickers = tuple(dict.fromkeys(entity.ticker for entity in lookup.entities))
+    if not tickers or None in tickers:
+        return full, ()
+    exact_close = lookup.operation == "quote" and lookup.quote_kind == "daily_close" and (
+        scope.kind == "date" and len(tickers) == 1
+    )
+    comparison = lookup.operation in {"compare", "return", "history"} and len(tickers) >= 2 and (
+        scope.kind in {"date_range", "rolling", "latest_available"}
+    )
+    if not (exact_close or comparison):
+        return full, ()
+    full_manifest = full.manifest if full else {}
+    full_end = full_manifest.get("history_end")
+    requested_end = scope.date or scope.end or boundary.astimezone(VN).date()
+    if full_end and full_end >= requested_end.isoformat():
         return full, ()
     reconciled = _latest_collector_snapshot(db, RECONCILED_SNAPSHOT_SLUG, boundary)
-    if reconciled and reconciled.manifest["history_end"] >= day.isoformat():
-        member = reconciled.manifest["symbols"].get(ticker, {})
-        if (
-            member.get("status") == "ready" and member.get("asset_type") == "Stock"
-            and member.get("start") and member.get("end")
-            and datetime.fromisoformat(member["start"]).astimezone(VN).date()
-            <= day <= datetime.fromisoformat(member["end"]).astimezone(VN).date()
-        ):
-            return reconciled, (ticker,)
-    return full, ()
+    if not reconciled or not (reconciled_end := reconciled.manifest.get("history_end")):
+        return full, ()
+    if full_end and reconciled_end <= full_end:
+        return full, ()
+    last_session = date.fromisoformat(reconciled_end)
+    if exact_close and last_session < requested_end:
+        return full, ()
+    end = min(requested_end, last_session)
+    for ticker in tickers:
+        if exact_close:
+            start = requested_end
+        elif scope.start:
+            start = scope.start
+        else:
+            first = full_manifest.get("symbols", {}).get(ticker, {}).get("start")
+            if not first:
+                return full, ()
+            start = datetime.fromisoformat(first).astimezone(VN).date()
+        if start > end or not _covers_stock_history(reconciled.manifest, ticker, start, end):
+            return full, ()
+    return reconciled, tickers
+
 
 @dataclass
 class _RefreshSlot:
@@ -770,7 +803,7 @@ class MarketTaskService:
         projection_limits = {"tickers": tickers} if tickers else {}
         reconciled_day = (
             collector_lookup.time_scope.date
-            if refresh["mode"] == "collector_reconciled_history" else None
+            if refresh["mode"] == "collector_reconciled_history" and collector_lookup else None
         )
         if reconciled_day:
             projection_limits.update(
@@ -822,8 +855,10 @@ class MarketTaskService:
                 history_revision_id=refresh["revision_id"], provider=refresh["provider"],
                 tickers=list(tickers),
             )
-        if reconciled_day:
-            result["source_context"].update(trading_date=reconciled_day.isoformat(), tickers=list(tickers))
+        if refresh["mode"] == "collector_reconciled_history":
+            result["source_context"].update(tickers=list(tickers))
+            if reconciled_day:
+                result["source_context"].update(trading_date=reconciled_day.isoformat())
         complete = bool(result["rows"]) and (
             not session_range or result["rows"][0]["used_sessions"] == task.time_scope.count
         )

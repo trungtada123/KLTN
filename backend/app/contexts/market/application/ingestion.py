@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -9,6 +7,7 @@ from app.contexts.market.application.ports import MarketDataProvider
 from app.contexts.market.application.technical_series import technical_series
 from app.contexts.market.domain.models import PriceBar
 from app.contexts.market.infrastructure.feature_builds import get_feature_build
+from app.contexts.shared.fingerprints import canonical_payload_sha256 as _content_hash
 from app.db.models import (
     InstrumentRecord,
     MarketDataRevisionRecord,
@@ -31,11 +30,6 @@ class MarketIngestionResult:
     fundamentals_inserted: int
     quote_events_inserted: int
     features_inserted: int
-
-
-def _content_hash(payload: object) -> str:
-    canonical = json.dumps(payload, default=str, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _sqlite_id(session: Session, model: type[object]) -> int | None:

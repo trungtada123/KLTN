@@ -189,6 +189,212 @@ def executor(reports, seconds=3):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metric", "expected", "rule"),
+    [("inventory", "net", {}), ("inventory", "gross", {"row_code": "141"}),
+     ("fixed_assets", "fixed", {})],
+)
+async def test_latest_balance_sheet_totals_resolve_registered_rows(metric, expected, rule):
+    reports = Reports()
+    scope = {
+        "duration_months": None, "statement": "statement_of_financial_position",
+        "heading": "Bảng cân đối kế toán riêng",
+    }
+    rows = [
+        cell("net", label="Hàng tồn kho", code="140", **scope),
+        cell("gross", label="Hàng tồn kho", code="141", **scope),
+        cell("fixed", label="Tài sản cố định", code="220", **scope),
+        cell("tangible", label="Tài sản cố định hữu hình", code="221", **scope),
+    ]
+    entry = reports._exact.documents[reports.document["document_id"]]
+    entry.update(rows=rows, duration_rows=[])
+    def publish(_owner, _document, source_id, **_options):
+        return reports.public(source_id)
+
+    reports.answer_registered_cell = publish
+    result = await executor(reports)(task(
+        metrics=[metric], time_scope={"kind": "latest_available"}, constraints=rule,
+        interpreted_question="Tra chỉ tiêu cuối kỳ",
+    ), {})
+    assert result["status"] == "complete"
+    assert result["verified_numeric"]["source_id"] == expected
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_separate", [False, True])
+async def test_unspecified_latest_scope_is_only_ambiguous_at_the_newest_date(current_separate):
+    reports = Reports("BBB")
+    base = reports.document
+    older = {**base, "document_id": "separate-edition", "sha256": "b" * 64}
+    reports.documents = [older, base]
+    closing = "2026-09-30"
+    common = {
+        "label": "Hàng tồn kho", "code": "140", "duration_months": None,
+        "statement": "statement_of_financial_position",
+    }
+    reports._exact.documents = {
+        base["document_id"]: {"sha256": base["sha256"], "rows": [
+            cell("latest", closing, scope="consolidated", **common),
+        ]},
+        older["document_id"]: {"sha256": older["sha256"], "rows": [
+            cell("separate", closing if current_separate else "2025-06-30", scope="separate", **common),
+        ]},
+    }
+    reports.answer_registered_cell = lambda _owner, document_id, source_id, **_options: (
+        reports.public(source_id, document_id=document_id)
+    )
+    result = await executor(reports)(task(
+        ticker="BBB", time_scope={"kind": "latest_available"},
+        constraints={}, metrics=["inventory"], interpreted_question="Hàng tồn kho cuối kỳ",
+    ), {})
+    if current_separate:
+        assert result["warnings"] == ["financial_latest_source_ambiguous"]
+    else:
+        assert result["verified_numeric"]["source_id"] == "latest"
+        assert result["verified_numeric"]["scope"] == "consolidated"
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_grouped_lookup_publishes_each_row_from_unpinned_current_edition():
+    reports = Reports("BBB")
+    doc = {**reports.document, "period": "Báo cáo hợp nhất quý 3 2026", "period_end": "2026-09-30"}
+    older = {**doc, "document_id": "older", "period": "Báo cáo hợp nhất 6 tháng 2025",
+             "period_end": "2025-06-30"}
+    reports.documents = [older, doc]
+    reports._exact.documents[older["document_id"]] = {"sha256": older["sha256"], "rows": [
+        cell("old-asset", older["period_end"], label="Tổng tài sản", code="270", duration_months=None,
+             statement="statement_of_financial_position"),
+    ]}
+    entry = reports._exact.documents[doc["document_id"]]
+    entry["report_period"] = None
+    entry["duration_rows"] = []
+    entry["rows"] = [
+        cell(identity, doc["period_end"], label=label, code=code, scope="consolidated",
+             duration_months=None, statement="statement_of_financial_position")
+        for identity, label, code in [
+            ("asset", "Tổng tài sản", "280"), ("inventory", "Hàng tồn kho", "140"),
+            ("gross-inventory", "Hàng tồn kho", "141"), ("fixed", "Tài sản cố định", "220"),
+        ]
+    ]
+    reports.answer_registered_cell = lambda _owner, document_id, source_id, **_options: (
+        reports.public(source_id, document_id=document_id)
+    )
+    question = "Theo BCTC hợp nhất quý III/2026 của BBB, tổng tài sản, hàng tồn kho và tài sản cố định là bao nhiêu?"
+    for question, window in [
+        (question, {"kind": "date", "date": "2026-09-30"}),
+        ("Tài sản, tồn kho và tài sản cố định của BBB?", {"kind": "latest_available"}),
+    ]:
+        result = await FinancialTaskExecutor(
+            reports, "conversation:owned:hashed-capability", monotonic() + 3,
+            as_of=date(2026, 12, 7), original_question=question,
+        )(task(
+            ticker="BBB", interpreted_question=question,
+            metrics=["total_assets", "inventory", "fixed_assets"],
+            time_scope=window, constraints={"scope": "consolidated"},
+        ), {})
+        assert result["status"] == "complete"
+        assert result["publication_validation"]["source_ids"] == ["asset", "inventory", "fixed"]
+        assert {proof["document_id"] for proof in result["verified_numerics"]} == {doc["document_id"]}
+        assert not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_newest_balance_row_is_not_hidden_by_an_older_plain_label():
+    reports = Reports("BBB")
+    newer = {**reports.document, "document_id": "newer", "period_end": "2026-09-30"}
+    reports.documents.append(newer)
+    reports._exact.documents[reports.document["document_id"]].update(
+        rows=[cell("old", label="Tổng tài sản", code="270", duration_months=None)],
+        duration_rows=[],
+    )
+    reports._exact.documents[newer["document_id"]] = {"sha256": newer["sha256"], "rows": [
+        cell("new", "2026-09-30", label="TỔNG CỘNG TÀI SẢN<br>(280 = 100 + 200)",
+             scope="consolidated", code="280", duration_months=None),
+    ]}
+    reports.answer_registered_cell = lambda _owner, document_id, source_id, **_options: (
+        reports.public(source_id, document_id=document_id)
+    )
+    result = await FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3, as_of=date(2026, 12, 7),
+    )(task(ticker="BBB", metrics=["total_assets"], constraints={},
+           time_scope={"kind": "latest_available"}), {})
+    assert result["verified_numeric"]["source_id"] == "new"
+    assert result["financial"]["citations"][0]["source_id"] == "new"
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_undated_profit_asks_which_interval_when_two_columns_share_the_close():
+    reports = Reports("BBB", rows=[
+        cell("quarter", "2026-09-30", label="Lợi nhuận sau thuế", code="60", statement="income",
+             duration_months=3, period_start="2026-07-01"),
+        cell("year-to-date", "2026-09-30", label="Lợi nhuận sau thuế", code="60", statement="income",
+             duration_months=9, period_start="2026-01-01"),
+    ])
+    result = await FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3, as_of=date(2026, 12, 7),
+    )(task(ticker="BBB", metrics=["aftertax_profit"], constraints={},
+           time_scope={"kind": "latest_available"}), {})
+    assert result["warnings"] == ["financial_latest_period_ambiguous"]
+    assert "01/07/2026" in result["answer"] and "lũy kế" in result["answer"]
+    assert "verified_numeric" not in result
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("latest_available", "new"), ("date", "old"),
+])
+async def test_report_overview_returns_same_edition_verified_cells_only(kind, expected):
+    reports = Reports("BBB")
+    reports.documents = [
+        {**reports.document, "document_id": "old", "period_end": "2025-06-30"},
+        {**reports.document, "document_id": "new", "period_end": "2025-09-30"},
+    ]
+    reports._exact.documents = {}
+    for doc in reports.documents:
+        doc_id, closing = doc["document_id"], doc["period_end"]
+        month = date.fromisoformat(closing).month
+        reports._exact.documents[doc_id] = {
+            "sha256": doc["sha256"],
+            "report_period": {"value": {"start": "2025-01-01", "end": closing}},
+            "rows": [
+                cell(f"{doc_id}-asset", closing, label="Tổng tài sản", code="270",
+                     duration_months=None, statement="statement_of_financial_position"),
+                cell(f"{doc_id}-liability", closing, label="Nợ phải trả", code="300",
+                     duration_months=None, statement="statement_of_financial_position"),
+            ],
+            "duration_rows": [
+                cell(f"{doc_id}-profit", closing, label="Lợi nhuận sau thuế", code="60",
+                     duration_months=month, statement="income"),
+                cell(f"{doc_id}-quarter", closing, label="Lợi nhuận sau thuế", code="60",
+                     duration_months=3, period_start=f"2025-{month - 2:02d}-01",
+                     statement="income"),
+            ],
+        }
+    def publish(_owner, document_id, source_id, **_options):
+        return reports.public(source_id, document_id=document_id)
+
+    reports.answer_registered_cell = publish
+    window = {"kind": kind}
+    if kind == "date":
+        window["date"] = "2025-06-30"
+    result = await executor(reports)(task(
+        ticker="BBB", operation="report_overview", metrics=[], time_scope=window,
+        constraints={}, interpreted_question="Tổng quan BCTC của BBB",
+    ), {})
+    assert result["status"] == "partial"
+    assert all(c["document_id"] == expected for c in result["source_turns"])
+    assert result["publication_validation"]["source_ids"] == [
+        f"{expected}-asset", f"{expected}-liability", f"{expected}-profit",
+    ]
+    assert "chưa xác minh được doanh thu thuần" in result["answer"].casefold()
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("have_previous_report", [True, False])
 async def test_explicit_balance_comparison_uses_each_report_edition(have_previous_report):
     reports = Reports()
@@ -1806,3 +2012,64 @@ async def test_balance_identity_does_not_substitute_equity_subtotal_for_aggregat
     assert result["status"] == "partial" and "calculation" not in result
     assert [proof["row_code"] for proof in result["verified_numerics"]] == ["270", "300"]
     assert "Mã dòng: 400" in reports.calls[0][2]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "scope", "pinned", "should_complete"), [
+    ("compare", "separate", False, True),
+    ("calculate", "separate", False, True),
+    ("compare", "consolidated", False, False),
+    ("compare", "separate", True, False),
+])
+async def test_period_comparison_uses_only_compatible_verified_report_cells(
+    operation, scope, pinned, should_complete,
+):
+    current, prior = "2025-06-30", "2024-06-30"
+    columns = {
+        "label": "Tổng cộng tài sản", "duration_months": None, "statement": "statement_of_financial_position",
+        "heading": "Bảng cân đối kế toán",
+    }
+    current_cell = cell("current-assets", current, quote="1.200", code="280", **columns)
+    prior_cell = cell("prior-assets", prior, quote="1.000", code="270", scope=scope, **columns)
+    reports = Reports(rows=[])
+    reports.document.update(period_end=current, catalog_scope="separate")
+    older = {**reports.document, "document_id": "report-prior", "sha256": "b" * 64,
+             "period_end": prior, "catalog_scope": scope}
+    reports.documents.append(older)
+    reports._exact.documents[reports.document["document_id"]]["rows"] = [
+        current_cell, cell("opening-assets", "2024-12-31", quote="950", code="280", col=4, **columns),
+    ]
+    reports._exact.documents[older["document_id"]] = {"sha256": older["sha256"], "rows": [prior_cell]}
+
+    def publish(owner, document_id, source_id, **_options):
+        assert owner
+        row = next(row for row in reports._exact.documents[document_id]["rows"] if row["source_id"] == source_id)
+        return reports.public(source_id, row["quote"], document_id=document_id)
+
+    reports.answer_registered_cell = publish
+    reports.error = ReportError(503, "FINANCIAL_REPORT_WORKER_UNAVAILABLE")
+    request = task(
+        operation=operation, metrics=["total_assets"],
+        time_scope={"kind": "comparison", "intervals": [{"date": current}, {"date": prior}]},
+        parameters={"comparison": "percent_change", "operands": [current, prior],
+                    **({"formula": "percent_change"} if operation == "calculate" else {})},
+        constraints={"scope": "separate", "unit": "%",
+                     **({"document_id": reports.document["document_id"]} if pinned else {})},
+    )
+    question = "Tổng tài sản thay đổi bao nhiêu tiền và bao nhiêu phần trăm giữa hai kỳ?"
+    run = FinancialTaskExecutor(reports, "owned-conversation", monotonic() + 3, original_question=question)
+    result = await run(request, {})
+    if should_complete:
+        assert result["status"] == "complete"
+        calculation = result["calculation"]
+        assert calculation["value"] == "20.0"
+        assert calculation["absolute_change"] == {"value": "200", "unit": "vnd"}
+        assert [(p["source_id"], p["row_code"]) for p in calculation["operand_proofs"]] == [
+            ("current-assets", "280"), ("prior-assets", "270"),
+        ]
+        assert [turn["document_id"] for turn in result["source_turns"]] == [
+            reports.document["document_id"], older["document_id"],
+        ]
+        assert not reports.calls
+    else:
+        assert result["status"] == "partial"
+        assert "calculation" not in result

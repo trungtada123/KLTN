@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Literal
@@ -20,6 +21,12 @@ NewsWindowBasis = Literal["activity", "publication", "update"]
 def content_sha256(text: str) -> str:
     """Return the stable lowercase SHA-256 hash for exact retained source text."""
     return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _normalize_labels(value: object, normalize: Callable[[str], str]) -> object:
+    if not isinstance(value, list | tuple | set):
+        return value
+    return list(dict.fromkeys(normalize(str(item).strip()) for item in value if str(item).strip()))
 
 
 def _as_aware_utc(value: datetime | None) -> datetime | None:
@@ -104,18 +111,12 @@ class NewsDocument(BaseModel):
     @field_validator("tickers", mode="before")
     @classmethod
     def normalize_tickers(cls, value: object) -> object:
-        if not isinstance(value, list | tuple | set):
-            return value
-        return list(dict.fromkeys(str(item).strip().upper() for item in value if str(item).strip()))
+        return _normalize_labels(value, str.upper)
 
     @field_validator("topics", mode="before")
     @classmethod
     def normalize_topics(cls, value: object) -> object:
-        if not isinstance(value, list | tuple | set):
-            return value
-        return list(
-            dict.fromkeys(str(item).strip().casefold() for item in value if str(item).strip())
-        )
+        return _normalize_labels(value, str.casefold)
 
     @model_validator(mode="after")
     def complete_document_identity(self) -> NewsDocument:
@@ -313,18 +314,12 @@ class NewsQuery(BaseModel):
     @field_validator("tickers", mode="before")
     @classmethod
     def normalize_tickers(cls, value: object) -> object:
-        if not isinstance(value, list | tuple | set):
-            return value
-        return list(dict.fromkeys(str(item).strip().upper() for item in value if str(item).strip()))
+        return _normalize_labels(value, str.upper)
 
     @field_validator("topics", "keywords", mode="before")
     @classmethod
     def normalize_terms(cls, value: object) -> object:
-        if not isinstance(value, list | tuple | set):
-            return value
-        return list(
-            dict.fromkeys(str(item).strip().casefold() for item in value if str(item).strip())
-        )
+        return _normalize_labels(value, str.casefold)
 
     @model_validator(mode="after")
     def validate_temporal_bounds(self) -> NewsQuery:

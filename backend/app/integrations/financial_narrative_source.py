@@ -272,7 +272,8 @@ def registered_quote_with_context(exact, document, page: int, quote: str):
     return box, context
 
 
-def _share_integer(value):
+def parse_grouped_integer(value: str) -> int:
+    """Convert an integer token already matched by a disclosure or input pattern."""
     return int(value.replace(".", "").replace(",", ""))
 
 
@@ -286,7 +287,7 @@ def find_registered_stock_dividend(exact, document, question: str, *, original_q
     years = set(_DIVIDEND_YEAR.findall(text))
     if len(amounts) != 1 or len(years) != 1 or not _SHARES_RECEIVED.search(text):
         return None
-    amount = _share_integer(amounts[0])
+    amount = parse_grouped_integer(amounts[0])
     if amount > 10**12:
         return None
     date_requested = bool(re.search(
@@ -322,7 +323,7 @@ def find_registered_stock_dividend(exact, document, question: str, *, original_q
             if len(ratios) != 1:
                 return None
             [ratio] = ratios
-            held, issued = map(_share_integer, ratio.groups())
+            held, issued = map(parse_grouped_integer, ratio.groups())
             rate = Fraction(issued, held)
             prefix = segment[:ratio.end()]
             if any(Fraction(value.replace(",", ".")) / 100 != rate for value in _DIVIDEND_RATE.findall(prefix)):

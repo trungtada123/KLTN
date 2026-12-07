@@ -16,6 +16,7 @@ from app.contexts.query.application.service import QueryService
         ("Giá Ngân hàng Ngoại thương Việt Nam?", "VCB"),
         ("Giá Thế Giới Di Động phiên mới nhất?", "MWG"),
         ("Giá FPT Retail?", "FRT"),
+        ("Giá FPT Telecom?", "FOX"),
         ("Giá HCM Securities?", "HCM"),
         ("Giá Techcombank (TCB) bao nhiêu VND?", "TCB"),
         ("gia F P T gan nhat?", "FPT"),
@@ -30,7 +31,6 @@ def test_one_supported_company_name_resolves_in_both_query_paths(question, ticke
 @pytest.mark.parametrize(
     "question",
     [
-        "Giá FPT Telecom?",
         "Giá nhà tại TP HCM?",
         "Giá gas mới nhất?",
         "Giá hiện tại bao nhiêu VND?",

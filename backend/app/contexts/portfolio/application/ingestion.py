@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -10,6 +8,7 @@ from decimal import Decimal
 from app.contexts.market.application.ports import MarketDataProvider
 from app.contexts.portfolio.application.live_service import enrich_provider_portfolio
 from app.contexts.portfolio.domain.provider_models import ProviderPortfolio, ProviderPosition
+from app.contexts.shared.fingerprints import canonical_payload_sha256 as _hash_payload
 from app.db.models import (
     HoldingSnapshotRecord,
     InstrumentRecord,
@@ -29,11 +28,6 @@ class PortfolioIngestionResult:
     snapshot_id: str
     inserted: bool
     holdings_seen: int
-
-
-def _hash_payload(payload: object) -> str:
-    canonical = json.dumps(payload, default=str, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _json_safe(value: object) -> object:

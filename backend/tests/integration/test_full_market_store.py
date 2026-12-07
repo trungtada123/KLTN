@@ -134,6 +134,60 @@ def engine():
         admin.dispose()
 
 
+@pytest.mark.parametrize("has_trade", [False, True])
+async def test_minute_backfill_uses_observed_stock_trades_when_index_is_empty(engine, has_trade):
+    import asyncio
+
+    from app.workers.full_market import FullMarketCollector
+
+    now = datetime(2026, 12, 7, 10, 10, tzinfo=store.VN)
+    _, mapping = store.save_discovery(engine, master("AAA", "BBB", "CCC"), now)
+
+    class Source:
+        def __init__(self):
+            self.calls = []
+
+        async def has_trading_session(self, day):
+            assert day == now.date()
+            return False
+
+        async def ohlc(self, ticker, start, end, timeframe):
+            assert start.date() == end.date() == now.date() and timeframe == "1m"
+            self.calls.append(ticker)
+            stamp = now - timedelta(minutes=1, days=int(ticker == "AAA"))
+            return {"data": [{
+                "timestamp": stamp.isoformat(), "open": "100", "high": "100",
+                "low": "100", "close": "100", "volume": 20 if has_trade else 0,
+            }]}
+
+    source = Source()
+    collector = FullMarketCollector(engine, None, client=source)
+    collector.mapping = mapping
+    collector.recovery_requested_at = now
+    collector.recover_minutes.set()
+    task = asyncio.create_task(collector.recover_stream_gap())
+    expected = "complete" if has_trade else "waiting_for_session"
+    try:
+        async with asyncio.timeout(5):
+            while collector.status.get("minute_recovery_state") != expected and not task.done():
+                await asyncio.sleep(0.01)
+        if task.done():
+            task.result()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert source.calls == (["AAA", "BBB", "CCC"] if has_trade else ["AAA", "BBB"])
+    assert collector.status.get("minute_recovery_basis") == ("ssi_minute_bars" if has_trade else None)
+    with Session(engine) as db:
+        projected = dict(db.execute(select(
+            MarketLatestQuoteRecord.instrument_id, MarketLatestQuoteRecord.channel
+        )).all())
+    assert projected == (
+        {mapping[t]: "ssi_v3_minute_close" for t in ("BBB", "CCC")} if has_trade else {}
+    )
+
+
 def test_discovery_is_idempotent_and_delisting_preserves_checkpoint(engine):
     now = datetime.now(UTC)
     uid, mapping = store.save_discovery(engine, master("AAA", "BBB"), now)
@@ -597,14 +651,32 @@ async def test_listing_changes_are_automatic_and_partial_discovery_cannot_remove
 @pytest.mark.parametrize(
     "daily_available,mixed_types", [(True, False), (False, False), (True, True)]
 )
+@pytest.mark.parametrize(
+    "market_time,history_day,quote_price,quote_channel",
+    [
+        pytest.param("15:14", "2026-12-04", 106, "ssi_v3_trade", id="before-cutoff"),
+        pytest.param("15:15", "2026-12-07", 104, "historical_close", id="at-cutoff"),
+        pytest.param("15:16", "2026-12-07", 104, "historical_close", id="after-cutoff"),
+    ],
+)
 async def test_untyped_boards_publish_only_daily_master_reconciled_history(
-    engine, daily_available, mixed_types,
+    engine, monkeypatch, daily_available, mixed_types, market_time, history_day, quote_price, quote_channel,
 ):
     from app.api.v1.market_full import full_history, read_market_status
     from app.contexts.market.infrastructure.full_market_client import FullMarketSourceError
     from app.core.config import Settings
     from app.db.models import MarketEtlRunRecord, MarketFullSnapshotRecord, MarketSymbolSyncRecord
-    from app.workers.full_market import FullMarketCollector
+    from app.workers import full_market as worker
+
+    now = datetime.fromisoformat(f"2026-12-07T{market_time}:00").replace(tzinfo=worker.VN)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(store, "datetime", Clock)
 
     class Source:
         typed = True
@@ -640,7 +712,7 @@ async def test_untyped_boards_publish_only_daily_master_reconciled_history(
 
     source = Source()
     settings = Settings(market_concurrency=1)
-    original = FullMarketCollector(engine, settings, client=source)
+    original = worker.FullMarketCollector(engine, settings, client=source)
     await original.discovery()
     await original.cycle()
     original_snapshot = original.status["snapshot_id"]
@@ -652,7 +724,7 @@ async def test_untyped_boards_publish_only_daily_master_reconciled_history(
 
     source.typed = False
     source.close = 104
-    collector = FullMarketCollector(engine, settings, client=source)
+    collector = worker.FullMarketCollector(engine, settings, client=source)
     await collector.discovery()
     assert collector.status["discovery_state"] == "limited"
     expected_basis = "daily_master" if daily_available else "board_list"
@@ -660,8 +732,9 @@ async def test_untyped_boards_publish_only_daily_master_reconciled_history(
     assert set(collector.mapping) == {"AAA", "BBB", "CCC"}
     assert collector.universe_id == original_universe
     await collector.cycle()
-    await collector.on_event(quote_event(datetime.now(UTC), 106))
+    await collector.on_event(quote_event(now.astimezone(UTC), 106))
     await collector.flush_pending()
+    assert collector.status["persisted_events"] == 1
     store.runtime(engine, collector.status)
     with Session(engine) as db:
         status = read_market_status(db)
@@ -683,7 +756,9 @@ async def test_untyped_boards_publish_only_daily_master_reconciled_history(
         history = full_history("AAA", db)
         archived = db.get(MarketFullSnapshotRecord, original_snapshot).manifest
         assert history["bars"][-1]["close"] == 104
-        assert history["quote"]["price"] == 106
+        assert history["bars"][-1]["trading_date"] == history_day
+        assert history["quote"]["price"] == quote_price
+        assert history["quote"]["channel"] == quote_channel
         previous_revision = archived["symbols"]["AAA"]["revision_id"]
         previous_history = store.old_history(engine, "AAA", previous_revision)
         assert previous_history[-1].close == 100

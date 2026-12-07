@@ -5,7 +5,7 @@ from calendar import monthrange
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from app.contexts.market.application.price_request import fold_price_text, parse_price_request
+from app.contexts.market.application.price_request import fold_price_text, market_calendar_month, parse_price_request
 from app.contexts.news.application.event_scope import named_news_month_range, named_news_scope
 from app.contexts.news.application.evidence_coverage import coverage_requirements
 from app.contexts.news.application.planner import (
@@ -547,6 +547,32 @@ def bind_collector_close_lookup(question: str, context: dict, *, mixed: bool) ->
                 quote_kind="daily_close", time_scope={"kind": "date", "date": cue.requested_date},
             )
     return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def bind_collector_comparison(question: str, context: dict, *, as_of: datetime) -> QueryTask | None:
+    """Bind the named issuers of a historical price comparison to a common source."""
+    text = fold_price_text(question)
+    intent = parse_price_request(question)
+    if (
+        not (intent.is_price_request and intent.requires_history)
+        or intent.invalid_date or intent.wants_intraday or intent.force_refresh
+        or not re.search(r"\b(?:so sanh|doi chieu|compare|versus)\b", text)
+    ):
+        return None
+    entities = _entity(text, context, "market", multiple=True)
+    if not entities or len(entities) < 2:
+        return None
+    window = market_calendar_month(question, as_of)
+    if not window and len(intent.date_tokens) == 2:
+        window = tuple(sorted(parse_price_request(token).requested_date for token in intent.date_tokens))
+    scope = {"kind": "date_range", "start": window[0], "end": window[1]} if window else {
+        "kind": "latest_available",
+    }
+    return QueryTask(
+        task_id="collector_price_comparison", service="market", operation="compare",
+        interpreted_question=question, entities=entities, time_scope=scope,
+        metrics=["price_bars.close"],
+    )
 
 
 def recover_market_news_close(

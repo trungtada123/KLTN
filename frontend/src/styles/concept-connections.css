@@ -563,13 +563,3 @@
     transition-duration: 0.01ms !important;
   }
 }
-
-html[data-reduced-motion="true"] .connections-page *,
-html[data-reduced-motion="true"] .connections-page *::before,
-html[data-reduced-motion="true"] .connections-otp-dialog *,
-html[data-reduced-motion="true"] .connections-otp-dialog *::before {
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  scroll-behavior: auto !important;
-  transition-duration: 0.01ms !important;
-}

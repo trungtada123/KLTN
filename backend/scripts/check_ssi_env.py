@@ -5,7 +5,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 # Resolve the repository-level .env regardless of the current working folder.
-load_dotenv(Path(__file__).resolve().parent / ".env")
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 api_key = os.getenv("SSI_FCDATA_API_KEY", "")
 api_secret = os.getenv("SSI_FCDATA_API_SECRET", "")

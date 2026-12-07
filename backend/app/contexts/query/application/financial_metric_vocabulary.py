@@ -35,6 +35,8 @@ FINANCIAL_PROFIT_ALIASES = {
 FINANCIAL_METRIC_ALIASES = {
     **FINANCIAL_PROFIT_ALIASES,
     "net_revenue": ("doanh thu thuần", "doanh thu thuần bán hàng và cung cấp dịch vụ"),
+    "inventory": ("inventories", "hàng tồn kho", "tổng hàng tồn kho"),
+    "fixed_assets": ("tài sản cố định", "tổng tài sản cố định"),
     "current_liabilities": ("short_term_liabilities", "nợ phải trả ngắn hạn", "nợ ngắn hạn"),
     "customer_deposits": (
         "tiền gửi của khách hàng", "tiền gửi khách hàng", "tiền khách hàng gửi vào",
@@ -67,6 +69,7 @@ FINANCIAL_METRIC_ALIASES = {
         "net_cash_from_operating_activities",
         "net_cash_flow_from_operating_activities",
         "lưu chuyển tiền thuần từ hoạt động kinh doanh",
+        "lưu chuyển tiền thuần từ các hoạt động kinh doanh",
         "dòng tiền thuần từ hoạt động kinh doanh",
     ),
     "financial_income": (

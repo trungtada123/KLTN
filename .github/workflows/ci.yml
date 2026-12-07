@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, khoa-luan-1]
+    branches: [main, khoa-luan-1, khoa-luan-2]
 
 jobs:
   structure:

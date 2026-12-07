@@ -7,6 +7,7 @@ from itertools import islice
 from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.price_request import parse_price_request
+from app.contexts.query.application.date_display import display_iso_day
 from app.contexts.query.application.query_plan import FINANCIAL_FACTOR_PATTERN
 
 _USABLE = ("complete", "partial", "source_limited")
@@ -99,8 +100,7 @@ def market_empty_message(task, question: str | None = None):
     tickers = list(dict.fromkeys(filter(None, tickers)))
     scope = f" cho {', '.join(tickers)}" if tickers else ""
     if day:
-        year, month, date = day.split("-")
-        scope += f" trong phiên {date}/{month}/{year}"
+        scope += f" trong phiên {display_iso_day(day)}"
     return f"Không tìm thấy dữ liệu thị trường{scope}."
 
 
@@ -282,6 +282,11 @@ def _market(section, task):
         )
 
 
+def _financial_label(value):
+    label = _text(value)
+    return re.sub(r"\s*<br\s*/?>\s*", " ", label, flags=re.IGNORECASE) if label else None
+
+
 def _financial_source(identity, report_title=None):
     return _present(
         name=_text(report_title) or "Báo cáo tài chính",
@@ -290,7 +295,7 @@ def _financial_source(identity, report_title=None):
         row=_index(identity.get("row")), col=_index(identity.get("col")),
         row_code=_text(identity.get("row_code"), 32),
         unit_page=_index(identity.get("unit_page"), minimum=1),
-        heading=_text(identity.get("heading")), column=_text(identity.get("column_label")),
+        heading=_text(identity.get("heading")), column=_financial_label(identity.get("column_label")),
     )
 
 
@@ -299,7 +304,7 @@ def _cell(proof, context):
         return None
     document, source_id = proof.get("document_id"), proof.get("source_id")
     value, unit = _number(proof.get("value")), _text(proof.get("unit"), 64)
-    metric, day = _text(proof.get("label")), _iso(proof.get("day"), day=True)
+    metric, day = _financial_label(proof.get("label")), _iso(proof.get("day"), day=True)
     proof_ticker = _symbol(proof.get("ticker"))
     task_ticker = context.get("ticker")
     if proof_ticker and task_ticker and proof_ticker != task_ticker:

@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from datetime import date
 
 from app.integrations.financial_explicit_intent import report_calendar_matches
-from app.integrations.financial_narrative_source import _passage_box, _registry
+from app.integrations.financial_narrative_source import (
+    _passage_box,
+    _registry,
+    parse_grouped_integer,
+)
 from app.integrations.financial_report_selection import fold
 
 _OPEN_CONTRIBUTION = re.compile(
@@ -136,10 +140,6 @@ def _document_dates(question: str, start: date, closing: date) -> bool:
     )
 
 
-def _money(value: str) -> int:
-    return int(value.replace(".", "").replace(",", ""))
-
-
 def _as_date(parts: tuple[str, ...]) -> date | None:
     day, month, year = map(int, parts)
     try:
@@ -174,8 +174,8 @@ def _parse_entry(unit: dict, left: int, right: int, company: str, closing: date)
     [payment] = payments
     if _as_date(payment.groups()[:3]) != closing or (payment[4] == "thu hoi") != withdrawal:
         return None
-    approved = _money(decision[5])
-    paid = approved if payment[5] else _money(payment[6])
+    approved = parse_grouped_integer(decision[5])
+    paid = approved if payment[5] else parse_grouped_integer(payment[6])
     if not 0 <= paid <= approved < 10**15:
         return None
     company_name = original[positions[decision.end()]:positions[company_end]].strip()

@@ -80,6 +80,7 @@ from app.contexts.query.application.query_plan import FINANCIAL_MULTI_POINT_FORM
 from app.contexts.query.application.query_recovery import (
     bind_catalog_period_comparison,
     bind_collector_close_lookup,
+    bind_collector_comparison,
     bind_dated_market_refresh,
     bind_verified_balance_lookup,
     independent_financial_news,
@@ -1370,6 +1371,8 @@ async def execute_owned_ai_query(
             collector_lookup = bind_collector_close_lookup(
                 request.question, context, mixed="news" in plan.services,
             )
+            if collector_lookup is None and plan.services == ["market"] and plan.tasks[0].operation == "query":
+                collector_lookup = bind_collector_comparison(request.question, context, as_of=clock)
 
         async def market(task, dependencies):
             if recovered_mixed and task.operation == "query":

@@ -11,8 +11,10 @@ from app.contexts.query.infrastructure.query_interpreter import (
     _bind_per_hundred_financial_share,
     _coalesce_financial_narratives,
     _ground_plan,
+    _ground_report_content_tasks,
     _ground_opening_report_dates,
     _interpreted_plan,
+    _preserve_quarter_and_year_to_date,
     _schema_error_summary,
     interpret_question,
     interpreter_context,
@@ -25,6 +27,97 @@ CATALOG = {
         {"id": "BBB", "ticker": "BBB", "name": "Beta", "services": ["financial", "news"]},
     ]
 }
+
+
+@pytest.mark.parametrize(("question", "selected", "provenance", "expected"), [
+    ("Tổng tài sản của BBB cuối quý II/2025 so với cùng kỳ?", False, "verified_catalog", None),
+    ("Tổng tài sản của BBB cuối quý II/2025 so với cùng kỳ?", False, None, None),
+    ("Theo BCTC quý II/2025 của BBB, tổng tài sản so với cùng kỳ?", False, "verified_catalog", "report-bbb"),
+    ("Tổng tài sản của BBB cuối quý II/2025 so với cùng kỳ?", True, "verified_catalog", "report-bbb"),
+    ("Tổng tài sản của BBB cuối quý II/2025 so với cùng kỳ?", False, "confirmed_turn", "report-bbb"),
+])
+def test_comparison_keeps_user_pdf_choices_but_drops_automatic_catalog_pins(
+    question, selected, provenance, expected,
+):
+    document = {"id": "report-bbb", "ticker": "BBB", "scope": "consolidated",
+                "period": "Báo cáo hợp nhất quý 2 2025", "edition_end": "2025-06-30"}
+    context = {**CATALOG, "documents": [document]}
+    if selected:
+        context["selected_report"] = {"document_id": document["id"], "metadata_status": "verified"}
+    plan = QueryPlan(original_question=question, action="execute", tasks=[{
+        "task_id": "assets", "service": "financial", "operation": "compare", "metrics": ["total_assets"],
+        "interpreted_question": question, "entities": [{"mention": "BBB", "ticker": "BBB"}],
+        "time_scope": {"kind": "comparison", "intervals": [{"date": "2025-06-30"}, {"date": "2024-06-30"}]},
+        "constraints": {"document_id": document["id"], "scope": "consolidated"},
+        "parameters": {"comparison": "percent_change"},
+        "field_provenance": [{"field": "constraints.document_id", "source": provenance}] if provenance else [],
+    }])
+    [result] = _ground_plan(plan, context).tasks
+    assert result.constraints.document_id == expected
+    assert [period.date.isoformat() for period in result.time_scope.intervals] == ["2025-06-30", "2024-06-30"]
+
+
+@pytest.mark.parametrize(("wording", "baseline"), [
+    ("cùng quý năm ngoái", "2024-06-30"),
+    ("cuối năm 2024", "2024-12-31"),
+])
+def test_balance_comparison_respects_prior_quarter_close(wording, baseline):
+    question = f"Tổng tài sản BBB cuối quý II/2025 so với {wording} tăng bao nhiêu phần trăm?"
+    plan = QueryPlan(original_question=question, action="execute", tasks=[{
+        "task_id": "assets", "service": "financial", "operation": "calculate", "metrics": ["total_assets"],
+        "interpreted_question": question, "entities": [{"mention": "BBB", "ticker": "BBB"}],
+        "time_scope": {"kind": "comparison", "intervals": [{"date": "2025-06-30"}, {"date": "2024-12-31"}]},
+        "parameters": {"formula": "percent_change", "comparison": "percent_change",
+                       "operands": ["2025-06-30", "2024-12-31"]},
+    }])
+    [result] = _ground_plan(plan, CATALOG).tasks
+    assert result.parameters.operands == ["2025-06-30", baseline]
+    assert result.time_scope.intervals[1].date.isoformat() == baseline
+
+
+@pytest.mark.parametrize(("question", "operation", "expected"), [
+    ("Cho biết thông tin cơ bản của BBB từ BCTC kỳ gần nhất", "lookup", "report_overview"),
+    ("Tóm tắt BCTC BBB 6 tháng 2025", "narrative", "report_overview"),
+    ("Tóm tắt chính sách tồn kho trong thuyết minh BCTC BBB", "narrative", "narrative"),
+])
+def test_broad_financial_report_questions_use_overview_without_changing_the_requested_period(
+    question, operation, expected,
+):
+    plan = QueryPlan(
+        original_question=question, action="execute",
+        tasks=[{
+            "task_id": "financial", "service": "financial", "operation": operation,
+            "interpreted_question": question, "entities": [{"mention": "BBB", "ticker": "BBB"}],
+            "time_scope": {"kind": "date", "date": "2025-06-30"},
+        }],
+    )
+    [result] = _ground_report_content_tasks(plan).tasks
+    assert result.operation == expected
+    assert result.time_scope.date.isoformat() == "2025-06-30"
+
+
+@pytest.mark.parametrize(("question", "starts"), [
+    ("Trong BCTC quý II/2025 của BBB, doanh thu thuần quý II/2025 và lũy kế 6 tháng 2025 là bao nhiêu?",
+     ["2025-04-01", "2025-01-01"]),
+    ("Doanh thu thuần lũy kế 6 tháng đầu năm 2025 và riêng quý II năm 2025 của BBB là bao nhiêu?",
+     ["2025-01-01", "2025-04-01"]),
+    ("Theo BCTC quý II/2025 của BBB, doanh thu thuần lũy kế 6 tháng 2025 là bao nhiêu?", []),
+    ("Doanh thu thuần quý II/2025 và lũy kế 9 tháng 2025 của BBB là bao nhiêu?", []),
+    ("Doanh thu thuần quý II/2025 so với lũy kế 6 tháng 2025 của BBB chênh lệch bao nhiêu?", []),
+])
+def test_explicit_quarter_and_ytd_survive_a_single_period_model_plan(question, starts):
+    plan = QueryPlan(original_question=question, action="execute", tasks=[{
+        "task_id": "q", "service": "financial", "operation": "lookup", "metrics": ["net_revenue"],
+        "interpreted_question": question, "entities": [{"mention": "BBB", "ticker": "BBB"}],
+        "time_scope": {"kind": "date_range", "start": "2025-04-01", "end": "2025-06-30"},
+        "constraints": {"document_id": "report-bbb", "scope": "consolidated"},
+    }])
+    _preserve_quarter_and_year_to_date(plan)
+    [result] = plan.tasks
+    assert [period.start.isoformat() for period in result.time_scope.intervals] == starts
+    assert all(period.end.isoformat() == "2025-06-30" for period in result.time_scope.intervals)
+    assert result.constraints.document_id == "report-bbb"
+    assert result.constraints.scope == "consolidated"
 
 
 def _news_with_proposed_source_mode(question):

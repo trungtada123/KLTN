@@ -122,6 +122,9 @@ def test_balance_total_matches_a_section_letter_and_footnote_marker():
 def test_service_only_sales_and_cost_keep_their_primary_statement_labels():
     revenue = cell(label="Doanh thu thuần về cung cấp dịch vụ<br>(10=01-02)", code="10", statement="income")
     costs = cell(label="Giá vốn dịch vụ cung cấp", code="11", statement="income")
+    generic = task(metrics=["Doanh thu thuần"], constraints={})
+    assert row_matches(generic, revenue, printed_names=True)
+    assert not row_matches(generic, {**revenue, "code": "01"}, printed_names=True)
     assert row_matches(task(metrics=["Doanh thu thuần cung cấp dịch vụ"], constraints={}),
                        revenue, printed_names=True)
     assert row_matches(task(metrics=["Doanh thu thuần dịch vụ"], constraints={}),
@@ -138,6 +141,10 @@ def test_operating_cash_flow_matches_cash_flow_statement_only():
     request = task(metrics=["operating_cash_flow"], constraints={})
     source = cell(label="Lưu chuyển tiền thuần từ hoạt động kinh doanh")
     assert row_matches(request, source)
+    assert row_matches(
+        request, {**source, "label": "Lưu chuyển tiền thuần từ các hoạt động kinh doanh"},
+        printed_names=True,
+    )
     assert not row_matches(request, {**source, "label": "Lưu chuyển tiền thuần trong kỳ"})
     assert not row_matches(request, {**source, "statement": "income_statement", "heading": ""})
 

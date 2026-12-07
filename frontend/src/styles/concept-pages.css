@@ -871,17 +871,3 @@
   }
 
 }
-
-html[data-reduced-motion="true"] .concept-page .state-loading::after,
-html[data-reduced-motion="true"] .concept-page .concept-market-loading-message::after,
-html[data-reduced-motion="true"] .concept-page .news-library-empty.is-searching h3::after,
-html[data-reduced-motion="true"] .concept-page .news-library-item.is-intro,
-html[data-reduced-motion="true"] .concept-market-page .is-value-updated,
-html[data-reduced-motion="true"] .concept-portfolio-page .portfolio-loading-note::after,
-html[data-reduced-motion="true"] .concept-news-list .news-library-spinning {
-  animation: none !important;
-}
-
-html[data-reduced-motion="true"] .concept-page :is(.concept-secondary-action, .sector-tab-btn, .concept-market-detail, .news-library-item, .concept-market-search) {
-  transition: none !important;
-}

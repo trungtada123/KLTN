@@ -35,8 +35,7 @@ export function AccessibleDialog({ open, onClose, title, description, children, 
     if (open) { setPresent(true); return; }
     if (!present) return;
     dialogRef.current?.focus();
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      || document.documentElement.dataset.reducedMotion === "true";
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const timer = window.setTimeout(() => setPresent(false), reduced ? 0 : 220);
     return () => window.clearTimeout(timer);
   }, [open, present]);

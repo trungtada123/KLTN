@@ -1623,6 +1623,9 @@ async def _execute_portfolio_chat(request, vault, db, reports, owner, turn_id, h
     async def add_insight(public_answer=""):
         if not context or not portfolio_ai_allowed(db, user_id):
             return
+        # Standalone allocation is already answered by the computed facts.
+        if set(spec.intents) == {"allocation"} and not (spec.news_days or spec.public_queries):
+            return
         report_progress("portfolio_synthesis", "running", "AI đang đối chiếu với danh mục")
         try:
             insight = await synthesize_portfolio_chat(

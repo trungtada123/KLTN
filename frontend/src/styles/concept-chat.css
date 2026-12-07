@@ -989,21 +989,6 @@
   }
 }
 
-:root[data-reduced-motion="true"] .chat-workspace .prompt-chip,
-:root[data-reduced-motion="true"] .chat-workspace .chat-turn,
-:root[data-reduced-motion="true"] .chat-workspace .chat-answer,
-:root[data-reduced-motion="true"] .chat-workspace .chat-brand-avatar::after,
-:root[data-reduced-motion="true"] .chat-workspace .chat-agent-chip.status-running > span:first-child,
-:root[data-reduced-motion="true"] .chat-workspace .chat-send-button,
-:root[data-reduced-motion="true"] .chat-workspace .chat-cancel-button,
-:root[data-reduced-motion="true"] .chat-workspace .chat-progress-card,
-:root[data-reduced-motion="true"] .chat-workspace .chat-composer,
-:root[data-reduced-motion="true"] .chat-workspace .chat-step-orb.is-pulsing > span,
-:root[data-reduced-motion="true"] .chat-workspace .chat-spin {
-  animation: none;
-  transition-duration: 0.01ms;
-}
-
 /* The shared accessible drawer gets its placement from the chat instance. */
 .ui-overlay:has(.chat-evidence-drawer) {
   position: fixed;

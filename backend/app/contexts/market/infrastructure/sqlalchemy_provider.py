@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from app.contexts.market.application.snapshots import (
+    market_utc,
     snapshot_as_of,
     snapshot_feature_build_ids,
     snapshot_revision_ids,
@@ -62,13 +63,7 @@ class SqlAlchemyMarketDataProvider:
             raise LookupError("published market universe is not seeded")
         return row.id
 
-    @staticmethod
-    def _utc(value: datetime) -> datetime:
-        """Keep the provider domain contract timezone-aware across DB engines."""
-
-        if value.tzinfo is None:
-            return value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
+    _utc = staticmethod(market_utc)
 
     def list_instruments(self) -> list[Instrument]:
         with self._session_factory() as session:

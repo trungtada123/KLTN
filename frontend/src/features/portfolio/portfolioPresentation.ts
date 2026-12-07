@@ -18,31 +18,28 @@ export function unitPricePresentation(value: PortfolioValue | undefined) {
 
 export function portfolioCoverage(snapshot: PortfolioSnapshot) {
   const holdings = snapshot.holdings ?? [];
-  const zeroQuantity = (holding: Holding) => numericValue(holding.quantity) === 0;
-  const quoted = holdings.filter((holding) =>
-    numericValue(holding.quantity) != null && numericValue(holding.market_price) != null,
-  ).length;
-  const valuationReady = holdings.filter((holding) => zeroQuantity(holding)
-    || (numericValue(holding.quantity) != null && numericValue(holding.market_price) != null)).length;
-  const costed = holdings.filter((holding) =>
-    numericValue(holding.quantity) != null
-      && numericValue(holding.average_cost) != null
-      && numericValue(holding.market_price) != null,
-  ).length;
-  const pnlReady = holdings.filter((holding) => zeroQuantity(holding)
-    || (numericValue(holding.quantity) != null
-      && numericValue(holding.average_cost) != null
-      && numericValue(holding.market_price) != null)).length;
-  const pnlRows = holdings.filter((holding) => numericValue(holding.unrealized_pnl) != null).length;
-  return {
+  const coverage = {
     total: holdings.length,
-    quoted,
-    valuationReady,
-    zeroQuantity: holdings.filter(zeroQuantity).length,
-    costed,
-    pnlReady,
-    pnlRows,
+    quoted: 0,
+    valuationReady: 0,
+    zeroQuantity: 0,
+    costed: 0,
+    pnlReady: 0,
+    pnlRows: 0,
   };
+  holdings.forEach((holding) => {
+    const quantity = numericValue(holding.quantity);
+    const zeroQuantity = quantity === 0;
+    const quoted = quantity != null && numericValue(holding.market_price) != null;
+    const costed = quoted && numericValue(holding.average_cost) != null;
+    if (quoted) coverage.quoted += 1;
+    if (zeroQuantity || quoted) coverage.valuationReady += 1;
+    if (zeroQuantity) coverage.zeroQuantity += 1;
+    if (costed) coverage.costed += 1;
+    if (zeroQuantity || costed) coverage.pnlReady += 1;
+    if (numericValue(holding.unrealized_pnl) != null) coverage.pnlRows += 1;
+  });
+  return coverage;
 }
 
 export function portfolioSummary(snapshot: PortfolioSnapshot) {

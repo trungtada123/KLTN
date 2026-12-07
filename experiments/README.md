@@ -1,3 +1,3 @@
 # Experiments
 
-`datasets/` and `configs/` are reviewed inputs. Generated `runs/` are ignored by default; publish a selected run under `artifacts/` only with its manifest, code commit, model/prompt revision, seed and checksum.
+Create `datasets/` or `configs/` locally when an experiment needs them. The committed News evaluation cases are in [data/evaluation/news](../data/evaluation/news/). Git ignores generated files under `runs/`. To publish a run, record its manifest, code commit, model and prompt versions, seed, and checksum.

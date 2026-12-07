@@ -18,8 +18,8 @@ frontend/src/
   features/<use-case>/ feature state, hooks and views
   components/          reusable presentation without domain calculations
 contracts/             versioned API/JSON schemas
-data/                  fixtures and snapshot manifests, never runtime cache
-experiments/            reviewed research inputs, not application state
+data/                  fixtures, dataset manifests and evaluation cases
+experiments/            notes for local research inputs and outputs
 docs/                   decisions and reproducibility instructions
 infra/                  deploy/runtime configuration only
 ```
@@ -32,6 +32,8 @@ Each backend context has exactly three layers:
 - `application`: commands, queries and ports; orchestrates use cases through interfaces.
 - `infrastructure`: implementations of ports, persistence mappings and provider clients.
 
+Keep changes to table or column definitions in the same pull request as their migrations and update the affected data contracts or runbooks.
+
 `query` may orchestrate agent ports. `evidence` validates claims. `portfolio` and `backtesting` calculate numbers without LLM calls. `telegram` only translates updates to API calls.
 
 ## Parallel work map
@@ -41,13 +43,13 @@ Each backend context has exactly three layers:
 | Market + PIT | A | `backend/app/contexts/market`, `datasets`, market fixtures | DB/contracts |
 | Portfolio + simulator | A | `portfolio`, `backtesting`, backtest tests/configs | Finance protocol |
 | Financial + news | B | `financial`, `news`, ingestion fixtures | Evidence/contracts |
-| Evaluation | B | `evaluation`, `experiments/datasets`, scorer tests | Statistical protocol |
+| Evaluation | B | `data/evaluation`, evaluation runners, scorer tests | Statistical protocol |
 | Website | B | `frontend/src/features`, components and tests | API contract |
 | Shared integration | Both | `contracts`, `query`, `evidence`, migrations, infra | Both approvals |
 
 ## Physical deployment profiles
 
-`core` runs API + PostgreSQL + frontend and supports the first market vertical slice. `full` adds Valkey/arq, Qdrant and MinIO for P0b/P1. Prometheus/Grafana, Telegram, live crawl, Airflow and RabbitMQ remain optional profiles.
+`core` runs API, PostgreSQL and frontend. `full` adds Valkey, Qdrant and MinIO. The Admin console and service health endpoints provide operational status. See the [Compose guide](../../infra/compose/README.md) for the overlays used to run Admin, News, financial reports and Telegram.
 
 ## What must never be committed
 

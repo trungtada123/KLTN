@@ -164,7 +164,8 @@ def unit_name(value: object) -> str | None:
 
 
 def metric_names(value: object) -> set[str]:
-    label = re.sub(r"\s*\([^)]*=.*\)$", "", str(value))
+    label = re.sub(r"<br\s*/?>", " ", str(value), flags=re.IGNORECASE)
+    label = re.sub(r"\s*\([^)]*=.*\)$", "", label)
     # Printed section ordinals are presentation, never a smaller row concept.
     label = re.sub(r"^\s*(?:(?:[IVXLCDM]+|[A-Z]|\d+)\s*\.|[A-Z]\s*-)\s*", "", label)
     label = re.sub(r"\s*\(\*{1,3}\)\s*$", "", label)
@@ -447,6 +448,13 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             }
         )
         names = names_for(requested)
+        if (
+            "inventory" in names and not constraints.row_code
+            and str(row.get("code")) == "141"
+            and table_matches("statement_of_financial_position", row)
+        ):
+            # Row 141 is the gross component of line 140 on Vietnamese balance sheets.
+            return False
         if names & {"inventory_net", "net_inventory", "hang ton kho sau du phong",
                     "hang ton kho sau khi tru du phong"}:
             printed = names_for(row.get("label", ""))
@@ -473,9 +481,13 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             not table_matches("cash_flow", row) or not names & names_for(row.get("label", ""))
         ):
             return False
-        if names <= {"doanh thu thuan", "doanh_thu_thuan"} and "doanh thu thuan" in names and any(
-            re.fullmatch(r"doanh thu thuan (?:ve |tu )?(?:ban hang va )?cung cap dich vu", label)
-            for label in labels
+        if (
+            fold(requested) in {"doanh thu thuan", "doanh_thu_thuan", "net_revenue"}
+            and str(row.get("code")) == "10" and table_matches("income_statement", row)
+            and any(
+                re.fullmatch(r"doanh thu thuan (?:ve |tu )?(?:ban hang va )?cung cap dich vu", label)
+                for label in labels
+            )
         ):
             names |= labels
         if "gross_profit" in names and table_matches("income_statement", row):

@@ -740,6 +740,14 @@ def coverage_requirements(question: str) -> tuple[str, ...]:
         return project.targets
     question = normalize_dividend_question(question)
     text = _fold(question)
+    # A preceding event can locate the requested fact without being a second
+    # requested output (e.g. asking for capital after a dividend payment).
+    text = re.sub(
+        r"(?:^|(?<=,))\s*(?:sau khi|truoc khi|after|before)\b[^,;?!]*,\s*"
+        r"(?=[^.!?;]*\b(?:bao nhieu|the nao|muc nao|ra sao|khi nao|how much|what)\b)",
+        " ",
+        text,
+    )
     if _HANDOVER_SCHEDULE.search(text) and _HANDOVER_IMPACT.search(text):
         return ("handover_schedule_impact",)
     if _LAND_LEASE.search(text) and re.search(r"\b(?:met vuong|m2|dien tich|bao nhieu ha)\b", text):

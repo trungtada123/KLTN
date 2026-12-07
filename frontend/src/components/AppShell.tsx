@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { MessageSquare, TrendingUp, PieChart, ShieldCheck, Newspaper, Sun, Moon, PanelLeftClose, PanelLeftOpen, Search, MoreHorizontal, ArrowUpRight, Sparkles, LogIn, LogOut, UserRound } from "lucide-react";
+import { MessageSquare, TrendingUp, PieChart, ShieldCheck, Newspaper, Sun, Moon, PanelLeftClose, PanelLeftOpen, Search, MoreHorizontal, ArrowUpRight, LogIn, LogOut, UserRound } from "lucide-react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { AstroFiLogo } from "./AstroFiLogo";
 import { AccessibleDialog } from "./AccessibleDialog";
@@ -39,7 +39,6 @@ export function AppShell({ children }: { children: ReactNode }) {
     return saved === "light" || saved === "dark" ? saved : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   });
   const [collapsed, setCollapsed] = useState(() => preference("astrofi_sidebar") === "collapsed");
-  const [reducedMotion, setReducedMotion] = useState(() => preference("astrofi_motion") === "reduced");
   const [moreOpen, setMoreOpen] = useState(false);
   const [tickerSearch, setTickerSearch] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -53,15 +52,9 @@ export function AppShell({ children }: { children: ReactNode }) {
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "light" ? "#F6F7F9" : "#0B111A");
   }, [theme]);
   useEffect(() => savePreference("astrofi_sidebar", collapsed ? "collapsed" : "expanded"), [collapsed]);
-  useEffect(() => {
-    document.documentElement.dataset.reducedMotion = String(reducedMotion);
-    savePreference("astrofi_motion", reducedMotion ? "reduced" : "system");
-  }, [reducedMotion]);
   useEffect(() => { setMoreOpen(false); setSearchError(""); }, [location.pathname]);
   const toggleTheme = () => setTheme(value => value === "light" ? "dark" : "light");
   const themeLabel = `Chuyển sang giao diện ${theme === "light" ? "tối" : "sáng"}`;
-  const motionLabel = reducedMotion ? "Giảm chuyển động" : "Chuyển động theo thiết bị";
-  const toggleMotion = () => setReducedMotion(value => !value);
   const pageTitle = [...researchLinks, ...toolLinks].find(item => location.pathname === item.to)?.label
     ?? (location.pathname.startsWith("/asset/") ? `Cổ phiếu ${decodePathSegment(location.pathname.split("/").at(-1) ?? "")}` : location.pathname.startsWith("/evidence/") ? "Bằng chứng phân tích" : ["/login", "/register", "/account"].includes(location.pathname) ? "Tài khoản" : "Hỏi đáp");
   useEffect(() => { document.title = `${pageTitle} · Astro Fi`; }, [pageTitle]);
@@ -100,7 +93,6 @@ export function AppShell({ children }: { children: ReactNode }) {
         {navLinks(toolLinks)}
         <div className="rail-bottom">
           <button type="button" className="theme-toggle-btn" onClick={toggleTheme} aria-label={themeLabel} title={themeLabel}>{theme === "light" ? <Moon size={19} /> : <Sun size={19} />}<span>Giao diện {theme === "light" ? "sáng" : "tối"}</span></button>
-          <button type="button" className="motion-toggle-btn" onClick={toggleMotion} aria-label={motionLabel} aria-pressed={reducedMotion} title={`${motionLabel} — bấm để đổi`}><Sparkles size={19} /><span>{reducedMotion ? "Giảm hiệu ứng" : "Hiệu ứng giao diện"}</span></button>
           <button type="button" className="rail-collapse-button" onClick={() => setCollapsed(value => !value)} aria-label={collapsed ? "Mở rộng điều hướng" : "Thu gọn điều hướng"} aria-expanded={!collapsed} title={collapsed ? "Mở rộng điều hướng" : "Thu gọn điều hướng"}>{collapsed ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}<span>Thu gọn điều hướng</span></button>
           <p className="rail-source-mark">Phân tích có nguồn dẫn.<br />Quyết định trong tay bạn.</p>
         </div>
@@ -136,7 +128,6 @@ export function AppShell({ children }: { children: ReactNode }) {
       <AccessibleDialog open={moreOpen} onClose={() => setMoreOpen(false)} title="Công cụ & giao diện" variant="sheet">
         {navLinks(toolLinks, "more-navigation")}
         <button type="button" className="more-theme-button" onClick={toggleTheme}>{theme === "light" ? <Moon size={19} /> : <Sun size={19} />}{themeLabel}</button>
-        <button type="button" className="more-theme-button" onClick={toggleMotion} aria-pressed={reducedMotion}><Sparkles size={19} />{motionLabel}</button>
       </AccessibleDialog>
     </div>
   );

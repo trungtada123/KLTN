@@ -1,12 +1,12 @@
 """Durable whole-market discovery, checkpoints, manifests and quote projection."""
 
-import hashlib
 import json
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.contexts.shared.fingerprints import canonical_payload_sha256
 from app.db.models import (
     DatasetSnapshotRecord,
     InstrumentRecord,
@@ -42,9 +42,7 @@ def utc(value):
 
 
 def fingerprint(value):
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode()
-    ).hexdigest()
+    return canonical_payload_sha256(value)
 
 
 def known_stocks(engine, closed_day):
@@ -258,6 +256,25 @@ def checkpoints(engine, ids):
                 select(MarketSymbolSyncRecord).where(MarketSymbolSyncRecord.instrument_id.in_(ids))
             ).all()
         }
+
+
+def minute_probe_tickers(engine, instrument_ids):
+    """Select up to two stocks per exchange, favoring recently traded stocks."""
+    with Session(engine) as db:
+        rows = db.execute(
+            select(InstrumentRecord.ticker, InstrumentRecord.exchange)
+            .outerjoin(MarketLatestQuoteRecord)
+            .where(InstrumentRecord.id.in_(instrument_ids))
+            .order_by(
+                MarketLatestQuoteRecord.volume.desc().nulls_last(), InstrumentRecord.ticker
+            )
+        ).all()
+    by_exchange = {}
+    for ticker, exchange in rows:
+        candidates = by_exchange.setdefault(exchange, [])
+        if len(candidates) < 2:
+            candidates.append(ticker)
+    return [ticker for candidates in by_exchange.values() for ticker in candidates]
 
 
 def runtime(engine, data):

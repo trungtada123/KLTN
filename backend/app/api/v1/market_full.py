@@ -49,6 +49,7 @@ def read_market_status(db, *, operational=False):
         "history_end",
         "target_history_end",
         "minute_recovery_state",
+        "minute_recovery_basis",
         "minute_recovery_through",
         "snapshot_id",
         "reconciled_snapshot_id",
