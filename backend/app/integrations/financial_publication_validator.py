@@ -164,7 +164,8 @@ def unit_name(value: object) -> str | None:
 
 
 def metric_names(value: object) -> set[str]:
-    label = re.sub(r"\s*\([^)]*=.*\)$", "", str(value))
+    label = re.sub(r"<br\s*/?>", " ", str(value), flags=re.IGNORECASE)
+    label = re.sub(r"\s*\([^)]*=.*\)$", "", label)
     # Printed section ordinals are presentation, never a smaller row concept.
     label = re.sub(r"^\s*(?:(?:[IVXLCDM]+|[A-Z]|\d+)\s*\.|[A-Z]\s*-)\s*", "", label)
     label = re.sub(r"\s*\(\*{1,3}\)\s*$", "", label)

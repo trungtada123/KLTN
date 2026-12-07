@@ -263,6 +263,10 @@ async def test_grouped_lookup_publishes_each_row_from_unpinned_current_edition()
     older = {**doc, "document_id": "older", "period": "Báo cáo hợp nhất 6 tháng 2025",
              "period_end": "2025-06-30"}
     reports.documents = [older, doc]
+    reports._exact.documents[older["document_id"]] = {"sha256": older["sha256"], "rows": [
+        cell("old-asset", older["period_end"], label="Tổng tài sản", code="270", duration_months=None,
+             statement="statement_of_financial_position"),
+    ]}
     entry = reports._exact.documents[doc["document_id"]]
     entry["report_period"] = None
     entry["duration_rows"] = []
@@ -278,15 +282,64 @@ async def test_grouped_lookup_publishes_each_row_from_unpinned_current_edition()
         reports.public(source_id, document_id=document_id)
     )
     question = "Theo BCTC hợp nhất quý III/2026 của BBB, tổng tài sản, hàng tồn kho và tài sản cố định là bao nhiêu?"
+    for question, window in [
+        (question, {"kind": "date", "date": "2026-09-30"}),
+        ("Tài sản, tồn kho và tài sản cố định của BBB?", {"kind": "latest_available"}),
+    ]:
+        result = await FinancialTaskExecutor(
+            reports, "conversation:owned:hashed-capability", monotonic() + 3,
+            as_of=date(2026, 12, 7), original_question=question,
+        )(task(
+            ticker="BBB", interpreted_question=question,
+            metrics=["total_assets", "inventory", "fixed_assets"],
+            time_scope=window, constraints={"scope": "consolidated"},
+        ), {})
+        assert result["status"] == "complete"
+        assert result["publication_validation"]["source_ids"] == ["asset", "inventory", "fixed"]
+        assert {proof["document_id"] for proof in result["verified_numerics"]} == {doc["document_id"]}
+        assert not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_newest_balance_row_is_not_hidden_by_an_older_plain_label():
+    reports = Reports("BBB")
+    newer = {**reports.document, "document_id": "newer", "period_end": "2026-09-30"}
+    reports.documents.append(newer)
+    reports._exact.documents[reports.document["document_id"]].update(
+        rows=[cell("old", label="Tổng tài sản", code="270", duration_months=None)],
+        duration_rows=[],
+    )
+    reports._exact.documents[newer["document_id"]] = {"sha256": newer["sha256"], "rows": [
+        cell("new", "2026-09-30", label="TỔNG CỘNG TÀI SẢN<br>(280 = 100 + 200)",
+             scope="consolidated", code="280", duration_months=None),
+    ]}
+    reports.answer_registered_cell = lambda _owner, document_id, source_id, **_options: (
+        reports.public(source_id, document_id=document_id)
+    )
     result = await FinancialTaskExecutor(
-        reports, "conversation:owned:hashed-capability", monotonic() + 3, original_question=question,
-    )(task(
-        ticker="BBB", interpreted_question=question, metrics=["total_assets", "inventory", "fixed_assets"],
-        time_scope={"kind": "date", "date": "2026-09-30"}, constraints={"scope": "consolidated"},
-    ), {})
-    assert result["status"] == "complete"
-    assert result["publication_validation"]["source_ids"] == ["asset", "inventory", "fixed"]
-    assert {proof["document_id"] for proof in result["verified_numerics"]} == {doc["document_id"]}
+        reports, "owned", monotonic() + 3, as_of=date(2026, 12, 7),
+    )(task(ticker="BBB", metrics=["total_assets"], constraints={},
+           time_scope={"kind": "latest_available"}), {})
+    assert result["verified_numeric"]["source_id"] == "new"
+    assert result["financial"]["citations"][0]["source_id"] == "new"
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+async def test_undated_profit_asks_which_interval_when_two_columns_share_the_close():
+    reports = Reports("BBB", rows=[
+        cell("quarter", "2026-09-30", label="Lợi nhuận sau thuế", code="60", statement="income",
+             duration_months=3, period_start="2026-07-01"),
+        cell("year-to-date", "2026-09-30", label="Lợi nhuận sau thuế", code="60", statement="income",
+             duration_months=9, period_start="2026-01-01"),
+    ])
+    result = await FinancialTaskExecutor(
+        reports, "owned", monotonic() + 3, as_of=date(2026, 12, 7),
+    )(task(ticker="BBB", metrics=["aftertax_profit"], constraints={},
+           time_scope={"kind": "latest_available"}), {})
+    assert result["warnings"] == ["financial_latest_period_ambiguous"]
+    assert "01/07/2026" in result["answer"] and "lũy kế" in result["answer"]
+    assert "verified_numeric" not in result
     assert not reports.calls
 
 

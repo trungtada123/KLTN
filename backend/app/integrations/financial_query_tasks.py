@@ -203,6 +203,15 @@ def _requested_ranges(task: QueryTask) -> list[tuple[date, date]]:
     return [(item.date or item.start, item.date or item.end) for item in scope.intervals]
 
 
+def _undated_latest_lookup(task: QueryTask) -> bool:
+    return (
+        task.operation == "lookup" and task.time_scope.kind == "latest_available"
+        and task.aggregation == "none" and not task.parameters.formula
+        and task.parameters.comparison == "none"
+        and not _requested_ranges(task) and not task.constraints.column
+    )
+
+
 def _registered_entry(reports: FinancialReports, document: Mapping) -> Mapping | None:
     exact = getattr(reports, "_exact", None)
     if exact is None or not exact._registered():
@@ -350,7 +359,7 @@ def _bind_document(
         and _document_supports(task, entry, document=document)
     ]
     ranges = _requested_ranges(task)
-    if task.operation == "report_overview":
+    if task.operation == "report_overview" or (_undated_latest_lookup(task) and len(task.metrics) > 1):
         ends = [(end, doc) for doc in eligible
                 if (end := _edition_end(reports, doc)) and end <= (as_of or date.today())]
         if ranges:
@@ -1339,13 +1348,8 @@ class FinancialTaskExecutor:
                 return self._calculate_bound(task, limit, stopped, inputs)
             if task.operation == "reported_attribution":
                 return self._reported_profit_attribution(task, limit, stopped, inputs)
-            if (
-                task.operation == "lookup" and task.time_scope.kind == "latest_available"
-                and task.aggregation == "none" and not task.parameters.formula
-                and task.parameters.comparison == "none"
-                and not _requested_ranges(task) and not task.constraints.column
-                and (len(task.metrics) == 1 or not task.metrics and task.constraints.row_code)
-            ):
+            latest_lookup = _undated_latest_lookup(task)
+            if latest_lookup and (len(task.metrics) == 1 or not task.metrics and task.constraints.row_code):
                 return self._lookup_latest(task, limit, stopped, inputs)
             document, reason = _bind_document(
                 self.reports, task, self.original_question, as_of=self.as_of,
@@ -1389,6 +1393,8 @@ class FinancialTaskExecutor:
             ):
                 return self._lookup_balance_column(task, document, role)
             if task.operation == "lookup":
+                if latest_lookup and len(task.metrics) > 1:
+                    return self._lookup_latest_group(task, document, limit, stopped, inputs)
                 if (targets := _numeric_targets(task)) and len(targets) > 1:
                     return self._lookup_group(task, targets, document, limit, stopped, inputs)
                 return self._lookup(task, document)
@@ -1645,21 +1651,16 @@ class FinancialTaskExecutor:
         candidates = []
         for document in documents:
             entry = _registered_entry(self.reports, document)
-            if entry and _document_supports(task, entry):
+            if not entry:
+                continue
+            direct = _document_supports(task, entry)
+            if direct or _document_supports(task, entry, for_search=True):
                 candidates.extend(
-                    (document, resolved, row) for resolved, row in
-                    _latest_targets(self.reports, task, document, self.as_of)
-                )
-        use_search = not candidates and len(task.metrics) == 1
-        if use_search:
-            for document in documents:
-                entry = _registered_entry(self.reports, document)
-                if entry and _document_supports(task, entry, for_search=True):
-                    candidates.extend(
-                        (document, resolved, row) for resolved, row in _latest_targets(
-                            self.reports, task, document, self.as_of, printed_names=True,
-                        )
+                    (document, resolved, row, direct and _row_matches(resolved, row))
+                    for resolved, row in _latest_targets(
+                        self.reports, task, document, self.as_of, printed_names=True,
                     )
+                )
         if not candidates:
             return _result(
                 task, "source_limited",
@@ -1667,25 +1668,38 @@ class FinancialTaskExecutor:
                 warnings=["financial_latest_source_unavailable"],
             )
         latest = max(resolved.time_scope.date or resolved.time_scope.end
-                     for _, resolved, _ in candidates)
+                     for _, resolved, _, _ in candidates)
         top = {
-            (doc["document_id"], row["source_id"]): (doc, resolved, row)
-            for doc, resolved, row in candidates if
+            (doc["document_id"], row["source_id"]): (doc, resolved, row, direct)
+            for doc, resolved, row, direct in candidates if
             (resolved.time_scope.date or resolved.time_scope.end) == latest
         }
         if len(top) != 1:
+            periods = {resolved.time_scope.start for _, resolved, _, _ in top.values()}
+            same_report = len({doc_id for doc_id, _ in top}) == 1
+            if (
+                same_report and len(periods) == 2 and None not in periods
+                and date(latest.year, 1, 1) in periods
+            ):
+                start = max(period for period in periods if period is not None)
+                return _result(
+                    task, "source_limited",
+                    f"Bạn muốn số riêng kỳ {start:%d/%m/%Y}–{latest:%d/%m/%Y} "
+                    f"hay số lũy kế từ đầu năm đến {latest:%d/%m/%Y}?",
+                    warnings=["financial_latest_period_ambiguous"],
+                )
             return _result(
                 task, "source_limited",
                 "Có nhiều ô hoặc phạm vi báo cáo phù hợp với chỉ tiêu này. "
                 "Mình chưa chọn được một số duy nhất để trả lời.",
                 warnings=["financial_latest_source_ambiguous"],
             )
-        document, resolved, row = next(iter(top.values()))
+        document, resolved, row, direct = next(iter(top.values()))
         source_id = row["source_id"]
         # Keep the verified publication available even when the model or worker
         # runs out of its smaller drafting budget.
         verified = (
-            self._recover_lookup(resolved, document) if use_search
+            self._recover_lookup(resolved, document) if not direct
             else self._publish_lookup(resolved, document, source_id, catalog=True)
         )
         if verified and not verified.get("verified_numeric"):
@@ -2053,10 +2067,44 @@ class FinancialTaskExecutor:
 
     def _lookup_group(self, task, targets, document, limit, stopped, inputs):
         self._lookup_operands(targets, document, limit, stopped, inputs)
+        return self._group_lookup_result(task, inputs, len(targets))
+
+    def _lookup_latest_group(self, task, document, limit, stopped, inputs):
+        closing = _edition_end(self.reports, document)
+        if closing is None:
+            return self._binding_failure(task, "financial_source_constraints_unavailable")
+        for metric in task.metrics:
+            if stopped.is_set() or monotonic() >= limit:
+                break
+            target = task.model_copy(update={"metrics": [metric]})
+            matches = [
+                (resolved, row) for resolved, row in _latest_targets(
+                    self.reports, target, document, closing, printed_names=True,
+                ) if row.get("day") == closing.isoformat()
+            ]
+            if len(matches) == 1:
+                resolved, row = matches[0]
+                if result := self._publish_lookup(
+                    resolved, document, row["source_id"], catalog=True, printed_names=True,
+                ):
+                    inputs.append(result)
+                    continue
+            message = (
+                "Có nhiều cột theo kỳ. Hãy cho biết bạn muốn kỳ nào."
+                if len(matches) > 1 else "Chưa xác minh được ô số ở kỳ đã chọn."
+            )
+            inputs.append(_result(target, "source_limited", f"{metric}. {message}"))
+        return self._group_lookup_result(task, inputs, len(task.metrics))
+
+    def _group_lookup_result(self, task, inputs, expected_count):
         proofs = [item["verified_numeric"] for item in inputs if item.get("verified_numeric")]
-        if len(proofs) != len(targets):
+        if len(proofs) != expected_count:
+            missing = [item["answer"] for item in inputs
+                       if item.get("status") == "source_limited" and not item.get("verified_numeric")]
             return _partial_numeric(
-                task, inputs, "Chưa xác minh được đầy đủ các chỉ tiêu trong báo cáo đã chọn.",
+                task, inputs, " ".join([
+                    "Chưa xác minh được đầy đủ các chỉ tiêu trong báo cáo đã chọn.", *missing,
+                ]),
                 "financial_grouped_lookup_incomplete",
             )
         sources = [item["financial"] for item in inputs]
