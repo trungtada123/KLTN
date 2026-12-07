@@ -802,30 +802,58 @@ class FullMarketCollector:
             if self.pending:
                 logger.warning("Collector stopped with %d unflushed quotes", len(self.pending))
 
+    async def probe_minute_session(self, start, end):
+        tickers = await asyncio.to_thread(
+            store.minute_probe_tickers, self.engine, tuple(self.mapping.values())
+        )
+        sampled = {}
+        for ticker in tickers:
+            try:
+                payload = await self.client.ohlc(ticker, start, end, "1m")
+                quotes = recovered_quotes(ticker, payload, start, end, datetime.now(UTC))
+            except Exception as exc:
+                logger.warning("Market minute probe %s failed: %s", ticker, type(exc).__name__)
+                continue
+            sampled[ticker] = quotes
+            if quotes:
+                break
+        return sampled
+
     async def recover_stream_gap(self):
         last_attempt = None
         while not self.stop.is_set():
-            await self.recover_minutes.wait()
-            self.recover_minutes.clear()
-            requested = self.recovery_requested_at
+            try:
+                await asyncio.wait_for(self.recover_minutes.wait(), timeout=60)
+            except TimeoutError:
+                requested = datetime.now(UTC)
+                if last_attempt and last_attempt[0].date() == requested.astimezone(VN).date():
+                    continue
+            else:
+                self.recover_minutes.clear()
+                requested = self.recovery_requested_at
             window = recovery_window(requested)
             if not window or window == last_attempt:
                 continue
             start, end = window
+            sampled = {}
+            basis = "websocket"
             if self.live_session_date != start.date():
+                basis = "index_summary"
                 try:
                     confirmed = await self.client.has_trading_session(start.date())
+                    if not confirmed:
+                        sampled = await self.probe_minute_session(start, end)
                 except Exception as exc:
-                    self.status["minute_recovery_state"] = getattr(exc, "code", type(exc).__name__)
-                    confirmed = False
-                if not confirmed:
+                    logger.warning("Market minute session check failed: %s", type(exc).__name__)
                     self.status["minute_recovery_state"] = "waiting_for_session"
-                    await asyncio.sleep(60)
-                    if recovery_window(datetime.now(UTC)):
-                        self.recover_minutes.set()
                     continue
+                if not confirmed and not any(sampled.values()):
+                    self.status["minute_recovery_state"] = "waiting_for_session"
+                    continue
+                if not confirmed:
+                    basis = "ssi_minute_bars"
             last_attempt = window
-            self.status["minute_recovery_state"] = "running"
+            self.status.update(minute_recovery_state="running", minute_recovery_basis=basis)
             inserted = 0
             pending = tuple(self.mapping.items())
             for attempt in range(3):
@@ -835,8 +863,10 @@ class FullMarketCollector:
                 for ticker, instrument_id in pending:
                     try:
                         # Recovery shares the quota gate with daily history.
-                        payload = await self.client.ohlc(ticker, start, end, "1m")
-                        quotes = recovered_quotes(ticker, payload, start, end, datetime.now(UTC))
+                        quotes = sampled.pop(ticker, None)
+                        if quotes is None:
+                            payload = await self.client.ohlc(ticker, start, end, "1m")
+                            quotes = recovered_quotes(ticker, payload, start, end, datetime.now(UTC))
                         inserted += await durable_write(
                             store.store_recovered_quotes, self.engine, instrument_id, quotes
                         )

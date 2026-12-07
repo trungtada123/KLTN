@@ -134,6 +134,60 @@ def engine():
         admin.dispose()
 
 
+@pytest.mark.parametrize("has_trade", [False, True])
+async def test_minute_backfill_uses_observed_stock_trades_when_index_is_empty(engine, has_trade):
+    import asyncio
+
+    from app.workers.full_market import FullMarketCollector
+
+    now = datetime(2026, 12, 7, 10, 10, tzinfo=store.VN)
+    _, mapping = store.save_discovery(engine, master("AAA", "BBB", "CCC"), now)
+
+    class Source:
+        def __init__(self):
+            self.calls = []
+
+        async def has_trading_session(self, day):
+            assert day == now.date()
+            return False
+
+        async def ohlc(self, ticker, start, end, timeframe):
+            assert start.date() == end.date() == now.date() and timeframe == "1m"
+            self.calls.append(ticker)
+            stamp = now - timedelta(minutes=1, days=int(ticker == "AAA"))
+            return {"data": [{
+                "timestamp": stamp.isoformat(), "open": "100", "high": "100",
+                "low": "100", "close": "100", "volume": 20 if has_trade else 0,
+            }]}
+
+    source = Source()
+    collector = FullMarketCollector(engine, None, client=source)
+    collector.mapping = mapping
+    collector.recovery_requested_at = now
+    collector.recover_minutes.set()
+    task = asyncio.create_task(collector.recover_stream_gap())
+    expected = "complete" if has_trade else "waiting_for_session"
+    try:
+        async with asyncio.timeout(5):
+            while collector.status.get("minute_recovery_state") != expected and not task.done():
+                await asyncio.sleep(0.01)
+        if task.done():
+            task.result()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert source.calls == (["AAA", "BBB", "CCC"] if has_trade else ["AAA", "BBB"])
+    assert collector.status.get("minute_recovery_basis") == ("ssi_minute_bars" if has_trade else None)
+    with Session(engine) as db:
+        projected = dict(db.execute(select(
+            MarketLatestQuoteRecord.instrument_id, MarketLatestQuoteRecord.channel
+        )).all())
+    assert projected == (
+        {mapping[t]: "ssi_v3_minute_close" for t in ("BBB", "CCC")} if has_trade else {}
+    )
+
+
 def test_discovery_is_idempotent_and_delisting_preserves_checkpoint(engine):
     now = datetime.now(UTC)
     uid, mapping = store.save_discovery(engine, master("AAA", "BBB"), now)

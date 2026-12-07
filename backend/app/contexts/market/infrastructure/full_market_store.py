@@ -258,6 +258,25 @@ def checkpoints(engine, ids):
         }
 
 
+def minute_probe_tickers(engine, instrument_ids):
+    """Select up to two stocks per exchange, favoring recently traded stocks."""
+    with Session(engine) as db:
+        rows = db.execute(
+            select(InstrumentRecord.ticker, InstrumentRecord.exchange)
+            .outerjoin(MarketLatestQuoteRecord)
+            .where(InstrumentRecord.id.in_(instrument_ids))
+            .order_by(
+                MarketLatestQuoteRecord.volume.desc().nulls_last(), InstrumentRecord.ticker
+            )
+        ).all()
+    by_exchange = {}
+    for ticker, exchange in rows:
+        candidates = by_exchange.setdefault(exchange, [])
+        if len(candidates) < 2:
+            candidates.append(ticker)
+    return [ticker for candidates in by_exchange.values() for ticker in candidates]
+
+
 def runtime(engine, data):
     with Session(engine) as db:
         row = db.get(MarketRuntimeRecord, "full-market", with_for_update=True)
