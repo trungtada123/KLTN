@@ -419,9 +419,7 @@ def _select_quotes(
         and not (requirements or details or focused or focus.require_topic_passage or focus.event_anchors)
     )
     live_issuer_digest = publication_digest and query.mode == "live"
-    issuer_digest = document.source_type == "media" and publication_digest and (
-        query.mode == "live" or not query.include_background
-    )
+    issuer_digest = document.source_type == "media" and publication_digest
     if issuer_digest:
         # A market roundup can mention several issuers. Only use its sentences
         # that identify the issuer requested in a current single-company digest.

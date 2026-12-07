@@ -27,7 +27,7 @@ def test_lowercase_ordinary_words_do_not_create_issuer_evidence(text):
 
 @pytest.mark.parametrize(('text', 'expected'), [
     ('Tin cổ phiếu gas', ['GAS']), ('Tin cổ phiếu bid', ['BID']),
-    ('Tin fpt telecom mới nhất', []), ('Tin fpt retail', ['FRT']),
+    ('Tin fpt telecom mới nhất', ['FOX']), ('Tin fpt retail', ['FRT']),
     ('Tin TP HCM', []), ('Tin thành phố HCM', []),
     ('Tin hcm securities', ['HCM']), ('Giá 100 tỷ vnd', []),
     ('Tỷ giá usd/vnd', []), ('Tin cổ phiếu vnd', ['VND']),

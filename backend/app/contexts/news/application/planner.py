@@ -44,6 +44,7 @@ _UNIVERSE_ROWS = INSTRUMENT_CATALOG
 _TICKER_NAMES = {ticker.upper(): name for ticker, _exchange, name, _sector in _UNIVERSE_ROWS}
 _TICKER_NAMES.update({
     "BSR": "Lọc hóa dầu Bình Sơn",
+    "FOX": "FPT Telecom",
     "ORS": "Chứng khoán Tiên Phong",
     "TLG": "Tập đoàn Thiên Long",
 })
@@ -60,6 +61,8 @@ for _ticker, _name in _TICKER_NAMES.items():
 _COMPANY_ALIASES.update(
     {
         "fpt corp": "FPT",
+        "vien thong fpt": "FOX",
+        "fpt digital retail": "FRT",
         "fpt retail": "FRT",
         "fpt shop": "FRT",
         "nha thuoc long chau": "FRT",
@@ -368,13 +371,23 @@ def _extract_entities(
 ) -> tuple[list[str], list[str]]:
     search_text = news_research_search_text(question)
     folded = _slug(search_text)
-    telecom_mention = re.search(r"\bfpt telecom\b", folded) is not None
-    retail_mention = re.search(r"\bfpt (?:(?:digital )?retail|shop)\b", folded) is not None
-    explicit_parent = re.search(r"\bfpt (?:corporation|corp)\b", folded) is not None
-    standalone_parent = re.search(r"\bfpt\b(?!\s+(?:telecom|(?:digital )?retail|shop)\b)", folded)
-    suppress_parent_fpt = (telecom_mention or retail_mention) and not (
-        explicit_parent or standalone_parent
-    )
+    issuer_text = _fold(question)
+    name_matches = [
+        (ticker, span.start(), span.end())
+        for ticker, pattern in _COMPANY_ALIAS_PATTERNS
+        for span in pattern.finditer(issuer_text)
+    ]
+
+    def inside_other_issuer(ticker: str, start: int, end: int) -> bool:
+        return any(
+            issuer != ticker and left <= start and end <= right
+            and (left < start or end < right)
+            for issuer, left, right in name_matches
+        )
+
+    def symbol_in_other_issuer(ticker: str, start: int, end: int) -> bool:
+        return inside_other_issuer(ticker, len(_fold(question[:start])), len(_fold(question[:end])))
+
     hcm_city_mention = bool(
         re.search(
             r"(?:\b|(?<=\d))(?:tp|thanh pho)\s+(?:ho chi minh\b|hcm)|"
@@ -401,8 +414,13 @@ def _extract_entities(
         # A structured ticker field is a search constraint, even outside the
         # fixture universe. Retrieval still requires the symbol in the source.
         preferred = supplied
-    if preferred and not (
-        (preferred == "FPT" and suppress_parent_fpt) or (preferred == "HCM" and suppress_hcm)
+    preferred_mentions = (
+        list(re.finditer(rf"(?<!\w){re.escape(preferred.casefold())}(?!\w)", issuer_text))
+        if preferred else []
+    )
+    if preferred and (preferred != "HCM" or not suppress_hcm) and not (
+        preferred_mentions
+        and all(inside_other_issuer(preferred, *match.span()) for match in preferred_mentions)
     ):
         vnd_mentions = list(_VND_TOKEN.finditer(question))
         if preferred != "VND" or not (
@@ -434,7 +452,7 @@ def _extract_entities(
             and not _is_explicit_vnd_instrument(question, match.start(), match.end())
         ):
             continue
-        if candidate == "FPT" and suppress_parent_fpt:
+        if candidate and symbol_in_other_issuer(candidate, *match.span()):
             continue
         if candidate == "HCM" and suppress_hcm:
             continue
@@ -447,7 +465,7 @@ def _extract_entities(
     # needed to distinguish the VND instrument from a currency amount.
     for match in re.finditer(r"(?<![A-Za-z0-9])([A-Z](?:\s+[A-Z]){1,5})(?![A-Za-z0-9])", question):
         candidate = _known_ticker(re.sub(r"\s+", "", match.group(1)))
-        if candidate == "FPT" and suppress_parent_fpt:
+        if candidate and symbol_in_other_issuer(candidate, *match.span()):
             continue
         if candidate == "HCM" and suppress_hcm:
             continue
@@ -456,15 +474,9 @@ def _extract_entities(
         if candidate:
             tickers.append(candidate)
 
-    # Keep clause punctuation when matching names. For instance, the words
-    # "nội địa hóa, phát triển" are not an issuer mention.
-    issuer_text = _fold(search_text)
-    for ticker, pattern in _COMPANY_ALIAS_PATTERNS:
-        if ticker == "FPT" and suppress_parent_fpt:
-            continue
-        if ticker == "HCM" and suppress_hcm:
-            continue
-        if pattern.search(issuer_text):
+    # Resolve the named issuer before accepting its nested stock symbol.
+    for ticker, start, end in name_matches:
+        if (ticker != "HCM" or not suppress_hcm) and not inside_other_issuer(ticker, start, end):
             tickers.append(ticker)
 
     for match in _VND_TOKEN.finditer(question):

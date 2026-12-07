@@ -204,7 +204,7 @@ def test_vietnam_index_and_uncued_geography_do_not_depend_on_language():
         == "unknown"
     )
     from app.contexts.news.application.planner import resolve_tickers
-    assert resolve_tickers("FPT Telecom có doanh thu 100 tỷ VND", user_query=True) == []
+    assert resolve_tickers("FPT Telecom có doanh thu 100 tỷ VND", user_query=True) == ["FOX"]
     assert resolve_tickers("Hòa Phát công bố lợi nhuận") == ["HPG"]
 
 

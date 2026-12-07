@@ -774,3 +774,38 @@ def test_reconciled_publication_serves_named_stock_at_vietnam_session_boundary(m
     assert module._collector_history(None, NOW) == (whole, ())
     missing = lookup.model_copy(update={"entities": task(("BBB",)).entities})
     assert module._collector_history(None, NOW, missing) == (whole, ())
+
+
+
+@pytest.mark.parametrize("member_status", ["ready", "retry"])
+def test_named_price_comparison_requires_a_common_reconciled_close(monkeypatch, member_status):
+    from app.contexts.query.application.query_recovery import bind_collector_comparison
+
+    boundary = datetime(2026, 12, 7, 12, tzinfo=UTC)
+    context = {"entities": [
+        {"id": ticker, "ticker": ticker, "services": ["market"], "aliases": [alias]}
+        for ticker, alias in (("AAA", "Công ty Alpha"), ("BBB", "Ngân hàng Beta"))
+    ]}
+    lookup = bind_collector_comparison(
+        "So sánh diễn biến giá AAA và Ngân hàng Beta trong một tháng qua",
+        context,
+        as_of=boundary,
+    )
+    assert lookup is not None
+    assert lookup.time_scope.start.isoformat() == "2026-11-07"
+    assert lookup.time_scope.end.isoformat() == "2026-12-07"
+    assert bind_collector_comparison(
+        "So sánh diễn biến giá toàn thị trường trong một tháng qua", context, as_of=boundary,
+    ) is None
+
+    whole = SimpleNamespace(manifest={"history_end": "2026-12-04"})
+    member = {"status": "ready", "asset_type": "Stock",
+              "start": "2025-01-01T00:00:00+07:00", "end": "2026-12-07T00:00:00+07:00"}
+    reconciled = SimpleNamespace(manifest={
+        "history_end": "2026-12-07",
+        "symbols": {"AAA": member, "BBB": {**member, "status": member_status}},
+    })
+    snapshots = {module.FULL_SNAPSHOT_SLUG: whole, module.RECONCILED_SNAPSHOT_SLUG: reconciled}
+    monkeypatch.setattr(module, "_latest_collector_snapshot", lambda _db, slug, _boundary: snapshots[slug])
+    expected = (reconciled, ("AAA", "BBB")) if member_status == "ready" else (whole, ())
+    assert module._collector_history(None, boundary, lookup) == expected

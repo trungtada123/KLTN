@@ -7,49 +7,16 @@ from __future__ import annotations
 
 import json
 import re
-from calendar import monthrange
 from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.contexts.market.application.price_request import fold_price_text, parse_price_request
+from app.contexts.market.application.price_request import VN_MARKET_ZONE, market_calendar_month
 from app.contexts.query.application.query_plan import MarketReturnWinnerDependency
 from app.contexts.query.infrastructure.market_sql_generation import _public_catalog
-
-
-_ROLLING_MONTH = re.compile(
-    r"\b(?:(?:trong|suot|vong) (?:(?:mot|1) )?thang (?:qua|gan day)"
-    r"|(?:mot|1) thang (?:qua|gan day)|(?:the )?past (?:one )?month)\b"
-)
-_MARKET_MEASURES = re.compile(
-    r"\b(?:gia|khoi luong|thanh khoan|bien dong|dong cua|mo cua|price|volume|liquidity|return)\b"
-)
-_ADDITIONAL_WINDOW = re.compile(
-    r"\b(?:(?:thang|tuan|quy) (?:nay|truoc|sau|\d{1,2})|ky truoc|cung ky|phien truoc|"
-    r"truoc va sau|sau va truoc|ngay truoc|ngay sau|truoc khi|sau khi|previous|prior|before|after|"
-    r"(?:sma|ema|rsi|macd|atr|vwap)\d*|bollinger|chi bao|trung binh (?:dong|truot)|moving average)\b"
-    r"|(?<!\d)(?:\d{1,2}/\d{4}|\d{4}-\d{1,2})(?!\d)"
-)
-_VN_MARKET_ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
-
-
-def market_calendar_month(question: str, calendar_anchor: datetime) -> tuple[date, date] | None:
-    """Recognize an unambiguous one-month window without additional lookback."""
-    original = question.split("\n\nNgữ cảnh yêu cầu Market:", 1)[0]
-    folded = fold_price_text(original)
-    if (
-        calendar_anchor.utcoffset() is None or not _ROLLING_MONTH.search(folded)
-        or not _MARKET_MEASURES.search(folded)
-        or _ADDITIONAL_WINDOW.search(folded) or parse_price_request(original).date_tokens
-    ):
-        return None
-    end = calendar_anchor.astimezone(_VN_MARKET_ZONE).date()
-    year, month = (end.year, end.month - 1) if end.month > 1 else (end.year - 1, 12)
-    return date(year, month, min(end.day, monthrange(year, month)[1])), end
 
 
 class MarketQueryColumn(BaseModel):
@@ -227,7 +194,7 @@ def build_market_query_prompt(*, market_question: str, catalog: Mapping,
             for row in rows[:3] if isinstance(row, Mapping)
         ]
     payload = {"market_question": market_question,
-               "calendar_anchor": calendar_anchor.astimezone(_VN_MARKET_ZONE).isoformat(),
+               "calendar_anchor": calendar_anchor.astimezone(VN_MARKET_ZONE).isoformat(),
                "timezone": "Asia/Ho_Chi_Minh",
                "catalog": public, "market_samples": samples}
     instructions = _INSTRUCTIONS
