@@ -123,13 +123,12 @@ QUERY_ROUTER_MODE=ai
 MARKET_QUERY_ENGINE=text_to_sql
 MARKET_HISTORY_START=2022-01-01
 GEMINI_API_KEY=<khóa Gemini>
-FINANCIAL_REPORTS_GEMINI_API_KEY=<khóa Gemini dùng cho BCTC>
 FINANCIAL_REPORTS_AI_DIALOGUE_ENABLED=true
 NEWS_RETRIEVAL=semantic
 NEWS_SEARXNG_URL=http://searxng:8080
 ```
 
-Điền cùng khóa Gemini đã chuẩn bị vào hai biến trên. Giữ các model mặc định khi thiết lập lần đầu. Mỗi khi đổi model, kiểm quyền, thanh toán và hạn mức trong dự án cấp khóa.
+Bộ đọc BCTC dùng chung `GEMINI_API_KEY`. Nếu cần khóa riêng cho BCTC, đặt thêm `FINANCIAL_REPORTS_GEMINI_API_KEY`. Giữ các model mặc định khi thiết lập lần đầu. Mỗi khi đổi model, kiểm quyền, thanh toán và hạn mức trong dự án cấp khóa.
 
 **`.docker-data/ssi.env`**
 

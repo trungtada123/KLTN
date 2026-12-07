@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from app.contexts.query.application.news_synthesis import (
     PROMPT_VERSION,
+    _assessment_notes,
     _conditional_analysis,
     _localized_publication_facts,
     _validate_edit,
@@ -612,7 +613,12 @@ def test_editor_cannot_group_distinct_events_or_drop_an_article():
 
 
 def test_synthesis_cache_prompt_version_is_bumped_for_new_contract():
-    assert PROMPT_VERSION == "news-final-v14-attributed-publication-dates"
+    assert PROMPT_VERSION == "news-final-v15-prediction-context"
+
+
+def test_assessment_note_distinguishes_sharing_an_opinion_from_a_future_event():
+    assert not _assessment_notes([{"statement": "Lãnh đạo chia sẻ quan điểm.", "kind": "fact"}])
+    assert _assessment_notes([{"statement": "Công ty sẽ mở rộng hoạt động.", "kind": "fact"}])
 
 
 def test_conditional_analysis_is_topic_specific_and_does_not_call_every_share_story_a_price_story():

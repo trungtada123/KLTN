@@ -669,6 +669,7 @@ class FinancialReports:
         pool_environment = worker_pool_environment(self.settings)
         if not key and pool_environment:
             key = json.loads(pool_environment["FINAGENT_GEMINI_POOL_CONFIG"])[0]["key"]
+        key = key or self.settings.gemini_api_key.strip()
         if python is None or not key:
             raise unavailable()
         # Load the standalone client without changing sys.path or caching a

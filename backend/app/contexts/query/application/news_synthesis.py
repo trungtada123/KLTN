@@ -43,7 +43,7 @@ from app.contexts.query.infrastructure.gemini_text_to_sql import (
 )
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
-PROMPT_VERSION = "news-final-v14-attributed-publication-dates"
+PROMPT_VERSION = "news-final-v15-prediction-context"
 _DENIES_SOURCE_LINK = re.compile(
     r"\b(?:(?:khong|chua|cannot|can not|does not|do not|unable to) (?:the )?"
     r"(?:co|chua|luu|cung cap|hien thi|chia se|truy cap|lay|dinh kem|"
@@ -461,7 +461,8 @@ def _source_link(item: dict, ordinal: int) -> str:
 
 def _assessment_notes(facts: list[dict]) -> list[str]:
     """Explain the limits implied by the selected source wording, not price effects."""
-    text = _fold(" ".join(str(fact.get("statement") or "") for fact in facts))
+    statements = " ".join(str(fact.get("statement") or "") for fact in facts)
+    text = _fold(statements)
     notes = []
     if "dang ky" in text and any(term in text for term in ("mua", "ban", "giao dich")):
         notes.append(
@@ -480,7 +481,7 @@ def _assessment_notes(facts: list[dict]) -> list[str]:
             "doanh thu, lợi nhuận đã được ghi nhận; cần báo cáo thực hiện tương ứng."
         )
     if any(fact.get("kind") == "hypothesis" for fact in facts) or re.search(
-        r"\b(?:se|sap|will|du kien)\b", text
+        r"\b(?:sẽ|sắp|will|dự kiến)\b", statements, re.IGNORECASE
     ):
         notes.append(
             "Các từ 'sẽ' và 'dự kiến' được hiểu tại ngày đăng bài, không tự xác nhận "

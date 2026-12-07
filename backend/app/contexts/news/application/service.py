@@ -63,14 +63,17 @@ _PREDICTION_TERMS = (
     "potential",
     "estimate",
     "estimated",
-    "co the",
-    "co kha nang",
     "du kien",
     "ky vong",
     "uoc tinh",
     "du bao",
-    "co the se",
 )
+_VI_POSSIBILITY = re.compile(
+    r"\b(?:co the|co kha nang)\b"
+    r"(?!\s+(?:(?:duoc\s+)?(?:goi(?!\s+von\b)|hieu|xem|coi|vi|mo ta|dinh nghia|phan loai)"
+    r"(?:\s+\w+){0,5}\s+(?:la|nhu|theo)\b|noi\s+rang\b))"
+)
+_VI_GENERIC_DENIAL = re.compile(r"\bkhong\s+(?:phai|nhat thiet)\s+cu\b")
 _RETRACTION_TERMS = (
     "retracted",
     "retraction",
@@ -636,13 +639,19 @@ def _select_quote(document: NewsDocument, query: NewsQuery) -> tuple[int, int, s
 
 
 def _claim_type(quote: str) -> str:
-    folded = _fold(quote)
+    folded = _fold(quote).replace("đ", "d")
     # Vietnamese "mây" (cloud) must not become the English modal "may".
-    predictive = any(
+    if any(
         re.search(r"\b" + re.escape(term) + r"\b", folded if " " in term else quote, re.I)
         for term in _PREDICTION_TERMS
-    )
-    return "hypothesis" if predictive else "fact"
+    ):
+        return "hypothesis"
+    # Generalizations and descriptions such as "có thể gọi là" do not predict an event.
+    for clause in re.split(r"[.!?;]|\b(?:nhung|tuy nhien|mat khac)\b", folded):
+        for possibility in _VI_POSSIBILITY.finditer(clause):
+            if not _VI_GENERIC_DENIAL.search(clause, 0, possibility.start()):
+                return "hypothesis"
+    return "fact"
 
 
 def _has_positive_confirmation(quote: str) -> bool:

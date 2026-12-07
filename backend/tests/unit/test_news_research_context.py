@@ -131,6 +131,21 @@ def test_modal_detection_does_not_treat_vietnamese_cloud_as_english_may():
     assert _claim_type("FPT dự kiến mở rộng hoạt động.") == "hypothesis"
 
 
+@pytest.mark.parametrize(
+    ("quote", "kind"),
+    [
+        ("Ông chia sẻ rằng không phải cứ mở cửa hàng là có thể gọi đó là khởi nghiệp.", "fact"),
+        ("Chuyên gia cho rằng khoản này có thể được xem là chi phí vận hành.", "fact"),
+        ("Không phải cứ đầu tư thêm thì có thể thành công.", "fact"),
+        ("Doanh nghiệp có thể gọi vốn trong quý tới.", "hypothesis"),
+        ("Chuyên gia nhận định giá có khả năng tăng.", "hypothesis"),
+        ("Quy định này có thể hiểu là một ngoại lệ, nhưng giá có thể tăng.", "hypothesis"),
+    ],
+)
+def test_vietnamese_modal_distinguishes_description_from_prediction(quote, kind):
+    assert _claim_type(quote) == kind
+
+
 @pytest.mark.parametrize("question", ["Lịch sử giá HPG", "Diễn biến giá FPT"])
 def test_price_history_keeps_market_intent(question):
     assert news_research_intent(question).mode == "latest"

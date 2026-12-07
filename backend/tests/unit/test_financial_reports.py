@@ -21,6 +21,30 @@ BASE = "/financial-reports"
 PNG = b"\x89PNG\r\n\x1a\nfixture"
 
 
+@pytest.mark.parametrize("dedicated_key", ["", "financial-test-key"])
+def test_worker_uses_shared_gemini_key_when_dedicated_key_is_empty(
+    tmp_path, monkeypatch, dedicated_key,
+):
+    settings = Settings(
+        financial_reports_python=tmp_path / "python",
+        financial_reports_gemini_api_key=dedicated_key,
+        gemini_api_key="shared-test-key",
+        gemini_pool_enabled=False,
+    )
+    reports = FinancialReports(settings)
+    monkeypatch.setattr(reports, "_root", lambda: tmp_path)
+
+    def client(_python, _root, *, env, **_kwargs):
+        assert "FINAGENT_GEMINI_POOL_CONFIG" not in env
+        return env["GEMINI_API_KEY"]
+
+    monkeypatch.setattr(
+        "app.integrations.financial_reports.run_path",
+        lambda _path: {"FinAgentClient": client},
+    )
+    assert reports._new_worker() == (dedicated_key or "shared-test-key")
+
+
 def ok(**payload):
     return {"http_status": 200, "payload": payload}
 
