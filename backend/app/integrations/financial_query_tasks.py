@@ -1389,6 +1389,8 @@ class FinancialTaskExecutor:
             ):
                 return self._lookup_balance_column(task, document, role)
             if task.operation == "lookup":
+                if (targets := _numeric_targets(task)) and len(targets) > 1:
+                    return self._lookup_group(task, targets, document, limit, stopped, inputs)
                 return self._lookup(task, document)
             return self._ask(task, document, financial_question_from_task(task))
         finally:
@@ -1414,10 +1416,17 @@ class FinancialTaskExecutor:
                 if row.get("day") == closing.isoformat()
                 and (resolved := _dated_lookup(target, row, closing))
                 and (table == "statement_of_financial_position" and resolved.time_scope.date
-                     or table != "statement_of_financial_position" and resolved.time_scope.start
-                     and (opening is None or resolved.time_scope.start == opening))
+                     or table != "statement_of_financial_position" and resolved.time_scope.start)
                 and _row_matches(resolved, row, printed_names=True)
             ]
+            if table != "statement_of_financial_position" and candidates:
+                requested_start = task.time_scope.start or opening
+                if not requested_start or not any(
+                    resolved.time_scope.start == requested_start for resolved, _ in candidates
+                ):
+                    requested_start = min(resolved.time_scope.start for resolved, _ in candidates)
+                candidates = [(resolved, source_id) for resolved, source_id in candidates
+                              if resolved.time_scope.start == requested_start]
             if len(candidates) == 1:
                 resolved, source_id = candidates[0]
                 if item := self._publish_lookup(
@@ -2041,6 +2050,22 @@ class FinancialTaskExecutor:
                     warnings=["financial_source_verification_failed"],
                 )
             inputs.append(result)
+
+    def _lookup_group(self, task, targets, document, limit, stopped, inputs):
+        self._lookup_operands(targets, document, limit, stopped, inputs)
+        proofs = [item["verified_numeric"] for item in inputs if item.get("verified_numeric")]
+        if len(proofs) != len(targets):
+            return _partial_numeric(
+                task, inputs, "Chưa xác minh được đầy đủ các chỉ tiêu trong báo cáo đã chọn.",
+                "financial_grouped_lookup_incomplete",
+            )
+        sources = [item["financial"] for item in inputs]
+        return _result(
+            task, "complete", "\n".join("- " + item["answer"] for item in inputs),
+            financial=sources[0], source_turns=sources, verified_numerics=proofs,
+            publication_validation={"valid": True, "source_ids": [proof["source_id"] for proof in proofs]},
+            dataset_snapshot_id="financial_report",
+        )
 
     def _compare(self, task, targets, inputs):
         sources = [item["financial"] for item in inputs if item.get("financial")]

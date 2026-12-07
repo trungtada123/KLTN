@@ -222,6 +222,40 @@ async def test_latest_balance_sheet_totals_resolve_registered_rows(metric, expec
 
 
 @pytest.mark.asyncio
+async def test_grouped_lookup_publishes_each_row_from_unpinned_current_edition():
+    reports = Reports("BBB")
+    doc = {**reports.document, "period": "Báo cáo hợp nhất quý 3 2026", "period_end": "2026-09-30"}
+    older = {**doc, "document_id": "older", "period": "Báo cáo hợp nhất 6 tháng 2025",
+             "period_end": "2025-06-30"}
+    reports.documents = [older, doc]
+    entry = reports._exact.documents[doc["document_id"]]
+    entry["report_period"] = None
+    entry["duration_rows"] = []
+    entry["rows"] = [
+        cell(identity, doc["period_end"], label=label, code=code, scope="consolidated",
+             duration_months=None, statement="statement_of_financial_position")
+        for identity, label, code in [
+            ("asset", "Tổng tài sản", "280"), ("inventory", "Hàng tồn kho", "140"),
+            ("gross-inventory", "Hàng tồn kho", "141"), ("fixed", "Tài sản cố định", "220"),
+        ]
+    ]
+    reports.answer_registered_cell = lambda _owner, document_id, source_id, **_options: (
+        reports.public(source_id, document_id=document_id)
+    )
+    question = "Theo BCTC hợp nhất quý III/2026 của BBB, tổng tài sản, hàng tồn kho và tài sản cố định là bao nhiêu?"
+    result = await FinancialTaskExecutor(
+        reports, "conversation:owned:hashed-capability", monotonic() + 3, original_question=question,
+    )(task(
+        ticker="BBB", interpreted_question=question, metrics=["total_assets", "inventory", "fixed_assets"],
+        time_scope={"kind": "date", "date": "2026-09-30"}, constraints={"scope": "consolidated"},
+    ), {})
+    assert result["status"] == "complete"
+    assert result["publication_validation"]["source_ids"] == ["asset", "inventory", "fixed"]
+    assert {proof["document_id"] for proof in result["verified_numerics"]} == {doc["document_id"]}
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("kind", "expected"), [
     ("latest_available", "new"), ("date", "old"),
 ])

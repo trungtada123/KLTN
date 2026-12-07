@@ -150,6 +150,7 @@ def build(bundle: Path) -> dict:
     from finagent_statement_lane.lookup import _title
     from finagent_v11.facts import _caption_period_state, _duration_start
     from scripts.financial_balance_reconciliation import reconcile_balance_units
+    from scripts.financial_dated_statement_rows import recover_dated_statement_rows
     from source_context_resolver_v1 import _canonical_cell, fold, resolve_source_context
 
     path = root / "configs/pilot_source_manifest.json"
@@ -305,6 +306,10 @@ def build(bundle: Path) -> dict:
                 rows.append(row)
             elif row.get("statement") == "income_statement" and row.get("period_start"):
                 duration_rows.append({**row, "statement": "income"})
+            indexed.add(row["source_id"])
+        duration_rows.extend(
+            row for row in recover_dated_statement_rows(index) if row["source_id"] not in indexed
+        )
         documents[doc_id] = {
             "sha256": document.document_pdf_sha256,
             "pdf": document.document_pdf_path.relative_to(bundle).as_posix(),

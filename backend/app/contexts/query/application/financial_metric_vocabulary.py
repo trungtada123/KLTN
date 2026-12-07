@@ -69,6 +69,7 @@ FINANCIAL_METRIC_ALIASES = {
         "net_cash_from_operating_activities",
         "net_cash_flow_from_operating_activities",
         "lưu chuyển tiền thuần từ hoạt động kinh doanh",
+        "lưu chuyển tiền thuần từ các hoạt động kinh doanh",
         "dòng tiền thuần từ hoạt động kinh doanh",
     ),
     "financial_income": (

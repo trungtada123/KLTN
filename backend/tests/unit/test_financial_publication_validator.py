@@ -141,6 +141,10 @@ def test_operating_cash_flow_matches_cash_flow_statement_only():
     request = task(metrics=["operating_cash_flow"], constraints={})
     source = cell(label="Lưu chuyển tiền thuần từ hoạt động kinh doanh")
     assert row_matches(request, source)
+    assert row_matches(
+        request, {**source, "label": "Lưu chuyển tiền thuần từ các hoạt động kinh doanh"},
+        printed_names=True,
+    )
     assert not row_matches(request, {**source, "label": "Lưu chuyển tiền thuần trong kỳ"})
     assert not row_matches(request, {**source, "statement": "income_statement", "heading": ""})
 
