@@ -65,7 +65,7 @@ type ChatTurn = {
 };
 
 const QUICK_PROMPTS = [
-  { label: "Tin FPT tuần này", question: "Tóm tắt tin tức FPT tuần này và sự kiện cũ nào còn ảnh hưởng?", Icon: Clock3 },
+  { label: "Tin FPT trong 7 ngày", question: "Tóm tắt các bài về FPT theo ngày đăng trong 7 ngày gần nhất. Nêu ý chính và dẫn link từng bài.", Icon: Clock3 },
   { label: "So sánh FPT và VCB", question: "So sánh diễn biến giá FPT và VCB trong một tháng qua", Icon: TrendingUp },
   { label: "Kiểm tra nguồn tin", question: "Tin tức gần đây về HPG có những nguồn nào và giới hạn xác minh ra sao?", Icon: FileText },
   { label: "Điều gì còn thiếu?", question: "Điều gì chưa có đủ bằng chứng để kết luận về HPG?", Icon: BarChart2 },
