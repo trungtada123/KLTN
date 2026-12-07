@@ -1,12 +1,18 @@
 # Astro Fi
 
-Astro Fi là hệ thống hỏi đáp và tra cứu chứng khoán Việt Nam của nhóm khóa luận. Chat phối hợp dữ liệu giá SSI, tin tức và báo cáo tài chính theo nội dung câu hỏi. Người dùng có thể mở bài báo gốc, xem trang PDF được trích dẫn và đọc danh mục SSI của mình sau khi liên kết tài khoản.
+## Dự án làm gì
 
-Hướng dẫn này dùng PowerShell trên Windows. Chạy lệnh từ thư mục gốc có `README.md` trừ khi có ghi chú khác. Có thể [chạy thử với dữ liệu mẫu](#chạy-thử-với-dữ-liệu-mẫu) trước khi [cấu hình đầy đủ](#1-chuẩn-bị-máy-và-gói-bàn-giao) để vận hành ba luồng ETL, Admin và Telegram.
+Astro Fi là hệ thống hỏi đáp về chứng khoán Việt Nam. Chat dùng dữ liệu giá SSI, tin đã lưu hoặc tìm trên web, và báo cáo tài chính để trả lời kèm nguồn. Người dùng có thể kiểm tra phiên giao dịch, mở bài báo gốc hoặc xem đúng trang PDF. Web và Telegram hỗ trợ xem danh mục SSI Cash sau khi người dùng liên kết tài khoản và xác thực.
+
+![Sơ đồ kiến trúc tổng quát Astro Fi](docs/architecture/system-architecture.png)
+
+Web và Telegram gọi API. API điều phối truy vấn giữa ba nhánh Thị trường, Tin tức và BCTC. Mỗi nhánh có luồng nạp riêng. Admin theo dõi tiến độ, lỗi và lịch chạy. Thiết lập bên dưới dùng xếp hạng tin theo ngữ nghĩa.
+
+Các bước dưới đây dùng PowerShell trên Windows. Chạy lệnh từ thư mục chứa `README.md`.
 
 ## Mục lục
 
-1. [Chuẩn bị máy và gói bàn giao](#1-chuẩn-bị-máy-và-gói-bàn-giao)
+1. [Chuẩn bị trước khi chạy](#1-chuẩn-bị-trước-khi-chạy)
 2. [Tạo cấu hình lần đầu](#2-tạo-cấu-hình-lần-đầu)
 3. [Khởi động và kiểm tra hệ thống](#3-khởi-động-và-kiểm-tra-hệ-thống)
 4. [Vận hành ba luồng ETL](#4-vận-hành-ba-luồng-etl)
@@ -17,19 +23,7 @@ Hướng dẫn này dùng PowerShell trên Windows. Chạy lệnh từ thư mụ
 9. [Chạy bằng Windows và WSL](#9-chạy-bằng-windows-và-wsl)
 10. [Cấu trúc và kiểm thử](#10-cấu-trúc-và-kiểm-thử)
 
-## Chạy thử với dữ liệu mẫu
-
-Sau khi [cài công cụ và clone mã nguồn](#11-công-cụ-và-mã-nguồn), có thể mở Web và API bằng cấu hình lõi. Chế độ này nạp bộ giá mẫu và chưa cần khóa SSI, Gemini, Telegram hoặc gói BCTC. Dùng các cổng dưới đây nếu chúng còn trống.
-
-```powershell
-$core = 'infra/compose/docker-compose.core.yml'
-docker compose -p astrofi-demo -f $core up -d --build --wait --wait-timeout 300
-Invoke-RestMethod http://127.0.0.1:5173/api/v1/ready
-```
-
-Mở [Chat](http://127.0.0.1:5173/chat), [Thị trường](http://127.0.0.1:5173/market) hoặc [Đăng ký](http://127.0.0.1:5173/register). Khi thử xong, dừng bằng `docker compose -p astrofi-demo -f $core stop`. Dữ liệu thử được giữ lại theo tên project `astrofi-demo`.
-
-## 1. Chuẩn bị máy và gói bàn giao
+## 1. Chuẩn bị trước khi chạy
 
 ### 1.1. Công cụ và mã nguồn
 
@@ -44,38 +38,48 @@ docker info --format '{{.OSType}} {{.Architecture}}'
 
 Lệnh cuối cần báo `linux`. Nếu Docker báo không kết nối được Engine, mở Docker Desktop, đợi khởi động xong rồi chạy lại.
 
-Nhận bản nguồn bàn giao hoặc clone nhánh `khoa-luan-2` khi đã được cấp quyền. Sau đó mở PowerShell tại thư mục Astro Fi.
+Clone kho mã nguồn sau khi được cấp quyền.
 
 ```powershell
-git clone --branch khoa-luan-2 --single-branch https://github.com/trungtada123/KLTN.git AstroFi
+git clone https://github.com/trungtada123/KLTN.git AstroFi
 Set-Location .\AstroFi
-git branch --show-current
-git log -1 --oneline
 ```
 
-Đối chiếu commit với người bàn giao. Cấu hình Compose đầy đủ phục vụ Web, API FastAPI, PostgreSQL, Admin, worker RSS, SearxNG, Prefect và Telegram. Bộ thu giá SSI chạy cùng API.
+Cấu hình Compose đầy đủ phục vụ Web, API FastAPI, PostgreSQL, Admin, worker RSS, SearxNG, Prefect và Telegram. Bộ thu giá SSI chạy cùng API.
 
 ### 1.2. Ba thư mục báo cáo tài chính
 
-Giải nén bộ BCTC do nhóm bàn giao. Đặt các thư mục dữ liệu bên ngoài Git. Ví dụ dưới đây dùng ổ `C:`.
+Chuẩn bị bộ dữ liệu BCTC đã phát hành cho Astro Fi rồi giải nén. Đặt các thư mục dữ liệu bên ngoài Git. Ví dụ dưới đây dùng ổ `C:`.
 
 | Thư mục ví dụ | Cần có ở đúng cấp thư mục | Công dụng |
 |---|---|---|
-| `C:/AstroFi-data/release` | `release.json`, `exact-lookup.json`, `bundle/` | Kho PDF và chỉ mục dùng để trả lời ngay khi khởi động |
+| `C:/AstroFi-data/release` | `release.json`, `exact-lookup.json`, `bundle/` | Kho PDF và chỉ mục để hỏi đáp ngay sau khi khởi động |
 | `C:/AstroFi-data/worker` | Bộ worker R2 đã kiểm, gồm `catalog.tar.gz`, `exact-lookup.json` và `revision/revision_worker.py` | Khởi tạo bộ đọc BCTC |
 | `C:/AstroFi-data/etl-build` | `BUNDLE_MANIFEST.json`, `workspace/` và bộ tài liệu nguồn tương ứng | Dựng ứng viên chỉ mục khi có PDF mới |
 
-Nếu gói có cấu trúc `R2/worker`, trỏ vào đúng thư mục `worker`. Nếu nhóm cung cấp SHA-256 của ZIP, chạy `Get-FileHash -Algorithm SHA256 "C:\duong-dan\goi.zip"` rồi đối chiếu. Các ZIP biên nhận nghiên cứu và mã nguồn Git không thay thế các thư mục này. Giữ nguyên cấu trúc file để Compose kiểm danh mục, chỉ mục và SHA-256 của PDF.
+Nếu gói có cấu trúc `R2/worker`, trỏ vào đúng thư mục `worker`. Nếu nhóm cung cấp SHA-256 của ZIP, chạy `Get-FileHash -Algorithm SHA256 "C:\duong-dan\goi.zip"` rồi đối chiếu. Các thư mục này là đầu vào riêng của chế độ BCTC đầy đủ. Giữ nguyên cấu trúc file để Compose kiểm danh mục, chỉ mục và SHA-256 của PDF.
 
 ### 1.3. Tài khoản và khóa dịch vụ
 
-| Cần chuẩn bị | Dùng cho |
+| Cần chuẩn bị | Cách lấy và nơi sử dụng |
 |---|---|
 | **SSI FastConnect Data** API Key và API Secret | ETL thị trường. Đăng ký và kiểm tra quyền dữ liệu trong mục Dịch vụ API của SSI iBoard. [Hướng dẫn SSI FCData](https://www.ssi.com.vn/upload/files/KHCN/Huong-dan-GDCK/IB-Web/SSI_HUONG_DAN_SU_DUNG_FASTCONNECT_DATA.pdf#page=1) |
-| **Gemini API key** có quyền gọi model dùng trong dự án | Chat, xếp hạng tin theo ngữ nghĩa và diễn giải BCTC. [Cách tạo Gemini API key](https://ai.google.dev/gemini-api/docs/api-key) |
-| **Telegram bot token** | Mở `@BotFather`, gõ `/newbot` rồi làm theo hướng dẫn để lấy token. Dùng một worker nhận tin nhắn cho mỗi token. [Hướng dẫn BotFather](https://core.telegram.org/bots/features#botfather) |
+| **Một khóa Gemini API có thanh toán** | Tạo khóa trong Google AI Studio, bật thanh toán cho dự án cấp khóa và kiểm quyền gọi model. Dùng cùng khóa cho Chat, xếp hạng tin và hỏi đáp BCTC. [Gemini API keys](https://aistudio.google.com/docs/api-key) |
+| **Telegram bot token** | Mở `@BotFather`, gửi `/newbot`, đặt tên hiển thị và username theo yêu cầu của Telegram, rồi lưu token bot. Mỗi token chỉ dùng cho một tiến trình nhận tin nhắn. [Hướng dẫn BotFather](https://core.telegram.org/bots/features#botfather) |
 | **SSI FastConnect Trading** API Key và API Secret | Chỉ cần khi người dùng muốn xem danh mục Cash. Người dùng nhập hai khóa và OTP ở Web Astro Fi sau khi đăng nhập. [Hướng dẫn SSI FCTrading](https://www.ssi.com.vn/upload/files/KHCN/Huong-dan-GDCK/IB-Web/HUONG-DAN-SU-DUNG-FASTCONNECT-TRADING.pdf#page=1) |
-| **LandingAI API key** | Chỉ cần khi bộ ETL trích xuất bảng từ PDF mới bằng OCR trả phí. Có thể bắt đầu bằng lịch quét PDF ở mục 4.3. |
+| **LandingAI API key** | Tạo khóa trong tài khoản LandingAI để bộ ETL trích xuất bảng từ PDF mới. Bước quét và xác minh PDF có thể chạy với ngân sách OCR bằng 0. [LandingAI](https://landing.ai/) |
+
+### 1.4. Chạy thử bằng dữ liệu mẫu
+
+Nếu muốn xem Web trước khi điền khóa, dùng cấu hình lõi. Chế độ này nạp bộ giá mẫu và chưa cần khóa SSI, Gemini, Telegram hoặc gói BCTC. Dùng các cổng dưới đây nếu chúng còn trống.
+
+```powershell
+$core = 'infra/compose/docker-compose.core.yml'
+docker compose -p astrofi-demo -f $core up -d --build --wait --wait-timeout 300
+Invoke-RestMethod http://127.0.0.1:5173/api/v1/ready
+```
+
+Mở [Chat](http://127.0.0.1:5173/chat), [Thị trường](http://127.0.0.1:5173/market) hoặc [Đăng ký](http://127.0.0.1:5173/register). Khi thử xong, dừng bằng `docker compose -p astrofi-demo -f $core stop`. Dữ liệu thử được giữ lại theo tên project `astrofi-demo`.
 
 ## 2. Tạo cấu hình lần đầu
 
@@ -119,14 +123,13 @@ QUERY_ROUTER_MODE=ai
 MARKET_QUERY_ENGINE=text_to_sql
 MARKET_HISTORY_START=2022-01-01
 GEMINI_API_KEY=<khóa Gemini>
-GEMINI_POOL_ENABLED=false
 FINANCIAL_REPORTS_GEMINI_API_KEY=<khóa Gemini dùng cho BCTC>
 FINANCIAL_REPORTS_AI_DIALOGUE_ENABLED=true
 NEWS_RETRIEVAL=semantic
 NEWS_SEARXNG_URL=http://searxng:8080
 ```
 
-Có thể dùng cùng một khóa Gemini cho hai biến nếu khóa có quyền gọi các model tương ứng. `GEMINI_POOL_ENABLED=false` dùng khóa cấu hình của từng luồng. Lấy model mặc định theo bản bàn giao. Khi đổi model, kiểm quyền và quota với project cấp khóa.
+Điền cùng khóa Gemini đã chuẩn bị vào hai biến trên. Giữ các model mặc định khi thiết lập lần đầu. Mỗi khi đổi model, kiểm quyền, thanh toán và hạn mức trong dự án cấp khóa.
 
 **`.docker-data/ssi.env`**
 
@@ -142,6 +145,13 @@ SSI_FCDATA_PROTOCOL=v3
 TELEGRAM_BOT_TOKEN=<token bot của bạn>
 SSI_LIVE_ENABLED=true
 CREDENTIAL_ENCRYPTION_KEY=<cùng giá trị Mã hóa SSI trong api.env>
+```
+
+**`.docker-data/etl.env`** chỉ tạo khi cần xử lý PDF mới bằng LandingAI. Dùng lại khóa Gemini của bước trên.
+
+```dotenv
+LANDINGAI_API_KEY=<khóa LandingAI>
+FINANCIAL_REPORTS_GEMINI_API_KEY=<cùng khóa Gemini>
 ```
 
 **`.docker-data/admin.env`** ban đầu nhập một dòng. Mục 2.3 sẽ bổ sung hash mật khẩu.
@@ -174,13 +184,15 @@ ASTROFI_RSS_INTERVAL_SECONDS=1800
 ASTROFI_NEWS_ARCHIVE_ENABLED=true
 ASTROFI_ETL_AUTO_SCHEDULE=true
 ASTROFI_ETL_MAX_NEW_OCR=0
+# Nếu đã tạo file etl.env, bỏ dấu # và sửa đường dẫn:
+# ASTROFI_ETL_ENV_FILE='C:/Projects/AstroFi/.docker-data/etl.env'
 BCTC_RELEASE_DIR='C:/AstroFi-data/release'
 BCTC_R2_WORKER_DIR='C:/AstroFi-data/worker'
 BCTC_ETL_BUILD_DIR='C:/AstroFi-data/etl-build'
 BCTC_DOWNLOAD_MODELS=true
 ```
 
-- `ASTROFI_ETL_AUTO_SCHEDULE=true` tạo lịch 20:00 khi đăng ký lịch lần đầu. Với ngân sách OCR bằng 0, lịch mới thu và xác minh PDF. Nếu muốn **dựng ứng viên chỉ mục tự động** từ lần thiết lập đầu, chuẩn bị hai khóa ở mục 7.1 và đặt `ASTROFI_ETL_MAX_NEW_OCR` lớn hơn 0 trước lần khởi động đầu tiên. Khi lịch đã tồn tại, Prefect giữ trạng thái và tham số đã lưu. Việc nạp ứng viên vào kho hỏi đáp vẫn cần đối chiếu và thực hiện theo mục 7.2.
+- `ASTROFI_ETL_AUTO_SCHEDULE=true` tạo lịch 20:00 khi đăng ký lịch lần đầu. Với ngân sách OCR bằng 0, lịch mới thu và xác minh PDF. Nếu muốn **dựng ứng viên chỉ mục tự động** từ lần thiết lập đầu, điền khóa vào `.docker-data/etl.env` ở mục 2.1 và đặt `ASTROFI_ETL_MAX_NEW_OCR` lớn hơn 0 trước lần khởi động đầu tiên. Khi lịch đã tồn tại, Prefect giữ trạng thái và tham số đã lưu. Việc nạp ứng viên vào kho hỏi đáp vẫn cần đối chiếu và thực hiện theo mục 7.2.
 - Địa chỉ `127.0.0.1` dành cho máy chạy. Muốn mở các link Telegram từ điện thoại, xem mục 6.
 - Nếu nhóm bàn giao cache model đủ phiên bản, dùng `BCTC_MODEL_CACHE_TYPE=bind`, `BCTC_MODEL_CACHE_SOURCE='C:/AstroFi-data/model-cache'` và `BCTC_DOWNLOAD_MODELS=false`. Cache cần có `sentence_transformers/` và `tiktoken/`.
 
@@ -284,7 +296,7 @@ Tham khảo cấu hình và cách kiểm tra từng nhánh trong [runbook Market
 ### 5.1. Web và Chat
 
 1. Mở [Đăng ký](http://127.0.0.1:5173/register), tạo tài khoản Astro Fi và đăng nhập. Admin dùng tài khoản riêng.
-2. Ở [Chat](http://127.0.0.1:5173/chat), thử hỏi `Giá đóng cửa phiên gần nhất của FPT là bao nhiêu?` và `Tin đã lưu gần nhất về HPG có gì đáng chú ý?`. Nếu chưa có tin HPG, dùng mã của bài bạn vừa thấy trong thư viện.
+2. Ở [Chat](http://127.0.0.1:5173/chat), chọn **Tin FPT trong 7 ngày** hoặc **So sánh FPT và VCB**. Kết quả tin có ngày đăng và link bài gốc. Kết quả giá cho biết phiên đầu và phiên cuối đã dùng. Nếu kho chưa có tin FPT, hỏi mã của một bài vừa thấy trong thư viện.
 3. Thử hỏi kết hợp `Cho tôi giá đóng cửa phiên gần nhất của FPT và một tin gần đây về FPT đã lưu trong hệ thống, kèm link bài gốc.`. Kiểm giá và thời điểm nguồn giá, sau đó mở link tin. Với câu BCTC, đối chiếu thêm đơn vị, kỳ và trang PDF.
 4. Vào [chi tiết FPT](http://127.0.0.1:5173/asset/FPT), chọn khoảng biểu đồ. Chỉ báo cần đủ số nến theo phương pháp tính.
 
@@ -356,14 +368,7 @@ Chỉ thực hiện khi cần đưa PDF mới vào phần hỏi đáp. Kiểm h�
 
 ### 7.1. Dựng ứng viên
 
-Nếu cần OCR trả phí, tạo `.docker-data/etl.env`:
-
-```dotenv
-LANDINGAI_API_KEY=<khóa LandingAI>
-FINANCIAL_REPORTS_GEMINI_API_KEY=<khóa Gemini dùng kiểm tra ứng viên>
-```
-
-Đặt `ASTROFI_ETL_ENV_FILE` trong `.env.stack` thành đường dẫn tuyệt đối của file vừa tạo. Đặt `ASTROFI_ETL_MAX_NEW_OCR` theo ngân sách tệp mới mỗi lượt, ví dụ `1` để chạy một ca nhỏ. Đợi các lượt hiện hành hoàn tất rồi áp dụng cấu hình cho riêng worker BCTC.
+Kiểm tra đã tạo `.docker-data/etl.env` theo mục 2.1 và đã điền đường dẫn tuyệt đối vào `ASTROFI_ETL_ENV_FILE` trong `.env.stack`. Đặt `ASTROFI_ETL_MAX_NEW_OCR` theo ngân sách tệp mới mỗi lượt, ví dụ `1` để chạy một ca nhỏ. Đợi các lượt hiện hành hoàn tất rồi áp dụng cấu hình cho riêng worker BCTC.
 
 ```powershell
 docker compose --env-file .env.stack up -d --no-deps --no-build --wait financial-etl
@@ -411,7 +416,13 @@ docker compose --env-file .env.stack ps -a
 docker compose --env-file .env.stack stop
 ```
 
-Dùng cùng checkout, `.env.stack`, `COMPOSE_PROJECT_NAME` và Docker context khi mở lại. `stop` giữ các volume lưu DB, tin, trạng thái bot, lịch Prefect, biên nhận và cache. Market và News tiếp tục theo mốc đã lưu. Các worker dừng thu khi máy hoặc Docker tắt. Sau khi mở lại, kiểm tiến độ thật trong Admin. Nếu cần kiểm BCTC ngay sau một khoảng dừng, dùng **Quét nguồn ngay**. Tránh lệnh `down -v` vì lệnh đó xóa volume của project.
+Dùng cùng checkout, `.env.stack`, `COMPOSE_PROJECT_NAME` và Docker context khi mở lại. `stop` giữ các volume lưu DB, tin, trạng thái bot, lịch Prefect, biên nhận và cache. Khi máy hoặc Docker tắt, các luồng thu dữ liệu tạm dừng. Sau khi mở lại, kiểm theo từng nhánh trong Admin:
+
+- **Market** đọc mốc nạp đã lưu, bù các phiên còn thiếu rồi tiếp tục thu. Kiểm ngày phiên gần nhất đã công bố và các mã đang chờ.
+- **News** giữ kho bài cũ, tiếp tục quét từ tiến độ đã lưu và thu RSS theo chu kỳ. Mức bù bài phụ thuộc archive và nguồn còn truy cập được.
+- **BCTC** giữ kho đang phục vụ và lịch Prefect. Muốn rà PDF mới ngay khi mở lại, chọn **Quét nguồn ngay**. Ứng viên chỉ mục được đưa vào kho phục vụ theo mục 7.
+
+Dùng `stop` cho việc dừng hằng ngày. Lệnh `down -v` sẽ xóa dữ liệu trong volume của project.
 
 Trước khi chuyển máy hoặc cập nhật lớn, sao lưu PostgreSQL và giữ bản sao riêng của kho tin, trạng thái Telegram, dữ liệu Prefect, kho BCTC và khóa mã hóa tương ứng. Cùng tên project trên máy mới chỉ tạo các volume mới trên máy đó. Nếu mục tiêu là cài mới với dữ liệu trực tiếp, thực hiện từ mục 1 để bộ thu tự nạp. [Thử khôi phục PostgreSQL trong project riêng](infra/compose/README.md#thử-khôi-phục-postgresql)
 
@@ -444,15 +455,6 @@ docker compose --env-file .env.stack logs --tail 80 api frontend admin-api admin
 docker compose --env-file .env.stack logs --tail 80 rss-worker searxng prefect financial-etl telegram
 ```
 
-### 8.3. Kiểm tra trước khi bàn giao
-
-- [ ] Ghi commit hoặc định danh của bản nguồn chốt. Bàn giao đủ ba thư mục BCTC và bản băm của các gói ZIP nếu có.
-- [ ] Web, API, PostgreSQL và Admin khởi động thành công. Đăng nhập thử một tài khoản Web và một tài khoản Admin. Admin có đủ ba mục ETL.
-- [ ] Market báo live, có phiên đã công bố và tra đúng một mã. News có biên nhận thu thật và mở đúng một link bài gốc.
-- [ ] Prefect hiện lịch kế tiếp. Mở được PDF trong kho BCTC và đối chiếu một câu hỏi với đúng trang.
-- [ ] Bot phản hồi `/start`. Nếu demo danh mục hoặc đi từ điện thoại, kiểm thêm `/portfolio` và mở PDF, biểu đồ trên đúng thiết bị sẽ dùng.
-- [ ] Người nhận dùng khóa của họ. Giữ token bot, mật khẩu, khóa SSI, tệp tunnel và dữ liệu tài khoản riêng trên máy vận hành.
-
 ## 9. Chạy bằng Windows và WSL
 
 Cách này phù hợp khi phát triển trên Windows và dùng Ubuntu trong WSL để chạy backend. Cài WSL Ubuntu, Node.js từ 24 và pnpm 11. Nếu là bản clone mới, chạy `Setup.ps1` trước khi tự tạo `.env` để launcher chuẩn bị PostgreSQL cục bộ. Với máy đã có `.env`, Setup giữ nguyên cấu hình đó.
@@ -477,10 +479,9 @@ Admin chạy riêng. Dùng `.\Admin.ps1 -Local` để thiết lập mật khẩu
 | `data/` | Dữ liệu mẫu, manifest và bộ câu đánh giá News |
 | `infra/` | Cấu hình Docker Compose, image và SearxNG |
 | `scripts/` | Công cụ thiết lập, vận hành và kiểm thử |
-| `docs/` | Kiến trúc, hướng dẫn chuyên sâu, nghiệm thu và nghiên cứu |
-| `artifacts/`, `experiments/` | Vị trí cho kết quả kiểm thử và dữ liệu nghiên cứu cục bộ |
+| `docs/` | Kiến trúc và hướng dẫn chuyên sâu |
 
-Giữ `.env`, `.env.stack`, `.docker-data`, dữ liệu nhà cung cấp và kết quả tạo trên máy ở ngoài Git. Với một lượt đánh giá cần tái lập, lưu phiên bản dữ liệu, commit, cấu hình và seed nếu có.
+Giữ `.env`, `.env.stack`, `.docker-data`, dữ liệu nhà cung cấp và kết quả tạo trên máy ở ngoài Git.
 
 Chạy các lệnh sau trong môi trường phát triển riêng. Các bộ test không cần khóa dịch vụ.
 

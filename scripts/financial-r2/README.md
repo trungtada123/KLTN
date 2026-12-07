@@ -77,7 +77,6 @@ Lệnh dừng chỉ dừng frontend/backend do chính launcher ghi nhận, gồm
 - Lần đầu cần `worker` của gói `KLTN_BCTC_R2_20261107` tại đường dẫn `assets_release`. Bootstrap kiểm SHA-256 của đúng 7 assets đã đo, giải nén catalog có kiểm đường dẫn và manifest, rồi lưu ở `home` riêng. Các lần sau dùng bộ assets đã staged và xác minh lại, không cần dùng source ứng dụng trong gói exports.
 - Launcher bật các cờ BCTC, `QUERY_MIXED_FINANCIAL_ENABLED` và `FINANCIAL_REPORTS_TARGETED_RETRY` theo chế độ BCTC. Exact index được kiểm bằng hash và đối chiếu manifest nguồn.
 - Khóa BCTC lấy theo thứ tự: `FINANCIAL_REPORTS_GEMINI_API_KEY` đã cấu hình, file riêng được `gemini_env` trỏ tới, rồi khóa Gemini của Settings gốc. JSON và source không chứa khóa. Đặt `gemini_env: null` nếu muốn chỉ dùng khóa trong cấu hình gốc.
-- Muốn luân phiên nhiều key cho cả backend và BCTC: điền các slot `GEMINI_POOL_KEY_1..5` và project trong `.env`, theo [hướng dẫn pool](../../docs/gemini-key-pool.md). Slot còn trống thì đường chạy cũ giữ nguyên. Không sửa assets R2 để thay key.
 - Pool đã kích hoạt dùng ngân sách từng câu và quota project/model bền vững;
   worker không tự hết hạn sau 90 phút mở ứng dụng hoặc 100 lượt của phiên
   nghiên cứu. Phiên làm rõ của từng người dùng vẫn có thời hạn riêng.

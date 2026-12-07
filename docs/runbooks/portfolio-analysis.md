@@ -18,7 +18,7 @@ Kết nối SSI cần `SSI_LIVE_ENABLED=true`, `CREDENTIAL_ENCRYPTION_KEY` và c
 
 Phiên hiện tại gắn với trình duyệt. Hết phiên hoặc đổi trình duyệt cần kết nối lại SSI. Nút **Kết thúc phiên riêng** thu hồi quyền của cookie cũ, xóa lựa chọn và trạng thái riêng trên giao diện. Lưu bản chụp vẫn theo chủ sở hữu phiên. Khả năng khôi phục danh mục qua nhiều thiết bị phụ thuộc một luồng đăng nhập tiếp theo. [Quyết định kiến trúc](../architecture/adr/0006-portfolio-private-browser-session.md)
 
-Gemini dùng cấu hình và key pool sẵn có. `LLM_ENABLED` và thông tin model được cấu hình theo [hướng dẫn key pool](../gemini-key-pool.md). Bộ câu hỏi có giới hạn lượt/phút. Khi đánh giá liên tục, điều tiết theo cửa sổ 60 giây và lưu riêng lỗi dịch vụ với lỗi hiểu ý. Danh mục nguồn, số tài khoản, số dư và kết quả tính được giữ ở backend. Câu chứa dữ liệu tài khoản hoặc số liệu riêng được hướng sang lựa chọn trên giao diện.
+Gemini dùng khóa API và model được cấu hình ở backend. Khi đánh giá nhiều lượt, theo dõi hạn mức của dự án cấp khóa và lưu riêng lỗi dịch vụ với lỗi hiểu ý. Danh mục nguồn, số tài khoản, số dư và kết quả tính được giữ ở backend. Câu chứa dữ liệu tài khoản hoặc số liệu riêng được hướng sang lựa chọn trên giao diện.
 
 ## Kiểm dữ liệu thật cùng chủ tài khoản
 

@@ -125,7 +125,7 @@ tách biệt, không backdate dữ liệu vừa thu để dùng cho mốc quá k
 ## Kiểm thử không gọi mạng
 
 ```powershell
-wsl -d FinAgentFinalV1 -u root -- /root/.local/finagent-kltn-runtime/host-venv/bin/python /mnt/d/KLTN/backend/scripts/check_gemini_pool.py backend/tests/unit/test_news_worker.py backend/tests/unit/test_news_worker_cycle.py backend/tests/unit/test_news_ingestion.py
+uv run --project backend --extra dev --extra news python backend/scripts/run_offline_tests.py backend/tests/unit/test_news_worker.py backend/tests/unit/test_news_worker_cycle.py backend/tests/unit/test_news_ingestion.py
 ```
 
 Lệnh kiểm sử dụng fixture và collector giả, không phải hai lượt thu RSS thật.
