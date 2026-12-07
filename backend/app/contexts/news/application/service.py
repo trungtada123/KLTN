@@ -248,6 +248,11 @@ def _quote_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
+def source_quote_spans(document: NewsDocument) -> list[tuple[int, int, str]]:
+    """Keep exact retained spans and omit embedded recommendation cards."""
+    return [span for span in _quote_spans(document.text) if not is_related_story_span(span[2])]
+
+
 def _trusted_event_fields(
     document: NewsDocument, question: NewsQuery | str = "",
 ) -> dict[str, object]:
@@ -381,6 +386,7 @@ def _select_quotes(
     *,
     limit: int = 3,
     requested_detail_offsets: set[int] | None = None,
+    semantic_offsets: tuple[int, ...] = (),
 ) -> list[tuple[int, int, str]]:
     """Select a few distinct exact source sentences to give synthesis context."""
     if limit < 1:
@@ -388,7 +394,7 @@ def _select_quotes(
     # Keep offsets against the immutable retained text, but exclude isolated
     # date-prefixed recommendation cards embedded between an article's lead and
     # body. The body after those cards remains eligible for exact quotation.
-    spans = [span for span in _quote_spans(document.text) if not is_related_story_span(span[2])]
+    spans = source_quote_spans(document)
     focus = query_news_focus(query)
     focused = bool(focus.required_phrases or focus.verification and focus.subject_groups)
     semantic_passages = (
@@ -486,6 +492,19 @@ def _select_quotes(
         spans = [span for span in spans if "category" in detail_matches.get(span[0], ())]
     if not spans:
         return []
+    if (
+        semantic_passages and semantic_offsets
+        and document.event_status not in {"cancelled", "retracted"}
+    ):
+        allowed = {span[0]: span for span in spans}
+        preferred = [allowed[offset] for offset in semantic_offsets if offset in allowed][:limit]
+        covered = {key for span in preferred for key in target_matches.get(span[0], ())}
+        if preferred and set(requirements).issubset(covered):
+            if requested_detail_offsets is not None:
+                requested_detail_offsets.update(
+                    span[0] for span in preferred if detail_matches.get(span[0])
+                )
+            return preferred
     question_text = _fold(query.question).replace("đ", "d")
     if not (requirements or semantic_passages and details) and re.search(
         r"\b(?:ai|ten gi|khi nao|bao nhieu|the nao|ra sao|hieu luc|nguoi nao)\b", question_text,
@@ -1557,6 +1576,7 @@ class NewsService:
         proof_ids = set(prior_proofs.values()) if prior_proofs is not None else set()
         claims: list[NewsClaim] = []
         detail_claim_ids: set[str] = set()
+        quote_offsets = getattr(self.ranker, "quote_offsets", {})
         requirements = (
             () if query.compare_previous or prior_proofs is not None
             else coverage_requirements(query.question)
@@ -1592,6 +1612,7 @@ class NewsService:
             else:
                 selected_quotes = _select_quotes(
                     document, query, limit=quote_limit, requested_detail_offsets=detail_offsets,
+                    semantic_offsets=quote_offsets.get(document.id, ()),
                 )
             for span_ordinal, selected in enumerate(selected_quotes):
                 claim = _make_claim(

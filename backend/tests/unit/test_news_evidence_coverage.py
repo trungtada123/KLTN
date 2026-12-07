@@ -18,6 +18,14 @@ from app.contexts.query.application.news_synthesis import synthesize_news_result
 from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
 
 
+def test_background_event_does_not_create_an_unrequested_dividend_amount():
+    question = "Trong 30 ngày qua, sau khi chia cổ tức, vốn của doanh nghiệp lên mức nào?"
+    assert "dividend_amount" not in coverage_requirements(question)
+    assert "dividend_amount" in coverage_requirements(
+        "Sau khi điều chỉnh kế hoạch, công ty chia cổ tức bao nhiêu?"
+    )
+
+
 def test_loan_amount_requires_evidence_for_the_requested_loan():
     question = "Theo bài đăng ngày 5 tháng 4 năm 2026, khoản vay hợp vốn trị giá bao nhiêu?"
     current = "Doanh nghiệp hoàn tất khoản vay hợp vốn quốc tế trị giá 2,75 tỷ USD."
