@@ -14,6 +14,7 @@ from app.contexts.query.infrastructure.query_interpreter import (
     _ground_report_content_tasks,
     _ground_opening_report_dates,
     _interpreted_plan,
+    _preserve_quarter_and_year_to_date,
     _schema_error_summary,
     interpret_question,
     interpreter_context,
@@ -47,6 +48,30 @@ def test_broad_financial_report_questions_use_overview_without_changing_the_requ
     [result] = _ground_report_content_tasks(plan).tasks
     assert result.operation == expected
     assert result.time_scope.date.isoformat() == "2025-06-30"
+
+
+@pytest.mark.parametrize(("question", "starts"), [
+    ("Trong BCTC quý II/2025 của BBB, doanh thu thuần quý II/2025 và lũy kế 6 tháng 2025 là bao nhiêu?",
+     ["2025-04-01", "2025-01-01"]),
+    ("Doanh thu thuần lũy kế 6 tháng đầu năm 2025 và riêng quý II năm 2025 của BBB là bao nhiêu?",
+     ["2025-01-01", "2025-04-01"]),
+    ("Theo BCTC quý II/2025 của BBB, doanh thu thuần lũy kế 6 tháng 2025 là bao nhiêu?", []),
+    ("Doanh thu thuần quý II/2025 và lũy kế 9 tháng 2025 của BBB là bao nhiêu?", []),
+    ("Doanh thu thuần quý II/2025 so với lũy kế 6 tháng 2025 của BBB chênh lệch bao nhiêu?", []),
+])
+def test_explicit_quarter_and_ytd_survive_a_single_period_model_plan(question, starts):
+    plan = QueryPlan(original_question=question, action="execute", tasks=[{
+        "task_id": "q", "service": "financial", "operation": "lookup", "metrics": ["net_revenue"],
+        "interpreted_question": question, "entities": [{"mention": "BBB", "ticker": "BBB"}],
+        "time_scope": {"kind": "date_range", "start": "2025-04-01", "end": "2025-06-30"},
+        "constraints": {"document_id": "report-bbb", "scope": "consolidated"},
+    }])
+    _preserve_quarter_and_year_to_date(plan)
+    [result] = plan.tasks
+    assert [period.start.isoformat() for period in result.time_scope.intervals] == starts
+    assert all(period.end.isoformat() == "2025-06-30" for period in result.time_scope.intervals)
+    assert result.constraints.document_id == "report-bbb"
+    assert result.constraints.scope == "consolidated"
 
 
 def _news_with_proposed_source_mode(question):

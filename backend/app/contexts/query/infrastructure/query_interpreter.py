@@ -480,6 +480,9 @@ Financial operations: lookup tra một hoặc nhiều chỉ tiêu đã nêu; rep
 lấy các chỉ tiêu chính đã xác minh của một BCTC khi người dùng hỏi tổng quan,
 thông tin cơ bản hoặc tóm tắt cả báo cáo mà không nêu chỉ tiêu cụ thể. Với
 report_overview, để metrics rỗng và giữ kỳ/phạm vi hoặc PDF được chọn.
+Khi người dùng hỏi riêng một quý và lũy kế cùng năm cho một chỉ tiêu,
+giữ cả hai khoảng thời gian, mỗi khoảng có ngày bắt đầu và kết thúc riêng.
+Kỳ báo cáo dùng để chọn PDF không thay cho phạm vi của từng cột số liệu.
 narrative đọc chính sách, phương pháp, việc công bố và lý do trong PDF;
 calculate tính; compare đối chiếu. Không dùng
 Market fundamental cho lợi nhuận kế toán. Metrics giữ đủ tên chỉ tiêu được hỏi,
@@ -3437,6 +3440,7 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     plan = _keep_rate_unit_on_calculation(plan)
     plan = _apply_report_edition_directive(plan, documents)
     plan = _ground_report_content_tasks(plan)
+    _preserve_quarter_and_year_to_date(plan)
     _normalize_financial_sources(plan, documents)
     plan = _bind_balance_column_followup(plan, context)
     plan = bind_explicit_catalog_metrics(plan, context)
@@ -3906,9 +3910,54 @@ _COMBINED_EXPENSES = re.compile(
 )
 _HALF_YEAR = re.compile(r"\b(?:nua dau|sau thang dau|6 thang dau) (?:nam )?(20\d{2})\b")
 _QUARTER_YEAR = re.compile(r"\bquy (iv|iii|ii|i|[1-4]) (?:nam )?(20\d{2})\b")
+_YTD_YEAR = re.compile(r"\bluy ke (\d{1,2}) thang (?:dau )?(?:nam )?(20\d{2})\b")
 _COMBINED_PRIOR_YEAR = re.compile(
     r"\b(?:cung (?:quy|ky)|(?:so voi|doi chieu) nam) (?:nam )?(20\d{2})\b"
 )
+
+
+def _preserve_quarter_and_year_to_date(plan: QueryPlan) -> None:
+    """Keep both explicit periods when a scalar plan lost one coordinated column."""
+    tasks = [task for task in plan.tasks if task.service == "financial"]
+    if plan.action != "execute" or len(tasks) != 1:
+        return
+    task = tasks[0]
+    if (
+        task.operation != "lookup" or len(task.metrics) != 1 or task.time_scope.intervals
+        or task.aggregation != "none" or task.parameters.formula
+        or task.parameters.comparison != "none" or task.constraints.column or task.depends_on
+    ):
+        return
+    words = _fold(plan.original_question)
+    if re.search(r"\b(?:so voi|chenh lech|ty le|ty trong|tang bao nhieu|giam bao nhieu)\b", words):
+        return
+    matches = []
+    for quarter in _QUARTER_YEAR.finditer(words):
+        for ytd in _YTD_YEAR.finditer(words):
+            first, second = sorted((quarter, ytd), key=lambda match: match.start())
+            if re.fullmatch(r" (?:va|voi) (?:so lieu )?(?:rieng )?", words[first.end():second.start()]):
+                matches.append((quarter, ytd))
+    if len(matches) != 1:
+        return
+    quarter, ytd = matches[0]
+    ordinal, year = quarter.groups()
+    month = 3 * (int(ordinal) if ordinal.isdigit() else {"i": 1, "ii": 2, "iii": 3, "iv": 4}[ordinal])
+    if month != int(ytd[1]) or year != ytd[2] or month == 3:
+        return
+    year = int(year)
+    end = date(year, month, monthrange(year, month)[1])
+    periods = [
+        (quarter.start(), date(year, month - 2, 1)),
+        (ytd.start(), date(year, 1, 1)),
+    ]
+    task.time_scope = TimeScope(
+        kind="comparison",
+        intervals=[TimeInterval(start=start, end=end) for _, start in sorted(periods)],
+    )
+    task.field_provenance = [
+        item for item in task.field_provenance
+        if item.field != "time_scope" and not item.field.startswith("time_scope.")
+    ] + [FieldProvenance(field="time_scope", source="explicit_user", evidence=plan.original_question[:400])]
 
 
 def _combined_comparison_periods(words: str) -> tuple[tuple[date, date], ...]:
