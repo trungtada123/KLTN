@@ -46,7 +46,9 @@ async def test_gemini_only_receives_projected_symbols_and_requested_weights(monk
 
     async def generate(_instructions, data, *_args, **_kwargs):
         assert data["portfolio"] == {
-            "positions": [{"ticker": "HPG", "weight_percent": "42.67"}], "truncated": False,
+            "scope": "all",
+            "positions": [{"ticker": "HPG", "weight_percent": "42.67"}],
+            "truncated": False,
         }
         assert all(secret not in str(data) for secret in ("987654", "1234", "5656"))
         return '{"answer":"HPG chiếm 42,67% phần cổ phiếu."}'
@@ -58,6 +60,55 @@ async def test_gemini_only_receives_projected_symbols_and_requested_weights(monk
         "Mã nào cần quan tâm?", "owner", context, news={}, public_answer="",
     )
     assert answer and "42,67%" in answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "ticker", "expected"),
+    [("top", None, "MBB"), ("all", None, "MBB"), ("ticker", "VNM", "VNM")],
+)
+async def test_standalone_allocation_returns_computed_result_without_model_summary(
+    monkeypatch, scope, ticker, expected,
+):
+    holdings = [
+        {"ticker": "MBB", "weight": "0.72", "quantity": "300"},
+        {"ticker": "VNM", "weight": "0.28", "quantity": "100"},
+    ]
+    analysis = {
+        "status": "complete", "top_holding": holdings[0], "holdings": holdings,
+        "market_value": "5000000", "valuation_units_status": "verified",
+    }
+
+    class Vault:
+        def latest_authenticated_session_id(self, *_args):
+            return "test-session"
+
+    async def overview(*_args):
+        return {"snapshot": {}}
+
+    async def plan(*_args):
+        return PortfolioChatPlan(status="ready", scope=scope, ticker=ticker, intents=["allocation"])
+
+    async def synthesis(*_args, **_kwargs):
+        pytest.fail("The model saw a projected list and could infer an incorrect holding count.")
+
+    monkeypatch.setattr(query, "_analysis_overview", overview)
+    monkeypatch.setattr(query, "analyze_portfolio", lambda _overview: analysis)
+    monkeypatch.setattr(query, "plan_portfolio_chat", plan)
+    monkeypatch.setattr(query, "portfolio_ai_allowed", lambda *_args: True)
+    monkeypatch.setattr(query, "synthesize_portfolio_chat", synthesis)
+    result = await query._execute_portfolio_chat(
+        query.QueryRequest(
+            question="Mã nào có tỷ trọng lớn nhất trong phần cổ phiếu?",
+            conversation_id=uuid4(),
+            options=query.QueryOptions(portfolio_account="test-cash"),
+        ),
+        Vault(), None, None, ConversationOwner.from_credentials(None, "owner-id"), "turn", None,
+    )
+
+    assert result.status == "success"
+    assert expected in result.portfolio["answer"]
+    assert "insight" not in result.portfolio
 
 
 def test_rebalance_uses_holdings_and_user_target():
@@ -138,7 +189,10 @@ async def test_mixed_question_keeps_private_facts_and_raw_text_outside_public_pl
         return {"snapshot": {"cash": "987654321"}}
 
     def analyze(_snapshot):
-        return {"holdings": [{"ticker": "HPG", "weight": "0.42"}]}
+        return {"holdings": [
+            {"ticker": "HPG", "weight": "0.42", "quantity": "20"},
+            {"ticker": "MBB", "weight": "0.58", "quantity": "10"},
+        ]}
 
     async def public_plan(request, *args, isolated):
         assert isolated
@@ -162,6 +216,16 @@ async def test_mixed_question_keeps_private_facts_and_raw_text_outside_public_pl
             intents=["allocation"], market_metric="close",
         )
 
+    async def synthesis(_question, _user_id, context, *, news, public_answer):
+        assert context == {
+            "scope": "ticker", "positions": [{"ticker": "HPG", "weight_percent": "42.00"}],
+            "truncated": False,
+        }
+        assert not news
+        assert public_answer == "Giá đóng cửa HPG."
+        return "HPG chiếm 42% giá trị phần cổ phiếu."
+
+    monkeypatch.setattr(query, "synthesize_portfolio_chat", synthesis)
     monkeypatch.setattr(query, "_analysis_overview", load_portfolio)
     monkeypatch.setattr(query, "analyze_portfolio", analyze)
     monkeypatch.setattr(query, "_execute_owned_plan", public_plan)
@@ -180,4 +244,5 @@ async def test_mixed_question_keeps_private_facts_and_raw_text_outside_public_pl
     assert result.status == "success"
     assert result.portfolio["source"] == "live"
     assert "42,00%" in result.portfolio["answer"]
+    assert result.portfolio["insight"] == "HPG chiếm 42% giá trị phần cổ phiếu."
     assert selection not in result.model_dump_json()

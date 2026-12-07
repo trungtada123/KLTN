@@ -20,6 +20,10 @@ _INSIGHT_SCHEMA = {
 }
 _PROMPT = """Trả lời trực tiếp bằng tiếng Việt, trong 1–3 đoạn ngắn, từ dữ kiện kèm theo.
 Người dùng Astro Fi đã bật dùng danh mục. Mã và tỷ trọng chỉ mô tả phần cổ phiếu đang nắm.
+Trường scope cho biết phạm vi dữ kiện. top chỉ cung cấp mã có tỷ trọng lớn nhất, ticker chỉ
+cung cấp mã đang được hỏi, và all cung cấp các mã được giữ lại trong giới hạn dữ liệu.
+Không dùng số mục trong positions để kết luận danh mục có bao nhiêu mã hoặc chỉ có một mã,
+kể cả khi truncated là false. Chỉ mô tả những mã được cung cấp.
 Hãy kết nối dữ kiện công khai với danh mục để giải thích điều đáng chú ý đối với người hỏi.
 Dùng tỷ trọng thực có trong dữ liệu khi hữu ích, không suy ra số dư, giá vốn hoặc số lượng.
 Chỉ nêu số liệu, sự kiện và kết luận có căn cứ trong input. Không suy diễn nhân quả hoặc dự báo giá.
@@ -54,7 +58,7 @@ def portfolio_model_context(
         positions.append(fact)
     if include_weights:
         positions.sort(key=lambda fact: Decimal(fact.get("weight_percent", "-1")), reverse=True)
-    return {"positions": positions[:30], "truncated": len(positions) > 30}
+    return {"scope": plan.scope, "positions": positions[:30], "truncated": len(positions) > 30}
 
 
 async def synthesize_portfolio_chat(
