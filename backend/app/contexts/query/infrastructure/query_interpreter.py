@@ -59,7 +59,11 @@ from app.integrations.financial_explicit_intent import (
 from app.integrations.financial_publication_validator import metric_names, qualified_asset_metric, table_matches
 from app.integrations.financial_publication_validator import unit_name as financial_unit_name
 from app.integrations.financial_report_selection import fold as _fold_source_text
-from app.integrations.financial_report_selection import has_requested_scope, requested_edition_dates
+from app.integrations.financial_report_selection import (
+    describe_requested_report_edition,
+    has_requested_scope,
+    requested_edition_dates,
+)
 from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -633,6 +637,11 @@ Với ratio, percent_of_total và loss_margin, chỉ tiêu khác nhau nhưng cù
 và cùng ràng buộc nguồn có thể nằm trong cùng task với metrics và operands.
 Nếu từng chỉ tiêu hoặc kỳ có ràng buộc riêng, dùng lookup phụ thuộc, mỗi ô
 đúng một task và operands chứa task_id theo đúng thứ tự.
+Khi so cùng chỉ tiêu qua hai kỳ và người dùng chưa chọn hoặc chỉ định PDF,
+để document_id=null ở task so sánh và lookup phụ thuộc. Kỳ xác định ô cần tra,
+không tự khóa vào một phiên bản. Giữ ràng buộc PDF nếu người dùng chỉ định nguồn.
+Với chỉ tiêu tại một thời điểm, “cùng quý năm ngoái” là ngày cuối quý tương ứng
+của năm liền trước, không phải ngày cuối năm.
 Nếu người dùng hỏi giả định một khoản đã giảm thì khoản khác có giảm theo
 không, đối chiếu hai kỳ cho mỗi khoản và trả lời theo dấu của từng chênh lệch.
 "Tiền có đủ trả hết nợ ngắn hạn không, thiếu bao nhiêu" là một phép trừ hai
@@ -1380,6 +1389,79 @@ def _normalize_financial_sources(plan: QueryPlan, documents: Mapping[str, Mappin
             for item in task.field_provenance
             if item.field != "constraints.table" or not has_scope_provenance
         ]
+
+
+def _release_catalog_comparison_pin(task, original, documents, *, comparison_lookup=False):
+    """A PDF inferred from the catalog is not a constraint on both requested periods."""
+    if (
+        task.service != "financial" or len(task.metrics) != 1 or not task.constraints.document_id
+        or task.depends_on or not (
+            comparison_lookup or task.operation in {"compare", "calculate"}
+            and len(task.time_scope.intervals) == 2
+        )
+    ):
+        return
+    if not comparison_lookup:
+        first, second = task.time_scope.intervals
+        if (first.date is None) != (second.date is None) or (first.date or first.end) == (second.date or second.end):
+            return
+    pins = [item for item in task.field_provenance if item.field in {"document_id", "constraints.document_id"}]
+    if any(item.source != "verified_catalog" for item in pins):
+        return
+    document = documents[task.constraints.document_id]
+    if (
+        task.constraints.document_id in original or describe_requested_report_edition([document], original)
+        or re.search(
+            r"\b(?:bao cao|bctc|pdf|tep) nay\b|"
+            r"\b(?:cung (?:mot )?|chi trong (?:mot )?|(?:ca )?(?:hai|2) )(?:bao cao|bctc|pdf|tep)\b|"
+            r"\b(?:theo|trong|tu) (?:bctc|bao cao(?: tai chinh)?) (?:rieng|hop nhat|cong ty me)\b",
+            _fold(original),
+        )
+    ):
+        return
+    task.constraints.document_id = None
+    task.field_provenance = [item for item in task.field_provenance if item not in pins]
+
+
+def _ground_same_quarter_end(plan):
+    """Keep the expressly requested prior-year quarter close in point-in-time comparisons."""
+    words = _fold(plan.original_question)
+    if (
+        len(set(_CALENDAR_YEAR.findall(words))) != 1
+        or "cuoi nam" in words
+        or not re.search(r"\b(?:cung (?:quy|ky)|(?:quy|ky) (?:do|ay)) nam (?:truoc|ngoai)\b", words)
+    ):
+        return
+    quarters = set(_QUARTER_YEAR.findall(words))
+    if len(quarters) != 1:
+        return
+    (ordinal, year), = quarters
+    month = 3 * (int(ordinal) if ordinal.isdigit() else {"i": 1, "ii": 2, "iii": 3, "iv": 4}[ordinal])
+    current = date(int(year), month, monthrange(int(year), month)[1])
+    prior = current.replace(year=current.year - 1)
+    for task in plan.tasks:
+        intervals = task.time_scope.intervals
+        if (
+            task.service != "financial" or task.operation not in {"compare", "calculate"}
+            or task.depends_on or len(task.metrics) != 1 or len(intervals) != 2
+            or not all(item.date for item in intervals) or current not in {item.date for item in intervals}
+        ):
+            continue
+        old = next((item for item in intervals if item.date.year == prior.year), None)
+        if old is None or old.date == prior:
+            continue
+        order = task.parameters.operands
+        if order and set(order) != {current.isoformat(), old.date.isoformat()}:
+            continue
+        task.time_scope = task.time_scope.model_copy(update={"intervals": [
+            TimeInterval(date=prior) if item is old else item for item in intervals
+        ]})
+        task.parameters.operands = [prior.isoformat() if operand == old.date.isoformat() else operand
+                                    for operand in order]
+        task.field_provenance = [
+            item for item in task.field_provenance
+            if item.field != "time_scope" and not item.field.startswith("time_scope.")
+        ] + [FieldProvenance(field="time_scope", source="explicit_user", evidence=plan.original_question[:400])]
 
 
 def _bind_balance_column_followup(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
@@ -3201,6 +3283,17 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     _ground_report_scope_followup(plan, context, documents, catalog)
     _ground_financial_note_sections(plan, history_text)
     recent_note = _bind_recent_note_report(plan, context, documents, catalog)
+    by_task_id = {task.task_id: task for task in plan.tasks}
+    comparison_lookups = {
+        identity
+        for task in plan.tasks
+        if task.service == "financial" and task.operation == "calculate"
+        and task.parameters.formula in {"percent_change", "subtract"}
+        and len(task.depends_on) == len(task.time_scope.intervals) == 2 and len(task.metrics) == 1
+        for identity in task.depends_on
+        if (source := by_task_id[identity]).service == "financial" and source.operation == "lookup"
+        and source.metrics == task.metrics and source.time_scope.kind in {"date", "date_range"}
+    }
     for task in plan.tasks:
         for entity in task.entities:
             wrong_id = entity.entity_id and entity.entity_id not in by_id
@@ -3290,6 +3383,10 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
                 raise InterpretationError("Unresolved entity mention was not supplied by the user")
         if task.constraints.document_id and task.constraints.document_id not in documents:
             raise InterpretationError("Unknown document ID")
+        if not selected:
+            _release_catalog_comparison_pin(
+                task, original, documents, comparison_lookup=task.task_id in comparison_lookups,
+            )
         if task.service == "financial" and task.metrics and task.constraints.exclude == []:
             words = _fold(original)
             for item in task.field_provenance:
@@ -3432,6 +3529,7 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     plan = _bind_percentage_point_difference(plan)
     plan = _bind_growth_window_comparison(plan)
     plan = _preserve_financial_calculation_terms(plan)
+    _ground_same_quarter_end(plan)
     plan = _ground_financial_comparisons(plan)
     plan = _drop_redundant_financial_direction_lookup(plan)
     plan = _bind_capital_disclosure_total(plan)

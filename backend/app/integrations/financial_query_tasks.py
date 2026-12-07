@@ -103,6 +103,9 @@ _STATUS = {
 _UNIT_SCALE = {"vnd": Decimal(1), "million_vnd": Decimal(1000000)}
 _UNIT_LABEL = {"vnd": "đồng", "million_vnd": "triệu đồng"}
 _RATE_FORMULAS = {"ratio", "percent_change", "percent_of_total", "loss_margin"}
+_AMOUNT_CHANGE_REQUEST = re.compile(
+    r"\b(?:so tien|bang tien|bao nhieu (?:tien|(?:trieu |ty )?dong)|tuyet doi)\b"
+)
 _REPORT_SCOPE_LABEL = {"combined": "tổng hợp", "consolidated": "hợp nhất", "separate": "riêng"}
 _OVERVIEW_METRICS = (
     ("statement_of_financial_position", "Tổng tài sản"),
@@ -379,6 +382,27 @@ def _bind_document(
             if _edition_end(reports, doc) == newest_requested_end
         ]
         if same_edition:
+            if task.operation == "lookup" and len(same_edition) == 1 and len(task.metrics) == 1:
+                edition = same_edition[0]
+                scope = edition.get("catalog_scope") or edition.get("report_scope")
+                if scope in {"separate", "consolidated"}:
+                    def matching_cells(candidate):
+                        entry = _registered_entry(reports, candidate)
+                        rows = _candidate_rows(reports, task, candidate, entry)
+                        return preferred_candidates(task, rows, printed_names=True)
+
+                    # A later report can print a verified comparative cell that its
+                    # original edition did not index. Keep any explicit edition filter.
+                    if not matching_cells(edition):
+                        alternatives = [
+                            candidate for candidate in eligible if candidate is not edition
+                            and (candidate_end := _edition_end(reports, candidate))
+                            and newest_requested_end < candidate_end <= (as_of or date.today())
+                            and len(cells := matching_cells(candidate)) == 1
+                            and cells[0].get("scope") == scope
+                        ]
+                        if len(alternatives) == 1:
+                            return alternatives[0], ""
             eligible = same_edition
     if len(eligible) == 1:
         return eligible[0], ""
@@ -1079,7 +1103,7 @@ def _grouped_calculation(task: QueryTask, proofs: list[Mapping]) -> tuple[list[s
                        "value": str(change)}
 
 
-def _publish_verified_set(task, public, targets, proofs, arithmetic):
+def _publish_verified_set(task, public, targets, proofs, arithmetic, *, include_amount_change=False):
     """Publish every requested cell and only contract-defined arithmetic."""
     preserved = []
     if task.operation in {"narrative", "explain", "general"}:
@@ -1090,7 +1114,7 @@ def _publish_verified_set(task, public, targets, proofs, arithmetic):
     answers, citations = [], []
     show_change = (
         task.operation == "compare" and task.parameters.comparison == "percent_change"
-        and task.parameters.baseline == "comparison_interval"
+        and (task.parameters.baseline == "comparison_interval" or include_amount_change)
     )
     detail = (task.operation == "lookup" and len(proofs) == 1
               or task.operation == "compare" and task.parameters.comparison == "side_by_side"
@@ -1113,6 +1137,8 @@ def _publish_verified_set(task, public, targets, proofs, arithmetic):
         calculated = arithmetic(QueryTask.model_validate(value), proofs)
         if show_change:
             value["parameters"]["formula"] = "subtract"
+            if _unit(value["constraints"]["unit"]) not in _UNIT_SCALE:
+                value["constraints"]["unit"] = None
             change = arithmetic(QueryTask.model_validate(value), proofs)
             if change is None or change[1] is None:
                 return False
@@ -1384,7 +1410,7 @@ class FinancialTaskExecutor:
                     dataset_snapshot_id="financial_report",
                 )
             if task.operation == "compare" and (targets := _numeric_targets(task)):
-                self._lookup_operands(targets, document, limit, stopped, inputs)
+                self._lookup_comparison_operands(task, targets, document, limit, stopped, inputs)
                 return self._compare(task, targets, inputs)
             if (
                 task.operation == "lookup" and task.time_scope.kind == "unspecified"
@@ -2046,7 +2072,7 @@ class FinancialTaskExecutor:
             return None
         return self._publish_lookup(task, document, candidates[0]["source_id"], catalog=True)
 
-    def _lookup_operands(self, targets, document, limit, stopped, inputs):
+    def _lookup_operands(self, targets, document, limit, stopped, inputs, *, exact_operand=False):
         for target in targets:
             if stopped.is_set() or monotonic() >= limit:
                 if not stopped.is_set():
@@ -2055,7 +2081,7 @@ class FinancialTaskExecutor:
                     ))
                 break
             try:
-                result = self._lookup(target, document)
+                result = self._lookup(target, document, exact_operand=exact_operand)
             except ReportError as error:
                 result = _report_failure(target, error)
             except _SOURCE_ERRORS:
@@ -2068,6 +2094,70 @@ class FinancialTaskExecutor:
     def _lookup_group(self, task, targets, document, limit, stopped, inputs):
         self._lookup_operands(targets, document, limit, stopped, inputs)
         return self._group_lookup_result(task, inputs, len(targets))
+
+    def _lookup_comparison_operands(self, task, targets, document, limit, stopped, inputs):
+        """Keep verified comparative columns; look up a missing period in its own edition."""
+        if (
+            task.constraints.document_id or len(targets) != 2 or len(task.metrics) != 1
+            or targets[0].time_scope.kind != targets[1].time_scope.kind
+        ):
+            self._lookup_operands(targets, document, limit, stopped, inputs)
+            return
+        periods = [target.time_scope.date or target.time_scope.end for target in targets]
+        if not all(periods) or periods[0] == periods[1]:
+            self._lookup_operands(targets, document, limit, stopped, inputs)
+            return
+
+        shared_entry = _registered_entry(self.reports, document) or {}
+        shared_scope = task.constraints.scope
+        if shared_scope == "unspecified":
+            shared_scope = document.get("catalog_scope") or document.get("report_scope")
+        if not shared_scope:
+            scopes = {row["scope"] for row in _rows(shared_entry) if row.get("scope")}
+            shared_scope = next(iter(scopes)) if len(scopes) == 1 else None
+        if not shared_scope:
+            self._lookup_operands(targets, document, limit, stopped, inputs)
+            return
+        documents, _ = _documents_for_task(self.reports, task, self.original_question)
+        for target, closing in zip(targets, periods, strict=True):
+            if stopped.is_set() or monotonic() >= limit:
+                self._lookup_operands([target], document, limit, stopped, inputs)
+                break
+            chosen = document
+            candidates = preferred_candidates(
+                target, _candidate_rows(self.reports, target, document, shared_entry),
+                printed_names=True,
+            )
+            if not candidates and closing <= self.as_of:
+                # Only another edition closing on this date may supply the missing operand.
+                # Passing the same target preserves the metric, exact interval, and source constraints.
+                choices = []
+                for candidate in documents:
+                    if candidate["document_id"] == document["document_id"]:
+                        continue
+                    if _edition_end(self.reports, candidate) != closing:
+                        continue
+                    if shared_scope in {"consolidated", "separate", "combined"} and (
+                        candidate.get("catalog_scope") or candidate.get("report_scope")
+                    ) not in {None, shared_scope}:
+                        continue
+                    entry = _registered_entry(self.reports, candidate)
+                    if entry is None:
+                        continue
+                    rows = preferred_candidates(
+                        target, _candidate_rows(self.reports, target, candidate, entry),
+                        printed_names=True,
+                    )
+                    if len(rows) == 1 and rows[0].get("scope") == shared_scope:
+                        choices.append(candidate)
+                if len(choices) == 1:
+                    chosen = choices[0]
+                elif choices:
+                    inputs.append(self._binding_failure(target, "financial_report_ambiguous"))
+                    continue
+            self._lookup_operands(
+                [target], chosen, limit, stopped, inputs, exact_operand=chosen is not document,
+            )
 
     def _lookup_latest_group(self, task, document, limit, stopped, inputs):
         closing = _edition_end(self.reports, document)
@@ -2121,6 +2211,9 @@ class FinancialTaskExecutor:
         aggregate = {"citations": [c for source in sources for c in source.get("citations", [])]}
         if len(proofs) == len(targets) and all(proofs) and _publish_verified_set(
             task, aggregate, targets, proofs, self._arithmetic,
+            include_amount_change=bool(_AMOUNT_CHANGE_REQUEST.search(
+                _fold(self.original_question or task.interpreted_question),
+            )),
         ):
             if any(item.field == "time_scope" and item.source == "verified_catalog" and item.evidence
                    for item in task.field_provenance):
@@ -2509,7 +2602,7 @@ class FinancialTaskExecutor:
                 return self._binding_failure(task, reason)
             if task.parameters.comparison == "equals":
                 self._bind_balance_equity(targets, document)
-            self._lookup_operands(targets, document, limit, stopped, inputs)
+            self._lookup_comparison_operands(task, targets, document, limit, stopped, inputs)
         proofs = [item.get("verified_numeric") for item in inputs]
         if len(proofs) == len(targets) and all(proofs):
             if result := self._calculation_result(task, inputs, proofs, task.parameters.operands):
@@ -2759,10 +2852,7 @@ class FinancialTaskExecutor:
         amount_change = None
         if (
             formula == "percent_change" and len(proofs) == 2
-            and re.search(
-                r"\b(?:so tien|bang tien|bao nhieu (?:tien|(?:trieu |ty )?dong)|tuyet doi)\b",
-                _fold(question),
-            )
+            and _AMOUNT_CHANGE_REQUEST.search(_fold(question))
         ):
             output_unit = task.constraints.unit if _unit(task.constraints.unit) in _UNIT_SCALE else None
             subtraction = task.model_copy(update={

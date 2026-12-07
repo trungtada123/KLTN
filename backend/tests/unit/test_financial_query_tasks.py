@@ -2012,3 +2012,64 @@ async def test_balance_identity_does_not_substitute_equity_subtotal_for_aggregat
     assert result["status"] == "partial" and "calculation" not in result
     assert [proof["row_code"] for proof in result["verified_numerics"]] == ["270", "300"]
     assert "Mã dòng: 400" in reports.calls[0][2]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "scope", "pinned", "should_complete"), [
+    ("compare", "separate", False, True),
+    ("calculate", "separate", False, True),
+    ("compare", "consolidated", False, False),
+    ("compare", "separate", True, False),
+])
+async def test_period_comparison_uses_only_compatible_verified_report_cells(
+    operation, scope, pinned, should_complete,
+):
+    current, prior = "2025-06-30", "2024-06-30"
+    columns = {
+        "label": "Tổng cộng tài sản", "duration_months": None, "statement": "statement_of_financial_position",
+        "heading": "Bảng cân đối kế toán",
+    }
+    current_cell = cell("current-assets", current, quote="1.200", code="280", **columns)
+    prior_cell = cell("prior-assets", prior, quote="1.000", code="270", scope=scope, **columns)
+    reports = Reports(rows=[])
+    reports.document.update(period_end=current, catalog_scope="separate")
+    older = {**reports.document, "document_id": "report-prior", "sha256": "b" * 64,
+             "period_end": prior, "catalog_scope": scope}
+    reports.documents.append(older)
+    reports._exact.documents[reports.document["document_id"]]["rows"] = [
+        current_cell, cell("opening-assets", "2024-12-31", quote="950", code="280", col=4, **columns),
+    ]
+    reports._exact.documents[older["document_id"]] = {"sha256": older["sha256"], "rows": [prior_cell]}
+
+    def publish(owner, document_id, source_id, **_options):
+        assert owner
+        row = next(row for row in reports._exact.documents[document_id]["rows"] if row["source_id"] == source_id)
+        return reports.public(source_id, row["quote"], document_id=document_id)
+
+    reports.answer_registered_cell = publish
+    reports.error = ReportError(503, "FINANCIAL_REPORT_WORKER_UNAVAILABLE")
+    request = task(
+        operation=operation, metrics=["total_assets"],
+        time_scope={"kind": "comparison", "intervals": [{"date": current}, {"date": prior}]},
+        parameters={"comparison": "percent_change", "operands": [current, prior],
+                    **({"formula": "percent_change"} if operation == "calculate" else {})},
+        constraints={"scope": "separate", "unit": "%",
+                     **({"document_id": reports.document["document_id"]} if pinned else {})},
+    )
+    question = "Tổng tài sản thay đổi bao nhiêu tiền và bao nhiêu phần trăm giữa hai kỳ?"
+    run = FinancialTaskExecutor(reports, "owned-conversation", monotonic() + 3, original_question=question)
+    result = await run(request, {})
+    if should_complete:
+        assert result["status"] == "complete"
+        calculation = result["calculation"]
+        assert calculation["value"] == "20.0"
+        assert calculation["absolute_change"] == {"value": "200", "unit": "vnd"}
+        assert [(p["source_id"], p["row_code"]) for p in calculation["operand_proofs"]] == [
+            ("current-assets", "280"), ("prior-assets", "270"),
+        ]
+        assert [turn["document_id"] for turn in result["source_turns"]] == [
+            reports.document["document_id"], older["document_id"],
+        ]
+        assert not reports.calls
+    else:
+        assert result["status"] == "partial"
+        assert "calculation" not in result
