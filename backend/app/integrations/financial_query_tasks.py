@@ -1673,7 +1673,7 @@ class FinancialTaskExecutor:
             for doc, resolved, row in candidates if
             (resolved.time_scope.date or resolved.time_scope.end) == latest
         }
-        if len(top) != 1 or len({row.get("scope") for _, _, row in candidates}) > 1:
+        if len(top) != 1:
             return _result(
                 task, "source_limited",
                 "Có nhiều ô hoặc phạm vi báo cáo phù hợp với chỉ tiêu này. "

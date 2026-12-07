@@ -222,6 +222,41 @@ async def test_latest_balance_sheet_totals_resolve_registered_rows(metric, expec
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_separate", [False, True])
+async def test_unspecified_latest_scope_is_only_ambiguous_at_the_newest_date(current_separate):
+    reports = Reports("BBB")
+    base = reports.document
+    older = {**base, "document_id": "separate-edition", "sha256": "b" * 64}
+    reports.documents = [older, base]
+    closing = "2026-09-30"
+    common = {
+        "label": "Hàng tồn kho", "code": "140", "duration_months": None,
+        "statement": "statement_of_financial_position",
+    }
+    reports._exact.documents = {
+        base["document_id"]: {"sha256": base["sha256"], "rows": [
+            cell("latest", closing, scope="consolidated", **common),
+        ]},
+        older["document_id"]: {"sha256": older["sha256"], "rows": [
+            cell("separate", closing if current_separate else "2025-06-30", scope="separate", **common),
+        ]},
+    }
+    reports.answer_registered_cell = lambda _owner, document_id, source_id, **_options: (
+        reports.public(source_id, document_id=document_id)
+    )
+    result = await executor(reports)(task(
+        ticker="BBB", time_scope={"kind": "latest_available"},
+        constraints={}, metrics=["inventory"], interpreted_question="Hàng tồn kho cuối kỳ",
+    ), {})
+    if current_separate:
+        assert result["warnings"] == ["financial_latest_source_ambiguous"]
+    else:
+        assert result["verified_numeric"]["source_id"] == "latest"
+        assert result["verified_numeric"]["scope"] == "consolidated"
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
 async def test_grouped_lookup_publishes_each_row_from_unpinned_current_edition():
     reports = Reports("BBB")
     doc = {**reports.document, "period": "Báo cáo hợp nhất quý 3 2026", "period_end": "2026-09-30"}
