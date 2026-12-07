@@ -4,7 +4,7 @@
 
 Astro Fi là hệ thống hỏi đáp về chứng khoán Việt Nam. Chat dùng dữ liệu giá SSI, tin đã lưu hoặc tìm trên web, và báo cáo tài chính để trả lời kèm nguồn. Người dùng có thể kiểm tra phiên giao dịch, mở bài báo gốc hoặc xem đúng trang PDF. Web và Telegram hỗ trợ xem danh mục SSI Cash sau khi người dùng liên kết tài khoản và xác thực.
 
-![Sơ đồ kiến trúc tổng quát Astro Fi](docs/architecture/system-architecture.png)
+![Sơ đồ kiến trúc tổng quát Astro Fi](docs/architecture/system-architecture.gif)
 
 Web và Telegram gọi API. API điều phối truy vấn giữa ba nhánh Thị trường, Tin tức và BCTC. Mỗi nhánh có luồng nạp riêng. Admin theo dõi tiến độ, lỗi và lịch chạy. Thiết lập bên dưới dùng xếp hạng tin theo ngữ nghĩa.
 
