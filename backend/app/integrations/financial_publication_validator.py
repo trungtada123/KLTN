@@ -480,9 +480,13 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             not table_matches("cash_flow", row) or not names & names_for(row.get("label", ""))
         ):
             return False
-        if names <= {"doanh thu thuan", "doanh_thu_thuan"} and "doanh thu thuan" in names and any(
-            re.fullmatch(r"doanh thu thuan (?:ve |tu )?(?:ban hang va )?cung cap dich vu", label)
-            for label in labels
+        if (
+            fold(requested) in {"doanh thu thuan", "doanh_thu_thuan", "net_revenue"}
+            and str(row.get("code")) == "10" and table_matches("income_statement", row)
+            and any(
+                re.fullmatch(r"doanh thu thuan (?:ve |tu )?(?:ban hang va )?cung cap dich vu", label)
+                for label in labels
+            )
         ):
             names |= labels
         if "gross_profit" in names and table_matches("income_statement", row):
