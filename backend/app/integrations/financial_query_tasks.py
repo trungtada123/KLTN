@@ -104,6 +104,13 @@ _UNIT_SCALE = {"vnd": Decimal(1), "million_vnd": Decimal(1000000)}
 _UNIT_LABEL = {"vnd": "đồng", "million_vnd": "triệu đồng"}
 _RATE_FORMULAS = {"ratio", "percent_change", "percent_of_total", "loss_margin"}
 _REPORT_SCOPE_LABEL = {"combined": "tổng hợp", "consolidated": "hợp nhất", "separate": "riêng"}
+_OVERVIEW_METRICS = (
+    ("statement_of_financial_position", "Tổng tài sản"),
+    ("statement_of_financial_position", "Nợ phải trả"),
+    ("income_statement", "Doanh thu thuần"),
+    ("income_statement", "Lợi nhuận sau thuế"),
+    ("cash_flow", "Lưu chuyển tiền thuần từ hoạt động kinh doanh"),
+)
 _VI_NUMBER_SEPARATORS = str.maketrans(",.", ".,")
 _SOURCE_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
 _EXPLICIT_FACTOR = re.compile(
@@ -289,7 +296,13 @@ def _documents_for_task(reports, task, original_question=None) -> tuple[list[dic
     explicit = task.constraints.document_id
     documents = _issuer_documents(reports, ticker, pinned_id=explicit)
     scope = task.constraints.scope
-    if scope != "unspecified":
+    if scope != "unspecified" and task.operation == "report_overview":
+        documents = [
+            doc for doc in documents if catalog_report_scope(
+                doc.get("period") or "", doc.get("report_scope"),
+            ) == scope
+        ]
+    elif scope != "unspecified":
         documents = [doc for doc in documents
                      if (doc.get("report_scope") == "combined") == (scope == "combined")]
     edition = filter_requested_report_editions(documents, original_question or "")
@@ -326,6 +339,7 @@ def _documents_for_task(reports, task, original_question=None) -> tuple[list[dic
 
 def _bind_document(
     reports: FinancialReports, task: QueryTask, original_question: str | None = None,
+    *, as_of: date | None = None,
 ) -> tuple[dict | None, str]:
     documents, error = _documents_for_task(reports, task, original_question)
     if error:
@@ -336,6 +350,19 @@ def _bind_document(
         and _document_supports(task, entry, document=document)
     ]
     ranges = _requested_ranges(task)
+    if task.operation == "report_overview":
+        ends = [(end, doc) for doc in eligible
+                if (end := _edition_end(reports, doc)) and end <= (as_of or date.today())]
+        if ranges:
+            requested_end = max(end for _, end in ranges)
+            eligible = [doc for end, doc in ends if end == requested_end]
+            if not eligible:
+                return None, "financial_report_edition_unavailable"
+        elif ends:
+            newest = max(end for end, _ in ends)
+            eligible = [doc for end, doc in ends if end == newest]
+        else:
+            eligible = []
     if len(eligible) > 1 and ranges:
         newest_requested_end = max(end for _, end in ranges)
         same_edition = [
@@ -1320,7 +1347,9 @@ class FinancialTaskExecutor:
                 and (len(task.metrics) == 1 or not task.metrics and task.constraints.row_code)
             ):
                 return self._lookup_latest(task, limit, stopped, inputs)
-            document, reason = _bind_document(self.reports, task, self.original_question)
+            document, reason = _bind_document(
+                self.reports, task, self.original_question, as_of=self.as_of,
+            )
             if document is None:
                 if (
                     reason in {
@@ -1333,6 +1362,8 @@ class FinancialTaskExecutor:
                 ):
                     return recovered
                 return self._binding_failure(task, reason)
+            if task.operation == "report_overview":
+                return self._overview(task, document, limit, stopped)
             if task.operation == "reported_comparison":
                 public = answer_reported_comparison_bases(
                     self.reports, self.owner, document, task,
@@ -1362,6 +1393,63 @@ class FinancialTaskExecutor:
             return self._ask(task, document, financial_question_from_task(task))
         finally:
             self._lock.release()
+
+    def _overview(self, task, document, limit, stopped):
+        closing = _edition_end(self.reports, document)
+        entry = _registered_entry(self.reports, document)
+        rows = _rows(entry)
+        report_period = (entry.get("report_period") or {}).get("value") or {}
+        opening = _day(report_period.get("start"))
+        results, missing = [], []
+        for table, metric in _OVERVIEW_METRICS:
+            if stopped.is_set() or monotonic() >= limit:
+                missing.append(metric)
+                continue
+            target = task.model_copy(update={
+                "operation": "lookup", "metrics": [metric],
+                "constraints": task.constraints.model_copy(update={"table": table}),
+            })
+            candidates = [
+                (resolved, row["source_id"]) for row in rows
+                if row.get("day") == closing.isoformat()
+                and (resolved := _dated_lookup(target, row, closing))
+                and (table == "statement_of_financial_position" and resolved.time_scope.date
+                     or table != "statement_of_financial_position" and resolved.time_scope.start
+                     and (opening is None or resolved.time_scope.start == opening))
+                and _row_matches(resolved, row, printed_names=True)
+            ]
+            if len(candidates) == 1:
+                resolved, source_id = candidates[0]
+                if item := self._publish_lookup(
+                    resolved, document, source_id, printed_names=True,
+                ):
+                    results.append(item)
+                    continue
+            missing.append(metric)
+        if not results:
+            return _result(
+                task, "source_limited",
+                "Đã tìm được báo cáo nhưng chưa xác minh được các chỉ tiêu chính trong PDF.",
+                warnings=["financial_overview_cells_unavailable"],
+            )
+        proofs = [item["verified_numeric"] for item in results]
+        sources = [item["financial"] for item in results]
+        title = document.get("title") or document["ticker"]
+        paragraphs = [f"Tổng quan {title}, kỳ kết thúc ngày {closing:%d/%m/%Y}."]
+        paragraphs.extend(
+            "- " + _lookup_answer(proof, Decimal(proof["value"]), proof["unit"])[0]
+            for proof in proofs
+        )
+        if missing:
+            paragraphs.append(
+                "Chưa xác minh được " + ", ".join(missing).lower() + " trong báo cáo này.",
+            )
+        return _result(
+            task, "partial" if missing else "complete", "\n".join(paragraphs),
+            financial=sources[0], source_turns=sources, verified_numerics=proofs,
+            publication_validation={"valid": True, "source_ids": [proof["source_id"] for proof in proofs]},
+            dataset_snapshot_id="financial_report",
+        )
 
     def _reported_profit_attribution(self, task, limit, stopped, inputs):
         ticker = task.entities[0].ticker

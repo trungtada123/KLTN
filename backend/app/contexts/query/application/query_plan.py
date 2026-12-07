@@ -308,6 +308,7 @@ class QueryTask(PlanModel):
         "calculate",
         "reported_comparison",
         "reported_attribution",
+        "report_overview",
         "narrative",
         "explain",
         "general",
@@ -532,6 +533,13 @@ class QueryTask(PlanModel):
         fields = [item.field for item in self.field_provenance]
         if len(fields) != len(set(fields)):
             raise ValueError("A field cannot have contradictory duplicate provenance")
+        if self.operation == "report_overview" and (
+            self.service != "financial" or self.metrics or self.depends_on
+            or self.constraints.row_code or self.constraints.section_ref
+            or self.constraints.table or self.constraints.column
+            or self.parameters.formula or self.parameters.comparison != "none"
+        ):
+            raise ValueError("A report overview cannot specify individual rows or comparisons")
         if self.service == "general" and self.operation not in {"general", "explain"}:
             raise ValueError("General conversation cannot execute a data operation")
         if self.service != "market" and self.quote_kind != "unspecified":

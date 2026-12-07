@@ -447,6 +447,13 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             }
         )
         names = names_for(requested)
+        if (
+            "inventory" in names and not constraints.row_code
+            and str(row.get("code")) == "141"
+            and table_matches("statement_of_financial_position", row)
+        ):
+            # Row 141 is the gross component of line 140 on Vietnamese balance sheets.
+            return False
         if names & {"inventory_net", "net_inventory", "hang ton kho sau du phong",
                     "hang ton kho sau khi tru du phong"}:
             printed = names_for(row.get("label", ""))

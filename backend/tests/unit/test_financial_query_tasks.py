@@ -189,6 +189,90 @@ def executor(reports, seconds=3):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metric", "expected", "rule"),
+    [("inventory", "net", {}), ("inventory", "gross", {"row_code": "141"}),
+     ("fixed_assets", "fixed", {})],
+)
+async def test_latest_balance_sheet_totals_resolve_registered_rows(metric, expected, rule):
+    reports = Reports()
+    scope = {
+        "duration_months": None, "statement": "statement_of_financial_position",
+        "heading": "Bảng cân đối kế toán riêng",
+    }
+    rows = [
+        cell("net", label="Hàng tồn kho", code="140", **scope),
+        cell("gross", label="Hàng tồn kho", code="141", **scope),
+        cell("fixed", label="Tài sản cố định", code="220", **scope),
+        cell("tangible", label="Tài sản cố định hữu hình", code="221", **scope),
+    ]
+    entry = reports._exact.documents[reports.document["document_id"]]
+    entry.update(rows=rows, duration_rows=[])
+    def publish(_owner, _document, source_id, **_options):
+        return reports.public(source_id)
+
+    reports.answer_registered_cell = publish
+    result = await executor(reports)(task(
+        metrics=[metric], time_scope={"kind": "latest_available"}, constraints=rule,
+        interpreted_question="Tra chỉ tiêu cuối kỳ",
+    ), {})
+    assert result["status"] == "complete"
+    assert result["verified_numeric"]["source_id"] == expected
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("latest_available", "new"), ("date", "old"),
+])
+async def test_report_overview_returns_same_edition_verified_cells_only(kind, expected):
+    reports = Reports("BBB")
+    reports.documents = [
+        {**reports.document, "document_id": "old", "period_end": "2025-06-30"},
+        {**reports.document, "document_id": "new", "period_end": "2025-09-30"},
+    ]
+    reports._exact.documents = {}
+    for doc in reports.documents:
+        doc_id, closing = doc["document_id"], doc["period_end"]
+        month = date.fromisoformat(closing).month
+        reports._exact.documents[doc_id] = {
+            "sha256": doc["sha256"],
+            "report_period": {"value": {"start": "2025-01-01", "end": closing}},
+            "rows": [
+                cell(f"{doc_id}-asset", closing, label="Tổng tài sản", code="270",
+                     duration_months=None, statement="statement_of_financial_position"),
+                cell(f"{doc_id}-liability", closing, label="Nợ phải trả", code="300",
+                     duration_months=None, statement="statement_of_financial_position"),
+            ],
+            "duration_rows": [
+                cell(f"{doc_id}-profit", closing, label="Lợi nhuận sau thuế", code="60",
+                     duration_months=month, statement="income"),
+                cell(f"{doc_id}-quarter", closing, label="Lợi nhuận sau thuế", code="60",
+                     duration_months=3, period_start=f"2025-{month - 2:02d}-01",
+                     statement="income"),
+            ],
+        }
+    def publish(_owner, document_id, source_id, **_options):
+        return reports.public(source_id, document_id=document_id)
+
+    reports.answer_registered_cell = publish
+    window = {"kind": kind}
+    if kind == "date":
+        window["date"] = "2025-06-30"
+    result = await executor(reports)(task(
+        ticker="BBB", operation="report_overview", metrics=[], time_scope=window,
+        constraints={}, interpreted_question="Tổng quan BCTC của BBB",
+    ), {})
+    assert result["status"] == "partial"
+    assert all(c["document_id"] == expected for c in result["source_turns"])
+    assert result["publication_validation"]["source_ids"] == [
+        f"{expected}-asset", f"{expected}-liability", f"{expected}-profit",
+    ]
+    assert "chưa xác minh được doanh thu thuần" in result["answer"].casefold()
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("have_previous_report", [True, False])
 async def test_explicit_balance_comparison_uses_each_report_edition(have_previous_report):
     reports = Reports()

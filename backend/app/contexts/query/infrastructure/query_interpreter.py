@@ -243,6 +243,7 @@ _TASK_SCHEMA = _object(
                 "impact",
                 "calculate",
                 "reported_comparison",
+                "report_overview",
                 "narrative",
                 "explain",
                 "general",
@@ -475,8 +476,12 @@ Market operations:
   Market công khai để tự viết truy vấn; không cần điền slots metric/parameters/
   time_scope/quote_kind/constraints cho tác vụ query.
 
-Financial operations: lookup tra số; narrative đọc chính sách, phương pháp,
-việc công bố và lý do trong PDF; calculate tính; compare đối chiếu. Không dùng
+Financial operations: lookup tra một hoặc nhiều chỉ tiêu đã nêu; report_overview
+lấy các chỉ tiêu chính đã xác minh của một BCTC khi người dùng hỏi tổng quan,
+thông tin cơ bản hoặc tóm tắt cả báo cáo mà không nêu chỉ tiêu cụ thể. Với
+report_overview, để metrics rỗng và giữ kỳ/phạm vi hoặc PDF được chọn.
+narrative đọc chính sách, phương pháp, việc công bố và lý do trong PDF;
+calculate tính; compare đối chiếu. Không dùng
 Market fundamental cho lợi nhuận kế toán. Metrics giữ đủ tên chỉ tiêu được hỏi,
 theo tên người dùng/catalog đã nêu. Khi chỉ có mã dòng, giữ mã và loại bảng,
 không tự đoán tên. Mã mục thuyết minh như V.24 hoặc 12.1 thuộc
@@ -2929,6 +2934,25 @@ def _preserve_financial_calculation_terms(plan: QueryPlan) -> QueryPlan:
 
 def _ground_report_content_tasks(plan: QueryPlan) -> QueryPlan:
     """Bind a report-content question to its selected PDF rather than News."""
+    if plan.action == "execute" and len(plan.tasks) == 1:
+        task = plan.tasks[0]
+        words = _fold(plan.original_question)
+        if (
+            task.service == "financial" and task.operation in {"lookup", "narrative", "general"}
+            and not task.metrics and not task.depends_on and not task.constraints.topics
+            and task.aggregation == "none" and not task.parameters.formula
+            and task.parameters.comparison == "none"
+            and not (task.constraints.row_code or task.constraints.table
+                     or task.constraints.column or task.constraints.section_ref)
+            and re.search(r"\b(?:bao cao tai chinh|bctc)\b", words)
+            and re.search(r"\b(?:tong quan|thong tin co ban|tom tat|khai quat)\b", words)
+            and not re.search(
+                r"\b(?:chinh sach|phuong phap|thuyet minh|rui ro|co tuc|"
+                r"so sanh|giai thich|vi sao|tai sao|canh bao|kiem toan)\b", words,
+            )
+        ):
+            task.operation = "report_overview"
+
     denomination = reported_face_value_subject(plan.original_question)
     if plan.action == "execute" and denomination and len(plan.tasks) == 1:
         task = plan.tasks[0]

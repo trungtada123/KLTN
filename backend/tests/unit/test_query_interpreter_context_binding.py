@@ -11,6 +11,7 @@ from app.contexts.query.infrastructure.query_interpreter import (
     _bind_per_hundred_financial_share,
     _coalesce_financial_narratives,
     _ground_plan,
+    _ground_report_content_tasks,
     _ground_opening_report_dates,
     _interpreted_plan,
     _schema_error_summary,
@@ -25,6 +26,27 @@ CATALOG = {
         {"id": "BBB", "ticker": "BBB", "name": "Beta", "services": ["financial", "news"]},
     ]
 }
+
+
+@pytest.mark.parametrize(("question", "operation", "expected"), [
+    ("Cho biết thông tin cơ bản của BBB từ BCTC kỳ gần nhất", "lookup", "report_overview"),
+    ("Tóm tắt BCTC BBB 6 tháng 2025", "narrative", "report_overview"),
+    ("Tóm tắt chính sách tồn kho trong thuyết minh BCTC BBB", "narrative", "narrative"),
+])
+def test_broad_financial_report_questions_use_overview_without_changing_the_requested_period(
+    question, operation, expected,
+):
+    plan = QueryPlan(
+        original_question=question, action="execute",
+        tasks=[{
+            "task_id": "financial", "service": "financial", "operation": operation,
+            "interpreted_question": question, "entities": [{"mention": "BBB", "ticker": "BBB"}],
+            "time_scope": {"kind": "date", "date": "2025-06-30"},
+        }],
+    )
+    [result] = _ground_report_content_tasks(plan).tasks
+    assert result.operation == expected
+    assert result.time_scope.date.isoformat() == "2025-06-30"
 
 
 def _news_with_proposed_source_mode(question):
