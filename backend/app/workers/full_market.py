@@ -32,6 +32,7 @@ from app.db.models import MarketEtlRunRecord
 logger = logging.getLogger(__name__)
 VN = ZoneInfo("Asia/Ho_Chi_Minh")
 BOARDS = ("HOSE", "HNX", "UPCOM")
+MAX_INDEX_SUMMARY_LOOKUPS = 16
 
 
 class StockTypesUnavailable(FullMarketSourceError):
@@ -86,18 +87,46 @@ def classify_stock(raw):
     return None, None
 
 
+async def confirmed_indexes(client, unknown, day):
+    listed = set()
+    index_list = getattr(client, "index_list", None)
+    if index_list:
+        try:
+            payload = await index_list()
+        except FullMarketSourceError:
+            payload = []
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        if isinstance(rows, list):
+            listed = {
+                (row["board"].strip().upper(), "".join(row["index"].upper().split()))
+                for row in rows if isinstance(row, dict)
+                and isinstance(row.get("board"), str) and isinstance(row.get("index"), str)
+            }
+    confirmed = {(board, symbol) for board, symbol in unknown if (board, symbol) in listed}
+    summary = getattr(client, "is_market_index", None)
+    if day is not None and summary:
+        # SSI uses some longer index codes in SecuritiesByBoard than in IndexList.
+        # Bound extra requests when the provider drops metadata on many rows.
+        for board, symbol in sorted(unknown - confirmed)[:MAX_INDEX_SUMMARY_LOOKUPS]:
+            try:
+                if await summary(symbol, day):
+                    confirmed.add((board, symbol))
+            except FullMarketSourceError:
+                continue
+    return confirmed
+
+
 async def discover(client, *, previous_stocks=None, closed_day=None):
     master = {}
     non_stocks = set()
     observed_boards = {}
-    unclassified_boards = []
+    unknown = set()
     for board in BOARDS:
         payload = await client.securities_by_board(board)
         rows = payload.get("data") if isinstance(payload, dict) else payload
         if not isinstance(rows, list) or not rows:
             raise FullMarketSourceError("incomplete_master_" + board)
         accepted_on_board = 0
-        missing_type = False
         for raw in rows:
             if not isinstance(raw, dict):
                 raise FullMarketSourceError("invalid_master_row")
@@ -113,7 +142,7 @@ async def discover(client, *, previous_stocks=None, closed_day=None):
                 if is_stock is False:
                     non_stocks.add(ticker)
                 elif valid_ticker:
-                    missing_type = True
+                    unknown.add((board, ticker))
                 continue
             actual = str(raw.get("board") or raw.get("exchange") or board).strip().upper()
             if not valid_ticker or declared_boards - {board}:
@@ -135,12 +164,19 @@ async def discover(client, *, previous_stocks=None, closed_day=None):
                 "sector": str(raw.get("icbName") or "Unclassified")[:120],
             }
             accepted_on_board += 1
-        if missing_type:
-            unclassified_boards.append(board)
-        elif not accepted_on_board:
+        if not accepted_on_board and not any(exchange == board for exchange, _ in unknown):
             raise FullMarketSourceError("incomplete_stock_master_" + board)
-    if unclassified_boards:
-        raise StockTypesUnavailable(unclassified_boards, observed_boards, non_stocks)
+    if unknown:
+        indexes = await confirmed_indexes(client, unknown, closed_day)
+        non_stocks.update(symbol for _, symbol in indexes)
+        unresolved = {board for board, _ in unknown - indexes}
+        if unresolved:
+            raise StockTypesUnavailable(
+                [board for board in BOARDS if board in unresolved], observed_boards, non_stocks
+            )
+        for board in BOARDS:
+            if not any(meta["exchange"] == board for meta in master.values()):
+                raise FullMarketSourceError("incomplete_stock_master_" + board)
     if master.keys() & non_stocks:
         raise FullMarketSourceError("conflicting_master_type")
     omitted = (previous_stocks or {}).keys() - master.keys() - non_stocks

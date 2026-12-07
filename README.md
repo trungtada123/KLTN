@@ -271,7 +271,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/market/full/status |
 
 ### 4.1. ETL thị trường
 
-1. Bộ thu tự lấy danh mục cổ phiếu HOSE, HNX và UPCoM, sau đó nạp nến ngày từ **01/01/2022** hoặc ngày bắt đầu có dữ liệu của mã. Khi chạy lại với cùng DB, nó đọc điểm đã lưu và bù phần lịch sử còn thiếu.
+1. Bộ thu tự lấy danh mục cổ phiếu HOSE, HNX và UPCoM, sau đó nạp nến ngày từ **01/01/2022** hoặc ngày bắt đầu có dữ liệu của mã. Khi danh mục SSI có dòng thiếu loại chứng khoán, bộ thu tra danh sách và thống kê chỉ số SSI để loại các mã chỉ số đã xác nhận. Khi chạy lại với cùng DB, nó đọc điểm đã lưu và bù phần lịch sử còn thiếu.
 2. Trong phiên, hệ thống nhận báo giá qua SSI WebSocket. Web làm mới hiển thị khoảng mỗi phút. Khi kết nối lại, bộ thu có thể bù phút đã hoàn tất qua REST. Ngoài phiên hoặc ngày nghỉ, tra giá phiên giao dịch gần nhất và đối chiếu ngày giá.
 3. Trong **ETL thị trường**, xem phiên đã công bố, mã có lịch sử, mã chờ nạp và các dòng bị loại. Mục **Chất lượng & thử lại** cho xem từng mã có lỗi hoặc đang chờ. Trạng thái **Nguồn chưa có phiên** dùng khi SSI trả lịch sử trống trong khoảng được yêu cầu.
 4. Mở [Thị trường](http://127.0.0.1:5173/market), chọn FPT hoặc một mã đã có lịch sử, rồi đối chiếu ngày, giá đóng cửa và khối lượng với nguồn. Có thể tra các phiên bản lịch sử đã công bố ở cuối trang ETL.
@@ -365,6 +365,8 @@ ASTROFI_TELEGRAM_WEB_URL=https://app.tenmiencuaban.vn
 ## 7. Xử lý và nạp báo cáo tài chính mới
 
 Chỉ thực hiện khi cần đưa PDF mới vào phần hỏi đáp. Kiểm hồ sơ thiếu thông tin bằng PDF và trang công bố trước khi đưa vào xử lý.
+
+Khi kho đang phục vụ có thêm tài liệu so với bộ dựng, ETL bổ sung các PDF và tệp nguồn đã xác minh vào bản dựng riêng trước khi xử lý PDF mới. Hai đầu vào phải dùng cùng cấu hình truy hồi. Prefect kiểm lại việc giữ đủ các tài liệu đang phục vụ trước khi ghi nhận ứng viên.
 
 ### 7.1. Dựng ứng viên
 

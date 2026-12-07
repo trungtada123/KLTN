@@ -191,6 +191,33 @@ async def test_discovery_keeps_all_stocks_and_excludes_every_other_asset_type():
     assert all(m["asset_type"] == "Stock" for m in master.values())
 
 
+@pytest.mark.parametrize("summary_confirms", [True, False])
+async def test_ambiguous_master_rows_require_positive_index_evidence(summary_confirms):
+    class Source(MasterClient):
+        async def securities_by_board(self, board):
+            payload = await super().securities_by_board(board)
+            if board == "HOSE":
+                payload["data"].extend(
+                    {"symbol": symbol, "board": board} for symbol in ("VNINDEX", "VNMIDCAP")
+                )
+            return payload
+
+        async def index_list(self):
+            return [{"index": " VNINDEX ", "board": "HOSE"}, {"index": "VNMIDCAP", "board": "HNX"}]
+
+        async def is_market_index(self, symbol, day):
+            assert symbol == "VNMIDCAP"
+            return summary_confirms
+
+    if not summary_confirms:
+        with pytest.raises(FullMarketSourceError, match="incomplete_stock_master_HOSE"):
+            await discover(Source(), closed_day=datetime(2026, 12, 7).date())
+    else:
+        master = await discover(Source(), closed_day=datetime(2026, 12, 7).date())
+        assert len(master) == 225
+        assert not {"VNINDEX", "VNMIDCAP"} & master.keys()
+
+
 def test_stream_topics_cover_all_stocks_without_board_or_other_asset_subscriptions():
     master = {f"X{i:04}": {"asset_type": "Stock"} for i in range(1517)}
     master["VNINDEX"] = {"asset_type": "Index"}

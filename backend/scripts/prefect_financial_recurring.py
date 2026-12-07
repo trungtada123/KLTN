@@ -18,6 +18,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
+from app.contexts.financial.application.report_publication import align_build_catalog
 from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 from prefect import flow, get_run_logger, task
 from prefect.cache_policies import NO_CACHE
@@ -239,7 +240,7 @@ def _reference_catalog(path: Path) -> tuple[str, dict]:
 
 
 def _catalog_matches(config: RecurringConfig) -> dict[tuple[str, str], dict]:
-    accepted = accepted_bundle(config) / SOURCE_MANIFEST
+    accepted = _previous_bundle(config) / SOURCE_MANIFEST
     catalogs = []
     if accepted.is_file():
         catalogs.append((_hash(accepted), _read_json(accepted)["documents"]))
@@ -479,7 +480,7 @@ def checkpoint(
         )
 
 
-def accepted_bundle(config: RecurringConfig) -> Path:
+def _previous_bundle(config: RecurringConfig) -> Path:
     pointer = config.qa_root / "last-verified.json"
     if not pointer.is_file():
         return config.base_bundle
@@ -490,6 +491,17 @@ def accepted_bundle(config: RecurringConfig) -> Path:
     if bundle != config.base_bundle:
         _isolated_path(config.qa_root / "releases", bundle, existing=True)
     return bundle
+
+
+def accepted_bundle(config: RecurringConfig) -> Path:
+    base = _previous_bundle(config)
+    if config.reference_release is None:
+        return base
+    _, documents = _reference_catalog(config.reference_release)
+    descriptor = _read_json(config.reference_release)
+    serving = (config.reference_release.parent / descriptor["bundle"]).resolve(strict=True)
+    releases = _isolated_path(config.qa_root, config.qa_root / "releases")
+    return align_build_catalog(base, serving, documents, releases)
 
 
 @task(name="Prepare and publish a financial PDF", cache_policy=NO_CACHE)

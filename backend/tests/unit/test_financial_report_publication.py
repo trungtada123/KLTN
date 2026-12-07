@@ -7,6 +7,7 @@ from app.contexts.financial.application.report_publication import (
     BUNDLE_MANIFEST,
     SOURCE_MANIFEST,
     CatalogCapacityError,
+    align_build_catalog,
     file_hash,
     publish_report_version,
     read_json,
@@ -98,6 +99,50 @@ def build_fixture(staging: Path, pdf: Path, digest: str, disclosure: dict) -> di
         },
     )
     return {"status": "INDEX_READY", "document_id": "new"}
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_build_catalog_retains_serving_files(release_case, tmp_path, tampered):
+    _, params = release_case
+    base = params["base_bundle"]
+    serving = tmp_path / "serving"
+    source = serving / SOURCE_MANIFEST
+    source.parent.mkdir(parents=True)
+    pdf = serving / "assets" / "existing.pdf"
+    pdf.parent.mkdir()
+    pdf.write_bytes(NEW_PDF)
+    vector = source.parent.parent / "index.npy"
+    vector.write_bytes(b"verified vectors")
+    pdf_path = "../../assets/existing.pdf"
+    document = {
+        "pdf_path": pdf_path,
+        "pdf_sha256": file_hash(pdf),
+        "input_pins": {pdf_path: file_hash(pdf)},
+        "corpus_cache": {"path": "index.npy", "sha256": file_hash(vector)},
+    }
+    write_json(source, {"documents": {"served": document}})
+    write_json(serving / BUNDLE_MANIFEST, {
+        "worker_input_accounting": True,
+        "files": [
+            {"path": path.relative_to(serving).as_posix(),
+             "sha256": file_hash(path), "size_bytes": path.stat().st_size}
+            for path in (source, pdf, vector)
+        ],
+    })
+    releases = params["releases_root"]
+    if tampered:
+        pdf.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="hash or path mismatch"):
+            align_build_catalog(base, serving, {"served": document}, releases)
+        assert not list(releases.iterdir())
+    else:
+        aligned = align_build_catalog(base, serving, {"served": document}, releases)
+        assert aligned == align_build_catalog(base, serving, {"served": document}, releases)
+        assert set(read_json(aligned / SOURCE_MANIFEST)["documents"]) == {"old", "served"}
+        assert not read_json(aligned / BUNDLE_MANIFEST).get("worker_input_accounting")
+        assert (aligned / "assets/existing.pdf").read_bytes() == NEW_PDF
+        assert (aligned / vector.relative_to(serving)).read_bytes() == vector.read_bytes()
+        assert set(read_json(base / SOURCE_MANIFEST)["documents"]) == {"old"}
 
 
 def test_successful_publication_and_reimport(release_case):

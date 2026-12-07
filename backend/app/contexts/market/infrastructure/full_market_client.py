@@ -3,6 +3,7 @@
 import asyncio
 import time
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -200,22 +201,33 @@ class FullMarketClient:
                 return entries
         raise FullMarketSourceError("incomplete_daily_master")
 
-    async def has_trading_session(self, day):
+    async def _index_session_rows(self, symbol, day):
         wire_day = day.strftime("%Y/%m/%d")
         payload = await self._get(
             self.endpoints.index_summary_path,
-            params={"index": "VNINDEX", "tradingDate": wire_day},
+            params={"index": symbol, "tradingDate": wire_day},
         )
         if isinstance(payload, dict) and str(payload.get("code")) == "204":
-            return False
+            return []
         rows = payload.get("data") if isinstance(payload, dict) else payload
         if not isinstance(rows, list):
             raise FullMarketSourceError("invalid_session_summary")
-        if not rows:
-            return False
         if any(not isinstance(row, dict) or row.get("tradingDate") != wire_day for row in rows):
             raise FullMarketSourceError("unexpected_session_summary_date")
-        return True
+        return rows
+
+    async def has_trading_session(self, day):
+        return bool(await self._index_session_rows("VNINDEX", day))
+
+    async def is_market_index(self, symbol, day):
+        for row in await self._index_session_rows(symbol, day):
+            try:
+                value = Decimal(str(row.get("indexValue")))
+            except InvalidOperation:
+                continue
+            if value.is_finite() and value > 0:
+                return True
+        return False
 
     async def index_list(self):
         return await self._get(self.endpoints.index_list_path, params={})

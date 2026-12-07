@@ -176,28 +176,117 @@ def _select_cafef_record(records: list[dict], manifest: list[dict]) -> dict:
     return {**chosen, "replaces_sha256": predecessor}
 
 
+def _copy_pinned_file(base: Path, staging: Path, item: dict) -> None:
+    relative = Path(item["path"])
+    source = (base / relative).resolve(strict=True)
+    destination = (staging / relative).resolve()
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or not source.is_relative_to(base)
+        or not destination.is_relative_to(staging)
+        or relative.name == ".env"
+        or source.stat().st_size != item["size_bytes"]
+        or file_hash(source) != item["sha256"]
+    ):
+        raise ValueError("base research bundle hash or path mismatch")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    if file_hash(destination) != item["sha256"]:
+        raise ValueError("base research bundle changed while copying")
+
+
 def _copy_bundle(base: Path, staging: Path, manifest: dict) -> None:
     # Copy the checked release payload, excluding credentials, logs and prior
     # worker runtime state even if they happen to exist next to the bundle.
     for item in manifest["files"]:
-        relative = Path(item["path"])
-        source = (base / relative).resolve(strict=True)
-        destination = (staging / relative).resolve()
-        if (
-            relative.is_absolute()
-            or ".." in relative.parts
-            or not source.is_relative_to(base)
-            or not destination.is_relative_to(staging)
-            or relative.name == ".env"
-            or source.stat().st_size != item["size_bytes"]
-            or file_hash(source) != item["sha256"]
-        ):
-            raise ValueError("base research bundle hash or path mismatch")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, destination)
-        if file_hash(destination) != item["sha256"]:
-            raise ValueError("base research bundle changed while copying")
+        _copy_pinned_file(base, staging, item)
     shutil.copyfile(base / BUNDLE_MANIFEST, staging / BUNDLE_MANIFEST)
+
+
+def align_build_catalog(base: Path, serving: Path, served: dict, releases: Path) -> Path:
+    """Keep the build runtime and add any newer, pinned reports from serving."""
+    base_source = read_json(base / SOURCE_MANIFEST)
+    documents = base_source["documents"]
+    missing = {key: value for key, value in served.items() if key not in documents}
+    if any(documents[key]["pdf_sha256"] != served[key]["pdf_sha256"]
+           for key in documents.keys() & served.keys()):
+        raise ValueError("Conflicting PDF identity in build and serving catalogs")
+    if not missing:
+        return base
+
+    serving_source = read_json(serving / SOURCE_MANIFEST)
+    keys = ("candidate_config_sha256", "M1_prediction_lock_sha256")
+    if any(base_source.get(key) != serving_source.get(key) for key in keys):
+        raise ValueError("Build and serving catalogs use different retrieval configurations")
+    base_manifest = read_json(base / BUNDLE_MANIFEST)
+    serving_manifest = read_json(serving / BUNDLE_MANIFEST)
+    base_hash = file_hash(base / BUNDLE_MANIFEST)
+    serving_hash = file_hash(serving / BUNDLE_MANIFEST)
+    digest = hashlib.sha256(f"{base_hash}:{serving_hash}".encode()).hexdigest()
+    releases.mkdir(parents=True, exist_ok=True)
+    target = releases / f"build-with-serving-{digest}"
+    expected = {**base_source, "documents": {**documents, **missing}}
+
+    if not target.exists():
+        staged = Path(mkdtemp(prefix=".build-with-serving-", dir=releases))
+        try:
+            _copy_bundle(base, staged, base_manifest)
+            incoming = {item["path"]: item for item in serving_manifest["files"]}
+            records = {item["path"]: item for item in base_manifest["files"]}
+            workspace = serving / SOURCE_MANIFEST.parent.parent
+            for entry in missing.values():
+                pins = {**entry["input_pins"]}
+                if cache := entry.get("corpus_cache"):
+                    pins[cache["path"]] = cache["sha256"]
+                if pins.get(entry["pdf_path"]) != entry["pdf_sha256"]:
+                    raise ValueError("Serving report PDF differs from its input pin")
+                for path, expected_hash in pins.items():
+                    resolved = (workspace / path).resolve(strict=True)
+                    relative = resolved.relative_to(serving).as_posix()
+                    item = incoming.get(relative)
+                    if not item or item["sha256"] != expected_hash:
+                        raise ValueError("Serving report file differs from its catalog pin")
+                    if relative in records and records[relative] != item:
+                        raise ValueError("Serving report would overwrite a different build file")
+                    if relative not in records:
+                        _copy_pinned_file(serving, staged, item)
+                        records[relative] = item
+            source = staged / SOURCE_MANIFEST
+            source.unlink()
+            write_json(source, expected)
+            records[SOURCE_MANIFEST.as_posix()] = {
+                "path": SOURCE_MANIFEST.as_posix(),
+                "sha256": file_hash(source),
+                "size_bytes": source.stat().st_size,
+            }
+            manifest = staged / BUNDLE_MANIFEST
+            manifest.unlink()
+            write_json(manifest, {
+                **base_manifest,
+                "parent_bundle_manifest_sha256": base_hash,
+                "serving_bundle_manifest_sha256": serving_hash,
+                "files": sorted(records.values(), key=lambda item: item["path"]),
+                "files_count": len(records),
+                "total_payload_bytes": sum(item["size_bytes"] for item in records.values()),
+            })
+            try:
+                staged.rename(target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+        finally:
+            if staged.is_dir() and not staged.is_symlink() and staged.resolve().parent == releases:
+                shutil.rmtree(staged)
+    manifest = read_json(target / BUNDLE_MANIFEST)
+    if (
+        target.is_symlink()
+        or manifest.get("parent_bundle_manifest_sha256") != base_hash
+        or manifest.get("serving_bundle_manifest_sha256") != serving_hash
+        or read_json(target / SOURCE_MANIFEST) != expected
+    ):
+        raise ValueError("Aligned build catalog does not match its inputs")
+    return target
 
 
 def publish_report_version(
