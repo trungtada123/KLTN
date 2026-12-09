@@ -19,6 +19,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from app.contexts.financial.application.report_publication import align_build_catalog
+from app.contexts.financial.application.serving_identity import (
+    catalog_matches_identity,
+    make_serving_identity,
+    pinned_json,
+    validate_pdf_restore,
+    validate_vector_manifest,
+)
 from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
 from app.contexts.ingestion.infrastructure.financial_pdf_store import MinioPdfStore
 from prefect import flow, get_run_logger, task
@@ -93,6 +100,7 @@ class RecurringConfig(BaseModel):
     scan_local_identity_ocr: bool = False
     max_identity_rechecks: NonNegativeInt = 6
     activate_command: list[str] | None = None
+    serving_state: Path | None = None
     main_start_command: list[str] | None = None
     main_catalog_url: str = "http://127.0.0.1:8000/api/v1/financial-reports"
     catalog_capacity: PositiveInt = 16
@@ -143,6 +151,11 @@ def read_config(path: Path) -> RecurringConfig:
     for command in (config.activate_command, config.main_start_command):
         if command is not None and (not command or not Path(command[0]).is_absolute()):
             raise ValueError("The release runtime commands require absolute executables")
+    if config.activate_command and (
+        config.serving_state is None or not config.serving_state.is_absolute()
+        or config.serving_state.resolve() == root / "last-verified.json"
+    ):
+        raise ValueError("Activation requires a separate absolute serving-state receipt path")
     for digest, receipt in config.prepared_receipts.items():
         if (
             not re.fullmatch(r"[a-f0-9]{64}", digest)
@@ -850,28 +863,53 @@ def _require_minio_verified_candidate(config: RecurringConfig, release: dict) ->
     storage = release.get("pdf_storage") or {}
     if storage.get("backend") != "minio":
         raise ValueError("Selected financial candidate has no verified MinIO restore")
+    proofs = {}
     for role in ("inventory", "restore_receipt"):
-        path = _isolated_path(config.qa_root, Path(storage[role]), existing=True)
-        if _hash(path) != storage[f"{role}_sha256"]:
-            raise ValueError("Financial candidate MinIO proof hash mismatch")
-    receipt = _read_json(Path(storage["restore_receipt"]))
-    if receipt.get("status") != "passed" or any(
-        receipt.get(key) != release[key]
-        for key in ("bundle", "source_manifest_sha256", "exact_index_sha256")
-    ) or receipt.get("inventory_sha256") != storage["inventory_sha256"]:
+        path = _isolated_path(config.qa_root, config.qa_root / storage[role], existing=True)
+        try:
+            proofs[role] = pinned_json(path, storage[f"{role}_sha256"])
+        except ValueError as error:
+            raise ValueError("Financial candidate MinIO proof hash mismatch") from error
+    bundle = Path(release["bundle"])
+    restored = proofs["restore_receipt"].get("bundle")
+    if not isinstance(restored, str) or (bundle.parent / restored).resolve() != bundle.resolve():
         raise ValueError("Financial candidate MinIO proof belongs to another release")
+    documents = _read_json(bundle / SOURCE_MANIFEST)["documents"]
+    validate_pdf_restore(
+        proofs["inventory"], proofs["restore_receipt"], storage["inventory_sha256"],
+        release["source_manifest_sha256"], release["exact_index_sha256"],
+        {key: entry["pdf_sha256"] for key, entry in documents.items()},
+    )
 
 
 def activate(config: RecurringConfig, db: sqlite3.Connection, summary: dict) -> None:
     path = config.qa_root / "last-verified.json"
     if not config.activate_command or not path.is_file():
         return
+    if config.serving_state is None or config.serving_state.resolve() == path.resolve():
+        raise ValueError("Activation requires a separate serving-state receipt")
     release = _read_json(path)
-    if MinioPdfStore.from_env(read_only=True) is not None:
+    if release.get("pdf_storage") or MinioPdfStore.from_env(read_only=True) is not None:
         _require_minio_verified_candidate(config, release)
     digest = release["source_manifest_sha256"]
     documents = _read_json(Path(release["bundle"]) / SOURCE_MANIFEST)["documents"]
     pins = {key: entry["pdf_sha256"] for key, entry in documents.items()}
+    serving = release.get("serving", {})
+    identity = make_serving_identity(
+        digest, release["exact_index_sha256"], pins,
+        release_id=serving.get("release_id"), vector_backend=serving.get("vector_backend", "faiss"),
+        shadow_backend=serving.get("shadow_backend"),
+        vector_collection=serving.get("vector_collection"),
+        vector_manifest_sha256=serving.get("vector_manifest_sha256"),
+    )
+    if identity["shadow_backend"]:
+        vector_path = path.parent / serving["vector_manifest"]
+        actual_collection = validate_vector_manifest(
+            vector_path, identity["vector_manifest_sha256"], Path(release["bundle"]),
+            digest, release["exact_index_sha256"], pins,
+        )
+        if actual_collection != identity["vector_collection"]:
+            raise ValueError("Candidate vector collection differs from the verified manifest")
 
     def catalog():
         response = httpx.get(
@@ -883,15 +921,6 @@ def activate(config: RecurringConfig, db: sqlite3.Connection, summary: dict) -> 
         response.raise_for_status()
         return response.json()
 
-    def matches(current):
-        served = current.get("catalog_release", {})
-        return (
-            served.get("source_manifest_sha256") == digest
-            and served.get("exact_index_sha256") == release["exact_index_sha256"]
-            and current.get("worker_startup") == "ready"
-            and {item["document_id"]: item["sha256"] for item in current["documents"]} == pins
-        )
-
     try:
         current = catalog()
     except httpx.ConnectError:
@@ -899,37 +928,51 @@ def activate(config: RecurringConfig, db: sqlite3.Connection, summary: dict) -> 
             raise
         start_main(config)
         current = catalog()
-    if not matches(current):
-        previous = get_state(db, "activated_manifest")
-        previous_index = get_state(db, "activated_exact_index")
+    if not catalog_matches_identity(current, identity, pins):
         served = current.get("catalog_release", {})
-        if (previous and served.get("source_manifest_sha256") != previous
-                or previous_index and served.get("exact_index_sha256") != previous_index):
-            raise ValueError(
-                "Main web reverted or changed outside recurring ETL; review before activation"
-            )
-    # A manager interrupted after startup can leave the right API live with the
-    # old release still selected on disk. Reconcile both before recording served.
+        for key, field in (
+            ("activated_manifest", "source_manifest_sha256"),
+            ("activated_exact_index", "exact_index_sha256"),
+            ("activated_serving_sha256", "serving_sha256"),
+        ):
+            if (previous := get_state(db, key)) and served.get(field) != previous:
+                raise ValueError(
+                    "Main web reverted or changed outside recurring ETL; review before activation"
+                )
+
+    # The manager must run the smoke even when a prior activation left this API running.
+    started_at = datetime.now(VIETNAM)
     result = _command([*config.activate_command, str(path)], timeout=config.activation_timeout)
     if result.returncode:
         raise RuntimeError(f"Serving activation failed (exit {result.returncode})")
-    if not matches(catalog()):
+    live = catalog()
+    if not catalog_matches_identity(live, identity, pins) or live.get("worker_startup") != "ready":
         raise ValueError("Main API did not confirm the activated financial release")
-    confirmed_at = datetime.now(VIETNAM).isoformat()
+    serving_receipt = _read_json(config.serving_state).get("serving_receipt") or {}
+    instance = live["catalog_release"].get("serving_instance")
+    confirmed_at = serving_receipt.get("confirmed_at")
+    if (
+        not instance or serving_receipt.get("status") != "serving_confirmed"
+        or serving_receipt.get("identity") != identity
+        or serving_receipt.get("serving_instance") != instance
+        or serving_receipt.get("smoke", {}).get("status") != "passed"
+        or not confirmed_at or datetime.fromisoformat(confirmed_at) < started_at
+    ):
+        raise ValueError("Main API has no fresh serving smoke receipt for its current instance")
     with db:
-        selected_index = release["exact_index_sha256"]
-        if (get_state(db, "activated_manifest") != digest
-                or get_state(db, "activated_exact_index") != selected_index):
-            db.executemany("INSERT OR REPLACE INTO state VALUES (?, ?)", (
-                ("activated_manifest", digest), ("activated_exact_index", selected_index),
-                ("activated_at", confirmed_at),
-            ))
+        db.executemany("INSERT OR REPLACE INTO state VALUES (?, ?)", (
+            ("activated_manifest", digest),
+            ("activated_exact_index", release["exact_index_sha256"]),
+            ("activated_serving_sha256", identity["serving_sha256"]),
+            ("activated_at", confirmed_at),
+        ))
         for entry in documents.values():
             db.execute(
                 "UPDATE job SET stage='served' WHERE stage='verified' AND sha256=?",
                 (entry["pdf_sha256"],),
             )
     summary["served_manifest"] = digest
+    summary["served_identity"] = identity["serving_sha256"]
     summary["served_confirmed_at"] = confirmed_at
 
 

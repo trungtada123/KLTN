@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
+from uuid import uuid4
 
 SOURCE_MANIFEST = "workspace/finagent_v1_1/configs/pilot_source_manifest.json"
 SCORER = "workspace/finagent_final/src/finagent/retrieval/scoring.py"
@@ -30,14 +31,16 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _trace_write(path: Path, trace: dict) -> None:
+def _trace_write(path: Path, trace: dict) -> bool:
     try:
         encoded = (json.dumps(trace, allow_nan=False, separators=(",", ":")) + "\n").encode()
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "wb") as stream:
             stream.write(encoded)
+        return True
     except (OSError, ValueError):
         LOGGER.warning("Could not persist financial R2 shadow receipt")
+        return False
 
 
 class _OriginalIndex:
@@ -219,6 +222,7 @@ def install_from_environment(bundle: Path) -> None:
             retrieved_seconds = perf_counter() - started
             original = result["retrieval_trace"]
             for trace in rows:
+                trace_id = uuid4().hex
                 alternative, counterfactual_error = None, None
                 replay_started = perf_counter()
                 comparable = trace.get("rank_comparison_eligible")
@@ -242,10 +246,11 @@ def install_from_environment(bundle: Path) -> None:
                     ):
                         counterfactual_error = "counterfactual_rerank_failed"
                 reranked_parity = alternative == original["top5_ids"] if alternative else None
-                _trace_write(
+                wrote_trace = _trace_write(
                     destination,
                     {
                         **trace,
+                        "trace_id": trace_id,
                         "request_id": request_id,
                         "stage": "R2_before_flow_statement_overlay",
                         "scorer_sha256": paths[SCORER],
@@ -268,6 +273,8 @@ def install_from_environment(bundle: Path) -> None:
                         else None,
                     },
                 )
+                if wrote_trace:
+                    original["astrofi_r2_trace_id"] = trace_id
             return result
         finally:
             receipts.reset(token)

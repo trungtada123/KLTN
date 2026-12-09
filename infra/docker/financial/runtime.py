@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from bootstrap import EXPECTED, digest, extract_catalog, write_worker_shim
-from releases import read_json, validate_release
+from releases import read_json, serving_environment, validate_release
 
 R2_SCRIPTS = Path("/opt/astrofi-financial-r2")
 RELEASE = Path("/srv/financial/release")
@@ -113,6 +113,9 @@ def serve():
         FINANCIAL_REPORTS_LEGACY_EXACT_INDEX=str(R2_WORKER / "exact-lookup.json"),
         FINANCIAL_REPORTS_LEGACY_EXACT_INDEX_SHA256=EXPECTED["exact-lookup.json"],
     )
+    os.environ.update(serving_environment(release))
+    if "serving" in release:
+        os.environ["FINANCIAL_REPORTS_PREWARM"] = "true"
     os.execvp("uvicorn", ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"])
 
 

@@ -96,11 +96,16 @@ Trong WSL, từ thư mục gốc của repo, dùng đường dẫn `host_python`
 ```bash
 R2_HOST_PYTHON=/path/to/host-venv/bin/python
 "$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py status --repo "$PWD"
-"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py activate --repo "$PWD" --release /path/to/release.json
-"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py rollback --repo "$PWD"
+"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py confirm --repo "$PWD" --smoke-case /path/to/current-smoke.json
+"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py activate --repo "$PWD" --release /path/to/release.json --smoke-case /path/to/candidate-smoke.json
+"$R2_HOST_PYTHON" -B scripts/financial-r2/manage.py rollback --repo "$PWD" --smoke-case /path/to/previous-smoke.json
 ```
 
-`activate` kiểm manifest, chỉ mục và SHA-256 của các PDF trước khi khởi động lại API/worker đang do launcher quản lý. Catalog mới cần giữ đủ PDF đang phục vụ. Có thể có một khoảng gián đoạn ngắn trên API. Sau khi API trả danh mục đúng bản mới, launcher ghi cặp release đang dùng và release trước vào `home/state/financial-releases.json`. Nếu khởi động hoặc kiểm danh mục thất bại, launcher thử khởi động lại bản trước. Frontend và PostgreSQL dùng các tiến trình hiện có.
+`activate` kiểm manifest, chỉ mục và SHA-256 của các PDF trước khi khởi động lại API/worker đang do launcher quản lý. Catalog mới cần giữ đủ PDF đang phục vụ. Có thể có một khoảng gián đoạn ngắn trên API. Khi cùng instance API qua được hai ca smoke, launcher ghi cặp release và biên nhận serving trong một lần thay tệp `home/state/financial-releases.json`. Nếu smoke lỗi, launcher nạp lại bản đang chọn trên đĩa và giữ biên nhận cũ. Sau gián đoạn, lặp lại lệnh với cùng descriptor và hồ sơ smoke. Nếu API đã chạy đúng ứng viên, launcher xác minh tại chỗ trước khi ghi. Frontend và PostgreSQL dùng các tiến trình hiện có.
+
+Hồ sơ smoke JSON có `schema_version: 1`, `trace_path` tuyệt đối dùng chung với `BCTC_R2_QDRANT_TRACE`, và hai mục `exact`, `narrative`. Mỗi mục khai báo `document_id`, `question`, `source_id`, `page`, `source_box` chuẩn hóa `{x,y,w,h}`, `answer_contains` và `source_contains`. Ca `exact` thêm `exact: {value, unit}`. Mặc định dùng Chat SSE. `financial_api` dùng khi staging có tuyến QA đặt được conversation scope. Release FAISS ghi trace với `requested_backend=faiss`. Release shadow yêu cầu lượt search Qdrant đã hoàn tất và FAISS cấp ứng viên cho RRF.
+
+Khi Prefect gọi trình quản lý, khai báo `serving_state` bằng đường dẫn tuyệt đối tới `home/state/financial-releases.json`. `activate_command` cần truyền `--smoke-case` và kết thúc bằng `--release` để Prefect nối đường dẫn `last-verified.json`. Prefect chỉ cập nhật trạng thái served sau khi API và biên nhận mới khớp cùng instance.
 
 `rollback` chuyển lại cả catalog và chỉ mục liền trước. Giữ các thư mục release cũ để người dùng còn mở được PDF từ lịch sử. Launcher lưu bằng chứng nguồn theo cuộc trò chuyện, lượt và revision trong `home/state/report-sources.sqlite3`. Các lượt tạo trước khi có nơi lưu này có thể mở lại nguồn trong catalog R2 gốc nếu lịch sử đã lưu trích dẫn của báo cáo đó.
 

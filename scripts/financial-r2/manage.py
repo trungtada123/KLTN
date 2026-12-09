@@ -15,9 +15,18 @@ from pathlib import Path
 from uuid import uuid4
 
 from bootstrap import DEFAULTS, config, stage
+from release_transition import confirm_release, record_selection, wait_for_catalog
 from releases import (
-    ACTIVE, catalog_matches, default_release, document_pins, load_release, read_json, selected_releases,
-    validate_release, write_json,
+    ACTIVE,
+    catalog_matches,
+    default_release,
+    document_pins,
+    load_release,
+    read_json,
+    selected_releases,
+    serving_identity,
+    validate_release,
+    write_json,
 )
 
 
@@ -234,43 +243,47 @@ def change_release(args, cfg: dict, repo: Path, runtime: Path, record: dict, run
         if current_pins.items() - desired_pins.items():
             raise RuntimeError("Candidate omits or changes a PDF in the current financial catalog")
     previous = pair["previous"] if desired == current else current
+    case_path = args.smoke_case.resolve(strict=True)
+    port = cfg["backend_port"]
+    base_url = f"http://127.0.0.1:{port}/api/v1"
     matches = False
     if running:
         try:
-            matches = http_catalog(desired, ready=desired != default_release(home), port=cfg["backend_port"])
+            matches = http_catalog(desired, port=port)
         except (OSError, RuntimeError):
             pass
-    if matches:
-        if desired != current:
-            write_json(state / ACTIVE, {"active": desired, "previous": previous})
-        print("Main API already serves the requested financial release")
-        return
-    # Test settings/database before interrupting the web. The candidate launch descriptor is private
-    # and immutable for this run, including after the selected pair is committed.
-    releases = state / "releases"
-    releases.mkdir(exist_ok=True)
-    descriptor = releases / f"{desired['source_manifest_sha256']}-{desired['exact_index_sha256']}.json"
-    write_json(descriptor, desired)
-    preflight(repo, runtime, True, descriptor)
-    if running:
-        stop_owned(record, repo, runtime)
-        (state / "backend.json").unlink(missing_ok=True)
-    started = False
-    try:
-        start_backend(cfg, repo, runtime, True, descriptor, desired)
-        started = True
-        write_json(state / ACTIVE, {"active": desired, "previous": previous})
-    except BaseException as error:
-        if started:
-            stop_owned(read_json(state / "backend.json"), repo, runtime)
-            (state / "backend.json").unlink(missing_ok=True)
+    record_path = state / "backend.json"
+    owns_candidate = matches
+    restore_previous = running or pair["active"] is not None
+    if not matches:
+        # Keep the launch parameters outside ACTIVE until the live smoke passes.
+        releases = state / "releases"
+        releases.mkdir(exist_ok=True)
+        identity = serving_identity(desired)["serving_sha256"]
+        descriptor = releases / f"{identity}-{uuid4().hex}.json"
+        write_json(descriptor, desired)
+        preflight(repo, runtime, True, descriptor)
         if running:
+            stop_owned(record, repo, runtime)
+            record_path.unlink(missing_ok=True)
+    try:
+        if not matches:
+            start_backend(cfg, repo, runtime, True, descriptor, desired)
+            owns_candidate = True
+        receipt = confirm_release(desired, base_url, case_path)
+        record_selection(state / ACTIVE, desired, previous, receipt)
+    except Exception as error:
+        if owns_candidate and record_path.is_file():
+            stop_owned(read_json(record_path), repo, runtime)
+            record_path.unlink(missing_ok=True)
+        if restore_previous:
             try:
                 start_backend(cfg, repo, runtime, True, release=current)
+                wait_for_catalog(current, base_url, allow_cold=True)
             except Exception as restore_error:
                 raise RuntimeError("Activation failed and the previous API could not be restarted") from restore_error
         raise RuntimeError("Financial release was not selected; previous selection retained") from error
-    print(json.dumps({"active": desired, "previous": previous}, ensure_ascii=False))
+    print(json.dumps({"status": receipt["status"], "identity": receipt["identity"]}))
 
 
 def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
@@ -308,6 +321,16 @@ def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
     if args.mode in {"activate", "rollback"}:
         change_release(args, cfg, repo, runtime, record, running)
         return
+    if args.mode == "confirm":
+        if not running or record.get("financial") is not True:
+            raise RuntimeError("Start the selected financial release before confirming it")
+        pair = selected_releases(cfg["home"])
+        release = load_release(cfg["home"])
+        base_url = f"http://127.0.0.1:{port}/api/v1"
+        receipt = confirm_release(release, base_url, args.smoke_case.resolve(strict=True))
+        record_selection(cfg["home"] / "state" / ACTIVE, release, pair["previous"], receipt)
+        print(json.dumps({"status": receipt["status"], "identity": receipt["identity"]}))
+        return
     financial = args.financial == "true"
     if args.mode == "preflight":
         preflight(repo, runtime, financial)
@@ -315,6 +338,8 @@ def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
     if running:
         if record.get("financial") is not financial:
             raise RuntimeError("Existing backend has a different BCTC mode; stop it before changing mode")
+        if financial and not http_catalog(load_release(cfg["home"]), port=port):
+            raise RuntimeError("API differs from ACTIVE; rerun the release operation with its smoke case")
         print("Main backend is already running in the requested mode")
         return
     preflight(repo, runtime, financial)
@@ -324,14 +349,19 @@ def run_operation(args, cfg: dict, repo: Path, runtime: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("status", "preflight", "start", "stop", "activate", "rollback"))
+    parser.add_argument("mode", choices=(
+        "status", "preflight", "start", "stop", "confirm", "activate", "rollback",
+    ))
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--financial", choices=("true", "false"), default="true")
     parser.add_argument("--release", type=Path)
+    parser.add_argument("--smoke-case", type=Path)
     args = parser.parse_args()
     if (args.mode == "activate") != (args.release is not None):
         parser.error("--release is required for activate only")
-    if args.mode in {"activate", "rollback"} and args.financial != "true":
+    if (args.mode in {"confirm", "activate", "rollback"}) != (args.smoke_case is not None):
+        parser.error("--smoke-case is required for confirm, activate, and rollback only")
+    if args.mode in {"confirm", "activate", "rollback"} and args.financial != "true":
         parser.error("Release operations require financial reports enabled")
     repo = args.repo.resolve(strict=True)
     runtime = Path(__file__).resolve().parent

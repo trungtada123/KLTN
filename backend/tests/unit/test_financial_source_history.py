@@ -11,7 +11,7 @@ from app.contexts.query.application.conversation_history import owner_hash
 from app.core.config import Settings
 from app.db.models import ConversationRecord, ConversationTurnRecord
 from app.db.session import get_db
-from app.integrations.financial_reports import ExactTurn, FinancialReports
+from app.integrations.financial_reports import ExactTurn, FinancialReports, RelatedTurn
 from app.integrations.telegram.financial_sources import fetch_pdf, fetch_preview
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -63,6 +63,42 @@ def _service(root, index, history, *, baseline=None, cache=None):
 def _result(turn, quote):
     return {"turn_id": turn, "document_id": "report", "revision": 1,
             "citations": [{"source_id": "cell", "page": 1, "quote": quote}]}
+
+
+def test_r2_block_geometry_survives_restart_without_atomic_grounding(tmp_path):
+    root = tmp_path / "release"
+    index, source = _release(root, "test")
+    workspace = root / "workspace/finagent_v1_1"
+    manifest = workspace / "configs/pilot_source_manifest.json"
+    registry = workspace / "registry.jsonl"
+    quote = "A verified disclosure paragraph with block coordinates."
+    registry.write_text(json.dumps({
+        "source_unit_id": "block", "source_document_id": "canonical",
+        "source_type": "text", "page": 1, "text": quote,
+        "grounding": {"page": 1, "box": source["box"]},
+    }) + "\n", encoding="utf-8")
+    registration = json.loads(manifest.read_bytes())
+    registration["documents"]["report"].update(
+        registry_path="registry.jsonl", source_document_id="canonical",
+        input_pins={"registry.jsonl": hashlib.sha256(registry.read_bytes()).hexdigest()},
+    )
+    manifest.write_text(json.dumps(registration), encoding="utf-8")
+    lookup = json.loads(index.read_bytes())
+    lookup["source_manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    index.write_text(json.dumps(lookup), encoding="utf-8")
+    history = tmp_path / "history.sqlite"
+    owner = conversation_report_owner("owner", str(uuid4()))
+    citation = {"source_id": "block", "page": 1, "quote": quote}
+    service = _service(root, index, history)
+    answer = {"revision": 1, "citations": [citation]}
+    service._save("turn", RelatedTurn(owner, "report", answer))
+    service.close()
+    restarted = _service(root, index, history)
+    proof = restarted.source(owner, "turn", "block", 1)
+    assert proof["page"] == 1 and proof["boxes"][0] == {
+        "x": 0.1, "y": 0.2, "w": 0.4, "h": 0.3 - 0.2,
+    }
+    restarted.close()
 
 
 @pytest.mark.parametrize("relocate", [False, True], ids=["original-paths", "restored-cache"])

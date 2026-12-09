@@ -522,30 +522,48 @@ def test_dynamic_web_sample_keeps_exact_scope_period_and_cell():
     assert check["page"] == 6 and check["exact"]["col"] == 3
 
 
-def test_serving_confirmation_honors_out_of_band_rollback(tmp_path, monkeypatch):
-    config = config_for(tmp_path, activate_command=["/manage", "activate"])
+def stage_serving_receipt(tmp_path, config):
     target = config.base_bundle / recurring.SOURCE_MANIFEST
     target.parent.mkdir(parents=True)
-    target.write_text('{"documents":{"new":{"pdf_sha256":"new-sha"}}}')
+    pdf_sha = "a" * 64
+    target.write_text(json.dumps({"documents": {"new": {"pdf_sha256": pdf_sha}}}))
     release = {
-        "bundle": str(config.base_bundle),
-        "source_manifest_sha256": "new-catalog",
-        "exact_index_sha256": "new-exact",
+        "bundle": str(config.base_bundle), "source_manifest_sha256": "b" * 64,
+        "exact_index_sha256": "c" * 64,
     }
     (tmp_path / "last-verified.json").write_text(json.dumps(release))
-    active = {"catalog_release": {"source_manifest_sha256": "previous-catalog"}, "documents": []}
+    identity = recurring.make_serving_identity(
+        release["source_manifest_sha256"], release["exact_index_sha256"], {"new": pdf_sha},
+    )
     served = {
-        "catalog_release": release,
-        "documents": [{"document_id": "new", "sha256": "new-sha"}],
-        "worker_startup": "ready",
+        "catalog_release": {**identity, "serving_instance": "instance-42"},
+        "worker_startup": "ready", "documents": [{"document_id": "new", "sha256": pdf_sha}],
     }
+
+    def receipt(instance="instance-42"):
+        config.serving_state.write_text(json.dumps({"serving_receipt": {
+            "status": "serving_confirmed", "identity": identity, "serving_instance": instance,
+            "confirmed_at": datetime.now(recurring.VIETNAM).isoformat(),
+            "smoke": {"status": "passed"},
+        }}))
+
+    return release, served, receipt
+
+
+def test_serving_confirmation_honors_out_of_band_rollback(tmp_path, monkeypatch):
+    config = config_for(
+        tmp_path, activate_command=["/manage", "activate"],
+        serving_state=tmp_path / "selected.json",
+    )
+    release, served, receipt = stage_serving_receipt(tmp_path, config)
+    active = {"catalog_release": {"source_manifest_sha256": "previous-catalog"}, "documents": []}
     from httpx import Request, Response
 
     def catalog(url, **kwargs):
         return Response(200, json=active, request=Request("GET", url))
 
     with closing(recurring.open_state(tmp_path)) as db:
-        recurring.set_state(db, "activated_manifest", "new-catalog")
+        recurring.set_state(db, "activated_manifest", release["source_manifest_sha256"])
         monkeypatch.setattr(recurring.httpx, "get", catalog)
         monkeypatch.setattr(
             recurring, "_command", lambda *args, **kwargs: pytest.fail("rollback was overwritten")
@@ -557,30 +575,24 @@ def test_serving_confirmation_honors_out_of_band_rollback(tmp_path, monkeypatch)
 
         def reconcile(argv, **kwargs):
             requests.append(argv)
+            receipt()
             return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(recurring, "_command", reconcile)
         summary = {}
         recurring.activate(config, db, summary)
         assert requests == [[*config.activate_command, str(tmp_path / "last-verified.json")]]
-        assert summary["served_manifest"] == "new-catalog"
+        assert summary["served_manifest"] == release["source_manifest_sha256"]
 
 
 def test_stopped_main_web_recovers_the_selected_release(tmp_path, monkeypatch):
     from httpx import ConnectError, Request, Response
 
     config = config_for(
-        tmp_path, activate_command=["/manage", "activate"], main_start_command=["/manage", "start"]
+        tmp_path, activate_command=["/manage", "activate"], main_start_command=["/manage", "start"],
+        serving_state=tmp_path / "selected.json",
     )
-    target = config.base_bundle / recurring.SOURCE_MANIFEST
-    target.parent.mkdir(parents=True)
-    target.write_text('{"documents":{"new":{"pdf_sha256":"new-sha"}}}')
-    release = {
-        "bundle": str(config.base_bundle),
-        "source_manifest_sha256": "new-catalog",
-        "exact_index_sha256": "new-exact",
-    }
-    (tmp_path / "last-verified.json").write_text(json.dumps(release))
+    release, served, receipt = stage_serving_receipt(tmp_path, config)
     started = []
 
     def catalog(url, **kwargs):
@@ -590,27 +602,30 @@ def test_stopped_main_web_recovers_the_selected_release(tmp_path, monkeypatch):
         return Response(
             200,
             request=request,
-            json={
-                "catalog_release": release,
-                "worker_startup": "ready",
-                "documents": [{"document_id": "new", "sha256": "new-sha"}],
-            },
+            json=served,
         )
 
     def command(argv, **kwargs):
         started.append(argv)
+        if argv[:2] == config.activate_command:
+            receipt("wrong-instance")
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(recurring.httpx, "get", catalog)
     monkeypatch.setattr(recurring, "_command", command)
     with closing(recurring.open_state(tmp_path)) as db:
         summary = {}
-        recurring.activate(config, db, summary)
+        with pytest.raises(ValueError, match="no fresh serving smoke receipt"):
+            recurring.activate(config, db, summary)
         assert started == [
             config.main_start_command,
             [*config.activate_command, str(tmp_path / "last-verified.json")],
         ]
-        assert summary["served_manifest"] == "new-catalog"
+        assert recurring.get_state(db, "activated_manifest") is None
+        monkeypatch.setattr(recurring, "_command", lambda *a, **k: receipt()
+                            or SimpleNamespace(returncode=0))
+        recurring.activate(config, db, summary)
+        assert summary["served_manifest"] == release["source_manifest_sha256"]
 
 
 def test_empty_day_and_multiple_missed_runs_share_discovery(tmp_path, monkeypatch):

@@ -21,6 +21,10 @@ from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
+from app.contexts.financial.application.serving_identity import (
+    make_serving_identity,
+    validate_vector_manifest,
+)
 from app.contexts.query.application.domain_requests import financial_question_from_task
 from app.contexts.query.application.financial_disclosure_aspects import (
     inventory_policy_scenario,
@@ -58,6 +62,7 @@ from app.integrations.financial_narrative_source import (
     find_registered_stock_dividend,
     registered_quote_box,
     registered_quote_with_context,
+    registered_source_box,
 )
 from app.integrations.financial_publication_validator import (
     has_numeric_claim,
@@ -101,6 +106,16 @@ _COVER_SCOPE = re.compile(
 )
 logger = logging.getLogger(__name__)
 report_wait: ContextVar[tuple[float, Event] | None] = ContextVar("report_wait", default=None)
+
+
+def _r2_trace_id(result: dict) -> str | None:
+    trace = result.get("retrieval_trace")
+    correlation = trace.get("astrofi_r2_trace_id") if isinstance(trace, dict) else None
+    if isinstance(correlation, str) and re.fullmatch(r"[a-f0-9]{32}", correlation):
+        return correlation
+    return None
+
+
 _WORKER_PROGRESS = {
     "interpret": "Đang xác định chỉ tiêu và kỳ báo cáo",
     "interpret_explicit": "Đang giữ yêu cầu báo cáo và kỳ bạn đã nêu",
@@ -564,6 +579,7 @@ class FinancialReports:
         self._client: Any = None
         self._pool_deadline_path: Path | None = None
         self._generation = 0
+        self._serving_instance = uuid4().hex
         self._work = Lock()
         self._state = Lock()
         self._turns: dict[str, ReportTurn] = {}
@@ -619,6 +635,26 @@ class FinancialReports:
             raise unavailable()
         return self._bundle.resolve()
 
+    def _catalog_release(self, documents: list[dict]) -> dict:
+        pdfs = {doc["document_id"]: doc["sha256"] for doc in documents}
+        source_sha = self._exact.manifest_hash
+        exact_sha = self.settings.financial_reports_exact_index_sha256
+        shadow = os.environ.get("BCTC_R2_QDRANT_MODE") == "shadow"
+        manifest_sha = os.environ["BCTC_R2_QDRANT_INVENTORY_SHA256"] if shadow else None
+        collection = None
+        if shadow:
+            collection = validate_vector_manifest(
+                Path(os.environ["BCTC_R2_QDRANT_INVENTORY"]), manifest_sha, self._root(),
+                source_sha, exact_sha, pdfs,
+            )
+        identity = make_serving_identity(
+            source_sha, exact_sha, pdfs,
+            release_id=self.settings.financial_reports_serving_release_id,
+            shadow_backend="qdrant" if shadow else None, vector_collection=collection,
+            vector_manifest_sha256=manifest_sha,
+        )
+        return {**identity, "serving_instance": self._serving_instance}
+
     def catalog(self) -> dict:
         if not self.enabled:
             return dict(enabled=False, documents=[])
@@ -635,10 +671,7 @@ class FinancialReports:
                         self._exact.documents.get(document["document_id"]), document["sha256"],
                     )):
                         document["period_end"] = end
-                result["catalog_release"] = {
-                    "source_manifest_sha256": self._exact.manifest_hash,
-                    "exact_index_sha256": self.settings.financial_reports_exact_index_sha256,
-                }
+                result["catalog_release"] = self._catalog_release(documents)
             return result
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise unavailable() from None
@@ -866,7 +899,7 @@ class FinancialReports:
                 if anchor == (identity, page, quote):
                     return indexed
         try:
-            box = registered_quote_box(exact, document, page, quote)
+            box = registered_source_box(exact, document, identity, page, quote)
         except (OSError, ValueError, KeyError, TypeError):
             box = None
         return {"page": page, "box": box}
@@ -1416,7 +1449,11 @@ class FinancialReports:
                 chunk for hit in _candidate_hits(result, document)
                 if (chunk := by_id.get((hit["source_id"], hit["page"]))) is not None
             ]
-            return self._evidence_passages(document, ranked, workspace, entry, question, {})
+            passages = self._evidence_passages(document, ranked, workspace, entry, question, {})
+            if correlation := _r2_trace_id(result):
+                for passage in passages:
+                    passage["_r2_trace_id"] = correlation
+            return passages
         except (OSError, ValueError, KeyError, TypeError):
             raise unavailable() from None
 
@@ -1843,6 +1880,10 @@ class FinancialReports:
         lexical = []
         try:
             passages = self.lookup_evidence(document_id, search_query)
+            if passages and (correlation := passages[0].get("_r2_trace_id")):
+                context["r2_trace_id"] = correlation
+                for passage in passages:
+                    passage.pop("_r2_trace_id", None)
         except ReportError as error:
             context["retrieval_error"] = error.code
             logger.info("Financial disclosure retrieval failed %s: %s", document_id, error.code)
@@ -2526,6 +2567,8 @@ class FinancialReports:
         if body.get("document_id") != turn.document:
             raise unavailable()
         result = body.get("result", {})
+        if correlation := _r2_trace_id(result):
+            turn.public.setdefault("request_context", {})["r2_trace_id"] = correlation
         if result.get("status") == "ABSTAIN":
             self._attach_candidates(turn, result)
             turn.public.update(

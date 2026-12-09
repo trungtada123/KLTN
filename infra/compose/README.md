@@ -36,7 +36,16 @@ Khi cập nhật mã nguồn, chạy lại `up -d --build --wait` với cùng fi
 docker compose --env-file .env.stack exec financial-etl /opt/prefect/bin/prefect deployment run financial-etl-recurring/docker --param scan_only=false
 ```
 
-Sau khi ứng viên qua kiểm thử, `last-verified.json` trong volume ETL chứa đường dẫn `bundle`, `exact_index` và hai SHA-256. Dùng `docker compose --env-file .env.stack cp` để chép hai đường dẫn đó ra thư mục phát hành mới với tên `bundle/` và `exact-lookup.json`. Chép descriptor thành `release.json` và sửa hai đường dẫn bên trong thành `bundle` và `exact-lookup.json`, giữ các SHA-256. Đổi `BCTC_RELEASE_DIR` rồi chạy lại Compose để nạp bản đã kiểm. Giữ bản trước để quay lui nếu cần.
+Sau khi ứng viên qua kiểm thử, `last-verified.json` trong volume ETL chứa đường dẫn `bundle`, `exact_index` và hai SHA-256. Dùng `docker compose --env-file .env.stack cp` để chép hai đường dẫn đó ra thư mục phát hành mới với tên `bundle/` và `exact-lookup.json`. Chép descriptor thành `release.json` và sửa hai đường dẫn bên trong thành `bundle` và `exact-lookup.json`, giữ các SHA-256. Chép các biên nhận MinIO cùng inventory vector vào thư mục release nếu descriptor có khai báo, giữ SHA-256 và sửa đường dẫn tương đối để container đọc được. Thư mục cũ phải còn trên máy để phục hồi mount.
+
+Dùng `scripts/financial-r2/compose_release.py` với Python có HTTPX. Chạy `confirm` cho baseline trước, sau đó dùng `activate` hoặc `rollback`. Trình quản lý dùng project hiện có và tạo lại các dịch vụ có mount BCTC gồm API, Admin API và ETL. Chờ lượt ETL hiện hành kết thúc trước khi chuyển release. Nếu smoke lỗi, trình quản lý phục hồi mount của release đang chọn. Đặt `BCTC_R2_QDRANT_TRACE` trong env API tới tệp trên volume BCTC dùng chung với máy chạy gate, rồi khai báo đường dẫn nhìn từ host trong hồ sơ smoke.
+
+```powershell
+$flags = @('--repo', (Get-Location).Path, '--env-file', '.env.stack', '--project-name', 'astrofi', '--state-dir', 'C:\qa\financial-serving', '--url', 'http://127.0.0.1:8000/api/v1')
+python scripts/financial-r2/compose_release.py confirm @flags --release C:\qa\A\release.json --smoke-case C:\qa\smoke-a.json
+python scripts/financial-r2/compose_release.py activate @flags --release C:\qa\B\release.json --smoke-case C:\qa\smoke-b.json
+python scripts/financial-r2/compose_release.py rollback @flags --smoke-case C:\qa\smoke-a.json
+```
 
 Khi cần mở tên miền, thêm `,infra/compose/docker-compose.tunnel.yml` vào cuối `COMPOSE_FILE` trong `.env.stack`. Sao chép [mẫu cấu hình tunnel](cloudflared.config.example.yml) ra ngoài repo, điền UUID của tunnel và hostname, rồi đặt `ASTROFI_TUNNEL_CONFIG_FILE` và `ASTROFI_TUNNEL_CREDENTIALS_FILE` trỏ đến hai tệp riêng. Tunnel chỉ nối vào Web. Trên Linux, cấp quyền đọc hai tệp cho UID/GID container `65532`. Đặt `ASTROFI_APP_ENV=production`, khai báo URL HTTPS trong `ASTROFI_FRONTEND_ORIGIN`, `ASTROFI_CORS_ORIGINS`, `ASTROFI_TELEGRAM_WEB_URL` và thêm hostname vào `ASTROFI_ALLOWED_HOSTS`. DNS cần trỏ sẵn tới tunnel đó. Dùng một connector cho tên miền demo khi chuyển máy.
 

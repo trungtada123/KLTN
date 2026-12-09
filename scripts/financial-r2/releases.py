@@ -4,11 +4,23 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
 from bootstrap import EXPECTED, digest, safe_name
 
+_BACKEND = Path(__file__).resolve().parents[2] / "backend"
+if _BACKEND.is_dir():
+    sys.path.append(str(_BACKEND))
+
+from app.contexts.financial.application.serving_identity import (
+    catalog_matches_identity,
+    make_serving_identity,
+    pinned_json,
+    validate_pdf_restore,
+    validate_vector_manifest,
+)
 
 MANIFEST = Path("workspace/finagent_v1_1/configs/pilot_source_manifest.json")
 ACTIVE = "financial-releases.json"
@@ -51,7 +63,7 @@ def selected_releases(home: Path) -> dict:
     if not path.exists():
         return {"active": None, "previous": None}
     value = read_json(path)
-    if set(value) != {"active", "previous"} or any(
+    if set(value) not in ({"active", "previous"}, {"active", "previous", "serving_receipt"}) or any(
         item is not None and not isinstance(item, dict) for item in value.values()
     ):
         raise ValueError("Invalid financial release state")
@@ -87,8 +99,16 @@ def validate_release(value: dict, directory: Path, *, verify_pdfs: bool = False)
             pdf = (bundle / safe_name(row["pdf"])).resolve(strict=True)
             if not pdf.is_relative_to(pdf_root) or not pdf.is_file() or (verify_pdfs and digest(pdf) != sha):
                 raise ValueError("Financial release PDF differs from its pin")
-        return {"bundle": str(bundle), "exact_index": str(exact),
-                "source_manifest_sha256": source_sha, "exact_index_sha256": index_sha}
+        release = {"bundle": str(bundle), "exact_index": str(exact),
+                   "source_manifest_sha256": source_sha, "exact_index_sha256": index_sha}
+        pdfs = {key: item["pdf_sha256"] for key, item in documents.items()}
+        if "serving" in value:
+            release["serving"] = _validated_serving(value["serving"], directory, release, pdfs)
+        if "pdf_storage" in value:
+            release["pdf_storage"] = _validated_storage(
+                value["pdf_storage"], directory, release, pdfs
+            )
+        return release
     except (KeyError, TypeError, AttributeError):
         raise ValueError("Invalid financial release descriptor") from None
 
@@ -104,12 +124,79 @@ def document_pins(release: dict) -> dict[str, str]:
     return {key: item["pdf_sha256"] for key, item in manifest.items()}
 
 
+def _validated_serving(value: dict, directory: Path, release: dict, pdfs: dict[str, str]) -> dict:
+    allowed = {
+        "release_id", "source_manifest_sha256", "pdf_manifest_sha256", "exact_index_sha256",
+        "vector_backend", "shadow_backend", "vector_collection", "vector_manifest",
+        "vector_manifest_sha256", "serving_sha256",
+    }
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ValueError("Invalid financial serving configuration")
+    manifest = value.get("vector_manifest")
+    source_sha, exact_sha = (release["source_manifest_sha256"], release["exact_index_sha256"])
+    identity = make_serving_identity(
+        source_sha, exact_sha, pdfs,
+        release_id=value.get("release_id"), vector_backend=value.get("vector_backend", "faiss"),
+        shadow_backend=value.get("shadow_backend"), vector_collection=value.get("vector_collection"),
+        vector_manifest_sha256=value.get("vector_manifest_sha256"),
+    )
+    if any(key in value and value[key] != pin for key, pin in identity.items()):
+        raise ValueError("Financial serving identity differs from its descriptor")
+    if identity["shadow_backend"] == "qdrant":
+        vector_path = (directory / manifest).resolve(strict=True)
+        collection = validate_vector_manifest(
+            vector_path, identity["vector_manifest_sha256"], Path(release["bundle"]),
+            source_sha, exact_sha, pdfs,
+        )
+        if collection != identity["vector_collection"]:
+            raise ValueError("Qdrant collection differs from the verified manifest")
+        identity["vector_manifest"] = str(vector_path)
+    elif manifest is not None:
+        raise ValueError("Unexpected vector manifest for FAISS-only release")
+    return identity
+
+
+def _validated_storage(value: dict, directory: Path, release: dict, pdfs: dict[str, str]) -> dict:
+    if not isinstance(value, dict) or value.get("backend") != "minio":
+        raise ValueError("Invalid financial PDF storage descriptor")
+    data = {}
+    normalized = {"backend": "minio"}
+    for role in ("inventory", "restore_receipt"):
+        path = (directory / value[role]).resolve(strict=True)
+        sha = value[f"{role}_sha256"]
+        data[role] = pinned_json(path, sha)
+        normalized.update({role: str(path), f"{role}_sha256": sha})
+    validate_pdf_restore(
+        data["inventory"], data["restore_receipt"], normalized["inventory_sha256"],
+        release["source_manifest_sha256"], release["exact_index_sha256"], pdfs,
+    )
+    return normalized
+
+
+def serving_identity(release: dict) -> dict:
+    """Return the public identity of a validated release for a status receipt."""
+    if serving := release.get("serving"):
+        return {key: value for key, value in serving.items() if key != "vector_manifest"}
+    return make_serving_identity(
+        release["source_manifest_sha256"], release["exact_index_sha256"], document_pins(release)
+    )
+
+
+def serving_environment(release: dict) -> dict[str, str]:
+    identity = serving_identity(release)
+    if identity["shadow_backend"] == "qdrant":
+        mode = "shadow"
+    else:
+        mode = "trace" if os.environ.get("BCTC_R2_QDRANT_TRACE") else ""
+    return {
+        "FINANCIAL_REPORTS_SERVING_RELEASE_ID": identity["release_id"],
+        "BCTC_R2_QDRANT_MODE": mode,
+        "BCTC_R2_QDRANT_INVENTORY": release.get("serving", {}).get("vector_manifest", ""),
+        "BCTC_R2_QDRANT_INVENTORY_SHA256": identity["vector_manifest_sha256"] or "",
+    }
+
+
 def catalog_matches(body: dict, release: dict) -> bool:
-    pins = body.get("catalog_release", {})
-    if any(pins.get(key) != release[key] for key in ("source_manifest_sha256", "exact_index_sha256")):
-        return False
-    expected = document_pins(release)
-    documents = body.get("documents", [])
-    return len(documents) == len(expected) and {
-        item["document_id"]: item["sha256"] for item in documents
-    } == expected
+    return catalog_matches_identity(
+        body, serving_identity(release), document_pins(release), legacy="serving" not in release,
+    )

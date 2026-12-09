@@ -16,7 +16,14 @@ from unittest.mock import patch
 import manage
 from bootstrap import config, digest
 from launch import linux_artifacts
-from releases import ACTIVE, MANIFEST, catalog_matches, selected_releases, validate_release, write_json
+from releases import (
+    ACTIVE,
+    MANIFEST,
+    catalog_matches,
+    selected_releases,
+    validate_release,
+    write_json,
+)
 
 
 @unittest.skipUnless(sys.platform == "linux", "Lifecycle ownership uses Linux /proc")
@@ -149,6 +156,16 @@ class ReleaseChecks(unittest.TestCase):
         self.state = self.home / "state"
         self.state.mkdir()
         self.config = {"home": self.home, "backend_port": 18000}
+        self.smoke = self.home / "smoke.json"
+        self.smoke.touch()
+
+    def confirm(self, release, *_):
+        return {"status": "serving_confirmed", "identity": manage.serving_identity(release),
+                "smoke": {"status": "passed"}}
+
+    def selected_pair(self):
+        return {key: value for key, value in selected_releases(self.home).items()
+                if key != "serving_receipt"}
 
     def make_release(self, name, *, include=None):
         bundle = self.home / name
@@ -211,10 +228,12 @@ class ReleaseChecks(unittest.TestCase):
         write_json(self.state / ACTIVE, {"active": prior, "previous": previous})
         descriptor = self.home / "candidate-release.json"
         write_json(descriptor, candidate)
-        args = SimpleNamespace(mode="activate", release=descriptor)
+        args = SimpleNamespace(mode="activate", release=descriptor, smoke_case=self.smoke)
         with patch.object(manage, "preflight"), patch.object(manage, "stop_owned") as stop, patch.object(
             manage, "start_backend", side_effect=[RuntimeError("wrong catalog"), None],
-        ) as start, self.assertRaisesRegex(RuntimeError, "previous selection retained"):
+        ) as start, patch.object(manage, "wait_for_catalog"), self.assertRaisesRegex(
+            RuntimeError, "previous selection retained",
+        ):
             manage.change_release(args, self.config, self.home, self.home, {"financial": True}, True)
         self.assertEqual(stop.call_count, 1)
         self.assertEqual(start.call_args_list[0].args[-1], candidate)
@@ -227,15 +246,18 @@ class ReleaseChecks(unittest.TestCase):
         write_json(self.state / ACTIVE, {"active": first, "previous": None})
         descriptor = self.home / "second-release.json"
         write_json(descriptor, second)
-        with patch.object(manage, "preflight"), patch.object(manage, "start_backend") as start:
-            manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
+        with patch.object(manage, "preflight"), patch.object(
+            manage, "confirm_release", side_effect=self.confirm,
+        ), patch.object(manage, "start_backend") as start:
+            manage.change_release(SimpleNamespace(mode="activate", release=descriptor,
+                                                  smoke_case=self.smoke),
                                   self.config, self.home, self.home, {}, False)
-            self.assertEqual(selected_releases(self.home), {"active": second, "previous": first})
+            self.assertEqual(self.selected_pair(), {"active": second, "previous": first})
             # Corruption of the active pair cannot prevent validation of the rollback pair.
             Path(second["exact_index"]).write_text("{}")
-            manage.change_release(SimpleNamespace(mode="rollback"), self.config,
+            manage.change_release(SimpleNamespace(mode="rollback", smoke_case=self.smoke), self.config,
                                   self.home, self.home, {}, False)
-            self.assertEqual(selected_releases(self.home), {"active": first, "previous": second})
+            self.assertEqual(self.selected_pair(), {"active": first, "previous": second})
         self.assertEqual([call.args[-1] for call in start.call_args_list], [second, first])
 
     def test_unrelated_candidate_does_not_stop_existing_service(self):
@@ -256,13 +278,17 @@ class ReleaseChecks(unittest.TestCase):
         write_json(descriptor, candidate)
         with patch.object(manage, "default_release", return_value=prior), patch.object(
             manage, "http_catalog", return_value=True,
-        ) as serving, patch.object(manage, "stop_owned") as stop:
-            manage.change_release(SimpleNamespace(mode="activate", release=descriptor),
+        ) as serving, patch.object(
+            manage, "confirm_release", side_effect=self.confirm,
+        ) as confirm, patch.object(manage, "stop_owned") as stop:
+            manage.change_release(SimpleNamespace(mode="activate", release=descriptor,
+                                                  smoke_case=self.smoke),
                                   self.config, self.home, self.home,
                                   {"financial": True}, True)
-        serving.assert_called_once_with(candidate, ready=True, port=18000)
+        serving.assert_called_once_with(candidate, port=18000)
+        confirm.assert_called_once_with(candidate, "http://127.0.0.1:18000/api/v1", self.smoke)
         stop.assert_not_called()
-        self.assertEqual(selected_releases(self.home), {"active": candidate, "previous": prior})
+        self.assertEqual(self.selected_pair(), {"active": candidate, "previous": prior})
 
 
 if __name__ == "__main__":

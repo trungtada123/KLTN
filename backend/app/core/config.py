@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     financial_reports_bundle: Path | None = None
     financial_reports_exact_index: Path | None = None
     financial_reports_exact_index_sha256: str = ""
+    financial_reports_serving_release_id: str | None = None
     financial_reports_source_history: Path | None = None
     financial_reports_pdf_cache_dir: Path | None = None
     financial_reports_legacy_bundle: Path | None = None

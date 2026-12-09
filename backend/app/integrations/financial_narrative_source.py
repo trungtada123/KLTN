@@ -194,6 +194,23 @@ def registered_quote_box(exact, document, page: int, quote: str) -> dict | None:
     return None
 
 
+def registered_source_box(exact, document, source_id: str, page: int, quote: str) -> dict | None:
+    """Prefer a unique, registered source locator over reconstructing line geometry."""
+    if registered := _registry(exact, document):
+        document_id, rows = registered
+        matches = [
+            unit for raw in rows if (unit := json.loads(raw)).get("source_unit_id") == source_id
+            and unit.get("source_document_id") == document_id
+            and unit.get("page") == page and isinstance(unit.get("text"), str)
+            and unit["text"].strip() == quote.strip()
+        ]
+        if len(matches) == 1:
+            grounding = matches[0].get("grounding") or {}
+            if grounding.get("page") == page and isinstance(grounding.get("box"), dict):
+                return grounding["box"]
+    return registered_quote_box(exact, document, page, quote)
+
+
 def _conditional_lead_in(segment, first, first_offset):
     unit = segment[first]
     prior = unit["text"][:first_offset]

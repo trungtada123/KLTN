@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from bootstrap import config
-from releases import default_release, load_release
+from releases import default_release, load_release, serving_environment
 
 
 def linux_artifacts(value: str, distro: str) -> str:
@@ -84,6 +84,7 @@ def configure(repo: Path, runtime: Path, financial: bool, descriptor: Path | Non
             SENTENCE_TRANSFORMERS_HOME=str(cfg["embedding_cache"]),
             TIKTOKEN_CACHE_DIR=str(cfg["tokenizer_cache"]),
         )
+        os.environ.update(serving_environment(release))
         explicit = getattr(base, "financial_reports_gemini_api_key", None)
         key = explicit.get_secret_value().strip() if explicit is not None else ""
         if not key and cfg["gemini_env"] and cfg["gemini_env"].is_file():
