@@ -9,15 +9,7 @@ from pathlib import Path
 CACHE_KIND = "PUBLISHED_FINANCIAL_REPORT_C1_BGE_M3_V1"
 
 
-def main() -> None:
-    entrypoint = Path(__file__).resolve()
-    bundle = entrypoint.parents[1]
-    sys.path.insert(0, str(bundle))
-    from integration.portability import activate_bundle
-
-    activate_bundle(bundle)
-    from finagent_pilot import retrieval
-
+def install_catalog_corpus_loader(retrieval) -> None:
     accepted_corpus = retrieval.load_accepted_corpus
 
     def load_corpus(document, retrieval_config, cache):
@@ -55,6 +47,18 @@ def main() -> None:
         return matrix, {**cache, "policy": CACHE_KIND, "query_embeddings_reused": False}
 
     retrieval.load_accepted_corpus = load_corpus
+
+
+def main() -> None:
+    entrypoint = Path(__file__).resolve()
+    bundle = entrypoint.parents[1]
+    sys.path.insert(0, str(bundle))
+    from integration.portability import activate_bundle
+
+    activate_bundle(bundle)
+    from finagent_pilot import retrieval
+
+    install_catalog_corpus_loader(retrieval)
     runpy.run_path(str(entrypoint.with_name("worker_base.py")), run_name="__main__")
 
 

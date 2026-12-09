@@ -132,17 +132,24 @@ def extract_catalog(archive: Path, destination: Path) -> None:
 
 def write_worker_shim(
     shim: Path, worker_python: Path, adapter: Path, original_worker: Path,
+    *, dense_shadow: Path | None = None,
 ) -> None:
     if not all(path.is_file() for path in (worker_python, adapter, original_worker)):
         raise ValueError("Financial worker launcher dependency is missing")
+    shadow_arg = (
+        " --dense-shadow " + shlex.quote(str(dense_shadow)) if dense_shadow is not None else ""
+    )
+    shadow_condition = (
+        ' || [ -n "${BCTC_R2_QDRANT_MODE:-}" ]' if dense_shadow is not None else ""
+    )
     content = (
         "#!/bin/sh\nset -eu\n"
         '[ "$#" -ge 3 ] && [ "$1" = -I ] && [ "$2" = -B ] || exit 2\n'
         "shift 2\n"
-        'if [ -n "${FINAGENT_GEMINI_POOL_CONFIG:-}" ]; then\n'
+        'if [ -n "${FINAGENT_GEMINI_POOL_CONFIG:-}" ]' + shadow_condition + '; then\n'
         "  exec " + shlex.quote(str(worker_python)) + " -I -B "
         + shlex.quote(str(adapter)) + " --original-worker "
-        + shlex.quote(str(original_worker)) + ' "$@"\nfi\n'
+        + shlex.quote(str(original_worker)) + shadow_arg + ' "$@"\nfi\n'
         "exec " + shlex.quote(str(worker_python)) + " -I -B "
         + shlex.quote(str(original_worker)) + ' "$@"\n'
     )
@@ -201,6 +208,7 @@ def stage(runtime: Path) -> dict:
     write_worker_shim(
         shim, cfg["worker_python"], runtime / "worker_pool.py",
         assets / "revision/revision_worker.py",
+        dense_shadow=runtime.parents[1] / "backend/scripts/financial_qdrant_worker.py",
     )
     return {"catalog": str(catalog), "worker_python": str(shim),
             "exact_index": str(assets / "exact-lookup.json"),

@@ -65,6 +65,7 @@ def initialize_worker(release):
         python,
         R2_SCRIPTS / "worker_pool.py",
         R2_WORKER / "revision/revision_worker.py",
+        dense_shadow=Path("/app/backend/scripts/financial_qdrant_worker.py"),
     )
     return python
 

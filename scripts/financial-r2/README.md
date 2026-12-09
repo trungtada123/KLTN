@@ -116,6 +116,54 @@ Nếu frontend mới khởi động thất bại, Start dọn các process vừa
 
 Tiến trình API quản lý collector Thị trường theo `MARKET_AUTO_ENABLED` và `MARKET_DATA_MODE`. Telegram, Cloudflare Tunnel và worker RSS hoặc ETL BCTC định kỳ có quy trình riêng. Phiên SSI Trading chỉ được mở khi người dùng thực hiện luồng kết nối tương ứng.
 
+## Đối chiếu vector R2 bằng Qdrant
+
+Worker giữ FAISS làm nguồn ứng viên cho RRF. Chế độ `shadow` gửi cùng
+vector BGE-M3 đã mã hóa sang Qdrant, đối chiếu theo điểm và thứ tự chunk,
+rồi ghi biên nhận JSONL nội bộ. `trace` đo FAISS riêng để làm mốc. Bỏ biến
+chế độ để chạy theo cấu hình thông thường.
+
+Chuẩn bị Qdrant riêng cho phép thử. Lệnh dưới đây đọc release đã ghim và
+xác minh toàn bộ vector FP32 sau khi nạp. Chạy từ thư mục gốc bằng môi
+trường R2 có NumPy và HTTPX, với dữ liệu QA đặt ở ổ C.
+
+```bash
+export PYTHONPATH="$PWD/backend"
+python -m scripts.prepare_financial_dense_qdrant \
+  --release /mnt/c/qa/base/release.json \
+  --bundle-manifest-sha256 "$VERIFIED_BUNDLE_MANIFEST_SHA256" \
+  --url http://127.0.0.1:19633 \
+  --output /mnt/c/qa/qdrant-inventory.json
+export BCTC_R2_QDRANT_MODE=shadow
+export BCTC_R2_QDRANT_ENDPOINT=http://127.0.0.1:19633
+export BCTC_R2_QDRANT_INVENTORY=/mnt/c/qa/qdrant-inventory.json
+export BCTC_R2_QDRANT_INVENTORY_SHA256="$(sha256sum "$BCTC_R2_QDRANT_INVENTORY" | cut -d' ' -f1)"
+export BCTC_R2_QDRANT_TRACE=/mnt/c/qa/qdrant-worker.jsonl
+export BCTC_R2_QDRANT_EPSILON=0.000001
+```
+
+Đặt epsilon đã chốt trên tập phát triển trước khi chạy tập đo. Service Qdrant
+có xác thực nhận khóa đọc qua `BCTC_R2_QDRANT_READ_API_KEY`. Trace cần đường
+dẫn tuyệt đối bên ngoài bundle. Trace ghi backend yêu cầu, backend cấp ứng viên
+cho RRF, trạng thái gọi Qdrant, lý do fallback, pin release và tài liệu. Tệp này
+chứa ID nội bộ dùng trong nghiệm thu.
+
+Chạy launcher R2 như thường để worker nhận biến môi trường. Khi cần kiểm riêng
+giao thức worker bằng fixture offline, dùng entrypoint repo-owned với bản
+revision đã ghim.
+
+```bash
+python -I -B backend/scripts/financial_qdrant_worker.py \
+  --revision-worker /mnt/c/qa/revision/revision_worker.py \
+  /mnt/c/qa/base/bundle/integration/worker.py \
+  --bundle-root /mnt/c/qa/base/bundle --offline
+```
+
+So sánh trên cùng release, cùng vector truy vấn và cùng cấu hình CPU. Ghi riêng
+thời gian embedding, FAISS, kiểm số point, Qdrant và rerank. Đọc kết quả
+`rank_comparison_eligible`, `candidate_eligible` và `rrf_backend` trước khi
+tính tỷ lệ đạt.
+
 ## Trước khi bàn giao
 
 Kiểm một câu giá/tin đã lưu trên chat thường; hỏi BCTC rõ và mơ hồ; mở trích dẫn; tải lại lịch sử; thử sai quyền; tắt BCTC rồi xác nhận chat thị trường/tin vẫn chạy. Phân biệt lỗi có sẵn ở bản gốc với lỗi mới do tích hợp. Không dùng cache hoặc fixture để gọi một lượt chưa lấy được dữ liệu live là đã đạt.

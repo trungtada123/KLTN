@@ -382,6 +382,7 @@ def install_provider_status(provider_class):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original-worker", type=Path, required=True)
+    parser.add_argument("--dense-shadow", type=Path)
     args, forwarded = parser.parse_known_args()
     if not forwarded:
         raise ValueError("Worker protocol entrypoint is missing")
@@ -389,6 +390,10 @@ def main():
     bundle = worker.parent.parent
     if worker != bundle / "integration/worker.py" or not worker.is_file():
         raise ValueError("Worker protocol entrypoint is invalid")
+    if args.dense_shadow and os.environ.get("BCTC_R2_QDRANT_MODE", "").strip():
+        sys.path.insert(0, str(args.dense_shadow.resolve(strict=True).parent))
+        shadow = runpy.run_path(str(args.dense_shadow))
+        shadow["install_from_environment"](bundle)
     config = os.environ.get("FINAGENT_GEMINI_POOL_CONFIG", "")
     if config:
         module_path = Path(os.environ["FINAGENT_GEMINI_POOL_MODULE"])
