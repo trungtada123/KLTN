@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -11,6 +10,7 @@ from pathlib import Path
 from app.contexts.ingestion.infrastructure.financial_pdf_store import (
     MinioPdfStore,
     collect_pdf_manifest,
+    pdf_cache_problem,
 )
 
 
@@ -34,10 +34,8 @@ def _release(path: Path) -> tuple[Path, Path, dict]:
 
 def _cache_pdf(store: MinioPdfStore, cache: Path, sha256: str) -> dict:
     destination = cache / f"{sha256}.pdf"
-    if destination.is_file() and not destination.is_symlink():
-        with destination.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == sha256:
-                return {"sha256": sha256, "cache": "verified"}
+    if pdf_cache_problem(cache, sha256) is None:
+        return {"sha256": sha256, "cache": "verified"}
     return {**store.get(sha256, destination), "cache": "hydrated"}
 
 

@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from release_transition import (
@@ -25,7 +26,66 @@ from releases import (
     validate_release,
 )
 
+from app.contexts.ingestion.infrastructure.financial_pdf_store import pdf_cache_problem
+
+
 TARGET = "/srv/financial/release"
+PDF_CACHE = "FINANCIAL_REPORTS_PDF_CACHE_DIR"
+
+
+@dataclass(frozen=True)
+class ReleaseMounts:
+    env: dict[str, str]
+    services: list[str]
+    pdf_cache: tuple[str, Path] | None = None
+
+
+def configured_cache(services: dict) -> tuple[str, Path] | None:
+    api = services["api"]
+    target = api.get("environment", {}).get(PDF_CACHE)
+    if not target and "financial-minio" not in services:
+        return None
+    mounts = [mount for mount in api.get("volumes", []) if mount["target"] == target]
+    if (
+        not target or not target.startswith("/") or len(mounts) != 1
+        or mounts[0].get("type") != "bind" or not mounts[0].get("read_only")
+        or not mounts[0].get("source") or not Path(mounts[0]["source"]).is_absolute()
+    ):
+        raise ValueError(f"Compose API must bind-mount {PDF_CACHE} read-only on this host")
+    return target, Path(mounts[0]["source"]).resolve()
+
+
+def check_pdf_caches(
+    current: dict, desired: dict, recovery: ReleaseMounts, destination: ReleaseMounts,
+) -> None:
+    caches = {launch.pdf_cache[1] for launch in (recovery, destination) if launch.pdf_cache}
+    if not caches:
+        return
+
+    documents: dict[str, set[str]] = {}
+    for release in (current, desired):
+        for document_id, sha in document_pins(release).items():
+            documents.setdefault(sha, set()).add(document_id)
+    errors = []
+    for cache in sorted(caches):
+        for sha, ids in sorted(documents.items()):
+            if problem := pdf_cache_problem(cache, sha):
+                errors.append(f"  {cache / (sha + '.pdf')} ({', '.join(sorted(ids))}): {problem}")
+    if errors:
+        raise ValueError(
+            "Financial release PDF cache verification failed. "
+            "Use financial_pdf_minio hydrate-cache for both releases in the API cache:\n"
+            + "\n".join(errors)
+        )
+
+
+def host_mount_path(source: str, expected: Path) -> Path:
+    desktop = re.fullmatch(r"/run/desktop/mnt/host/([a-z])(/.*)", source)
+    if desktop and os.name == "nt":
+        source = f"{desktop[1]}:{desktop[2]}"
+    elif desktop and expected.as_posix().startswith("/mnt/"):
+        source = "/mnt/" + "".join(desktop.groups())
+    return Path(source).resolve()
 
 
 @contextmanager
@@ -72,7 +132,7 @@ class ComposeRelease:
             "--env-file", str(config.env_file.resolve(strict=True)),
         ]
 
-    def configure(self, release: dict) -> tuple[dict, list[str]]:
+    def configure(self, release: dict) -> ReleaseMounts:
         root = Path(release["bundle"]).parent
         env = {**os.environ, "BCTC_RELEASE_DIR": str(root)}
         resolved = subprocess.check_output(
@@ -95,37 +155,37 @@ class ComposeRelease:
             targets.append(service)
         if "api" not in targets:
             raise ValueError("The financial Compose overlay must be enabled")
-        return env, targets
+        return ReleaseMounts(env, targets, configured_cache(services))
 
-    def switch(self, launch: tuple[dict, list[str]]) -> None:
-        env, targets = launch
-        subprocess.run([*self.command, "up", "-d", "--no-deps", "--force-recreate", *targets],
-                       cwd=self.repo, env=env, check=True, timeout=240)
+    def switch(self, launch: ReleaseMounts) -> None:
+        subprocess.run(
+            [*self.command, "up", "-d", "--no-deps", "--force-recreate", *launch.services],
+            cwd=self.repo, env=launch.env, check=True, timeout=240,
+        )
 
-    def mounts_match(self, launch: tuple[dict, list[str]]) -> bool:
-        env, services = launch
-        expected = os.path.normcase(str(Path(env["BCTC_RELEASE_DIR"]).resolve()))
-        for service in services:
+    def mounts_match(self, launch: ReleaseMounts) -> bool:
+        release_root = Path(launch.env["BCTC_RELEASE_DIR"]).resolve()
+        for service in launch.services:
             containers = subprocess.check_output(
-                [*self.command, "ps", "-q", service], cwd=self.repo, env=env, timeout=20,
+                [*self.command, "ps", "-q", service], cwd=self.repo, env=launch.env, timeout=20,
             ).decode().split()
             if len(containers) != 1:
                 return False
             result = subprocess.check_output(
                 ["docker", "inspect", "--format", "{{json .Mounts}}", containers[0]],
-                cwd=self.repo, env=env, timeout=20,
+                cwd=self.repo, env=launch.env, timeout=20,
             )
-            mounts = [mount for mount in json.loads(result) if mount["Destination"] == TARGET]
-            if len(mounts) != 1 or mounts[0]["Type"] != "bind" or mounts[0]["RW"]:
-                return False
-            source = mounts[0]["Source"]
-            desktop = re.fullmatch(r"/run/desktop/mnt/host/([a-z])(/.*)", source)
-            if desktop and os.name == "nt":
-                source = f"{desktop[1]}:{desktop[2]}"
-            elif desktop and expected.startswith("/mnt/"):
-                source = "/mnt/" + "".join(desktop.groups())
-            if os.path.normcase(str(Path(source).resolve())) != expected:
-                return False
+            all_mounts = json.loads(result)
+            expected = [(TARGET, release_root)]
+            if service == "api" and launch.pdf_cache is not None:
+                expected.append(launch.pdf_cache)
+            for target, source in expected:
+                mounts = [mount for mount in all_mounts if mount["Destination"] == target]
+                if (
+                    len(mounts) != 1 or mounts[0]["Type"] != "bind" or mounts[0]["RW"]
+                    or host_mount_path(mounts[0]["Source"], source) != source
+                ):
+                    return False
         return True
 
     def transition(self, mode: str, descriptor: Path | None) -> None:
@@ -152,6 +212,8 @@ class ComposeRelease:
                 raise ValueError("Candidate changed or omitted an active PDF")
         destination = self.configure(desired)
         recovery = self.configure(current)
+        # A failed preflight must leave both the API container and its receipt untouched.
+        check_pdf_caches(current, desired, recovery, destination)
         try:
             try:
                 matches = catalog_matches(read_catalog(self.base_url), desired) and (

@@ -23,6 +23,21 @@ def pdf_object_key(sha256: str) -> str:
     return f"bctc/pdfs/{sha256}.pdf"
 
 
+def pdf_cache_problem(cache: Path, sha256: str) -> str | None:
+    pdf = cache / PurePosixPath(pdf_object_key(sha256)).name
+    try:
+        if pdf.is_symlink():
+            return "symbolic link"
+        if not pdf.is_file():
+            return "missing" if not pdf.exists() else "not a regular file"
+        with pdf.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
+                return "SHA-256 mismatch"
+    except OSError:
+        return "unreadable"
+    return None
+
+
 def _local_pdf(bundle: Path, name: str) -> Path:
     relative = PurePosixPath(name)
     if (
