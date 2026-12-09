@@ -8,8 +8,9 @@ from app.integrations.financial_exact_lookup import pinned_pdf, source_preview
 
 
 class FinancialSourceHistory:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, pdf_cache_dir: Path | None = None):
         self.path = path
+        self.pdf_cache_dir = pdf_cache_dir
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The stored file never contains conversation keys or generated answers.
         self.path.touch(mode=0o600, exist_ok=True)
@@ -43,8 +44,9 @@ class FinancialSourceHistory:
             return None
         root, path, sha256, sources = proof
         if source_id is None:
-            return pinned_pdf(Path(root), Path(path), sha256)
+            return pinned_pdf(Path(root), Path(path), sha256, cache_dir=self.pdf_cache_dir)
         row = json.loads(sources).get(source_id)
         if row is None:
             return None
-        return source_preview(pinned_pdf(Path(root), Path(path), sha256), row)
+        data = pinned_pdf(Path(root), Path(path), sha256, cache_dir=self.pdf_cache_dir)
+        return source_preview(data, row)

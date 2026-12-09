@@ -416,10 +416,10 @@ class ExactLookup:
         return {**row, "answer": answer, "citation": citation,
                 "path": self.bundle / entry["pdf"], "sha256": entry["sha256"], "context": context}
 
-    def pdf(self, row: dict) -> bytes:
+    def pdf(self, row: dict, *, cache_dir: Path | None = None) -> bytes:
         if not self._registered():
             raise ValueError("PDF registration changed")
-        return pinned_pdf(self.pdf_root, row["path"], row["sha256"])
+        return pinned_pdf(self.pdf_root, row["path"], row["sha256"], cache_dir=cache_dir)
 
     def registered_pdf(self, document: dict) -> dict:
         entry = self.documents.get(document["document_id"])
@@ -453,15 +453,28 @@ class ExactLookup:
         return any(row["day"] == day and row["scope"] == scope and self._valid_cell(row)
                    for row in rows)
 
-    def source(self, row: dict) -> dict:
-        return source_preview(self.pdf(row), row)
+    def source(self, row: dict, *, cache_dir: Path | None = None) -> dict:
+        return source_preview(self.pdf(row, cache_dir=cache_dir), row)
 
 
-def pinned_pdf(root: Path, path: Path, sha256: str) -> bytes:
+def pinned_pdf(root: Path, path: Path, sha256: str, *, cache_dir: Path | None = None) -> bytes:
     path = path.resolve()
     if not path.is_relative_to(root):
         raise ValueError("PDF registration changed")
-    pdf = path.read_bytes()
+    try:
+        pdf = path.read_bytes()
+    except FileNotFoundError:
+        if cache_dir is None:
+            raise
+        # Only an already-authorized, pinned document may use the local restore cache.
+        # Resolve the content key inside that directory and check the bytes below.
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError("Invalid financial PDF source pin") from None
+        cache_root = cache_dir.resolve()
+        cached_pdf = (cache_root / f"{sha256}.pdf").resolve()
+        if not cached_pdf.is_relative_to(cache_root):
+            raise ValueError("Financial PDF cache object escapes the cache directory") from None
+        pdf = cached_pdf.read_bytes()
     if not pdf.startswith(b"%PDF-") or hashlib.sha256(pdf).hexdigest() != sha256:
         raise ValueError("PDF does not match its source pin")
     return pdf

@@ -196,11 +196,20 @@ def _copy_pinned_file(base: Path, staging: Path, item: dict) -> None:
         raise ValueError("base research bundle changed while copying")
 
 
-def _copy_bundle(base: Path, staging: Path, manifest: dict) -> None:
-    # Copy the checked release payload, excluding credentials, logs and prior
-    # worker runtime state even if they happen to exist next to the bundle.
+def copy_pinned_bundle(
+    base: Path, staging: Path, manifest: dict, *, external_pdfs: dict[str, str] | None = None
+) -> None:
+    # Copy only the manifest payload. A restore supplies the pinned PDFs separately.
+    pdfs = dict(external_pdfs or {})
     for item in manifest["files"]:
-        _copy_pinned_file(base, staging, item)
+        path = item["path"]
+        if external_pdfs is not None and path.startswith("assets/pdfs/"):
+            if pdfs.pop(path, None) != item["sha256"]:
+                raise ValueError("External PDF inventory differs from the bundle")
+        else:
+            _copy_pinned_file(base, staging, item)
+    if pdfs:
+        raise ValueError("External PDF is missing from the bundle manifest")
     shutil.copyfile(base / BUNDLE_MANIFEST, staging / BUNDLE_MANIFEST)
 
 
@@ -231,7 +240,7 @@ def align_build_catalog(base: Path, serving: Path, served: dict, releases: Path)
     if not target.exists():
         staged = Path(mkdtemp(prefix=".build-with-serving-", dir=releases))
         try:
-            _copy_bundle(base, staged, base_manifest)
+            copy_pinned_bundle(base, staged, base_manifest)
             incoming = {item["path"]: item for item in serving_manifest["files"]}
             records = {item["path"]: item for item in base_manifest["files"]}
             workspace = serving / SOURCE_MANIFEST.parent.parent
@@ -300,6 +309,7 @@ def publish_report_version(
     pdf_sha256: str,
     build: Callable[[Path, Path, str, dict], dict],
     catalog_limit: int = DEFAULT_CATALOG_LIMIT,
+    on_verified_pdf: Callable[[Path, str], object] | None = None,
 ) -> dict:
     """Verify bytes, deduplicate by SHA, then publish after the isolated build succeeds."""
     if not re.fullmatch(r"[a-f0-9]{64}", pdf_sha256):
@@ -345,6 +355,9 @@ def publish_report_version(
         if report_from_artifact(artifact).source_document.available_at is not None:
             raise ValueError("QA publication must not grant historical data availability")
         selected.unlink()
+        verified_pdf = store.resolve(artifact.storage_key)
+        if on_verified_pdf is not None:
+            on_verified_pdf(verified_pdf, artifact.sha256)
 
         existing_id = _entry_for_hash(current, pdf_sha256)
         if existing_id:
@@ -361,8 +374,8 @@ def publish_report_version(
             return {**receipt, "status": "REUSED", "bundle": str(target)}
 
         check_catalog_capacity(current, catalog_limit)
-        _copy_bundle(base, staging, base_manifest)
-        evidence = build(staging, store.resolve(artifact.storage_key), pdf_sha256, metadata)
+        copy_pinned_bundle(base, staging, base_manifest)
+        evidence = build(staging, verified_pdf, pdf_sha256, metadata)
         if evidence.get("status") != "INDEX_READY":
             raise ValueError("financial report index verification did not pass")
         updated = read_json(staging / SOURCE_MANIFEST)

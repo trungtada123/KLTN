@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.contexts.financial.application.report_publication import (  # noqa: E402
     BUNDLE_MANIFEST,
-    _copy_bundle,
+    copy_pinned_bundle,
     file_hash,
     read_json,
     write_json,
@@ -30,7 +30,7 @@ def stage(base: Path, destination: Path, *, explicit_intent: bool = False) -> Pa
         raise ValueError("Use the underlying catalog as the base bundle")
     staging = Path(mkdtemp(prefix=".financial-usage-", dir=destination.parent))
     try:
-        _copy_bundle(base, staging, manifest)
+        copy_pinned_bundle(base, staging, manifest)
         worker = staging / "integration/worker.py"
         previous = worker.with_name("worker_before_usage.py")
         worker.rename(previous)

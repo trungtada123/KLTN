@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     financial_reports_exact_index: Path | None = None
     financial_reports_exact_index_sha256: str = ""
     financial_reports_source_history: Path | None = None
+    financial_reports_pdf_cache_dir: Path | None = None
     financial_reports_legacy_bundle: Path | None = None
     financial_reports_legacy_exact_index: Path | None = None
     financial_reports_legacy_exact_index_sha256: str = ""
@@ -167,6 +168,13 @@ class Settings(BaseSettings):
     ssi_api_key_field: str = ""
     ssi_api_secret_field: str = ""
     credential_encryption_key: str = ""
+
+    @field_validator("financial_reports_pdf_cache_dir")
+    @classmethod
+    def validate_financial_pdf_cache_dir(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("BCTC PDF cache directory must be an absolute path")
+        return value
 
     @field_validator("news_mode", mode="before")
     @classmethod

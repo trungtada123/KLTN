@@ -46,6 +46,45 @@ docker compose --env-file .env.stack stop
 
 Các volume giữ tài khoản, trạng thái bot, tin đã thu, cache và biên bản ETL khi dừng hoặc tạo lại container. Nếu chỉ muốn thử bằng dữ liệu mẫu, bắt đầu với bản lõi bên dưới.
 
+## MinIO cho BCTC
+
+Thêm `,infra/compose/docker-compose.financial-minio.yml` vào cuối `COMPOSE_FILE` để bật lưu PDF lên S3. Các thư mục release, kho R2 và exact index vẫn theo cấu hình BCTC. API đọc PDF từ release hoặc bộ đệm cục bộ khi mở nguồn.
+
+| Biến trong env riêng | Giá trị |
+| --- | --- |
+| `BCTC_MINIO_IMAGE` | Image đã ghim theo digest hoặc tag do script QA dựng. `BCTC_MINIO_PULL_POLICY` mặc định `never`. |
+| `BCTC_MINIO_DATA_DIR`, `BCTC_PDF_CACHE_DIR` | Hai thư mục đã tạo trên máy. Thư mục đầu chứa object MinIO, thư mục sau chứa các tệp `<sha256>.pdf` để API gắn chỉ đọc. |
+| `BCTC_MINIO_PORT` | Cổng QA trên localhost, mặc định `19090`. ETL dùng `http://financial-minio:9000` trong mạng Compose. |
+| `BCTC_MINIO_ROOT_USER`, `BCTC_MINIO_ROOT_PASSWORD` | Tài khoản quản trị riêng để tạo bucket và quyền truy cập. |
+| `BCTC_MINIO_BUCKET`, `BCTC_MINIO_ACCESS_KEY`, `BCTC_MINIO_SECRET_KEY` | Bucket riêng, quyền đọc và ghi object dưới `bctc/pdfs/` cho bước xuất bản. |
+| `BCTC_MINIO_READ_ACCESS_KEY`, `BCTC_MINIO_READ_SECRET_KEY` | Tài khoản chỉ đọc object cho bước phục hồi và xác minh. |
+
+Dựng image MinIO Community cho QA từ mã nguồn đã ghim. Script dùng Go 1.24.8, kiểm commit upstream và ghi SHA-256 của binary cùng image ID ra thư mục làm việc. Dùng Docker engine có nơi lưu image và volume trên ổ đã chọn.
+
+```powershell
+.\infra\docker\financial\build-bctc-minio-qa.ps1 -WorkDir C:\astrofi-bctc-minio-qa
+docker compose --env-file .env.stack config --quiet
+docker compose --env-file .env.stack up -d --no-deps financial-minio
+```
+
+Để tạo bucket QA `astrofi-bctc-pdf-qa` cùng hai tài khoản, nạp các biến ở bảng trên vào tiến trình PowerShell cục bộ. Chạy `go run -mod=readonly <đường-dẫn-tuyệt-đối>\infra\docker\financial\minio-qa-bootstrap.go` từ thư mục `minio-upstream` do script vừa tạo. SDK quản trị và S3 dùng phiên bản đã ghim trong `go.mod` của upstream.
+
+Từ thư mục `backend/`, chạy lệnh bằng Python có `requirements-financial-pdf.txt`. Trên máy QA, đặt `BCTC_MINIO_ENDPOINT_URL` đến cổng loopback đã công bố. Mỗi lần chạy dùng một thư mục biên nhận mới.
+
+```powershell
+python -m scripts.financial_pdf_minio --artifact-dir C:\qa\sync sync --release C:\qa\older\release.json --release C:\qa\current\release.json
+python -m scripts.financial_pdf_minio --artifact-dir C:\qa\restore-proof restore --release C:\qa\current\release.json --output C:\qa\restored
+python -m scripts.financial_pdf_minio --artifact-dir C:\qa\history-proof hydrate-cache --release C:\qa\older\release.json --release C:\qa\current\release.json --output C:\qa\pdf-cache
+```
+
+`sync` dùng quyền xuất bản, kể cả khi đồng bộ riêng các bản cũ. `restore` và `hydrate-cache` dùng thông tin chỉ đọc. `restore` yêu cầu thư mục trống và giữ nguyên cấu trúc bundle, exact index và descriptor. Phục hồi cần bản sao metadata của release. MinIO chỉ chứa các PDF. Chuẩn bị cache từ tất cả release còn được trích dẫn, kể cả bundle legacy. Kích hoạt release theo quy trình Compose ở trên sau khi kiểm biên nhận.
+
+Khi MinIO gián đoạn, bản đang phục vụ tiếp tục đọc PDF và bằng chứng đã có trong release hoặc cache. Bước phục hồi và xác minh ứng viên cần đọc đủ object từ MinIO. Sao lưu descriptor, bundle, exact index hiện tại và legacy, dữ liệu hội thoại cùng lịch sử bằng chứng theo cấu hình đang chạy.
+
+Giữ SQLite của bot khi chuyển máy để mở lại bằng chứng từ các nút đã gửi trên Telegram.
+
+Bản Community do script dựng dùng để nghiệm thu nội bộ trên một máy. Mã nguồn upstream được phát hành theo AGPLv3 và không còn được bảo trì. Nếu triển khai MinIO AIStor, cần chọn bản được hỗ trợ và license phù hợp với cấu hình. [Mã nguồn MinIO Community](https://github.com/minio/minio) · [Điều khoản phiên bản AIStor](https://docs.min.io/aistor/operations/licenses/)
+
 ## Bản lõi
 
 Chạy các lệnh từ thư mục gốc repo. Cấu hình mặc định dùng dữ liệu mẫu và lắng nghe trên máy cục bộ. Web dùng cổng `5173`, API dùng `8000`, còn PostgreSQL chỉ có trong mạng Compose. Đổi cổng bằng `ASTROFI_WEB_PORT` và `ASTROFI_API_PORT` khi máy đang chạy một bản Astro Fi khác.

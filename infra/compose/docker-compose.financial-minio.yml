@@ -1,0 +1,44 @@
+services:
+  financial-minio:
+    image: ${BCTC_MINIO_IMAGE:?Set BCTC_MINIO_IMAGE to the pinned BCTC MinIO image}
+    pull_policy: ${BCTC_MINIO_PULL_POLICY:-never}
+    command: ["server", "/data", "--address", ":9000", "--console-address", "127.0.0.1:9001"]
+    environment:
+      MINIO_ROOT_USER: ${BCTC_MINIO_ROOT_USER:?Set the dedicated MinIO administrator}
+      MINIO_ROOT_PASSWORD: ${BCTC_MINIO_ROOT_PASSWORD:?Set the dedicated MinIO administrator password}
+    ports:
+      - "127.0.0.1:${BCTC_MINIO_PORT:-19090}:9000"
+    tmpfs:
+      - /tmp
+    volumes:
+      - type: bind
+        source: ${BCTC_MINIO_DATA_DIR:?Set BCTC_MINIO_DATA_DIR to a dedicated MinIO data directory}
+        target: /data
+        bind:
+          create_host_path: false
+
+  financial-etl:
+    environment:
+      BCTC_MINIO_ENDPOINT_URL: http://financial-minio:9000
+      BCTC_MINIO_BUCKET: ${BCTC_MINIO_BUCKET:?Set the dedicated PDF bucket}
+      BCTC_MINIO_ACCESS_KEY: ${BCTC_MINIO_ACCESS_KEY:?Set the PDF publisher access key}
+      BCTC_MINIO_SECRET_KEY: ${BCTC_MINIO_SECRET_KEY:?Set the PDF publisher secret}
+      BCTC_MINIO_READ_ACCESS_KEY: ${BCTC_MINIO_READ_ACCESS_KEY:?Set the PDF verifier access key}
+      BCTC_MINIO_READ_SECRET_KEY: ${BCTC_MINIO_READ_SECRET_KEY:?Set the PDF verifier secret}
+    volumes:
+      - type: bind
+        source: ${BCTC_PDF_CACHE_DIR:?Set BCTC_PDF_CACHE_DIR to the verified SHA cache}
+        target: /var/lib/astrofi/verified-pdf-cache
+        bind:
+          create_host_path: false
+
+  api:
+    environment:
+      FINANCIAL_REPORTS_PDF_CACHE_DIR: /var/lib/astrofi/verified-pdf-cache
+    volumes:
+      - type: bind
+        source: ${BCTC_PDF_CACHE_DIR:?Set BCTC_PDF_CACHE_DIR to the verified SHA cache}
+        target: /var/lib/astrofi/verified-pdf-cache
+        read_only: true
+        bind:
+          create_host_path: false

@@ -127,7 +127,7 @@ def start_preview(case, release, bundle, index):
         case["credential_env"],
     ]
     env = {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if not key.startswith("BCTC_MINIO_")},
         MARKER_ENV: marker,
         "FINANCIAL_REPORTS_EXACT_INDEX": str(index),
         "FINANCIAL_REPORTS_EXACT_INDEX_SHA256": release["exact_index_sha256"],
@@ -577,6 +577,9 @@ def main():
             "exact_index_sha256",
         )
     }
+    if storage := release.get("pdf_storage"):
+        evidence["bundle"] = str(Path(release["bundle"]).resolve(strict=True))
+        evidence["pdf_inventory_sha256"] = storage["inventory_sha256"]
     evidence.update(status="failed", checks=[])
     try:
         run(release, read_json(args.case), output, evidence, recurring=args.recurring)

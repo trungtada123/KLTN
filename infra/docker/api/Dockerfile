@@ -28,10 +28,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-vie tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements-etl.txt /opt/astrofi-etl/requirements.txt
+COPY backend/requirements-etl.txt backend/requirements-financial-pdf.txt /opt/astrofi-etl/
 # The 3.11 BCTC worker supplies the remaining SDK dependencies from its own venv.
 RUN uv venv --python /usr/local/bin/python /opt/prefect \
-    && uv pip install --python /opt/prefect/bin/python --no-cache -r /opt/astrofi-etl/requirements.txt \
+    && uv pip install --python /opt/prefect/bin/python --no-cache -r /opt/astrofi-etl/requirements-etl.txt \
+    && uv pip install --python /opt/venv/bin/python --no-cache -r /opt/astrofi-etl/requirements-financial-pdf.txt \
     && uv pip install --target /opt/astrofi-etl/parser-packages --no-cache --no-deps \
         landingai-ade==1.18.1 distro==1.9.0 sniffio==1.3.1
 

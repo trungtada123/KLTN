@@ -163,6 +163,25 @@ def test_successful_publication_and_reimport(release_case):
     assert already_selected["bundle"] == outcome["bundle"]
 
 
+def test_archive_hook_receives_only_importer_verified_pdf(release_case):
+    _, params = release_case
+    uploads = []
+
+    def upload(path, sha256):
+        assert path.is_relative_to(params["artifact_root"])
+        assert file_hash(path) == sha256
+        uploads.append(sha256)
+
+    receipt = publish_report_version(**params, build=build_fixture, on_verified_pdf=upload)
+    assert receipt["disclosure"]["available_at"] is None
+    assert uploads == [params["pdf_sha256"]]
+
+    (params["workspace_root"] / "incoming.pdf").write_bytes(b"changed PDF")
+    with pytest.raises(ManifestImportError):
+        publish_report_version(**params, build=build_fixture, on_verified_pdf=upload)
+    assert uploads == [params["pdf_sha256"]]
+
+
 def test_failed_preparation_preserves_ready_release(release_case):
     _, params = release_case
     initial = file_hash(params["base_bundle"] / SOURCE_MANIFEST)

@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from app.contexts.financial.application.report_publication import align_build_catalog
 from app.contexts.ingestion.infrastructure.cafef_reference import cafef_disclosure_reference
+from app.contexts.ingestion.infrastructure.financial_pdf_store import MinioPdfStore
 from prefect import flow, get_run_logger, task
 from prefect.cache_policies import NO_CACHE
 from prefect.client.orchestration import get_client
@@ -582,6 +583,61 @@ def publish(config: RecurringConfig, run_dir: Path, base: Path, row: dict, allow
     return receipt
 
 
+def sync_candidate_pdfs(work: Path, index: Path, receipt: dict, pdf_sha256: str) -> None:
+    store = MinioPdfStore.from_env()
+    if store is None:
+        return
+    bundle = Path(receipt["bundle"]).resolve(strict=True)
+    validate_index(bundle, index, receipt["document_id"], pdf_sha256)
+    inventory, receipts = store.sync_release(bundle, index)
+    _save_json(work / "minio-sync.json", {"inventory": inventory, "puts": receipts})
+
+
+def _restore_candidate_pdfs(
+    store: MinioPdfStore, config: RecurringConfig, work: Path, release: dict,
+) -> None:
+    releases = _isolated_path(config.qa_root, config.qa_root / "releases")
+    releases.mkdir(parents=True, exist_ok=True)
+    staging = Path(mkdtemp(prefix="restored-", dir=releases))
+    report = work / "minio-restore.json"
+    index = Path(release["exact_index"])
+    source_hash = release["source_manifest_sha256"]
+    index_hash = release["exact_index_sha256"]
+    pins = {"source_manifest_sha256": source_hash, "exact_index_sha256": index_hash}
+    try:
+        restored_bundle, inventory, receipts = store.restore_release(
+            Path(release["bundle"]), index, staging,
+        )
+        restored_bundle = restored_bundle.resolve(strict=True)
+        if not restored_bundle.is_relative_to(staging):
+            raise ValueError("Restored PDF bundle escaped its staging directory")
+        restored_hash = validate_index(
+            restored_bundle, index, release["document_id"], release["pdf_sha256"],
+        )
+        if restored_hash != source_hash or _hash(index) != index_hash:
+            raise ValueError("Financial release changed during MinIO restore")
+    except (OSError, ValueError) as error:
+        _save_json(report, {
+            **pins, "status": "failed", "staging": str(staging), "error": str(error),
+        })
+        raise
+    inventory_path = work / "minio-pdf-inventory.json"
+    _save_json(inventory_path, inventory)
+    inventory_hash = _hash(inventory_path)
+    _save_json(report, {
+        **pins, "status": "passed", "bundle": str(restored_bundle),
+        "inventory_sha256": inventory_hash, "gets": receipts,
+    })
+    release["bundle"] = str(restored_bundle)
+    release["pdf_storage"] = {
+        "backend": "minio",
+        "inventory": str(inventory_path),
+        "inventory_sha256": inventory_hash,
+        "restore_receipt": str(report),
+        "restore_receipt_sha256": _hash(report),
+    }
+
+
 @task(name="Check the release and its sources on QA web", cache_policy=NO_CACHE)
 def verify_release(
     config: RecurringConfig, work: Path, index: Path, receipt: dict, row: dict, base: Path
@@ -624,6 +680,8 @@ def verify_release(
             )
         },
     }
+    if (store := MinioPdfStore.from_env(read_only=True)) is not None:
+        _restore_candidate_pdfs(store, config, work, release)
     descriptor = work / "release.json"
     _save_json(descriptor, release)
     result = _command(
@@ -645,6 +703,11 @@ def verify_release(
     keys = ("run_id", "document_id", "pdf_sha256", "source_manifest_sha256", "exact_index_sha256")
     if evidence.get("status") != "passed" or any(evidence.get(key) != release[key] for key in keys):
         raise ValueError("Web verification receipt belongs to a different release")
+    if (storage := release.get("pdf_storage")) and (
+        evidence.get("bundle") != release["bundle"]
+        or evidence.get("pdf_inventory_sha256") != storage["inventory_sha256"]
+    ):
+        raise ValueError("Web verification receipt must attest the restored MinIO bundle")
     release["web_evidence"] = str(evidence_path)
     if _hash(accepted_bundle(config) / SOURCE_MANIFEST) != release["base_manifest_sha256"]:
         raise ValueError("Verified catalog base changed during publication")
@@ -761,6 +824,7 @@ def process_jobs(
                         }
                     ),
                 )
+            sync_candidate_pdfs(work, index, receipt, row["sha256"])
             release = verify_release(config, work, index, receipt, row, base)
             checkpoint(db, job, "verified", release=release["source_manifest_sha256"])
             summary["verified"].append(
@@ -782,11 +846,29 @@ def process_jobs(
             )
 
 
+def _require_minio_verified_candidate(config: RecurringConfig, release: dict) -> None:
+    storage = release.get("pdf_storage") or {}
+    if storage.get("backend") != "minio":
+        raise ValueError("Selected financial candidate has no verified MinIO restore")
+    for role in ("inventory", "restore_receipt"):
+        path = _isolated_path(config.qa_root, Path(storage[role]), existing=True)
+        if _hash(path) != storage[f"{role}_sha256"]:
+            raise ValueError("Financial candidate MinIO proof hash mismatch")
+    receipt = _read_json(Path(storage["restore_receipt"]))
+    if receipt.get("status") != "passed" or any(
+        receipt.get(key) != release[key]
+        for key in ("bundle", "source_manifest_sha256", "exact_index_sha256")
+    ) or receipt.get("inventory_sha256") != storage["inventory_sha256"]:
+        raise ValueError("Financial candidate MinIO proof belongs to another release")
+
+
 def activate(config: RecurringConfig, db: sqlite3.Connection, summary: dict) -> None:
     path = config.qa_root / "last-verified.json"
     if not config.activate_command or not path.is_file():
         return
     release = _read_json(path)
+    if MinioPdfStore.from_env(read_only=True) is not None:
+        _require_minio_verified_candidate(config, release)
     digest = release["source_manifest_sha256"]
     documents = _read_json(Path(release["bundle"]) / SOURCE_MANIFEST)["documents"]
     pins = {key: entry["pdf_sha256"] for key, entry in documents.items()}

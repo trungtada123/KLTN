@@ -572,7 +572,10 @@ class FinancialReports:
         self._legacy_exact = None
         self._source_history = None
         if self.enabled and settings.financial_reports_source_history is not None:
-            self._source_history = FinancialSourceHistory(settings.financial_reports_source_history)
+            self._source_history = FinancialSourceHistory(
+                settings.financial_reports_source_history,
+                pdf_cache_dir=settings.financial_reports_pdf_cache_dir,
+            )
         if self.enabled and self._bundle and settings.financial_reports_exact_index:
             try:
                 self._exact = ExactLookup(
@@ -889,13 +892,17 @@ class FinancialReports:
             raise ReportError(404, "FINANCIAL_REPORT_TURN_NOT_FOUND")
         document = {"document_id": document_id, "sha256": entry["sha256"]}
         citations = [*public.get("citations", ()), *public.get("candidate_sources", ())]
+        cache_dir = self.settings.financial_reports_pdf_cache_dir
         try:
             pdf = exact.registered_pdf(document)
             if source_id is None and citations:
-                return exact.pdf(pdf)
-            citation = next((item for item in citations if item.get("source_id") == source_id), None)
+                return exact.pdf(pdf, cache_dir=cache_dir)
+            citation = next(
+                (item for item in citations if item.get("source_id") == source_id), None,
+            )
             if citation is not None:
-                return exact.source({**pdf, **self._history_row(exact, document, citation)})
+                row = self._history_row(exact, document, citation)
+                return exact.source({**pdf, **row}, cache_dir=cache_dir)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             raise unavailable() from None
         raise ReportError(404, "FINANCIAL_REPORT_SOURCE_NOT_FOUND")

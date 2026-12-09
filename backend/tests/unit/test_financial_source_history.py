@@ -1,8 +1,10 @@
+import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import httpx
 import pytest
 from app.api.v1.financial_reports import conversation_report_owner, router
 from app.contexts.query.application.conversation_history import owner_hash
@@ -10,6 +12,7 @@ from app.core.config import Settings
 from app.db.models import ConversationRecord, ConversationTurnRecord
 from app.db.session import get_db
 from app.integrations.financial_reports import ExactTurn, FinancialReports
+from app.integrations.telegram.financial_sources import fetch_pdf, fetch_preview
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -40,7 +43,7 @@ def _release(root, label):
     return index, {**row, "path": pdf, "sha256": digest}
 
 
-def _service(root, index, history, *, baseline=None):
+def _service(root, index, history, *, baseline=None, cache=None):
     legacy = {} if baseline is None else dict(
         financial_reports_legacy_bundle=baseline.parent,
         financial_reports_legacy_exact_index=baseline,
@@ -52,6 +55,7 @@ def _service(root, index, history, *, baseline=None):
         financial_reports_exact_index=index,
         financial_reports_exact_index_sha256=hashlib.sha256(index.read_bytes()).hexdigest(),
         financial_reports_source_history=history,
+        financial_reports_pdf_cache_dir=cache,
         **legacy,
     ))
 
@@ -61,7 +65,8 @@ def _result(turn, quote):
             "citations": [{"source_id": "cell", "page": 1, "quote": quote}]}
 
 
-def test_conversation_source_after_new_bundle_restart_and_rollback(tmp_path):
+@pytest.mark.parametrize("relocate", [False, True], ids=["original-paths", "restored-cache"])
+def test_conversation_source_after_new_bundle_restart_and_rollback(tmp_path, relocate):
     key, other = "x" * 43, "y" * 43
     conversation = str(uuid4())
     other_conversation = str(uuid4())
@@ -92,36 +97,87 @@ def test_conversation_source_after_new_bundle_restart_and_rollback(tmp_path):
     first = _service(baseline.parent, baseline, history)
     first._save("before", ExactTurn(owner, "report", {"cell": old}, _result("before", "old")))
     first.close()
+    cache = None
+    if relocate:
+        new_root = tmp_path / "restored"
+        new_root.mkdir()
+        cache = new_root / "pdf-cache"
+        cache.mkdir()
+        old["path"].rename(cache / f"{old['sha256']}.pdf")
+        restored_baseline = new_root / "legacy"
+        baseline.parent.rename(restored_baseline)
+        baseline = restored_baseline / baseline.name
+        restored_history = new_root / history.name
+        history.rename(restored_history)
+        history = restored_history
 
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(router, prefix="/api/v1")
 
     def database():
         with Session(engine) as session:
             yield session
 
     app.dependency_overrides[get_db] = database
-    app.state.financial_reports = _service(second.parent, second, history, baseline=baseline)
+    app.state.financial_reports = _service(
+        second.parent, second, history, baseline=baseline, cache=cache,
+    )
     app.state.financial_reports._save(
         "after", ExactTurn(owner, "report", {"cell": fresh}, _result("after", "new")),
     )
-    path = "/financial-reports/questions"
+    path = "/api/v1/financial-reports/questions"
     headers = {"X-Conversation-Key": key}
     params = {"conversation_id": conversation, "revision": 1}
     with TestClient(app) as client:
-        catalog = client.get("/financial-reports", headers=headers).json()
+        catalog = client.get("/api/v1/financial-reports", headers=headers).json()
         assert catalog["documents"][0]["sha256"] == fresh["sha256"]
         expected_index = hashlib.sha256(second.read_bytes()).hexdigest()
         assert catalog["catalog_release"]["exact_index_sha256"] == expected_index
-        for turn in ("before", "legacy"):
+
+        def assert_source(turn, digest):
             pdf = client.get(f"{path}/{turn}/pdf", params=params, headers=headers)
             assert pdf.status_code == 200
-            assert hashlib.sha256(pdf.content).hexdigest() == old["sha256"]
+            assert hashlib.sha256(pdf.content).hexdigest() == digest
             source = client.get(f"{path}/{turn}/sources/cell", params=params, headers=headers)
-            box = source.json()["boxes"][0]
-            assert box == pytest.approx({"x": 0.1, "y": 0.2, "w": 0.4, "h": 0.1})
-        assert client.get(f"{path}/before/pdf", params=params,
-                          headers={"X-Conversation-Key": other}).status_code == 404
+            assert source.status_code == 200
+            body = source.json()
+            assert body["page"] == 1
+            box = {"x": 0.1, "y": 0.2, "w": 0.4, "h": 0.1}
+            assert body["boxes"][0] == pytest.approx(box)
+
+            async def check_telegram_source():
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver",
+                ) as bot:
+                    requested = {
+                        "capability": key,
+                        "conversation_id": conversation,
+                        "turn_id": turn,
+                        "revision": 1,
+                        "document_sha256": digest,
+                    }
+                    reference = {"turn_id": turn, "revision": 1, "source_id": "cell", "page": 1}
+                    recovered = await fetch_pdf(bot, "", requested)
+                    assert hashlib.sha256(recovered).hexdigest() == digest
+                    preview = await fetch_preview(bot, "", requested, reference)
+                    assert preview["page"] == 1
+                    assert preview["boxes"][0] == pytest.approx(box)
+
+            asyncio.run(check_telegram_source())
+
+        for turn in ("before", "legacy"):
+            assert_source(turn, old["sha256"])
+            assert client.get(f"{path}/{turn}/pdf", params=params,
+                              headers={"X-Conversation-Key": other}).status_code == 404
+        assert_source("after", fresh["sha256"])
+        if cache is not None:
+            fresh_data = fresh["path"].read_bytes()
+            (cache / f"{fresh['sha256']}.pdf").write_bytes(fresh_data)
+            fresh["path"].write_bytes(b"%PDF-altered")
+            response = client.get(f"{path}/after/pdf", params=params, headers=headers)
+            assert response.status_code == 503
+            fresh["path"].write_bytes(fresh_data)
         assert client.get(f"{path}/before/pdf", params={**params, "revision": 2},
                           headers=headers).status_code == 404
         alternate = {**params, "conversation_id": other_conversation}
@@ -131,11 +187,20 @@ def test_conversation_source_after_new_bundle_restart_and_rollback(tmp_path):
                           headers=headers).status_code == 404
 
         app.state.financial_reports.close()
+        fresh_pdf = fresh["path"]
+        if cache is not None:
+            # After rollback the released filesystem may also have moved.
+            fresh_pdf = fresh["path"].replace(cache / f"{fresh['sha256']}.pdf")
         app.state.financial_reports = _service(
-            baseline.parent, baseline, history, baseline=baseline,
+            baseline.parent, baseline, history, baseline=baseline, cache=cache,
         )
-        pdf = client.get(f"{path}/after/pdf", params=params, headers=headers)
-        assert hashlib.sha256(pdf.content).hexdigest() == fresh["sha256"]
-        fresh["path"].write_bytes(b"%PDF-altered")
+        assert_source("after", fresh["sha256"])
+        assert_source("before", old["sha256"])
+        assert_source("legacy", old["sha256"])
+        fresh_pdf.write_bytes(b"%PDF-altered")
         assert client.get(f"{path}/after/pdf", params=params, headers=headers).status_code == 503
+        if cache is not None:
+            fresh_pdf.unlink()
+            response = client.get(f"{path}/after/pdf", params=params, headers=headers)
+            assert response.status_code == 503
     engine.dispose()

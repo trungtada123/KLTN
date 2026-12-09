@@ -2,6 +2,8 @@ import json
 import logging
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta
+from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +61,126 @@ def test_release_verification_rejects_a_build_missing_a_served_pdf(tmp_path, mon
             config, tmp_path, tmp_path / "index.json",
             {"bundle": str(bundle)}, {}, config.base_bundle,
         )
+
+
+@pytest.mark.parametrize("fault", [None, "missing-inherited", "stale-preview"])
+def test_minio_release_gate_uses_restored_pdfs(tmp_path, monkeypatch, fault):
+    from botocore.exceptions import ClientError
+
+    config = config_for(tmp_path, backend_python=Path("python"), web_case=Path("case.json"),
+                        activate_command=["activate"])
+    bundle = tmp_path / "releases" / "candidate"
+    work = tmp_path / "runs" / "current"
+    work.mkdir(parents=True)
+    base_manifest = config.base_bundle / recurring.SOURCE_MANIFEST
+    base_manifest.parent.mkdir(parents=True)
+    source = bundle / recurring.SOURCE_MANIFEST
+    source.parent.mkdir(parents=True)
+    pdf_root = bundle / "assets" / "pdfs"
+    pdf_root.mkdir(parents=True)
+    source_rows, index_rows, stored = {}, {}, {}
+    for document in ("prior", "revised"):
+        pdf = pdf_root / f"{document}.pdf"
+        pdf.write_bytes(f"%PDF-1.7\n{document}\n%%EOF\n".encode())
+        sha256 = recurring._hash(pdf)
+        source_rows[document] = {"document_id": document, "pdf_sha256": sha256}
+        index_rows[document] = {"sha256": sha256, "pdf": f"assets/pdfs/{document}.pdf"}
+        stored[f"bctc/pdfs/{sha256}.pdf"] = pdf.read_bytes()
+    recurring._save_json(source, {"documents": source_rows})
+    recurring._save_json(base_manifest, {"documents": {"prior": source_rows["prior"]}})
+    recurring._save_json(bundle / "BUNDLE_MANIFEST.json", {
+        "files": [
+            {"path": path.relative_to(bundle).as_posix(), "sha256": recurring._hash(path),
+             "size_bytes": path.stat().st_size}
+            for path in (source, *pdf_root.iterdir())
+        ],
+    })
+    exact_index = work / "exact-index.json"
+    recurring._save_json(exact_index, {
+        "source_manifest_sha256": recurring._hash(source), "documents": index_rows,
+    })
+    prior_key = f"bctc/pdfs/{source_rows['prior']['pdf_sha256']}.pdf"
+    if fault == "missing-inherited":
+        del stored[prior_key]
+
+    requests = []
+
+    def get_object(*, Bucket, Key):
+        assert Bucket == "financial-test"
+        requests.append(Key)
+        if Key not in stored:
+            raise ClientError(
+                {"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchKey"}},
+                "GetObject",
+            )
+        return {"Body": BytesIO(stored[Key]), "ContentLength": len(stored[Key])}
+
+    store = recurring.MinioPdfStore(
+        SimpleNamespace(get_object=get_object), "financial-test", read_only=True,
+    )
+
+    def from_env(*, read_only=False):
+        assert read_only, "verify must not open MinIO with writing credentials"
+        return store
+
+    monkeypatch.setattr(recurring.MinioPdfStore, "from_env", from_env)
+    monkeypatch.setattr(recurring, "get_run_logger", lambda: logging.getLogger("test"))
+    previewed = []
+
+    def preview(argv, *, timeout):
+        assert fault != "missing-inherited"
+        descriptor = recurring._read_json(Path(argv[-1]))
+        restored = Path(descriptor["bundle"])
+        assert restored != bundle
+        assert (tmp_path / "releases") in restored.parents
+        for row in index_rows.values():
+            assert recurring._hash(restored / row["pdf"]) == row["sha256"]
+        previewed.append(restored)
+        evidence = {
+            **{key: descriptor[key] for key in (
+                "run_id", "document_id", "pdf_sha256", "source_manifest_sha256",
+                "exact_index_sha256",
+            )},
+            "status": "passed",
+            "bundle": str(bundle if fault == "stale-preview" else restored),
+            "pdf_inventory_sha256": descriptor["pdf_storage"]["inventory_sha256"],
+        }
+        recurring._save_json(work / "web-evidence.json", evidence)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(recurring, "_command", preview)
+    receipt = {"bundle": str(bundle), "document_id": "revised", "status": "PUBLISHED",
+               "parser_calls_this_run": 0}
+    row = disclosure(source_rows["revised"]["pdf_sha256"])
+    pointer = tmp_path / "last-verified.json"
+    if fault:
+        recurring._save_json(pointer, {"previous": "unchanged"})
+        expected = (OSError, "Could not read financial PDF") if fault == "missing-inherited" else (
+            ValueError, "must attest the restored MinIO bundle",
+        )
+        with pytest.raises(expected[0], match=expected[1]):
+            recurring.verify_release.fn(config, work, exact_index, receipt, row, config.base_bundle)
+        assert recurring._read_json(pointer) == {"previous": "unchanged"}
+        if fault == "missing-inherited":
+            assert requests == [prior_key]
+            assert not previewed
+            assert recurring._read_json(work / "minio-restore.json")["status"] == "failed"
+        return
+
+    release = recurring.verify_release.fn(
+        config, work, exact_index, receipt, row, config.base_bundle,
+    )
+    assert len(previewed) == 1 and release["bundle"] == str(previewed[0])
+    assert recurring._read_json(pointer) == release
+    assert set(requests) == stored.keys()
+    recurring._require_minio_verified_candidate(config, release)
+    inventory = Path(release["pdf_storage"]["inventory"])
+    assert {row["document_id"] for row in recurring._read_json(inventory)["documents"]} == {
+        "prior", "revised",
+    }
+    inventory.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="MinIO proof hash mismatch"):
+        recurring._require_minio_verified_candidate(config, release)
 
 
 def test_manifest_sync_deduplicates_preserves_served_and_holds_review(tmp_path):

@@ -21,6 +21,7 @@ from app.contexts.financial.application.report_publication import (  # noqa: E40
     read_json,
     write_json,
 )
+from app.contexts.ingestion.infrastructure.financial_pdf_store import MinioPdfStore  # noqa: E402
 
 
 class SourceBuildFailure(ValueError):
@@ -158,6 +159,7 @@ def main() -> None:
             return build_result
 
     def publish() -> dict:
+        store = MinioPdfStore.from_env()
         return publish_report_version(
             source=args.source,
             verified_manifest=args.verified_manifest,
@@ -168,6 +170,7 @@ def main() -> None:
             pdf_sha256=args.pdf_sha256,
             build=build,
             catalog_limit=args.catalog_limit,
+            on_verified_pdf=store.put if store is not None else None,
         )
 
     try:
