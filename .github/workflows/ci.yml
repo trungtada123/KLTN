@@ -26,9 +26,17 @@ jobs:
           python-version: "3.12"
       - name: Install backend development dependencies
         run: uv sync --locked --project backend --extra dev --extra news
+      - name: Install pinned financial PDF dependencies
+        run: uv pip install --python backend/.venv/bin/python -r backend/requirements-financial-pdf.txt
       - name: Run backend tests
         working-directory: backend
         run: uv run --no-sync pytest
+      - name: Run financial release gate tests
+        working-directory: backend
+        run: >-
+          uv run --no-sync pytest ../scripts/financial-r2/test_compose_release.py
+          ../scripts/financial-r2/test_release_smoke.py
+          ../scripts/financial-r2/test_runtime_lifecycle.py
 
   frontend:
     runs-on: ubuntu-latest
