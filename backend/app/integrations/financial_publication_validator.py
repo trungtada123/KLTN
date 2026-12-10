@@ -234,10 +234,25 @@ def _column_matches(requested: str, row: Mapping) -> bool:
     role = balance_column_role(requested)
     if role and row.get("period_role"):
         return row["period_role"] == role
-    return fold(requested) in {
+    labels = {
         fold(row.get("column", "")), fold(row.get("column_label", "")),
         *(fold(label) for label in row.get("column_labels", [])),
     }
+    name = fold(requested)
+    if name in labels:
+        return True
+    if row.get("period_status") not in {None, "VERIFIED"}:
+        return False
+    try:
+        day = date.fromisoformat(row.get("day") or "")
+    except (TypeError, ValueError):
+        return False
+    # The same verified date can be expressed as ISO or printed day/month/year.
+    # Require the column itself to carry that date, not just the measure period.
+    dates = {fold(day.isoformat())} | {
+        f"{d} {m} {day.year}" for d in (day.day, f"{day.day:02d}") for m in (day.month, f"{day.month:02d}")
+    }
+    return name in dates and bool(labels & dates)
 
 
 def printed_metric_names(value: object) -> set[str]:

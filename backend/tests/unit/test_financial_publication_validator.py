@@ -723,6 +723,22 @@ def source_row(**changes):
     })
 
 
+@pytest.mark.parametrize(("column", "headers", "day", "period_status", "matches"), [
+    ("2026-06-30", ["4. TIỀN VÀ TƯƠNG ĐƯƠNG TIỀN", "30/06/2026", "VND"], "2026-06-30", "VERIFIED", True),
+    ("30/6/2026", ["2026-06-30", "VND"], "2026-06-30", "VERIFIED", True),
+    ("2026-06-30", ["31/12/2025", "VND"], "2026-06-30", "VERIFIED", False),
+    ("2026-06-30", ["30/06/2026", "VND"], "2025-12-31", "VERIFIED", False),
+    ("2026-06-30", ["30/06/2026", "VND"], "2026-06-30", "UNRESOLVED", False),
+    ("2026-06-30", ["Số cuối kỳ", "VND"], "2026-06-30", "VERIFIED", False),
+    ("2026-06-30 USD", ["30/06/2026", "VND"], "2026-06-30", "VERIFIED", False),
+])
+def test_date_column_format_equivalence_requires_the_same_printed_verified_date(
+    column, headers, day, period_status, matches,
+):
+    row = {"column_labels": headers, "day": day, "period_status": period_status}
+    assert financial_publication_validator._column_matches(column, row) is matches
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changes", [
     {"code": "70", "label": "Cash at end of period"},
