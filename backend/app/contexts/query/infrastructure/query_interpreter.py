@@ -3255,7 +3255,7 @@ def _bind_asset_breakdown_followup(plan: QueryPlan, context: Mapping[str, Any]) 
 
 
 def _explicit_ordered_note_rows(task: QueryTask, question: str) -> list[str]:
-    """Recover two separately named rows from a planner-rewritten compound."""
+    """Recover two separately named rows from a planner abbreviation or compound."""
     if not task.constraints.section_ref:
         return []
     patterns = (
@@ -3263,7 +3263,7 @@ def _explicit_ordered_note_rows(task: QueryTask, question: str) -> list[str]:
         r"(?:\s+là)?\s+bao nhiêu(?:\s+đồng)?[?.!]?$",
         r"\blần lượt\s+(?:hai|2)\s+dòng\s+([^,;:?.!]+?)\s*,\s*([^,;:?.!]+)(?:[?.!]|$)",
     )
-    planned = {_fold(label): label for label in task.metrics}
+    planned = {_fold(label) for label in task.metrics}
     for pattern in patterns:
         match = re.search(pattern, question, re.IGNORECASE)
         if not match:
@@ -3275,14 +3275,15 @@ def _explicit_ordered_note_rows(task: QueryTask, question: str) -> list[str]:
             for label in labels
         ):
             continue
-        common = words & planned.keys()
+        common = words & planned
         if len(common) != 1:
             continue
         anchor, = common
-        aggregate, = planned.keys() - common
-        if (
-            re.search(rf"\bva {re.escape(anchor)}\b", aggregate)
-            and not _contains(question, aggregate)
+        requested, = words - common
+        rewritten, = planned - common
+        if requested.startswith(rewritten + " ") or (
+            re.search(rf"\bva {re.escape(anchor)}\b", rewritten)
+            and not _contains(question, rewritten)
         ):
             return labels
     return []

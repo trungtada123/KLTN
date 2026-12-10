@@ -1989,6 +1989,7 @@ async def test_group_comparison_uses_pinned_consolidated_scope_for_casual_group_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rewritten_metric", ["Tiền và các khoản tương đương tiền", "Tiền"])
 @pytest.mark.parametrize(("question", "grounded"), [
     (
         "Trong bảng ở thuyết minh số 4 của báo cáo riêng bán niên 2026 AAA, tại 30/06/2026, "
@@ -2010,10 +2011,17 @@ async def test_group_comparison_uses_pinned_consolidated_scope_for_casual_group_
         "và các khoản tương đương tiền lần lượt là bao nhiêu?",
         None,
     ),
+    (
+        "Trong thuyết minh 4 của BCTC riêng AAA tại 30/06/2026, "
+        "Tiền và Các khoản tương đương tiền lần lượt là bao nhiêu?",
+        None,
+    ),
 ])
-async def test_numbered_note_lookup_recovers_ordered_rows_without_replacing_requested_total(question, grounded):
-    stale = ["Tiền và các khoản tương đương tiền", "Các khoản tương đương tiền"]
-    planned_question = "Tra tiền và các khoản tương đương tiền trong thuyết minh 4 của báo cáo riêng AAA"
+async def test_numbered_note_lookup_recovers_ordered_rows_without_replacing_literal_metrics(
+    question, grounded, rewritten_metric,
+):
+    stale = [rewritten_metric, "Các khoản tương đương tiền"]
+    planned_question = f"Tra {' và '.join(stale)} trong thuyết minh 4 của báo cáo riêng AAA"
     task = disclosure_task(
         "note_rows", stale[0], planned_question,
         operation="lookup", metrics=stale, financial_search_query=stale[0],
