@@ -666,12 +666,11 @@ def _note_heading(index: Mapping, table: Mapping, item: Mapping) -> dict:
     """Bind a note heading to its table through a registered heading or header cell."""
     registry = index["registry"]
     header_boundary = (item.get("period_revision_proof") or {}).get("header_band_end_row_exclusive")
-    sources = []
-    if type(header_boundary) is int:
-        sources.extend(
-            (cell["id"], cell["markdown"]) for cell in table["cells"]
-            if cell["col"] == 0 and cell["row"] < header_boundary
-        )
+    header_cells = {
+        cell["id"]: cell for cell in table["cells"]
+        if type(header_boundary) is int and cell["col"] == 0 and cell["row"] < header_boundary
+    }
+    sources = [(source_id, cell["markdown"]) for source_id, cell in header_cells.items()]
     sources.extend(
         (heading["proof"]["source_unit_id"], heading["proof"]["exact_quote"])
         for heading in item.get("headings", [])
@@ -688,6 +687,24 @@ def _note_heading(index: Mapping, table: Mapping, item: Mapping) -> dict:
                 "statement": "notes", "section_ref": section,
                 "section_source_id": source_id, "heading": text.strip(),
             })
+    for anchor in anchors:
+        source_id = anchor["section_source_id"]
+        cell = header_cells.get(source_id)
+        if not cell or not table.get("cols") or cell.get("colspan") != table["cols"]:
+            continue
+        source = registry[source_id]
+        address = source.get("table") or {}
+        if (
+            source.get("source_type") == "table_cell"
+            and source.get("source_document_id") == index.get("source_document_id")
+            and source["text"] == cell["markdown"]
+            and (address.get("table_id"), address.get("row"), address.get("col"), address.get("colspan"))
+            == (table["table_id"], cell["row"], cell["col"], cell["colspan"])
+        ):
+            # A caption printed across the table owns its section. Earlier
+            # headings on the same page cannot override it.
+            anchors = [candidate for candidate in anchors if candidate["section_source_id"] in header_cells]
+            break
     return anchors[0] if len({anchor["section_ref"] for anchor in anchors}) == 1 else {}
 
 

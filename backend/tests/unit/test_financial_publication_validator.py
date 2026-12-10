@@ -298,6 +298,33 @@ def test_note_section_is_bound_to_its_own_registered_header():
     assert not _note_heading({"registry": registry}, table, item)
 
 
+def test_full_width_registered_note_caption_disambiguates_preceding_page_heading():
+    title = "4. Tiền và các khoản tương đương tiền"
+    earlier = "3. Tóm tắt các chính sách kế toán chủ yếu"
+    cell = {"id": "title", "row": 0, "col": 0, "colspan": 3, "markdown": title}
+    table = {"table_id": "note-table", "page": 24, "cols": 3, "cells": [cell]}
+    item = {
+        "period_revision_proof": {"header_band_end_row_exclusive": 2},
+        "headings": [{"proof": {"source_unit_id": "prior-note", "exact_quote": earlier}}],
+    }
+    registry = {
+        "title": {
+            "page": 24, "text": title, "source_type": "table_cell", "source_document_id": "fpt",
+            "table": {"table_id": "note-table", "row": 0, "col": 0, "colspan": 3},
+        },
+        "prior-note": {"page": 24, "text": earlier},
+    }
+    index = {"registry": registry, "source_document_id": "fpt"}
+    assert _note_heading(index, table, item)["section_ref"] == "4"
+
+    other = {"id": "competing", "row": 1, "col": 0, "colspan": 1, "markdown": earlier}
+    registry["competing"] = {"page": 24, "text": earlier}
+    assert not _note_heading(index, {**table, "cells": [cell, other]}, item)
+
+    registry["title"]["table"]["table_id"] = "other-table"
+    assert not _note_heading(index, table, item)
+
+
 def test_note_period_uses_its_local_column_and_verifies_the_full_interval():
     text = "Từ 01/01/2024<br>đến 30/06/2024"
     table = {"table_id": "notes", "page": 9}
