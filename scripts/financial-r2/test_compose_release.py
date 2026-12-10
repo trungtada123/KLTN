@@ -28,6 +28,7 @@ def fake_compose(tmp_path, monkeypatch):
     ))
     flow.switch = Mock()
     flow.mounts_match = Mock(return_value=True)
+    flow.running_api_cache = Mock(return_value=None)
     monkeypatch.setattr(compose, "selected_releases", lambda root: {
         "active": a, "previous": None, "serving_receipt": {"keep": True},
     })
@@ -121,7 +122,9 @@ def test_switch_requires_both_releases_in_the_api_cache(tmp_path, monkeypatch, m
     elif cache_state == "valid":
         (cache / f"{introduced_sha}.pdf").write_bytes(introduced)
     active = flow.state / compose.ACTIVE
-    active.write_bytes(b"existing serving receipt")
+    original = {"active": current, "previous": a if mode == "rollback" else None}
+    active.write_text(json.dumps(original), encoding="utf-8")
+    original_bytes = active.read_bytes()
     smoke = Mock(return_value={"status": "serving_confirmed"})
     monkeypatch.setattr(compose, "confirm_release", smoke)
     if cache_state in {"missing", "corrupt"}:
@@ -133,7 +136,7 @@ def test_switch_requires_both_releases_in_the_api_cache(tmp_path, monkeypatch, m
         flow.switch.assert_not_called()
         smoke.assert_not_called()
         compose.record_selection.assert_not_called()
-        assert active.read_bytes() == b"existing serving receipt"
+        assert active.read_bytes() == original_bytes
     else:
         flow.transition(mode, Path("release.json") if mode == "activate" else None)
         flow.switch.assert_called_once()
@@ -151,6 +154,76 @@ def test_minio_requires_a_read_only_api_cache_mount(tmp_path):
     }
     with pytest.raises(ValueError, match="bind-mount"):
         compose.configured_cache(services)
+
+
+@pytest.mark.parametrize(
+    ("mode", "signal", "missing_role", "message"),
+    [
+        ("rollback", "running", "both", "destination would omit"),
+        ("rollback", "current_descriptor", "both", "destination would omit"),
+        ("activate", "desired_descriptor", "both", "destination would omit"),
+        ("rollback", "running", "recovery", "recovery would omit"),
+        ("activate", "running", None, "destination must retain"),
+    ],
+)
+def test_switch_rejects_config_that_drops_a_required_cache(
+    tmp_path, monkeypatch, mode, signal, missing_role, message,
+):
+    flow, a, b = fake_compose(tmp_path, monkeypatch)
+    current, desired = (b, a) if mode == "rollback" else (a, b)
+    cache = ("/verified", tmp_path / "cache")
+    if signal == "running":
+        flow.running_api_cache.return_value = cache
+    elif signal == "current_descriptor":
+        current["pdf_storage"] = {"backend": "minio"}
+    else:
+        desired["pdf_storage"] = {"backend": "minio"}
+
+    def launch(release):
+        key = release["serving"]["release_id"]
+        role = "recovery" if release is current else "destination"
+        mount = None if missing_role in {"both", role} else cache
+        if missing_role is None and role == "destination":
+            mount = ("/verified", tmp_path / "another-cache")
+        return compose.ReleaseMounts({"BCTC_RELEASE_DIR": str(tmp_path / key)}, ["api"], mount)
+
+    flow.configure = Mock(side_effect=launch)
+    original = {"active": current, "previous": desired if mode == "rollback" else None}
+    active = flow.state / compose.ACTIVE
+    active.write_text(json.dumps(original), encoding="utf-8")
+    original_bytes = active.read_bytes()
+    monkeypatch.setattr(compose, "selected_releases", lambda root: original)
+    monkeypatch.setattr(compose, "validate_release", lambda release, *args, **kwargs: release)
+    monkeypatch.setattr(compose, "confirm_release", Mock())
+    with pytest.raises(ValueError, match=message):
+        flow.transition(mode, Path("release.json") if mode == "activate" else None)
+    flow.switch.assert_not_called()
+    compose.confirm_release.assert_not_called()
+    compose.record_selection.assert_not_called()
+    assert active.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("state", ["mounted", "legacy", "writable", "missing-setting", "stopped"])
+def test_running_api_cache_reads_live_environment_and_mounts(tmp_path, monkeypatch, state):
+    flow, _, _ = fake_compose(tmp_path, monkeypatch)
+    launch = compose.ReleaseMounts({"BCTC_RELEASE_DIR": str(tmp_path / "release")}, ["api"])
+    target = compose.PDF_CACHE_TARGET if state == "missing-setting" else "/custom-cache"
+    source = tmp_path / "cache"
+    env = [] if state in {"legacy", "missing-setting"} else [f"{compose.PDF_CACHE}={target}"]
+    mounts = [] if state == "legacy" else [
+        {"Destination": target, "Source": str(source), "Type": "bind", "RW": state == "writable"},
+    ]
+    inspect = json.dumps(mounts) + "\n" + json.dumps(env)
+    command = Mock(side_effect=[b"" if state == "stopped" else b"api-id", inspect.encode()])
+    monkeypatch.setattr(compose.subprocess, "check_output", command)
+    if state in {"writable", "missing-setting"}:
+        with pytest.raises(ValueError, match="running API must bind-mount"):
+            compose.ComposeRelease.running_api_cache(flow, launch)
+    else:
+        result = compose.ComposeRelease.running_api_cache(flow, launch)
+        assert result == ((target, source.resolve()) if state == "mounted" else None)
+    assert command.call_args_list[0].args[0][-5:] == ["ps", "--status", "running", "-q", "api"]
+    assert command.call_count == (1 if state == "stopped" else 2)
 
 
 def test_running_api_mount_check_rejects_wrong_cache(tmp_path, monkeypatch):

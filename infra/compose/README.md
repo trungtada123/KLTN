@@ -88,7 +88,7 @@ python -m scripts.financial_pdf_minio --artifact-dir C:\qa\history-proof hydrate
 
 `sync` dùng quyền xuất bản, kể cả khi đồng bộ riêng các bản cũ. `restore` và `hydrate-cache` dùng thông tin chỉ đọc. `restore` yêu cầu thư mục trống và giữ nguyên cấu trúc bundle, exact index và descriptor. Phục hồi cần bản sao metadata của release. MinIO chỉ chứa các PDF.
 
-Trước khi kích hoạt hoặc rollback, nạp cache của cả release đang phục vụ và release đích. Đặt `--output` của `hydrate-cache` đúng thư mục host mà Compose bind vào `FINANCIAL_REPORTS_PDF_CACHE_DIR` của API. Cổng chuyển release kiểm từng SHA-256 trong thư mục này và báo tên PDF cần nạp lại nếu thiếu hoặc sai byte. Khi kiểm thất bại, mount và biên nhận đang phục vụ được giữ nguyên. Chuẩn bị cache cho các release cũ còn được trích dẫn, kể cả bundle legacy.
+Trước khi kích hoạt hoặc rollback, nạp cache của cả release đang phục vụ và release đích. Đặt `--output` của `hydrate-cache` đúng thư mục host mà Compose bind vào `FINANCIAL_REPORTS_PDF_CACHE_DIR` của API. Nếu một release khai báo MinIO hoặc API đang gắn cache, cả cấu hình đích lẫn cấu hình phục hồi phải có cache chỉ đọc. Giữ cùng mount cache với API đang chạy để các trích dẫn lịch sử tiếp tục mở được. Cổng kiểm từng SHA-256 trước khi tạo lại container và báo tên PDF cần nạp lại nếu thiếu hoặc sai byte. Khi kiểm thất bại, mount và biên nhận đang phục vụ được giữ nguyên. Chuẩn bị cache cho các release cũ còn được trích dẫn, kể cả bundle legacy.
 
 Khi MinIO gián đoạn, bản đang phục vụ tiếp tục đọc PDF và bằng chứng đã có trong release hoặc cache. Bước phục hồi và xác minh ứng viên cần đọc đủ object từ MinIO. Sao lưu descriptor, bundle, exact index hiện tại và legacy, dữ liệu hội thoại cùng lịch sử bằng chứng theo cấu hình đang chạy.
 

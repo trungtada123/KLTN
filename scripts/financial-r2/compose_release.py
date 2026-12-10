@@ -31,6 +31,7 @@ from app.contexts.ingestion.infrastructure.financial_pdf_store import pdf_cache_
 
 TARGET = "/srv/financial/release"
 PDF_CACHE = "FINANCIAL_REPORTS_PDF_CACHE_DIR"
+PDF_CACHE_TARGET = "/var/lib/astrofi/verified-pdf-cache"
 
 
 @dataclass(frozen=True)
@@ -43,9 +44,12 @@ class ReleaseMounts:
 def configured_cache(services: dict) -> tuple[str, Path] | None:
     api = services["api"]
     target = api.get("environment", {}).get(PDF_CACHE)
-    if not target and "financial-minio" not in services:
+    volumes = api.get("volumes", [])
+    if not target and "financial-minio" not in services and not any(
+        mount["target"] == PDF_CACHE_TARGET for mount in volumes
+    ):
         return None
-    mounts = [mount for mount in api.get("volumes", []) if mount["target"] == target]
+    mounts = [mount for mount in volumes if mount["target"] == target]
     if (
         not target or not target.startswith("/") or len(mounts) != 1
         or mounts[0].get("type") != "bind" or not mounts[0].get("read_only")
@@ -57,10 +61,24 @@ def configured_cache(services: dict) -> tuple[str, Path] | None:
 
 def check_pdf_caches(
     current: dict, desired: dict, recovery: ReleaseMounts, destination: ReleaseMounts,
+    live_cache: tuple[str, Path] | None,
 ) -> None:
-    caches = {launch.pdf_cache[1] for launch in (recovery, destination) if launch.pdf_cache}
-    if not caches:
+    if not (
+        live_cache or recovery.pdf_cache or destination.pdf_cache
+        or any(release.get("pdf_storage", {}).get("backend") == "minio" for release in (current, desired))
+    ):
         return
+
+    caches = set()
+    for role, launch in (("destination", destination), ("recovery", recovery)):
+        if launch.pdf_cache is None:
+            raise ValueError(
+                f"Compose {role} would omit the required API PDF cache. "
+                f"Include the MinIO overlay or configure {PDF_CACHE} with a read-only bind mount."
+            )
+        if live_cache is not None and launch.pdf_cache != live_cache:
+            raise ValueError(f"Compose {role} must retain the running API PDF cache mount: {live_cache[1]}")
+        caches.add(launch.pdf_cache[1])
 
     documents: dict[str, set[str]] = {}
     for release in (current, desired):
@@ -163,6 +181,36 @@ class ComposeRelease:
             cwd=self.repo, env=launch.env, check=True, timeout=240,
         )
 
+    def running_api_cache(self, launch: ReleaseMounts) -> tuple[str, Path] | None:
+        containers = subprocess.check_output(
+            [*self.command, "ps", "--status", "running", "-q", "api"],
+            cwd=self.repo, env=launch.env, timeout=20,
+        ).decode().split()
+        if not containers:
+            return None
+        if len(containers) != 1:
+            raise ValueError("Cannot determine the API PDF cache with multiple running API containers")
+        # Capture the environment locally. Only the cache setting is used or included in diagnostics.
+        metadata = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{json .Mounts}}\n{{json .Config.Env}}", containers[0]],
+            cwd=self.repo, env=launch.env, timeout=20,
+        ).decode()
+        mounts_json, env_json = metadata.splitlines()
+        mounts = json.loads(mounts_json)
+        prefix = f"{PDF_CACHE}="
+        env = json.loads(env_json) or []
+        target = next((item.removeprefix(prefix) for item in env if item.startswith(prefix)), "")
+        if not target and not any(mount["Destination"] == PDF_CACHE_TARGET for mount in mounts):
+            return None
+        cache = [mount for mount in mounts if mount["Destination"] == target]
+        if (
+            not target.startswith("/") or len(cache) != 1 or cache[0]["Type"] != "bind"
+            or cache[0]["RW"] or not cache[0]["Source"]
+        ):
+            raise ValueError(f"The running API must bind-mount {PDF_CACHE} read-only on this host")
+        source = host_mount_path(cache[0]["Source"], Path(launch.env["BCTC_RELEASE_DIR"]))
+        return target, source
+
     def mounts_match(self, launch: ReleaseMounts) -> bool:
         release_root = Path(launch.env["BCTC_RELEASE_DIR"]).resolve()
         for service in launch.services:
@@ -213,7 +261,7 @@ class ComposeRelease:
         destination = self.configure(desired)
         recovery = self.configure(current)
         # A failed preflight must leave both the API container and its receipt untouched.
-        check_pdf_caches(current, desired, recovery, destination)
+        check_pdf_caches(current, desired, recovery, destination, self.running_api_cache(recovery))
         try:
             try:
                 matches = catalog_matches(read_catalog(self.base_url), desired) and (
