@@ -1351,7 +1351,8 @@ async def test_grouped_dependency_addition_recertifies_two_named_amounts(
 @pytest.mark.parametrize("invalid", [
     "missing source", "duplicate source", "duplicate address", "wrong citation", "wrong edition",
     "wrong day", "wrong row code", "absent metric", "third addend", "subtract", "repeated task",
-    "wrong requested code", "wrong requested date", "negation",
+    "wrong requested code", "wrong requested date", "negation", "indirect negation",
+    "amount condition", "later exclusion",
 ])
 async def test_grouped_dependency_addition_rejects_unverified_or_unsupported_operands(invalid):
     labels = ["Vay ngắn hạn", "Vay dài hạn"]
@@ -1361,10 +1362,14 @@ async def test_grouped_dependency_addition_rejects_unverified_or_unsupported_ope
     elif invalid == "wrong requested code":
         names = names.replace("338", "336")
     date = "31/12/2024" if invalid == "wrong requested date" else "30/06/2025"
-    action = "không tính tổng" if invalid == "negation" else "cộng"
+    action = {"negation": "không tính tổng", "indirect negation": "tôi không yêu cầu cộng"}.get(invalid, "cộng")
+    suffix = {
+        "amount condition": " nếu chỉ tính khoản vay với ngân hàng?",
+        "later exclusion": "? Đừng tính vay dài hạn trong kết quả.",
+    }.get(invalid, "?")
     reports, run, lookup, addition = grouped_add_fixture(
         labels, ["320", "338"], ["1.200", "2.000"], metrics=labels, comparison="none",
-        question=f"Theo BCTC riêng của HPG, {action} {names} tại {date} thì được bao nhiêu đồng?",
+        question=f"Theo BCTC riêng của HPG, {action} {names} tại {date} thì được bao nhiêu đồng{suffix}",
     )
     group = await run(lookup, {})
     assert group["status"] == "complete"

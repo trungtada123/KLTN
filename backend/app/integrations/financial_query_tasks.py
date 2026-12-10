@@ -2728,7 +2728,14 @@ class FinancialTaskExecutor:
 
     def _explicit_two_cell_sum(self, task, names, proofs):
         question = self.original_question or task.interpreted_question
-        first_sentence = re.split(r"[?!]|\.(?:\s|$)", question, maxsplit=1)[0]
+        sentences = re.split(r"[?!]|\.(?=\s|$)", question, maxsplit=1)
+        first_sentence = sentences[0]
+        followup = sentences[1] if len(sentences) == 2 else ""
+        if _fold(followup) not in {
+            "", "cho toi xem hai so dung de tinh", "neu tung so roi cong",
+            "ghi hai toan hang va ket qua bang dong",
+        }:
+            return False
         if task.time_scope.date and any(
             f"{year}-{int(month):02d}-{int(day):02d}" != task.time_scope.date.isoformat()
             for day, month, year in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", first_sentence)
@@ -2754,17 +2761,19 @@ class FinancialTaskExecutor:
         ticker = re.escape(_fold(proofs[0].get("ticker") or ""))
         scope = re.escape(_fold(_REPORT_SCOPE_LABEL.get(proofs[0].get("scope"), "")))
         report = (
-            r"(?: (?:tren|trong|theo) (?:bctc|bao cao tai chinh)"
+            r"(?:bctc|bao cao tai chinh|bang can doi ke toan)"
             rf"(?: {scope})?(?: (?:ban nien|giua nien do|nam|quy [1-4]))?"
-            rf"(?: \d{{4}})?(?: cua)? {ticker})?"
+            rf"(?: \d{{4}})?(?: cua)? {ticker}"
         )
+        day = r"tai (?:ngay )?\d{1,2} \d{1,2} \d{4}"
+        opening = rf"(?:(?:theo|trong|dung) {report} )?(?:{day} )?"
         closing = (
-            r"(?: tai (?:ngay )?\d{1,2} \d{1,2} \d{4})?"
-            rf"{report}(?:$| (?:thi )?(?:duoc|bang|la) bao nhieu\b)"
+            rf"(?: {day})?(?: (?:tren|trong|theo) {report})?"
+            r"(?: (?:thi )?(?:duoc|bang|la) bao nhieu(?: dong| vnd)?)?"
         )
         return any(
-            re.search(
-                rf"(?<!khong )(?<!khong tinh )\b(?:cong|(?:tinh )?tong(?: cua)?(?: hai khoan)?) "
+            re.fullmatch(
+                rf"{opening}(?:cong|(?:tinh )?tong(?: cua)?(?: hai khoan)?) "
                 rf"{left} (?:va|voi) {right}{closing}",
                 first_sentence,
             )
