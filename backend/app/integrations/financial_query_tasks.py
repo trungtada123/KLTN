@@ -2785,7 +2785,8 @@ class FinancialTaskExecutor:
         equals = task.parameters.comparison == "equals"
         grouped = (
             self._grouped_addend_inputs(task, order[0], dependencies.get(order[0]))
-            if task.parameters.formula == "add" and len(order) == 1 and order == task.depends_on
+            if task.parameters.formula == "add" and len(order) in {1, 2}
+            and task.depends_on == [order[0]] and all(identity == order[0] for identity in order)
             else []
         )
         if not grouped and (
@@ -2801,7 +2802,7 @@ class FinancialTaskExecutor:
         if grouped:
             # Both source addresses were published by the same task. Synthesis
             # deduplicates by task ID and source key, so both citations stay distinct.
-            order = order * len(grouped)
+            order = [order[0]] * len(grouped)
         inputs = grouped or [dependencies.get(identity) for identity in order]
         operand_tasks = []
         proofs = []

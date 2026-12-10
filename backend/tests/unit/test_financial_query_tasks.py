@@ -1297,6 +1297,7 @@ def grouped_add_fixture(labels, codes, quotes, *, metrics, comparison, question)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("group_references", [1, 2])
 @pytest.mark.parametrize(
     ("labels", "codes", "quotes", "comparison", "question", "expected"),
     [
@@ -1328,12 +1329,13 @@ def grouped_add_fixture(labels, codes, quotes, *, metrics, comparison, question)
     ],
 )
 async def test_grouped_dependency_addition_recertifies_two_named_amounts(
-    labels, codes, quotes, comparison, question, expected,
+    labels, codes, quotes, comparison, question, expected, group_references,
 ):
     reports, run, lookup, addition = grouped_add_fixture(
         labels, codes, quotes, metrics=labels if comparison == "none" else [],
         comparison=comparison, question=question,
     )
+    addition.parameters.operands = ["group"] * group_references
     group = await run(lookup, {})
     assert group["status"] == "complete"
     assert group["publication_validation"]["source_ids"] == ["first", "second"]
@@ -1350,7 +1352,7 @@ async def test_grouped_dependency_addition_recertifies_two_named_amounts(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [
     "missing source", "duplicate source", "duplicate address", "wrong citation", "wrong edition",
-    "wrong day", "wrong row code", "absent metric", "third addend", "subtract", "repeated task",
+    "wrong day", "wrong row code", "absent metric", "third addend", "subtract", "too many references",
     "wrong requested code", "wrong requested date", "negation", "indirect negation",
     "amount condition", "later exclusion",
 ])
@@ -1393,8 +1395,8 @@ async def test_grouped_dependency_addition_rejects_unverified_or_unsupported_ope
         addition.metrics[1] = "Nợ ngắn hạn"
     elif invalid == "subtract":
         addition.parameters.formula = "subtract"
-    elif invalid == "repeated task":
-        addition.parameters.operands.append("group")
+    elif invalid == "too many references":
+        addition.parameters.operands.extend(["group", "group"])
     result = await run(addition, {"group": group})
     assert result["status"] == "review_required"
     assert "calculation" not in result
