@@ -2703,7 +2703,7 @@ class FinancialTaskExecutor:
             or addresses[0] == addresses[1] or any(None in address for address in addresses)
             or any(proofs[0].get(field) != proofs[1].get(field) for field in shared_fields)
             or proofs[0].get("unit") not in _UNIT_SCALE
-            or not self._explicit_grouped_sum(task, names, proofs)
+            or not self._explicit_two_cell_sum(task, names, proofs)
         ):
             return []
         inputs = []
@@ -2726,7 +2726,7 @@ class FinancialTaskExecutor:
             })
         return inputs
 
-    def _explicit_grouped_sum(self, task, names, proofs):
+    def _explicit_two_cell_sum(self, task, names, proofs):
         question = self.original_question or task.interpreted_question
         first_sentence = re.split(r"[?!]|\.(?:\s|$)", question, maxsplit=1)[0]
         if task.time_scope.date and any(
@@ -2892,6 +2892,23 @@ class FinancialTaskExecutor:
             # Dependency proof does not erase constraints on the final request.
             # Reprove the SAME source address with its requested headers and
             # exclusions; output units remain convertible in Decimal arithmetic.
+            requested_metrics = task.metrics
+            if (
+                not grouped and task.parameters.formula == "add" and task.time_scope.date
+                and len(proofs) == 2 and len(requested_metrics) == 1
+                and all(len(operand.metrics) == 1 for operand in operand_tasks)
+                and proofs[0]["document_sha256"] == proofs[1]["document_sha256"]
+                and proofs[0]["source_id"] != proofs[1]["source_id"]
+            ):
+                names = [_fold(operand.metrics[0]) for operand in operand_tasks]
+                caption = _fold(requested_metrics[0]).removeprefix("tong ").removeprefix("cua ")
+                if (
+                    names[0] != names[1] and caption in {" va ".join(names), " va ".join(reversed(names))}
+                    and self._explicit_two_cell_sum(task, names, proofs)
+                ):
+                    # The planner named the sum, while the two requested
+                    # inputs still need to be recertified as individual cells.
+                    requested_metrics = []
             covered = set()
             for index, (operand, result, proof) in enumerate(zip(
                 operand_tasks, inputs, proofs, strict=True,
@@ -2909,14 +2926,15 @@ class FinancialTaskExecutor:
                     *operand.constraints.exclude, *task.constraints.exclude,
                 ]
                 matched = None
-                metrics = task.metrics or operand.metrics
+                metrics = requested_metrics or operand.metrics
                 if task.parameters.formula in {"ratio", "percent_of_total", "loss_margin"}:
                     metrics = list(dict.fromkeys([*metrics, *operand.metrics]))
                 for metric in metrics or [None]:
                     contract["metrics"] = [metric] if metric else []
                     target = QueryTask.model_validate(contract)
                     if not equals and (
-                        metric in FINANCIAL_METRIC_ALIASES or target.constraints.section_ref and len(task.metrics) == 1
+                        metric in FINANCIAL_METRIC_ALIASES
+                        or target.constraints.section_ref and len(requested_metrics) == 1
                     ):
                         entry = _registered_entry(self.reports, document) or {}
                         rows = _candidate_rows(self.reports, target, document, entry)
@@ -2935,7 +2953,7 @@ class FinancialTaskExecutor:
                         warnings=["financial_calculation_source_constraint_mismatch"],
                     )
                 proofs[index] = matched
-            if task.metrics and not set(task.metrics) <= covered:
+            if requested_metrics and not set(requested_metrics) <= covered:
                 return _result(
                     task, "review_required", "Chưa xác minh được đủ chỉ tiêu của phép tính.",
                     warnings=["financial_calculation_source_constraint_mismatch"],

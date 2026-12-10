@@ -1226,6 +1226,46 @@ def pinned_report(rows):
     return reports
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("caption", "extra_request", "expected"), [
+    ("Tổng vay ngắn hạn và vay dài hạn", "", "complete"),
+    ("Tổng nợ ngắn hạn và vay dài hạn", "", "review_required"),
+    ("Tổng vay ngắn hạn và vay dài hạn", " và vốn chủ sở hữu", "review_required"),
+])
+async def test_two_verified_addends_with_a_generated_sum_caption(caption, extra_request, expected):
+    labels = ["Vay ngắn hạn", "Vay dài hạn"]
+    table = "statement_of_financial_position"
+    report = pinned_report([
+        cell(name, label=label, code=code, quote=quote, row=index, duration_months=None,
+             statement=table, heading="Bảng cân đối kế toán riêng")
+        for index, (name, label, code, quote) in enumerate(zip(
+            ("left", "right"), labels, ("320", "338"), ("1.200", "2.000"), strict=True,
+        ), start=5)
+    ])
+    period = {"kind": "date", "date": "2025-06-30"}
+    question = (
+        f"Cộng vay ngắn hạn và vay dài hạn{extra_request} tại 30/06/2025 thì được bao nhiêu đồng?"
+        " Cho tôi xem hai số dùng để tính."
+    )
+    run = FinancialTaskExecutor(report, "owner", monotonic() + 3, original_question=question)
+    lookups = {
+        identity: await run(task(task_id=identity, metrics=[label], time_scope=period, constraints={}), {})
+        for identity, label in zip(("left", "right"), labels, strict=True)
+    }
+    assert all("verified_numeric" in result for result in lookups.values())
+    result = await run(task(
+        operation="calculate", metrics=[caption], time_scope=period, constraints={},
+        parameters={"formula": "add", "operands": ["left", "right"]},
+        depends_on=["left", "right"],
+    ), lookups)
+    assert result["status"] == expected
+    if expected == "complete":
+        assert result["calculation"]["value"] == "3200"
+        assert result["publication_validation"]["source_ids"] == ["left", "right"]
+    else:
+        assert "calculation" not in result
+
+
 def grouped_add_fixture(labels, codes, quotes, *, metrics, comparison, question):
     table = "statement_of_financial_position"
     rows = [
