@@ -448,6 +448,12 @@ def row_matches(task, row: Mapping, *, printed_names: bool = False) -> bool:
             }
         )
         names = names_for(requested)
+        if printed_names and code and re.fullmatch(r"1\d{2}", code) and constraints.table == (
+            "statement_of_financial_position"
+        ) and table_matches("statement_of_financial_position", row):
+            # The explicit current-asset code also identifies the short-term
+            # classification when the row prints only the instrument's name.
+            labels |= {f"{label} ngan han" for label in names_for(row.get("label", ""))}
         if (
             "inventory" in names and not constraints.row_code
             and str(row.get("code")) == "141"

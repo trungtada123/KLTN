@@ -1273,7 +1273,8 @@ def _bind_recent_note_report(plan: QueryPlan, context: Mapping[str, Any], docume
 def _ground_financial_note_sections(
     plan: QueryPlan, confirmed_history: str,
 ) -> None:
-    original = _note_sections(plan.original_question)
+    question = plan.original_question
+    original = _note_sections(question)
     named = original
     if plan.request_relation == "clarification_reply":
         named = {**_note_sections(confirmed_history), **named}
@@ -1283,10 +1284,34 @@ def _ground_financial_note_sections(
         constraints = task.constraints
         recognized = _note_sections(task.interpreted_question).keys() & named.keys()
         requested = constraints.section_ref
+        corrected = False
         if requested and requested not in named:
-            raise FinancialPlanCorrection(
-                f"{task.task_id}.constraints.section_ref must be a note section named in the request"
-            )
+            explicit = list(_NOTE_SECTION.finditer(_fold_source_text(question)))
+            if (
+                plan.request_relation != "clarification_reply" and len(plan.tasks) == 1
+                and task.operation == "lookup" and task.time_scope.kind == "date" and task.time_scope.date
+                and _dates([question]) == {task.time_scope.date.isoformat()}
+                and constraints.table in {None, "notes"} and len(original) == len(explicit) == 1
+                and explicit[0][0].startswith("thuyet minh")
+                and not re.search(
+                    r"\b(?:khong|dung|ngoai tru|loai tru|so voi|doi chieu|so sanh)\b", _fold(question),
+                )
+            ):
+                incorrect_row = constraints.row_code == requested and not re.search(
+                    rf"\b(?:ma(?: (?:so|dong|chi tieu))?|dong|chi tieu) {re.escape(_fold(requested))}\b",
+                    _fold(question),
+                )
+                if incorrect_row:
+                    constraints.row_code = None
+                    task.field_provenance = [
+                        item for item in task.field_provenance if item.field != "constraints.row_code"
+                    ]
+                requested = next(iter(original))
+                corrected = True
+            else:
+                raise FinancialPlanCorrection(
+                    f"{task.task_id}.constraints.section_ref must be a note section named in the request"
+                )
         if requested is None:
             candidates = recognized or (
                 named.keys() if len(plan.tasks) == 1 and len(named) == 1 else set()
@@ -1305,7 +1330,7 @@ def _ground_financial_note_sections(
             constraints.row_code = None
         if constraints.table is None:
             constraints.table = "notes"
-        if any(
+        if corrected or any(
             item.field == "constraints.section_ref"
             or (mistaken_row and item.field == "constraints.row_code")
             for item in task.field_provenance

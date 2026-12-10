@@ -1386,6 +1386,41 @@ async def test_cash_flow_interest_gap_compares_payment_magnitude_but_preserves_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("second_label", "second_code", "expected"), [
+    ("Đầu tư nắm giữ đến ngày đáo hạn ngắn hạn", "123", "complete"),
+    ("Đầu tư nắm giữ đến ngày đáo hạn dài hạn", "123", "partial"),
+    ("Đầu tư nắm giữ đến ngày đáo hạn ngắn hạn", "125", "partial"),
+])
+async def test_expression_verifies_balance_sheet_row_code_and_term(second_label, second_code, expected):
+    table = "statement_of_financial_position"
+    rows = [
+        cell(source, label=label, code=code, quote=quote, row=row, duration_months=None,
+             statement=table, heading="Bảng cân đối kế toán riêng")
+        for source, label, code, quote, row in [
+            ("cash", "Các khoản tương đương tiền", "112", "1.200", 5),
+            ("investment", "Đầu tư nắm giữ đến ngày đáo hạn", "123", "2.000", 6),
+        ]
+    ]
+    report = pinned_report(rows)
+    period = {"kind": "date", "date": "2025-06-30"}
+    request = task(operation="calculate", time_scope=period, constraints={"table": table}, expression={
+        "inputs": [
+            {"id": "left", "metric": rows[0]["label"], "row_code": "112", "time_scope": period},
+            {"id": "right", "metric": second_label, "row_code": second_code, "time_scope": period},
+        ],
+        "steps": [{"id": "total", "op": "add", "args": ["left", "right"]}],
+        "result": "total", "result_unit": "vnd",
+    })
+    result = await executor(report)(request, {})
+    assert result["status"] == expected
+    if expected == "complete":
+        assert result["calculation"]["value"] == "3200"
+        assert result["publication_validation"]["source_ids"] == ["cash", "investment"]
+    else:
+        assert "calculation" not in result
+
+
+@pytest.mark.asyncio
 async def test_dynamic_expression_binds_every_named_cell_and_rejects_a_source_substitution():
     rows = [
         cell("primary", period_start="2025-01-01", quote="1.200"),

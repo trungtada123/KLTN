@@ -1989,6 +1989,35 @@ async def test_group_comparison_uses_pinned_consolidated_scope_for_casual_group_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("prefix", "expected"), [
+    ("Trong bảng ở thuyết minh số 4", True),
+    ("So sánh thuyết minh số 4 với thuyết minh số 5", False),
+    ("Dùng thuyết minh số 4, không dùng thuyết minh số 5", False),
+    ("Trong bảng", False),
+])
+async def test_note_lookup_grounds_proposed_section_in_unambiguous_request(prefix, expected):
+    from app.contexts.query.infrastructure.query_interpreter import FinancialPlanCorrection
+
+    question = f"{prefix} của báo cáo riêng bán niên 2026 AAA, tại 30/06/2026, tiền gửi ngân hàng là bao nhiêu?"
+    task = disclosure_task(
+        "note", "Tiền gửi ngân hàng", question, operation="lookup",
+        time_scope={"kind": "date", "date": "2026-06-30"},
+        constraints={"document_id": "aaa-report", "scope": "separate", "table": "notes", "section_ref": "6"},
+    )
+    if not expected:
+        with pytest.raises(FinancialPlanCorrection, match="note section named"):
+            await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(task))
+        return
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(task))
+    [actual] = plan.tasks
+    assert actual.constraints.section_ref == "4"
+    assert actual.constraints.document_id == "aaa-report"
+    assert actual.metrics == ["Tiền gửi ngân hàng"]
+    [provenance] = [item for item in actual.field_provenance if item.field == "constraints.section_ref"]
+    assert (provenance.source, provenance.evidence) == ("explicit_user", "4")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rewritten_metric", ["Tiền và các khoản tương đương tiền", "Tiền"])
 @pytest.mark.parametrize(("question", "grounded"), [
     (

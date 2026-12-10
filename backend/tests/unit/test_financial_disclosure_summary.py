@@ -56,6 +56,53 @@ def test_inventory_hypothetical_pins_the_named_consolidated_half_year():
     assert bind_explicit_accounting_question(INVENTORY_SCENARIO + " Nợ ngắn hạn là bao nhiêu?", context) is None
 
 
+@pytest.mark.parametrize(("question", "labels"), [
+    (
+        "Theo bảng cân đối kế toán riêng của AAA, tại 30/06/2025 cộng các khoản tương đương tiền (mã 112)"
+        " với đầu tư nắm giữ đến ngày đáo hạn ngắn hạn (mã 123) được bao nhiêu đồng?"
+        " Cho tôi xem hai số dùng để tính.",
+        ["các khoản tương đương tiền", "đầu tư nắm giữ đến ngày đáo hạn ngắn hạn"],
+    ),
+    (
+        "Dùng bảng cân đối kế toán riêng AAA tại 30/06/2025, tính tổng dòng 112 (Các khoản tương đương tiền)"
+        " và dòng 123 (Đầu tư tài chính ngắn hạn). Ghi hai toán hạng và kết quả bằng đồng.",
+        ["Các khoản tương đương tiền", "Đầu tư tài chính ngắn hạn"],
+    ),
+])
+def test_explicit_balance_sheet_addition_binds_two_distinct_row_codes(question, labels):
+    context = {"documents": [
+        {"id": identity, "ticker": "AAA", "scope": scope, "title": title, "edition_end": end}
+        for identity, scope, title, end in (
+            ("own-h1", "separate", "Báo cáo riêng 6 tháng 2025", "2025-06-30"),
+            ("own-q3", "separate", "Báo cáo riêng quý 3 2025", "2025-09-30"),
+            ("group-h1", "consolidated", "Báo cáo hợp nhất 6 tháng 2025", "2025-06-30"),
+        )
+    ]}
+    [task] = bind_explicit_accounting_question(question, context).tasks
+    assert task.constraints.document_id == "own-h1"
+    assert task.constraints.table == "statement_of_financial_position"
+    assert task.operation == "calculate" and task.expression.result_unit == "vnd"
+    assert [(item.row_code, item.metric) for item in task.expression.inputs] == list(zip(["112", "123"], labels))
+    assert all(item.time_scope.date.isoformat() == "2025-06-30" for item in task.expression.inputs)
+    [step] = task.expression.steps
+    assert step.op == "add" and step.args == ["left", "right"]
+
+    assert bind_explicit_accounting_question(question, {
+        **context, "selected_report": {"document_id": "group-h1"},
+    }) is None
+    for changed in (
+        question.replace("123", "112"),
+        question.replace("30/06/2025", "31/02/2025"),
+        question.replace("30/06/2025", "31/12/2025"),
+        question.replace("đồng", "USD"),
+        question.replace("AAA", "AAA và BBB"),
+        question.replace("cộng", "trừ").replace("tính tổng", "tính chênh lệch"),
+        question + " Rồi so với kỳ trước.",
+        question.replace("(mã 123)", "(mã 123) và thuế").replace("ngắn hạn).", "ngắn hạn) và thuế."),
+    ):
+        assert bind_explicit_accounting_question(changed, context) is None
+
+
 def test_inventory_policy_requires_evidence_that_net_realisable_value_is_lower():
     quote = (
         "Giá trị hàng tồn kho đối với xe bồn theo phương pháp thực tế đích danh.\n"
