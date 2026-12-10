@@ -2018,6 +2018,27 @@ async def test_note_lookup_grounds_proposed_section_in_unambiguous_request(prefi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ask_for_heading", [False, True])
+async def test_numbered_note_lookup_drops_only_an_unrequested_compound_heading(ask_for_heading):
+    labels = ["Tiền gửi ngân hàng", "Các khoản tương đương tiền"]
+    heading = "Tiền và các khoản tương đương tiền"
+    question = (
+        "Trong thuyết minh 4 của BCTC riêng AAA tại 30/06/2026, "
+        "Tiền gửi ngân hàng và Các khoản tương đương tiền lần lượt là bao nhiêu?"
+    )
+    if ask_for_heading:
+        question += f" Cho biết thêm số dư của {heading}."
+    task = disclosure_task(
+        "note_rows", heading, "Tra bảng trong thuyết minh 4 của báo cáo riêng AAA",
+        operation="lookup", metrics=[heading, *labels],
+        time_scope={"kind": "date", "date": "2026-06-30"},
+        constraints={"document_id": "aaa-report", "scope": "separate", "table": "notes", "section_ref": "4"},
+    )
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(task))
+    assert plan.tasks[0].metrics == ([heading, *labels] if ask_for_heading else labels)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rewritten_metric", ["Tiền và các khoản tương đương tiền", "Tiền"])
 @pytest.mark.parametrize(("question", "grounded"), [
     (

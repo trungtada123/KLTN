@@ -3301,7 +3301,14 @@ def _explicit_ordered_note_rows(task: QueryTask, question: str) -> list[str]:
         ):
             continue
         common = words & planned
-        if len(common) != 1:
+        surplus = planned - words
+        if len(words) == len(common) == 2 and len(surplus) == 1:
+            heading, = surplus
+            if not _contains(question, heading) and any(
+                re.search(rf"\bva {re.escape(label)}\b", heading) for label in words
+            ):
+                return labels
+        if len(common) != 1 or len(planned) != 2:
             continue
         anchor, = common
         requested, = words - common
@@ -3344,7 +3351,8 @@ def _explicit_asset_component(task: QueryTask, question: str) -> list[str]:
 def _ground_explicit_financial_lookup_metrics(task: QueryTask, question: str) -> None:
     if (
         (task.service, task.operation) != ("financial", "lookup")
-        or len(task.metrics) != 2 or len({_fold(label) for label in task.metrics}) != 2
+        or len(task.metrics) not in {2, 3}
+        or len({_fold(label) for label in task.metrics}) != len(task.metrics)
         or len(task.entities) != 1 or not task.entities[0].ticker or not task.constraints.document_id
         or task.time_scope.kind != "date" or not task.time_scope.date or task.time_scope.intervals
         or _dates(question) != {task.time_scope.date.isoformat()}
@@ -3355,7 +3363,9 @@ def _ground_explicit_financial_lookup_metrics(task: QueryTask, question: str) ->
         or re.search(r"\b(?:ngoai tru|loai tru|khong (?:lay|tinh)|dung (?:lay|tinh))\b", _fold(question))
     ):
         return
-    labels = _explicit_ordered_note_rows(task, question) or _explicit_asset_component(task, question)
+    labels = _explicit_ordered_note_rows(task, question)
+    if not labels and len(task.metrics) == 2:
+        labels = _explicit_asset_component(task, question)
     if not labels:
         return
     task.metrics = labels
