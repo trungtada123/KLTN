@@ -1261,7 +1261,7 @@ async def test_two_verified_addends_with_a_generated_sum_caption(caption, extra_
     assert result["status"] == expected
     if expected == "complete":
         assert result["calculation"]["value"] == "3200"
-        assert result["publication_validation"]["source_ids"] == ["left", "right"]
+        assert [proof["source_id"] for proof in result["calculation"]["operand_proofs"]] == ["left", "right"]
     else:
         assert "calculation" not in result
 
