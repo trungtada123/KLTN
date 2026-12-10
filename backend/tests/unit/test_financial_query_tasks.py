@@ -1226,6 +1226,136 @@ def pinned_report(rows):
     return reports
 
 
+def grouped_add_fixture(labels, codes, quotes, *, metrics, comparison, question):
+    table = "statement_of_financial_position"
+    rows = [
+        cell(source, label=label, code=code, quote=quote, row=row, duration_months=None,
+             statement=table, heading="Bảng cân đối kế toán riêng")
+        for source, label, code, quote, row in zip(
+            ("first", "second"), labels, codes, quotes, (8, 9), strict=True,
+        )
+    ]
+    reports = pinned_report(rows)
+    reports.document.update(
+        ticker="HPG", period="Báo cáo công ty mẹ 6 tháng 2025", period_end="2025-06-30",
+    )
+    entry = reports._exact.documents[reports.document["document_id"]]
+    entry.update(rows=rows, duration_rows=[])
+    context = {
+        "time_scope": {"kind": "date", "date": "2025-06-30"},
+        "constraints": {"scope": "separate", "document_id": reports.document["document_id"]},
+    }
+    if comparison == "difference":
+        context["constraints"]["table"] = table
+    lookup = task("HPG", task_id="group", metrics=labels, **context)
+    addition = task(
+        "HPG", task_id="addition", operation="calculate", metrics=metrics, depends_on=["group"],
+        parameters={"formula": "add", "comparison": comparison, "operands": ["group"]}, **context,
+    )
+    run = FinancialTaskExecutor(reports, "owner", monotonic() + 3, original_question=question)
+    return reports, run, lookup, addition
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels", "codes", "quotes", "comparison", "question", "expected"),
+    [
+        (
+            ["Vay ngắn hạn", "Vay dài hạn"], ["320", "338"],
+            ["572.500.000.000", "4.350.000.000.000"], "none",
+            "Theo BCTC riêng bán niên 2025 của HPG, cộng vay ngắn hạn và vay dài hạn tại "
+            "30/06/2025 thì được bao nhiêu đồng? Cho tôi xem hai số dùng để tính.", "4922500000000",
+        ),
+        (
+            ["Vay ngắn hạn", "Vay dài hạn"], ["320", "338"],
+            ["572.500.000.000", "4.350.000.000.000"], "none",
+            "Tổng của hai khoản vay ngắn hạn và vay dài hạn trên BCTC riêng bán niên HPG là "
+            "bao nhiêu đồng? Nêu từng số rồi cộng.", "4922500000000",
+        ),
+        (
+            ["Các khoản tương đương tiền", "Đầu tư nắm giữ đến ngày đáo hạn"], ["112", "123"],
+            ["751.300.000.000", "228.767.090.411"], "difference",
+            "Theo bảng cân đối kế toán riêng của HPG, tại 30/06/2025 cộng các khoản tương đương "
+            "tiền (mã 112) với đầu tư nắm giữ đến ngày đáo hạn ngắn hạn (mã 123) được bao nhiêu "
+            "đồng? Cho tôi xem hai số dùng để tính.", "980067090411",
+        ),
+        (
+            ["Các khoản tương đương tiền", "Đầu tư nắm giữ đến ngày đáo hạn"], ["112", "123"],
+            ["751.300.000.000", "228.767.090.411"], "difference",
+            "Tính tổng dòng 112 (các khoản tương đương tiền) và dòng 123 (đầu tư nắm giữ đến ngày "
+            "đáo hạn ngắn hạn). Ghi hai toán hạng và kết quả bằng đồng.", "980067090411",
+        ),
+    ],
+)
+async def test_grouped_dependency_addition_recertifies_two_named_amounts(
+    labels, codes, quotes, comparison, question, expected,
+):
+    reports, run, lookup, addition = grouped_add_fixture(
+        labels, codes, quotes, metrics=labels if comparison == "none" else [],
+        comparison=comparison, question=question,
+    )
+    group = await run(lookup, {})
+    assert group["status"] == "complete"
+    assert group["publication_validation"]["source_ids"] == ["first", "second"]
+    result = await run(addition, {"group": group})
+    assert result["status"] == "complete"
+    assert result["calculation"]["value"] == expected
+    assert result["calculation"]["unit"] == "vnd"
+    assert result["calculation"]["operand_proofs"] == group["verified_numerics"]
+    assert result["calculation"]["operand_order"] == ["group", "group"]
+    assert result["source_turns"] == group["source_turns"]
+    assert not reports.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [
+    "missing source", "duplicate source", "duplicate address", "wrong citation", "wrong edition",
+    "wrong day", "wrong row code", "absent metric", "third addend", "subtract", "repeated task",
+    "wrong requested code", "wrong requested date", "negation",
+])
+async def test_grouped_dependency_addition_rejects_unverified_or_unsupported_operands(invalid):
+    labels = ["Vay ngắn hạn", "Vay dài hạn"]
+    names = "vay ngắn hạn (mã 320) và vay dài hạn (mã 338)"
+    if invalid == "third addend":
+        names += " và nợ ngắn hạn"
+    elif invalid == "wrong requested code":
+        names = names.replace("338", "336")
+    date = "31/12/2024" if invalid == "wrong requested date" else "30/06/2025"
+    action = "không tính tổng" if invalid == "negation" else "cộng"
+    reports, run, lookup, addition = grouped_add_fixture(
+        labels, ["320", "338"], ["1.200", "2.000"], metrics=labels, comparison="none",
+        question=f"Theo BCTC riêng của HPG, {action} {names} tại {date} thì được bao nhiêu đồng?",
+    )
+    group = await run(lookup, {})
+    assert group["status"] == "complete"
+    proofs, sources = group["verified_numerics"], group["source_turns"]
+    if invalid == "missing source":
+        sources.pop()
+    elif invalid == "duplicate source":
+        proofs[1]["source_id"] = "first"
+        group["publication_validation"]["source_ids"][1] = "first"
+    elif invalid == "duplicate address":
+        proofs[1]["row"] = proofs[0]["row"]
+    elif invalid == "wrong citation":
+        sources[1]["citations"][0]["quote"] = "99.999"
+    elif invalid == "wrong edition":
+        proofs[1]["document_sha256"] = "b" * 64
+    elif invalid == "wrong day":
+        proofs[1]["day"] = "2024-12-31"
+    elif invalid == "wrong row code":
+        proofs[1]["row_code"] = "339"
+    elif invalid == "absent metric":
+        addition.metrics[1] = "Nợ ngắn hạn"
+    elif invalid == "subtract":
+        addition.parameters.formula = "subtract"
+    elif invalid == "repeated task":
+        addition.parameters.operands.append("group")
+    result = await run(addition, {"group": group})
+    assert result["status"] == "review_required"
+    assert "calculation" not in result
+    assert not reports.calls
+
+
 @pytest.mark.asyncio
 async def test_cash_flow_interest_gap_compares_payment_magnitude_but_preserves_printed_sign():
     cost, paid = "Chi phí lãi vay", "Tiền lãi vay đã trả"

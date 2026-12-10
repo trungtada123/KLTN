@@ -1989,6 +1989,96 @@ async def test_group_comparison_uses_pinned_consolidated_scope_for_casual_group_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "grounded"), [
+    (
+        "Trong bảng ở thuyết minh số 4 của báo cáo riêng bán niên 2026 AAA, tại 30/06/2026, "
+        "tiền gửi ngân hàng và các khoản tương đương tiền lần lượt là bao nhiêu?",
+        ["tiền gửi ngân hàng", "các khoản tương đương tiền"],
+    ),
+    (
+        "Từ thuyết minh 4 của BCTC riêng bán niên 2026 AAA, tra cột 30/06/2026 và trả lần lượt "
+        "hai dòng Tiền gửi ngân hàng, Các khoản tương đương tiền. Ghi đơn vị đồng cho mỗi số.",
+        ["Tiền gửi ngân hàng", "Các khoản tương đương tiền"],
+    ),
+    (
+        "Từ thuyết minh 4 của BCTC riêng bán niên 2026 AAA, tra cột 30/06/2026 và trả lần lượt "
+        "hai dòng Tiền và các khoản tương đương tiền, Các khoản tương đương tiền.",
+        None,
+    ),
+    (
+        "Trong thuyết minh 4 của BCTC riêng AAA tại 30/06/2026, tiền gửi ngân hàng và tiền đang chuyển "
+        "và các khoản tương đương tiền lần lượt là bao nhiêu?",
+        None,
+    ),
+])
+async def test_numbered_note_lookup_recovers_ordered_rows_without_replacing_requested_total(question, grounded):
+    stale = ["Tiền và các khoản tương đương tiền", "Các khoản tương đương tiền"]
+    planned_question = "Tra tiền và các khoản tương đương tiền trong thuyết minh 4 của báo cáo riêng AAA"
+    task = disclosure_task(
+        "note_rows", stale[0], planned_question,
+        operation="lookup", metrics=stale, financial_search_query=stale[0],
+        time_scope={"kind": "date", "date": "2026-06-30"},
+        constraints={"document_id": "aaa-report", "scope": "separate", "table": "notes", "section_ref": "4"},
+    )
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(task))
+    actual, = plan.tasks
+
+    assert plan.action == "execute"
+    assert actual.metrics == (grounded or stale)
+    assert actual.constraints.document_id == "aaa-report"
+    assert actual.constraints.scope == "separate"
+    assert actual.constraints.section_ref == "4"
+    assert actual.time_scope.date.isoformat() == "2026-06-30"
+    if grounded:
+        assert actual.interpreted_question == question
+        assert actual.financial_search_query is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "grounded"), [
+    (
+        "Theo BCTC riêng bán niên 2026 của AAA, nguyên giá tài sản cố định hữu hình "
+        "tại ngày 30/06/2026 là bao nhiêu đồng?",
+        True,
+    ),
+    (
+        "Trong BCTC riêng của AAA cho sáu tháng đầu năm 2026, tra dòng Nguyên giá tài sản cố định hữu hình "
+        "tại 30/06/2026 và cho biết giá trị bằng đồng.",
+        True,
+    ),
+    (
+        "Theo BCTC riêng bán niên 2026 của AAA, nguyên giá và tài sản cố định hữu hình "
+        "tại ngày 30/06/2026 là bao nhiêu đồng?",
+        False,
+    ),
+    (
+        "Theo BCTC riêng bán niên 2026 của AAA, tài sản cố định hữu hình "
+        "tại ngày 30/06/2026 là bao nhiêu đồng?",
+        False,
+    ),
+])
+async def test_exact_asset_cost_lookup_keeps_its_parent_as_a_qualifier(question, grounded):
+    stale = ["1. Tài sản cố định hữu hình", "- Nguyên giá"]
+    task = disclosure_task(
+        "asset_cost", stale[0], "Tra Tài sản cố định hữu hình và Nguyên giá của AAA",
+        operation="lookup", metrics=stale, financial_search_query=stale[0],
+        time_scope={"kind": "date", "date": "2026-06-30"},
+    )
+    plan = await interpret_question(question, DISCLOSURE_CATALOG, "owner", Gateway(task))
+    actual, = plan.tasks
+
+    assert plan.action == "execute"
+    assert actual.metrics == (["Nguyên giá Tài sản cố định hữu hình"] if grounded else stale)
+    assert actual.constraints.document_id == "aaa-report"
+    assert actual.constraints.scope == "separate"
+    assert actual.constraints.row_code is None
+    assert actual.time_scope.date.isoformat() == "2026-06-30"
+    if grounded:
+        assert actual.interpreted_question == question
+        assert actual.financial_search_query is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("retention", "expected_count"), [("none", 2), ("asked", 3), ("other_period", 3)])
 async def test_asset_breakdown_followup_binds_prior_asset_and_only_does_requested_math(retention, expected_count):
     asset = "Tài sản cố định hữu hình"

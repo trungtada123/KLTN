@@ -3254,6 +3254,93 @@ def _bind_asset_breakdown_followup(plan: QueryPlan, context: Mapping[str, Any]) 
     return plan.model_copy(update={"tasks": tasks})
 
 
+def _explicit_ordered_note_rows(task: QueryTask, question: str) -> list[str]:
+    """Recover two separately named rows from a planner-rewritten compound."""
+    if not task.constraints.section_ref:
+        return []
+    patterns = (
+        r"(?:^|[,;:])\s*([^,;:?.!]+?)\s+và\s+([^,;:?.!]+?)\s+lần lượt"
+        r"(?:\s+là)?\s+bao nhiêu(?:\s+đồng)?[?.!]?$",
+        r"\blần lượt\s+(?:hai|2)\s+dòng\s+([^,;:?.!]+?)\s*,\s*([^,;:?.!]+)(?:[?.!]|$)",
+    )
+    planned = {_fold(label): label for label in task.metrics}
+    for pattern in patterns:
+        match = re.search(pattern, question, re.IGNORECASE)
+        if not match:
+            continue
+        labels = [match[1].strip(), match[2].strip()]
+        words = {_fold(label) for label in labels}
+        if len(words) != 2 or any(
+            len(label) > 200 or len(_fold(label).split()) < 2 or _contains(label, "và")
+            for label in labels
+        ):
+            continue
+        common = words & planned.keys()
+        if len(common) != 1:
+            continue
+        anchor, = common
+        aggregate, = planned.keys() - common
+        if (
+            re.search(rf"\bva {re.escape(anchor)}\b", aggregate)
+            and not _contains(question, aggregate)
+        ):
+            return labels
+    return []
+
+
+def _explicit_asset_component(task: QueryTask, question: str) -> list[str]:
+    """Keep the requested cost attached to its asset group for registered-cell proof."""
+    first, second = [
+        re.sub(r"^\s*(?:(?:\d+\s*\.)|[-–—])\s*", "", label).strip()
+        for label in task.metrics
+    ]
+    if _fold(first) == "nguyen gia":
+        first, second = second, first
+    if _fold(second) != "nguyen gia" or not qualified_asset_metric(f"{second} {first}"):
+        return []
+    label = f"{second} {first}"
+    if len(label) > 200:
+        return []
+    parent = re.escape(_fold(first))
+    clause = _fold(re.split(r"[,;:]", question)[-1])
+    if (
+        len(re.findall(rf"\b{parent}\b", _fold(question))) == 1
+        and re.fullmatch(
+            rf"(?:tra dong )?nguyen gia (?:cua )?{parent} (?:tai (?:ngay )?|ngay )"
+            r"\d+ \d+ \d+ (?:la )?(?:bao nhieu(?: dong)?|va cho biet gia tri(?: bang dong)?)",
+            clause,
+        )
+    ):
+        return [label]
+    return []
+
+
+def _ground_explicit_financial_lookup_metrics(task: QueryTask, question: str) -> None:
+    if (
+        (task.service, task.operation) != ("financial", "lookup")
+        or len(task.metrics) != 2 or len({_fold(label) for label in task.metrics}) != 2
+        or len(task.entities) != 1 or not task.entities[0].ticker or not task.constraints.document_id
+        or task.time_scope.kind != "date" or not task.time_scope.date or task.time_scope.intervals
+        or _dates(question) != {task.time_scope.date.isoformat()}
+        or task.depends_on or task.entity_dependency or task.expression or task.unverified_hints
+        or task.missing_fields or task.parameters.formula or task.parameters.operands
+        or task.aggregation != "none" or task.parameters.comparison != "none"
+        or task.constraints.row_code or task.constraints.exclude
+        or re.search(r"\b(?:ngoai tru|loai tru|khong (?:lay|tinh)|dung (?:lay|tinh))\b", _fold(question))
+    ):
+        return
+    labels = _explicit_ordered_note_rows(task, question) or _explicit_asset_component(task, question)
+    if not labels:
+        return
+    task.metrics = labels
+    task.interpreted_question = question
+    task.financial_search_query = None
+    for item in task.field_provenance:
+        if item.field == "metrics":
+            item.source = "explicit_user"
+            item.evidence = question[:400]
+
+
 def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
     catalog = _catalog_entities(context)
     by_id = {str(item["id"]): item for item in catalog}
@@ -3387,6 +3474,8 @@ def _ground_plan(plan: QueryPlan, context: Mapping[str, Any]) -> QueryPlan:
             _release_catalog_comparison_pin(
                 task, original, documents, comparison_lookup=task.task_id in comparison_lookups,
             )
+        if plan.action == "execute" and len(plan.tasks) == 1:
+            _ground_explicit_financial_lookup_metrics(task, original)
         if task.service == "financial" and task.metrics and task.constraints.exclude == []:
             words = _fold(original)
             for item in task.field_provenance:

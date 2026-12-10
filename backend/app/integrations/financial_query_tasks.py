@@ -2651,10 +2651,135 @@ class FinancialTaskExecutor:
         else:
             targets[index] = reference.model_copy(update={"constraints": constraints})
 
+    def _grouped_addend_inputs(self, task, identity, group):
+        """Project two explicitly named, published cells for normal dependency recertification."""
+        if (
+            task.parameters.comparison not in {"none", "difference"}
+            or task.aggregation != "none"
+            or task.time_scope.kind not in {"date", "date_range"}
+            or task.time_scope.intervals
+            or not isinstance(group, Mapping)
+            or group.get("status") != "complete"
+            or not isinstance(group.get("task"), Mapping)
+        ):
+            return []
+        try:
+            lookup = QueryTask.model_validate(group["task"])
+        except ValueError:
+            return []
+        if (
+            lookup.task_id != identity or lookup.service != "financial"
+            or lookup.operation != "lookup"
+            or len(lookup.metrics) != 2 or lookup.time_scope.kind != task.time_scope.kind
+            or lookup.time_scope.intervals or _requested_ranges(lookup) != _requested_ranges(task)
+        ):
+            return []
+        names = [_fold(metric) for metric in lookup.metrics]
+        if not all(names) or names[0] == names[1] or (
+            task.metrics and (
+                len(task.metrics) != 2 or {_fold(metric) for metric in task.metrics} != set(names)
+            )
+        ):
+            return []
+
+        proofs, sources = group.get("verified_numerics"), group.get("source_turns")
+        publication = group.get("publication_validation")
+        if not (
+            isinstance(proofs, list) and isinstance(sources, list)
+            and len(proofs) == len(sources) == 2
+            and all(isinstance(item, dict) for item in (*proofs, *sources))
+            and isinstance(publication, Mapping) and publication.get("valid") is True
+        ):
+            return []
+        source_ids = [proof.get("source_id") for proof in proofs]
+        address_fields = ("page", "table_id", "row", "col")
+        addresses = [tuple(proof.get(field) for field in address_fields) for proof in proofs]
+        shared_fields = (
+            "ticker", "document_id", "document_sha256", "scope", "period_start", "day", "unit",
+        )
+        if (
+            not all(isinstance(source_id, str) and source_id for source_id in source_ids)
+            or source_ids[0] == source_ids[1] or publication.get("source_ids") != source_ids
+            or addresses[0] == addresses[1] or any(None in address for address in addresses)
+            or any(proofs[0].get(field) != proofs[1].get(field) for field in shared_fields)
+            or proofs[0].get("unit") not in _UNIT_SCALE
+            or not self._explicit_grouped_sum(task, names, proofs)
+        ):
+            return []
+        inputs = []
+        targets = _numeric_targets(lookup)
+        if len(targets) != 2:
+            return []
+        for target, proof, source in zip(targets, proofs, sources, strict=True):
+            citations = source.get("citations")
+            if (
+                source.get("status") != "draft"
+                or source.get("document_id") != proof.get("document_id")
+                or not isinstance(citations, list) or len(citations) != 1
+                or not isinstance(citations[0], Mapping)
+                or citations[0].get("source_id") != proof["source_id"]
+            ):
+                return []
+            inputs.append({
+                "task": target.model_dump(mode="json"), "status": "complete", "financial": source,
+                "answer": source.get("answer", ""), "verified_numeric": proof,
+            })
+        return inputs
+
+    def _explicit_grouped_sum(self, task, names, proofs):
+        question = self.original_question or task.interpreted_question
+        first_sentence = re.split(r"[?!]|\.(?:\s|$)", question, maxsplit=1)[0]
+        if task.time_scope.date and any(
+            f"{year}-{int(month):02d}-{int(day):02d}" != task.time_scope.date.isoformat()
+            for day, month, year in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", first_sentence)
+        ):
+            return False
+        first_sentence = _fold(first_sentence)
+        operands = []
+        for name, proof in zip(names, proofs, strict=True):
+            code = _fold(proof.get("row_code") or "")
+            alias = re.escape(name)
+            if not code:
+                operands.append(alias)
+                continue
+            numbered = rf"(?:dong|ma(?: dong| so)?) {re.escape(code)}"
+            # The explicit current-asset row number can disambiguate a printed
+            # balance-sheet label shared between short- and long-term items.
+            named = alias
+            if re.fullmatch(r"1\d{2}", code) and table_matches(
+                "statement_of_financial_position", proof,
+            ):
+                named += r"(?: ngan han)?"
+            operands.append(rf"(?:{alias}|{numbered} {named}|{named} {numbered})")
+        ticker = re.escape(_fold(proofs[0].get("ticker") or ""))
+        scope = re.escape(_fold(_REPORT_SCOPE_LABEL.get(proofs[0].get("scope"), "")))
+        report = (
+            r"(?: (?:tren|trong|theo) (?:bctc|bao cao tai chinh)"
+            rf"(?: {scope})?(?: (?:ban nien|giua nien do|nam|quy [1-4]))?"
+            rf"(?: \d{{4}})?(?: cua)? {ticker})?"
+        )
+        closing = (
+            r"(?: tai (?:ngay )?\d{1,2} \d{1,2} \d{4})?"
+            rf"{report}(?:$| (?:thi )?(?:duoc|bang|la) bao nhieu\b)"
+        )
+        return any(
+            re.search(
+                rf"(?<!khong )(?<!khong tinh )\b(?:cong|(?:tinh )?tong(?: cua)?(?: hai khoan)?) "
+                rf"{left} (?:va|voi) {right}{closing}",
+                first_sentence,
+            )
+            for left, right in (operands, operands[::-1])
+        )
+
     def _calculate(self, task, dependencies):
         order = task.parameters.operands or task.depends_on
         equals = task.parameters.comparison == "equals"
-        if (
+        grouped = (
+            self._grouped_addend_inputs(task, order[0], dependencies.get(order[0]))
+            if task.parameters.formula == "add" and len(order) == 1 and order == task.depends_on
+            else []
+        )
+        if not grouped and (
             not _valid_calculation_arity(task, len(order)) or len(set(order)) != len(order)
             or set(order) != set(task.depends_on)
         ):
@@ -2664,7 +2789,11 @@ class FinancialTaskExecutor:
                 "Chưa xác minh được thứ tự các toán hạng.",
                 warnings=["financial_calculation_dependency_contract_invalid"],
             )
-        inputs = [dependencies.get(identity) for identity in order]
+        if grouped:
+            # Both source addresses were published by the same task. Synthesis
+            # deduplicates by task ID and source key, so both citations stay distinct.
+            order = order * len(grouped)
+        inputs = grouped or [dependencies.get(identity) for identity in order]
         operand_tasks = []
         proofs = []
         for identity, result in zip(order, inputs, strict=True):
@@ -2693,6 +2822,11 @@ class FinancialTaskExecutor:
             ):
                 proof = _certified_numeric(
                     self.reports, operand, document, result["financial"], printed_names=True,
+                )
+            if grouped and proof != result["verified_numeric"]:
+                return _result(
+                    task, "review_required", "Chưa kiểm chứng được ô nguồn của một toán hạng.",
+                    warnings=["financial_calculation_operands_or_units_unverified"],
                 )
             proofs.append(proof)
         if equals and all(proofs):
@@ -2808,10 +2942,11 @@ class FinancialTaskExecutor:
                 )
             if result := self._calculation_result(task, inputs, proofs, order):
                 return result
-        if equals:
+        if grouped or equals:
             return _result(
                 task, "review_required",
-                "Chưa xác minh được đủ ba ô cùng báo cáo và cùng kỳ để đối chiếu.",
+                "Chưa xác minh được đủ ba ô cùng báo cáo và cùng kỳ để đối chiếu." if equals
+                else "Chưa xác minh được đủ số gốc và đơn vị để thực hiện phép tính.",
                 warnings=["financial_calculation_operands_or_units_unverified"],
             )
         if len(operand_tasks) != 2 or task.parameters.formula in {"mean", "loss_margin"}:
