@@ -1342,7 +1342,7 @@ def _extract_article(
     *,
     content_type: str = "",
     allow_pdf: bool = False,
-) -> tuple[str, str, datetime | None, datetime | None]:
+) -> tuple[str, str, datetime | None, datetime | None, str | None]:
     if "application/pdf" in content_type.casefold() or article_bytes.startswith(b"%PDF-"):
         if not allow_pdf:
             raise NewsProviderError("PDF extraction is enabled only for registered primary sources")
@@ -1361,7 +1361,7 @@ def _extract_article(
             if len(full_text) > MAX_EXTRACTED_CHARS:
                 raise NewsProviderError("official PDF text exceeded the extraction limit")
             title = _clean_plain_text(str((pdf.metadata or {}).get("title") or ""))
-            return full_text, title, None, None
+            return full_text, title, None, None, None
         except NewsProviderError:
             raise
         except Exception as error:
@@ -1391,7 +1391,8 @@ def _extract_article(
     title = _clean_plain_text(str(getattr(metadata, "title", "") or ""))
     # Heuristic dates from URL/body/footer are not verified publication times.
     published, updated = _publisher_dates(raw_html)
-    return text, title, published, updated
+    author = _clean_plain_text(str(getattr(metadata, "author", "") or ""))
+    return text, title, published, updated, author[:512] or None
 
 
 _COLLECTION_STATS: ContextVar[dict[str, int] | None] = ContextVar(
@@ -2441,7 +2442,7 @@ class LiveNewsCollector:
             ]
             cache_key = self._article_cache_key(source.id, canonical_url)
             record = None
-        full_text, extracted_title, article_published, article_updated = _extract_article(
+        full_text, extracted_title, article_published, article_updated, author = _extract_article(
             fetched.body,
             fetched.url,
             content_type=fetched.headers.get("content-type", ""),
@@ -2549,6 +2550,8 @@ class LiveNewsCollector:
         document = NewsDocument.model_validate(
             {
                 "id": document_id,
+                "author": author,
+                "original_url": fetched.url if len(fetched.url) <= 2048 else None,
                 "source_id": source.id,
                 "source_name": source.name,
                 "source_type": source.source_type,

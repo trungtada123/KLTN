@@ -1,0 +1,60 @@
+services:
+  news-seaweed:
+    image: chrislusf/seaweedfs@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    # Project-internal DNS only. No host port is published.
+    entrypoint: ["weed"]
+    command: ["mini", "-dir=/data", "-admin.ui=false", "-ip.bind=0.0.0.0", "-volume.max=4"]
+    environment: &s3
+      AWS_ACCESS_KEY_ID: ${NEWS_S3_ACCESS_KEY:?Set NEWS_S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${NEWS_S3_SECRET_KEY:?Set NEWS_S3_SECRET_KEY}
+    volumes: [news_objects:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && nc -w 2 127.0.0.1 8333 </dev/null"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  news-sync:
+    image: ${COMPOSE_PROJECT_NAME:-astrofi}-news-sync
+    build:
+      context: ../..
+      dockerfile: infra/docker/news-sync/Dockerfile
+      additional_contexts:
+        news-base: service:api
+    environment:
+      <<: *s3
+      DATABASE_URL: ${ASTROFI_DATABASE_URL:-postgresql+psycopg://finagent:finagent@postgres:5432/finagent}
+      NEWS_S3_ENDPOINT: http://news-seaweed:8333
+      NEWS_S3_BUCKET: ${NEWS_S3_BUCKET:-astrofi-news}
+      NEWS_VECTOR_URL: ${NEWS_VECTOR_URL:-http://qdrant:6333}
+      NEWS_VECTOR_KEY: ${NEWS_VECTOR_KEY:-}
+      NEWS_VECTOR_COLLECTION: ${NEWS_VECTOR_COLLECTION:-news_bge_m3_v1}
+      NEWS_SYNC_BATCH: ${NEWS_SYNC_BATCH:-16}
+      NEWS_EMBED_BATCH: ${NEWS_EMBED_BATCH:-1}
+      NEWS_EMBED_THREADS: ${NEWS_EMBED_THREADS:-2}
+      NEWS_EMBED_FP16: ${NEWS_EMBED_FP16:-true}
+      NEWS_MODEL_DOWNLOAD: ${NEWS_MODEL_DOWNLOAD:-true}
+      NEWS_AUDIT_SECONDS: ${NEWS_AUDIT_SECONDS:-86400}
+      NEWS_SYNC_INTERVAL: ${NEWS_SYNC_INTERVAL:-10}
+      HF_HOME: /tmp/hf
+      TOKENIZERS_PARALLELISM: "false"
+    volumes:
+      - type: ${NEWS_MODEL_CACHE_TYPE:-volume}
+        source: ${NEWS_MODEL_CACHE_SOURCE:-news_models}
+        target: /models
+        read_only: ${NEWS_MODEL_READ_ONLY:-false}
+    depends_on:
+      market-init:
+        condition: service_completed_successfully
+      news-seaweed:
+        condition: service_started
+    cpus: "${NEWS_SYNC_CPUS:-2}"
+    mem_limit: ${NEWS_SYNC_MEMORY:-2400m}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+
+volumes:
+  news_objects:
+  news_models:

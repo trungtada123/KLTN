@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from app.db.models import Base
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 
@@ -27,6 +27,7 @@ class SourceDocumentRecord(Base):
     __table_args__ = (
         UniqueConstraint("source_id", "canonical_url", "source_content_hash"),
         Index("ix_source_documents_available", "available_at"),
+        Index("ix_source_documents_url", "canonical_url"),
         Index("ix_source_documents_publisher", "source_id", "published_at"),
     )
 
@@ -35,6 +36,8 @@ class SourceDocumentRecord(Base):
         ForeignKey("news_sources.id", ondelete="RESTRICT"), index=True
     )
     canonical_url: Mapped[str] = mapped_column(String(2048))
+    original_url: Mapped[str | None] = mapped_column(String(2048))
+    author: Mapped[str | None] = mapped_column(String(512))
     title: Mapped[str] = mapped_column(String(1000))
     text: Mapped[str] = mapped_column(Text)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
@@ -130,3 +133,29 @@ class NewsInstrumentRecord(Base):
         ForeignKey("instruments.id", ondelete="RESTRICT"), primary_key=True
     )
     mention_type: Mapped[str] = mapped_column(String(32))
+
+
+class NewsSyncRecord(Base):
+    """Storage checkpoints for one immutable document revision and embedding profile."""
+
+    __tablename__ = "news_sync"
+    __table_args__ = (
+        Index("ix_news_sync_due", "model_version", "status", "next_attempt_at", "document_id"),
+        Index("ix_news_sync_audit", "model_version", "status", "verified_at", "document_id"),
+    )
+
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("news_documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    model_version: Mapped[str] = mapped_column(String(256), primary_key=True)
+    object_key: Mapped[str | None] = mapped_column(String(1024))
+    stored_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    chunk_count: Mapped[int | None] = mapped_column(Integer)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16))
+    attempts: Mapped[int] = mapped_column(Integer)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(128))
+    lease_token: Mapped[str | None] = mapped_column(String(32))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -68,6 +68,8 @@ class NewsDocument(BaseModel):
     source_type: NewsSourceType
     origin_group: str = ""
     canonical_url: str = Field(min_length=1, max_length=2048)
+    author: str | None = Field(default=None, max_length=512, exclude=True)
+    original_url: str | None = Field(default=None, max_length=2048, exclude=True)
     title: str = Field(min_length=1, max_length=1000)
     text: str = Field(min_length=1)
     content_hash: str = ""

@@ -137,3 +137,5 @@ Các nguyên tắc nghiên cứu được học từ [TradingAgents temporal gua
 - Lượt public này vẫn báo Vietstock RSS discovery thất bại, loại bài không xác minh được ngày đăng và mở rộng cửa sổ lên 30 ngày; kết quả live có độ phủ nguồn giới hạn, không phải khẳng định toàn bộ tin đã được thu thập.
 - Worker RSS đã hoàn tất lượt đầu, lưu thêm 11 phiên bản bài và chốt snapshot. Backend, frontend, PostgreSQL, SearXNG và worker đang chạy ngoài sandbox.
 - Đây là xác nhận chức năng, không phải kết quả benchmark retrieval. 60 case vẫn cần human labels; BGE-M3/reranker chưa được đo trên corpus tiếng Việt và chưa bật mặc định.
+
+Xem [Đồng bộ kho News](news-storage.md) để bật riêng SeaweedFS và chỉ mục nền BGE-M3 trên Qdrant.
