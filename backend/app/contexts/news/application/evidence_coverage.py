@@ -504,7 +504,9 @@ _EXCERPT_DETAILS = (
      r"\d[\d.,]*(?:\s+(?:nghin|ngan|trieu|ty|million|billion))?\s+co (?:phieu|phan)\b"),
     ("category", r"\b(?:hang muc (?:nao|gi)|(?:nhung|cac) hang muc(?: nao)?|"
      r"giai thuong (?:nao|gi)|(?:which|what) (?:categories|awards?))\b",
-     r"\b(?:(?:hang muc|giai thuong)\s*(?:gom|bao gom|cu the la|la|:)|"
+     r"\b(?:(?:vinh danh|gianh|nhan|dat)\b[^.!?]{0,150}\b(?:tai|o) giai thuong "
+     r"[a-z0-9]+\s+[a-z0-9]+|"
+     r"(?:hang muc|giai thuong)\s*(?:gom|bao gom|cu the la|la|:)|"
      r"(?:vinh danh|gianh|nhan|dat)\b[^.!?]{0,160}\b(?:hang muc|giai thuong)\s*:|"
      r"(?:giai nhat|giai nhi|giai ba|top\s+\d+)\b[^.!?]{0,240}"
      r"\b(?:va|cung voi)\b[^.!?]{0,80}\b(?:giai|top\s+\d+)|"

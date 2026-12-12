@@ -6,8 +6,15 @@ import pytest
 from app.contexts.news.application.planner import plan_news_query
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.domain.models import NewsDocument
+from app.contexts.news.infrastructure.hybrid import event_window, fuse
 from app.contexts.news.infrastructure.llm_ranking import prepare_semantic_news_ranker
-from app.contexts.query.infrastructure.gemini_text_to_sql import GeminiUnavailable
+from app.contexts.query.application.domain_requests import news_request_from_task
+from app.contexts.query.application.news_synthesis import compose_rules, evidence_facts
+from app.contexts.query.application.query_plan import QueryTask
+from app.contexts.query.infrastructure.gemini_text_to_sql import (
+    GeminiRateLimitError,
+    GeminiUnavailable,
+)
 
 NOW = datetime(2026, 10, 2, 12, tzinfo=UTC)
 
@@ -168,3 +175,117 @@ async def test_prior_effective_query_bypasses_model():
     _, _, trace = await run(q, [article("prior")], gateway, hybrid_spans={})
     assert trace == {"method": "structured_prior_effective"}
     assert not gateway.calls
+
+
+@pytest.mark.parametrize("operation", ["explain", "narrative", "aggregate", "compare"])
+def test_news_explanation_is_a_grounded_news_request(operation):
+    task = QueryTask(
+        task_id="n", service="news", operation=operation,
+        interpreted_question="Vì sao doanh nghiệp tăng sản lượng mà lợi nhuận vẫn giảm?",
+        constraints={"source_mode": "live"},
+    )
+    request = news_request_from_task(task, as_of=NOW)
+    assert request.request_operation == "latest"
+    assert request.mode == "live"
+
+
+@pytest.mark.parametrize("hybrid", [True, False])
+async def test_undated_event_can_reach_older_sources_even_on_dense_fallback(hybrid):
+    q = query_for("FPT được vinh danh tại giải thưởng nào về công nghệ?")
+    q = event_window(q, q.question)
+    assert q.window_start == NOW - timedelta(days=90)
+    text = "FPT được vinh danh tại Giải thưởng Công nghệ Việt Nam năm nay."
+    doc = article("award", hours=40 * 24, text=text)
+    gateway = Gateway(["n1"])
+    ranker, _, trace = await run(
+        q, [doc, article("ancient", hours=91 * 24), article("future", hours=-1)], gateway,
+        event_start=q.window_start, hybrid_spans={} if hybrid else None,
+    )
+    assert trace["candidate_ids"] == [doc.id]
+    result = NewsService(ranker).answer(q, [doc])
+    assert result["claims"][0]["evidence"][0]["quote"] == text
+
+
+def test_event_search_keeps_recent_and_pinned_boundaries():
+    q = query_for("FPT được vinh danh tại giải thưởng công nghệ nào?")
+    for updates in ({"explicit_window": True}, {"snapshot_id": "pinned"},
+                    {"request_operation": "impact"}, {"compare_previous": True}):
+        constrained = q.model_copy(update=updates)
+        assert event_window(constrained, q.question) is constrained
+    assert event_window(q, "Gần đây " + q.question) is q
+
+
+async def test_explanation_uses_only_selected_source_sentences():
+    class SentenceGateway(Gateway):
+        async def rank_news(self, question, candidates, *, user_id, select_relevant):
+            if candidates[0]["id"].startswith("p"):
+                return ["p2", "invented"]
+            return ["n1"]
+
+    q = query_for("Vì sao FPT không hoàn tất giao dịch?")
+    fact = "Lãnh đạo cho biết nguyên nhân là do diễn biến thị trường chưa phù hợp."
+    doc = article("reason", text="FPT không hoàn tất giao dịch đã đăng ký. " + fact)
+    ranker, _, trace = await run(q, [doc], SentenceGateway([]), hybrid_spans={doc.id: (0, 12)})
+    assert trace["quote_offsets"] == {doc.id: (doc.text.index(fact),)}
+    result = NewsService(ranker).answer(q, [doc])
+    assert result["claims"][0]["evidence"][0]["quote"] == fact
+
+
+@pytest.mark.parametrize("error", [
+    GeminiRateLimitError("limit"), TimeoutError(),
+    GeminiUnavailable("network", provider_transport_errors=("ConnectTimeout",)),
+])
+async def test_interrupted_hybrid_ranking_only_uses_bounded_lexical_matches(error):
+    q = query_for("Tin mới về FPT")
+    matched = article("published")
+    docs = [article("future", hours=-1), matched]
+    ranker, warnings, trace = await run(q, docs, Gateway(error), hybrid_spans={})
+    assert ranker.ids == [matched.id]
+    assert trace["status"] == "degraded_bm25"
+    assert "news_semantic_model_unavailable_using_bm25" in warnings
+    assert not ranker.quote_offsets
+    legacy, _, _ = await run(q, docs, Gateway(error))
+    assert not legacy.ids
+
+
+@pytest.mark.parametrize("question", [
+    "FPT đã sử dụng vốn như thế nào?",
+    "Phân biệt kế hoạch sử dụng vốn của FPT với những việc đã thực hiện.",
+])
+async def test_explanation_visible_after_synthesis_rejection(question):
+    q = query_for(question)
+    detail = "Phần lớn số tiền được dùng để thanh toán cho nhà cung cấp."
+    doc = article("funding", text="FPT đã giải ngân toàn bộ vốn huy động. " + detail)
+
+    class SelectAll(Gateway):
+        async def rank_news(self, question, candidates, *, user_id, select_relevant):
+            return [item["id"] for item in candidates]
+
+    ranker, _, _ = await run(q, [doc], SelectAll([]), hybrid_spans={})
+    result = NewsService(ranker).answer(q, [doc])
+    rendered = compose_rules(result, evidence_facts(result), question=question)
+    assert detail in rendered and doc.canonical_url in rendered
+
+
+def test_plan_question_preserves_on_topic_proposal_outside_first_page():
+    q = query_for("Những ngân hàng nào có kế hoạch mở rộng hoạt động?").model_copy(
+        update={"tickers": [], "topics": ["kế hoạch"]}
+    )
+    docs = [article(str(i), hours=i + 1) for i in range(24)]
+    for i in (0, 1):
+        docs[i] = docs[i].model_copy(update={"title": "Hãng bay có kế hoạch mở rộng đội bay"})
+    docs[-1] = docs[-1].model_copy(update={"title": "Doanh nghiệp muốn thành lập ngân hàng con"})
+    keys = [d.id for d in docs]
+    selected = fuse(q, docs, set(keys), [], keys, 12)
+    assert len(selected) == 12 and keys[-1] in selected
+
+
+async def test_context_before_dependent_sentence_is_retained():
+    q = query_for("FPT chọn phương án mở rộng nào?")
+    opening = "Công ty FPT nghiên cứu việc mở rộng trung tâm công nghệ. "
+    text = opening + "Tuy nhiên, doanh nghiệp chưa triển khai phương án này."
+    doc = article("context", text=text)
+    ranker, _, _ = await run(
+        q, [doc], Gateway(["n1"]), hybrid_spans={doc.id: (len(opening), len(text))},
+    )
+    assert ranker.quote_offsets[doc.id] == (0, len(opening))

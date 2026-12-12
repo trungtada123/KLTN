@@ -8,6 +8,7 @@ from app.contexts.news.application.evidence_coverage import (
     matching_excerpt_details,
     requested_excerpt_details,
 )
+from app.contexts.news.application.research_intent import needs_supporting_passages
 from app.contexts.news.application.service import source_quote_spans
 from app.contexts.news.infrastructure.retrieval import (
     BM25Retriever,
@@ -196,6 +197,14 @@ def _hybrid_passage(doc, hint, terms, details):
     starts = ()
     if (hint or details) and set(details).issubset(matching_excerpt_details(details, anchor[2])):
         starts = (anchor[0],)
+    # A sentence such as "Tuy nhiên, công ty chưa triển khai" loses its
+    # subject outside the article. Keep its contiguous verified context.
+    if starts and not details and index and anchor[2].casefold().startswith(
+        ("tuy nhiên", "theo đó", "nhờ đó", "vì vậy", "trong đó", "do đó", "từ đó")
+    ):
+        previous = spans[index - 1]
+        if previous[0] >= start:
+            starts = (previous[0], *starts)
     return doc.text[start:end], starts
 
 
@@ -230,12 +239,14 @@ def _hybrid_question(query, question, start):
         f"dữ liệu đến {query.as_of.isoformat()}. {preferred}"
         "Chọn ID đoạn có căn cứ trực tiếp, phân biệt doanh nghiệp chính với tên được nhắc "
         "tình cờ và sự kiện đã xảy ra với kế hoạch, dự báo, nhận định. Ưu tiên tin quan trọng "
-        "trong kỳ, đa dạng sự kiện cho câu tổng hợp, giữ đính chính có thông tin mới."
+        "trong kỳ, đa dạng sự kiện cho câu tổng hợp, giữ đính chính có thông tin mới. "
+        "Khi hỏi kế hoạch của một tổ chức, cần hành động cụ thể được tổ chức dự kiến "
+        "hoặc đề xuất. Cơ hội thị trường chung không chứng minh có kế hoạch."
     )
 
 
 async def prepare_semantic_news_ranker(
-    query, documents, gateway, *, user_id, question, hybrid_spans=None,
+    query, documents, gateway, *, user_id, question, hybrid_spans=None, event_start=None,
 ):
     if query.prior_publication_cutoff is not None:
         return PreparedSemanticNewsRanker([]), [], {"method": "structured_prior_effective"}
@@ -244,6 +255,8 @@ async def prepare_semantic_news_ranker(
             "method": "gemini_semantic", "status": "unavailable",
         }
     start = query.window_start if query.explicit_window else query.as_of - timedelta(days=30)
+    if event_start is not None and not query.explicit_window:
+        start = min(start, event_start)
     eligible, _ = eligible_documents(
         query, documents, window_start=start, window_end=query.window_end
     )
@@ -295,6 +308,24 @@ async def prepare_semantic_news_ranker(
         quote_offsets = {}
         if hybrid_spans is not None:
             quote_offsets = {key: passage_offsets[key] for key in ids if key in passage_offsets}
+            # A title can repeat the question while the explanation is several
+            # sentences further down. Select only immutable sentence IDs.
+            if ids and needs_supporting_passages(query.question):
+                by_id = {doc.id: doc for doc in slots.values()}
+                offsets, status = await _rank_quote_offsets(
+                    [by_id[key] for key in ids], gateway, user_id=user_id,
+                    question=(
+                        question + "\nChọn câu giải thích nguyên nhân hoặc hành động cụ thể, "
+                        "không chọn tiêu đề chỉ lặp lại câu hỏi. Khi cần phân biệt kế hoạch "
+                        "và kết quả, chọn câu nêu rõ ai đã làm gì, bước nào mới dự kiến."
+                    ),
+                )
+                trace["quote_ranking_status"] = status
+                # Without a selected explanation, let NewsService consider several
+                # verified sentences instead of forcing a single headline match.
+                quote_offsets = offsets
+                if status == "unavailable":
+                    warnings.append("news_semantic_quote_ranking_unavailable")
             trace["quote_offsets"] = quote_offsets
         elif prefilter and ids and requested_excerpt_details(query.question):
             quote_offsets, status = await _rank_quote_offsets(
@@ -308,16 +339,20 @@ async def prepare_semantic_news_ranker(
             **trace, "status": "ranked", "ranked_ids": ids,
         }
     except (GeminiRateLimitError, GeminiUnavailable, TimeoutError) as error:
-        # A provider 503 is a temporary outage. Degrade only over the exact
-        # already-verified semantic candidate pool sent to Gemini; other errors
-        # retain the existing unavailable/empty semantic behavior.
+        # Never interpret an empty model selection as an outage. For hybrid
+        # transport failures, reuse the same bounded pool and lexical gates as 503.
         status_codes = tuple(getattr(error, "provider_status_codes", ()))
         terminal_status = getattr(error, "status_code", None)
         is_temporary_503 = isinstance(error, GeminiUnavailable) and (
             terminal_status == 503
             or (terminal_status is None and bool(status_codes) and status_codes[-1] == 503)
         )
-        if is_temporary_503:
+        interrupted = hybrid_spans is not None and (
+            isinstance(error, (TimeoutError, GeminiRateLimitError))
+            or (not status_codes and terminal_status is None
+                and bool(getattr(error, "provider_transport_errors", ())))
+        )
+        if is_temporary_503 or interrupted:
             # Reapply normal lexical eligibility to the bounded semantic pool:
             # semantic mode intentionally relaxes some topic/evidence gates.
             lexical_query = query.model_copy(update={"semantic_ranking": False})
@@ -329,7 +364,8 @@ async def prepare_semantic_news_ranker(
             fallback_ids = [doc.id for doc in lexical if doc.id in candidate_ids]
             if fallback_ids:
                 return PreparedSemanticNewsRanker(fallback_ids), [
-                    *warnings, "news_semantic_provider_503_using_bm25"
+                    *warnings, "news_semantic_provider_503_using_bm25" if is_temporary_503
+                    else "news_semantic_model_unavailable_using_bm25"
                 ], {
                     **trace,
                     "status": "degraded_bm25",

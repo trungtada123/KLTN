@@ -27,7 +27,7 @@ from app.contexts.news.application.service import NewsService
 from app.contexts.news.application.source_status import discovery_outcome, ingestion_progress
 from app.contexts.news.domain.models import NewsQuery
 from app.contexts.news.infrastructure.discovery_cache import discovery_slot
-from app.contexts.news.infrastructure.hybrid import select_candidates, supports
+from app.contexts.news.infrastructure.hybrid import event_window, select_candidates, supports
 from app.contexts.news.infrastructure.hybrid_archive import HybridArchive
 from app.contexts.news.infrastructure.llm_ranking import (
     prepare_news_ranker,
@@ -266,6 +266,12 @@ async def answer_news_request(
         update={"mode": mode, "semantic_ranking": settings.news_retrieval == "semantic"}
     )
     retrieval_mode = getattr(settings, "news_retrieval_mode", "legacy")
+    event_start = None
+    if retrieval_mode == "hybrid" and not historical and query.semantic_ranking:
+        widened = event_window(query, literal)
+        if widened.window_start < query.window_start:
+            event_start = widened.window_start
+            query = widened
     if retrieval_mode != "legacy" and not supports(query):
         retrieval_mode = "legacy"
     legacy_archive = repository
@@ -320,6 +326,7 @@ async def answer_news_request(
                 gemini_text_to_sql,
                 user_id=user_id,
                 question=ranking_question or request.question,
+                **({"event_start": event_start} if event_start else {}),
                 **({"hybrid_spans": hints} if hints is not None else {}),
             )
             if diagnostics is not None:

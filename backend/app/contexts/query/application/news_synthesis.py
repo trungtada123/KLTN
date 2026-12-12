@@ -24,7 +24,10 @@ from app.contexts.news.application.evidence_coverage import (
     ownership_transaction_named,
     profit_target_values,
 )
-from app.contexts.news.application.research_intent import news_research_intent
+from app.contexts.news.application.research_intent import (
+    needs_supporting_passages,
+    news_research_intent,
+)
 from app.contexts.news.application.service import (
     _contains_prompt_injection,
     _date_tokens,
@@ -861,6 +864,10 @@ def _compose_research_rules(
             for fact in reversed(news_facts) if len(_fact_documents(fact)) == 1
         }
         selected_ids = {str(fact["id"]) for fact in chosen} | set(leads.values())
+        # For a single article the lead often states only the outcome. Keep
+        # the already verified explanation, including its own source links.
+        if len(leads) == 1 and needs_supporting_passages(question):
+            selected_ids.update(str(fact["id"]) for fact in news_facts[:3])
         chosen = [fact for fact in facts if str(fact["id"]) in selected_ids]
     grouped: OrderedDict[str, list[dict]] = OrderedDict()
     for fact in chosen:
@@ -1775,6 +1782,9 @@ async def synthesize_news_result(
             "Giữ nguyên câu trả lời hiện có vì không có claim tin tức hoặc SSI.",
         )
         return _final_source_status(result, question=question)
+    if "news_semantic_model_unavailable_using_bm25" in warnings:
+        # Do not spend another provider call when the ranking step was interrupted.
+        allow_model = False
     if not allow_model or gateway is None or not gateway.enabled():
         result["warnings"] = [*warnings, "news_final_synthesis_rules"]
         report_progress(

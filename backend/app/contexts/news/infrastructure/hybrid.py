@@ -1,12 +1,27 @@
 """Candidate selection only. The semantic ranker and NewsService own the verdict."""
 
 import asyncio
+import re
 from collections import defaultdict
+from datetime import timedelta
 from time import monotonic
 
+from app.contexts.news.application.discovery_policy import _LATEST
+from app.contexts.news.application.focus_matching import phrase_in
+from app.contexts.news.application.planner import _SECTOR_ALIASES
 from app.contexts.news.application.research_intent import query_news_intent
+from app.contexts.news.application.search_focus import fold_text
 from app.contexts.news.infrastructure import hybrid_dense as dense
-from app.contexts.news.infrastructure.retrieval import _query_terms, uses_semantic_candidate_scope
+from app.contexts.news.infrastructure.retrieval import (
+    _query_terms,
+    _tokens,
+    uses_semantic_candidate_scope,
+)
+
+_PLAN = re.compile(r"\b(?:ke hoach|du kien|du dinh|de xuat|du tinh|plans?|proposal)\b")
+_PLAN_TITLE = re.compile(
+    r"\b(?:muon|du kien|du dinh|de xuat|ke hoach|xin phep|chu truong|du tinh|plans?|proposal)\b"
+)
 
 
 def strategy(query):
@@ -25,6 +40,25 @@ def strategy(query):
     if len(terms) >= 3 and len(query.tickers) <= 1:
         return "event"
     return "mixed"
+
+
+def event_window(query, literal):
+    """An undated event can predate a digest. Preserve user-specified cutoffs."""
+    if (
+        query.explicit_window
+        or query.snapshot_id
+        or query.prior_publication_cutoff
+        or query.compare_previous
+        or query.requested_day
+        or query.request_operation in {"evolution", "compare_previous_read", "impact"}
+        or _LATEST.search(fold_text(literal))
+        or strategy(query) != "event"
+    ):
+        return query
+    start = query.as_of - timedelta(days=90)
+    if query.window_start <= start:
+        return query
+    return query.model_copy(update={"window_start": start})
 
 
 def supports(query):
@@ -73,6 +107,28 @@ def fuse(query, scoped, indexed, hits, lexical, limit, retained=()):
         match = next((k for k in order if ticker in docs[k].tickers), None)
         if match:
             add(match)
+    # A prospective announcement can rank below recent general coverage.
+    # Use at most one quarter of the shortlist for on-topic proposals.
+    if _PLAN.search(fold_text(query.question)):
+        terms = _query_terms(query) | {t.lower() for t in query.tickers}
+        # The planner may put only generic terms such as "kế hoạch" in topics.
+        # Prefer a sector literally present in both the question and the headline.
+        wording = fold_text(query.question)
+        sectors = [aliases for aliases in _SECTOR_ALIASES.values()
+                   if any(phrase_in(wording, alias) for alias in aliases)]
+        planned = []
+        for key in order:
+            title = fold_text(docs[key].title)
+            if not _PLAN_TITLE.search(title):
+                continue
+            if sectors:
+                if not any(phrase_in(title, alias) for group in sectors for alias in group):
+                    continue
+            elif not terms.intersection(_tokens(title)):
+                continue
+            planned.append(key)
+        for key in planned[:limit // 4]:
+            add(key, True)
     if kind != "broad":
         for route in routes[1:]:
             for key in route[: max(1, limit // 6)]:

@@ -19,6 +19,14 @@ def _fold(text: str) -> str:
     ).replace("đ", "d")
 
 
+def needs_supporting_passages(question: str) -> bool:
+    return bool(re.search(
+        r"\b(?:vi sao|tai sao|ly do|nguyen nhan|nhu the nao|ra sao|theo huong nao|"
+        r"phan biet|da thuc hien|why|how (?!many|much))\b",
+        _fold(question),
+    ))
+
+
 @dataclass(frozen=True)
 class NewsResearchIntent:
     mode: str

@@ -1312,6 +1312,36 @@ class _PublisherMetadataParser(HTMLParser):
             self._json_buffer = None
 
 
+def _article_header_time(raw_html: str, url: str) -> datetime | None:
+    """Read the date and clock together, only in the publisher's article header."""
+    host = (urlsplit(url).hostname or "").lower()
+    if not (host == "hoaphat.com.vn" or host.endswith(".hoaphat.com.vn")):
+        return None
+    from lxml import etree
+    from lxml.html import fromstring
+
+    try:
+        page = fromstring(raw_html)
+        headers = page.xpath(
+            "//div[@id='news-detail']//h1/following-sibling::*[1][self::p[@class='clear time']]"
+            " | //h1[@class='article-content__post-title']/following-sibling::*[1]"
+            "[self::div[@class='article-content__post-info']]"
+        )
+        if len(headers) != 1:
+            return None
+        header = headers[0]
+        dates = header.xpath(".//i[@class='fa fa-calendar']")
+        clocks = header.xpath(".//i[@class='fa fa-clock-o']")
+        if len(dates) != 1 or len(clocks) != 1:
+            return None
+        day = (dates[0].tail or "").strip()
+        clock = (clocks[0].tail or "").strip()
+        local = datetime.strptime(f"{day} {clock}", "%d/%m/%Y %H:%M")
+        return local.replace(tzinfo=VN_TZ).astimezone(UTC)
+    except (etree.ParserError, ValueError):
+        return None
+
+
 def _publisher_dates(raw_html: str) -> tuple[datetime | None, datetime | None]:
     parser = _PublisherMetadataParser()
     parser.feed(raw_html)
@@ -1402,6 +1432,8 @@ def _extract_article(
     title = _clean_plain_text(str(getattr(metadata, "title", "") or ""))
     # Heuristic dates from URL/body/footer are not verified publication times.
     published, updated = _publisher_dates(raw_html)
+    if published is None:
+        published = _article_header_time(raw_html, url)
     author = _clean_plain_text(str(getattr(metadata, "author", "") or ""))
     return text, title, published, updated, author[:512] or None
 

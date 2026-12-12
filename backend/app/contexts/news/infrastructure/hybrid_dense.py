@@ -53,7 +53,8 @@ class SharedEncoder:
             return self.encoder.encode(texts)
 
     def query(self, text: str) -> list[float]:
-        if not self.lock.acquire(blocking=False):
+        # Give a short ETL batch time to finish before falling back to SQL.
+        if not self.lock.acquire(timeout=1.5):
             raise DenseUnavailable("News encoder busy")
         try:
             (vector,) = self.encoder.encode([text])

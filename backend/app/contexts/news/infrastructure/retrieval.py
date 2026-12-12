@@ -2042,7 +2042,7 @@ def retrieve_news(
     scores = {} if query.semantic_ranking else _bm25_scores(query, candidates)
 
     if not query.explicit_window and len(selected) < min(query.top_k, 3):
-        expanded_start = query.as_of - timedelta(days=_EXPANDED_DAYS)
+        expanded_start = min(query.window_start, query.as_of - timedelta(days=_EXPANDED_DAYS))
         expanded, expanded_warnings = eligible_documents(
             query,
             documents,

@@ -496,9 +496,9 @@ class QueryTask(PlanModel):
             if isinstance(operation, str):
                 data["operation"] = aliases.get(operation, operation)
         elif service == "news":
-            # `query` is the Market SQL operation. A generic news search
-            # still goes through news grounding and its explicit source scope.
-            if data.get("operation") == "query":
+            # These generic planner actions all require grounded article retrieval.
+            # Keep verification, history and previous-read operations distinct.
+            if data.get("operation") in ("query", "explain", "narrative", "aggregate", "compare"):
                 data["operation"] = "latest"
             # Topics in a news task are article-search requirements, not SQL
             # measures. Retain every label rather than dropping it for grading.

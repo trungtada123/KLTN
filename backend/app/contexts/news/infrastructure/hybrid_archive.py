@@ -230,7 +230,11 @@ def _status_outside_issuer(document, query: NewsQuery) -> bool:
 
 
 def _window(query):
-    start = query.window_start if query.explicit_window else query.as_of - timedelta(days=30)
+    start = (
+        query.window_start
+        if query.explicit_window
+        else min(query.window_start, query.as_of - timedelta(days=30))
+    )
     updated = case((Source.updated_at > Source.published_at, Source.updated_at))
     anchor = {
         "publication": Source.published_at,
@@ -345,7 +349,11 @@ class HybridArchive(SqlAlchemyNewsRepository):
         latest = _deduplicate_versions(all_docs)
         obsolete, _, _ = _event_status_resolution(latest)
         eligible = []
-        start = query.window_start if query.explicit_window else query.as_of - timedelta(days=30)
+        start = (
+            query.window_start
+            if query.explicit_window
+            else min(query.window_start, query.as_of - timedelta(days=30))
+        )
         for doc in _apply_supersession(latest):
             if doc.id in obsolete or doc.id not in issuer:
                 continue

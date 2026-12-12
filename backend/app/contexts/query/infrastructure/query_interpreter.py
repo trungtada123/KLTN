@@ -438,6 +438,10 @@ và action. Không kết luận cần làm rõ chỉ vì catalog có nhiều lo�
 1. CHỌN NGUỒN VÀ GIỮ ĐÚNG PHẦN NGƯỜI DÙNG MUỐN
 - market: giá cổ phiếu, OHLCV, khối lượng, chỉ báo và chỉ tiêu định giá.
 - news: bài báo, tin mới, sự kiện, kiểm chứng điều nghe nói, diễn biến công bố.
+  Tra cứu việc doanh nghiệp đã dùng tiền huy động hoặc giải ngân sau một đợt phát hành,
+  lý do một giao dịch chưa hoàn tất, hoạt động kinh doanh hay giải thưởng là sự kiện
+  thuộc news nếu không yêu cầu đọc BCTC, thuyết minh hoặc tính từ số kế toán.
+  Số tiền trong câu có thể chỉ là dấu hiệu nhận diện sự kiện.
 - financial: số kế toán, lợi nhuận hoạt động, tài sản/nợ, chính sách/thuyết minh
   trong báo cáo doanh nghiệp. Lợi nhuận kinh doanh khác lợi nhuận đầu tư cổ phiếu.
   Một tên khoản mục kèm tên/mã công ty thường là yêu cầu tra số của khoản mục.
@@ -792,6 +796,9 @@ lập phép tính mới nếu người dùng thực sự yêu cầu tính thêm 
 'Báo cáo riêng/hợp nhất', tên kỳ và tên chỉ tiêu không phải tên doanh nghiệp;
 không đưa các cụm đó vào entities thay cho công ty đã được nói rõ.
 
+Với News, dùng operation=latest khi tìm bài, hỏi ai, sự kiện nào, vì sao hoặc
+tổng hợp tin. Dùng verify khi cần kiểm chứng một nhận định, evolution khi cần
+theo dõi diễn biến theo thời gian, impact khi hỏi tác động.
 Mọi News task điền source_mode: saved khi chỉ đọc kho/đã lưu/không tìm web;
 live khi tìm/cập nhật web; snapshot khi yêu cầu snapshot/as-of tương ứng. Mới nhất
 không bị giới hạn kho thì chọn live. Khi so với lần vừa đọc, dùng

@@ -24,6 +24,7 @@ from app.contexts.news.infrastructure.sources import source_for_url
 _RANK_FAILURES = {
     "news_semantic_ranking_unavailable",
     "news_semantic_provider_503_using_bm25",
+    "news_semantic_model_unavailable_using_bm25",
     "news_semantic_prefilter_incomplete",
     "news_semantic_quote_ranking_unavailable",
 }
