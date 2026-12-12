@@ -27,6 +27,8 @@ from app.contexts.news.application.service import NewsService
 from app.contexts.news.application.source_status import discovery_outcome, ingestion_progress
 from app.contexts.news.domain.models import NewsQuery
 from app.contexts.news.infrastructure.discovery_cache import discovery_slot
+from app.contexts.news.infrastructure.hybrid import select_candidates, supports
+from app.contexts.news.infrastructure.hybrid_archive import HybridArchive
 from app.contexts.news.infrastructure.llm_ranking import (
     prepare_news_ranker,
     prepare_semantic_news_ranker,
@@ -263,10 +265,26 @@ async def answer_news_request(
     query = query.model_copy(
         update={"mode": mode, "semantic_ranking": settings.news_retrieval == "semantic"}
     )
+    retrieval_mode = getattr(settings, "news_retrieval_mode", "legacy")
+    if retrieval_mode != "legacy" and not supports(query):
+        retrieval_mode = "legacy"
+    legacy_archive = repository
+    if retrieval_mode == "hybrid":
+        repository = HybridArchive(db, artifact_root=artifact_root)
     discovery = discovery_outcome(mode=mode, historical=historical, attempted=False)
     started = monotonic()
     deadline = started + remaining_budget(settings.news_timeout_seconds)
     times = {}
+
+    async def shortlist(archive, query, snapshot_id, retained=()):
+        allowance = min(settings.news_hybrid_timeout, deadline - monotonic())
+        if allowance <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(allowance):
+            return await select_candidates(
+                archive, query, snapshot_id, limit=settings.news_hybrid_candidates,
+                retained=retained,
+            )
 
     async def evaluate(query, documents, warnings, retained=()):
         since = monotonic()
@@ -274,7 +292,20 @@ async def answer_news_request(
             as_of=query.as_of,
             document_ids=[doc.id for doc in documents if doc.available_at <= query.as_of],
         )
-        documents = repository.load_documents(snapshot_id)
+        hints = diagnostics = None
+        if retrieval_mode == "hybrid":
+            db.commit()
+            try:
+                documents, hints, diagnostics = await shortlist(
+                    repository, query, snapshot_id, retained
+                )
+            except Exception as exc:
+                # The original immutable manifest is also the fallback boundary.
+                db.rollback()
+                diagnostics = {"fallback": type(exc).__name__}
+                logger.info("News hybrid fallback: %s", type(exc).__name__)
+        if hints is None:
+            documents = legacy_archive.load_documents(snapshot_id)
         # Publish the frozen input before any asynchronous ranking. Holding a
         # snapshot/upsert lock across that await can block a second request's
         # synchronous PostgreSQL call and stall the event loop for both turns.
@@ -282,13 +313,18 @@ async def answer_news_request(
         ranking_trace = None
         fallback_warnings = []
         if settings.news_retrieval == "semantic":
+            ranking_start = monotonic()
             answer_ranker, ranking_warnings, ranking_trace = await prepare_semantic_news_ranker(
                 query,
                 documents,
                 gemini_text_to_sql,
                 user_id=user_id,
                 question=ranking_question or request.question,
+                **({"hybrid_spans": hints} if hints is not None else {}),
             )
+            if diagnostics is not None:
+                diagnostics["ranking_ms"] = _elapsed(ranking_start)
+                ranking_trace["retrieval"] = diagnostics
             # Preserve previously verified parts of a multi-part request. The
             # ranker still intersects them with the new eligible snapshot.
             if retained and ranking_trace.get("status") in {"ranked", "unavailable"}:
@@ -346,6 +382,7 @@ async def answer_news_request(
         result = ranking_trace = None
         reason, missing = policy, []
         retained = []
+        archive_input = documents
         before = {doc.id: doc for doc in documents}
         if policy == "evaluate_archive":
             if documents:
@@ -362,8 +399,9 @@ async def answer_news_request(
                     )
             else:
                 reason = "empty_archive"
+        evaluated_documents = documents
         archive_trace = {
-            "documents": len(documents),
+            "documents": len(archive_input) if retrieval_mode == "hybrid" else len(documents),
             "eligible": (ranking_trace or {}).get("eligible_count", 0 if not documents else None),
             "verified": len(
                 {
@@ -390,6 +428,9 @@ async def answer_news_request(
             since = monotonic()
             try:
                 target = missing_scope(query, missing, result)
+                if retrieval_mode == "hybrid":
+                    # Discovery needs the URL inventory, not just the Gemini shortlist.
+                    documents = archive_input
                 documents, collected_ids, discovery = await _refresh_archive(
                     target,
                     documents,
@@ -446,6 +487,8 @@ async def answer_news_request(
                 )
                 result = None
             else:
+                if retrieval_mode == "hybrid":
+                    documents = evaluated_documents
                 result["warnings"] = list(dict.fromkeys([*result["warnings"], *warnings]))
                 db.commit()
         else:
@@ -508,6 +551,27 @@ async def answer_news_request(
                 "total": len(selected),
             }
         result["_news_discovery"] = discovery
+        if retrieval_mode == "shadow" and ranking_trace is not None:
+            # Run only after every legacy decision, including any live refresh.
+            # No candidate, warning or quote from this call enters the answer.
+            try:
+                async with asyncio.timeout(max(0, deadline - monotonic())):
+                    sample, spans, info = await shortlist(
+                        HybridArchive(db), query, result["dataset_snapshot_id"], retained
+                    )
+                    rank_started = monotonic()
+                    _, _, comparison = await prepare_semantic_news_ranker(
+                        query, sample, gemini_text_to_sql, user_id=user_id,
+                        question=literal, hybrid_spans=spans,
+                    )
+                    ranking_trace["shadow"] = {
+                        **info, "ranking_ms": _elapsed(rank_started),
+                        "status": comparison["status"],
+                        "ranked_ids": comparison.get("ranked_ids", []),
+                    }
+            except Exception as exc:
+                db.rollback()
+                ranking_trace["shadow"] = {"fallback": type(exc).__name__}
         if request.options.include_trace and ranking_trace is not None:
             result["_news_ranking"] = ranking_trace
         if isinstance(result.get("_news_research"), dict):

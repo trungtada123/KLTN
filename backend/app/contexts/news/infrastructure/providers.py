@@ -735,7 +735,18 @@ def _event_lineage(
 ):
     policy = _policy_reference(text)
     event_id = "evref_" + content_sha256(policy if policy else url)
-    related = [doc for doc in existing if policy and _policy_reference(doc.text) == policy]
+    related = []
+    if policy:
+        candidate_ids = None
+        for doc in existing:
+            prefilter = getattr(doc, "policy_candidates", None)
+            if prefilter is not None:
+                if candidate_ids is None:
+                    candidate_ids = prefilter(policy)
+                if doc.id not in candidate_ids:
+                    continue
+            if _policy_reference(doc.text) == policy:
+                related.append(doc)
     # URL references alone are insufficient: the retained body must reproduce
     # an informative original headline, while its article-body link targets
     # exactly a previously read canonical source.
@@ -2645,7 +2656,8 @@ class LiveNewsCollector:
             == getattr(latest, "source_content_hash", latest.content_hash)
             and self._cache_record_is_fresh(record, ARTICLE_CACHE_SECONDS)
         ):
-            return latest
+            materialize = getattr(latest, "materialize", None)
+            return materialize() if materialize is not None else latest
         return None
 
     async def _backfill_and_relink(

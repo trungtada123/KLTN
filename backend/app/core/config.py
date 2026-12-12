@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     news_timeout_seconds: int = 35
     news_artifact_dir: str = "data/raw/news"
     news_retrieval: str = "semantic"
+    news_retrieval_mode: Literal["legacy", "hybrid", "shadow"] = "legacy"
+    news_hybrid_candidates: int = Field(default=24, ge=4, le=32)
+    news_hybrid_timeout: float = Field(default=3, ge=0.1, le=30)
     news_use_qdrant: bool = False
     news_llm_ranking: bool = False
     news_embedding_model: str = "BAAI/bge-m3"

@@ -38,3 +38,39 @@ docker compose --env-file .env.stack start news-sync
 Mỗi lần nhận việc có thời hạn 600 giây, được gia hạn trước mỗi lô vector. Công việc bị ngắt được nhận lại sau khi hết hạn. Khi lỗi, worker chờ từ 5 giây tới tối đa một giờ, ghi loại lỗi và chuyển sang bài khác. Kiểm tra lại định kỳ theo NEWS_AUDIT_SECONDS. Nếu thiếu đối tượng hoặc điểm, worker bổ sung từ dữ liệu đã giữ. Nếu đối tượng khác SHA, giữ nguyên và báo lỗi để kiểm tra. Đổi bucket hoặc collection cần đợi đối soát hoặc rút ngắn khoảng kiểm tra tạm thời. Tránh thay đổi quyền lưu nội dung khi khôi phục.
 
 Để ngừng đồng bộ, dừng news-sync và bỏ các overlay vừa thêm. Giữ volume, bảng và hai cột mới để có thể chạy tiếp. Tránh down -v. Không hạ migration khi còn phiên bản API hoặc RSS mới đang chạy.
+
+## Truy hồi kết hợp cho News
+
+Giữ `NEWS_RETRIEVAL=semantic`. Biến độc lập `NEWS_RETRIEVAL_MODE` chọn cách chuẩn bị ứng viên cho Gemini.
+
+| Chế độ | Hành vi |
+|---|---|
+| `legacy` | Mặc định. Đọc và xếp hạng như trước, không gọi endpoint mới. |
+| `shadow` | Chạy thêm một lượt trên snapshot cuối sau các quyết định của legacy. Giữ nguyên bằng chứng của legacy. Có thêm độ trễ và chi phí Gemini. Chỉ dùng để đối chiếu có chủ đích. |
+| `hybrid` | Lọc phiên bản, tìm theo thời gian, từ khóa và vector, sau đó Gemini chọn các ID hợp lệ. |
+
+### Bật trên môi trường thử
+
+1. Chuẩn bị kho và model theo hướng dẫn trên. Dùng cùng phiên bản mã cho API và news-sync. Kiểm tra migration 0026, bucket, collection riêng của News và số phiên bản hoàn tất. Không trộn hai cấu hình FP16 và FP32 trong một lượt đo.
+2. Đặt `NEWS_QUERY_EMBED_ENABLED=true` và `NEWS_RETRIEVAL_MODE=shadow` trong .env.stack. Dùng overlay news-sync và địa chỉ Qdrant của News như trên. API gọi HTTP nội bộ đến news-sync cổng 8091. Worker giữ một BGE-M3 dùng chung với ETL. Không công bố cổng này ra host. Dùng mạng Compose tin cậy.
+3. Kiểm tra rồi dựng lại hai dịch vụ trong project QA đã khởi tạo.
+
+```sh
+docker compose --env-file .env.stack config --quiet
+docker compose --env-file .env.stack build api news-sync
+docker compose --env-file .env.stack up -d --no-deps api news-sync
+docker compose --env-file .env.stack exec news-sync python -m scripts.news_sync status
+```
+
+4. Kiểm tra trace nội bộ của News khi bật include_trace. Nhánh shadow có kết quả đối chiếu trong `_news_ranking.shadow`. Để thử trả lời bằng nhánh mới, đổi mode sang hybrid và tạo lại API. Kiểm `_news_ranking.retrieval` gồm số bài từng đường, số bài đọc từ SeaweedFS hoặc PostgreSQL và lý do dự phòng nếu có. Không coi lượt dự phòng là lượt chạy vector thành công.
+5. Để quay lại, đặt mode legacy và tạo lại API. Có thể tắt endpoint bằng NEWS_QUERY_EMBED_ENABLED=false và tạo lại worker. Không cần xóa dữ liệu.
+
+### Phạm vi và chi phí
+
+Hệ thống dùng thông tin trong kế hoạch và phạm vi News hiện có. Các câu kiểm chứng nguyên văn, truy vết lịch sử và so lần đọc cần đầy đủ chuỗi bằng chứng tiếp tục đi theo đường cũ. Với câu thông thường, PostgreSQL giới hạn tài liệu theo snapshot, ngày, nguồn, mã và phiên bản. Tìm từ khóa dùng ts_rank với trọng số tiêu đề cao hơn nội dung. Câu lệnh tính điểm đọc văn bản bên trong PostgreSQL, chưa có chỉ mục GIN riêng. API chỉ nạp nội dung các ứng viên được chọn khi hybrid thành công.
+
+Qdrant nhận các ID phiên bản đã lập chỉ mục trong phạm vi, tìm riêng bài và đoạn, giữ vị trí đoạn tốt nhất. Hợp nhất ba danh sách bằng tổng trọng số chia cho (60 + hạng). Trọng số theo thứ tự thời gian, vector, từ khóa lần lượt là (2, 0.5, 0.5) cho tin chung, (0.25, 1.6, 1.2) cho sự kiện và (1, 1, 1) khi chưa rõ. Giữ chỗ cho tin mới chưa có vector, doanh nghiệp được hỏi và nguồn đã xác minh trước khi cập nhật live.
+
+Mặc định xét tối đa 24 bài sau hợp nhất, thường là 12 cho câu cụ thể một mã, trần 32. Mỗi đoạn gửi Gemini tối đa 1.200 ký tự. Mô hình chọn ID đại diện cho đoạn, máy chủ đối chiếu lại với văn bản gốc. Không dùng điểm vector làm bằng chứng. Giữ nguyên các điều kiện bật Live Discovery và kiểm trích dẫn.
+
+Ngân sách chung NEWS_HYBRID_TIMEOUT mặc định 3 giây cho bước chọn ứng viên, chưa gồm xếp hạng Gemini. Các ngưỡng riêng cho embedding, Qdrant và đọc đối tượng là 3, 2 và 2,5 giây, cùng chịu ngân sách chung. SQL tính điểm bị giới hạn tối đa 2 giây trên PostgreSQL. Lệnh đồng bộ và phân giải DNS có thể kết thúc muộn hơn khi hết thời gian chờ. Không thử lại liên tiếp trong Chat. Khi encoder bận, thiếu chỉ mục hoặc truy hồi lỗi, quay về xếp hạng cũ trên cùng snapshot. Khi thiếu đối tượng hợp lệ, dùng văn bản PostgreSQL có hash khớp. Nếu không có bằng chứng hợp lệ, tiếp tục quy trình báo thiếu bằng chứng của News.

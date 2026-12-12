@@ -4,10 +4,14 @@ import asyncio
 from datetime import timedelta
 from itertools import zip_longest
 
-from app.contexts.news.application.evidence_coverage import requested_excerpt_details
+from app.contexts.news.application.evidence_coverage import (
+    matching_excerpt_details,
+    requested_excerpt_details,
+)
 from app.contexts.news.application.service import source_quote_spans
 from app.contexts.news.infrastructure.retrieval import (
     BM25Retriever,
+    _tokens,
     eligible_documents,
     uses_semantic_candidate_scope,
 )
@@ -142,7 +146,97 @@ async def _rank_quote_offsets(documents, gateway, *, user_id, question):
     return {doc_id: tuple(values) for doc_id, values in offsets.items()}, "ranked"
 
 
-async def prepare_semantic_news_ranker(query, documents, gateway, *, user_id, question):
+_HYBRID_PASSAGE_LIMIT = 1200
+
+
+def _hybrid_passage(doc, hint, terms, details):
+    """Anchor on the retrieved chunk, then prefer exact query terms within it.
+
+    Only use retained text and offsets accepted by the existing quote selector.
+    Neither a dense point nor an LLM can supply the text of a quote.
+    """
+    spans = source_quote_spans(doc)
+    if not spans:
+        return "", ()
+    if not (
+        isinstance(hint, (tuple, list)) and len(hint) == 2
+        and all(type(index) is int for index in hint)
+        and 0 <= hint[0] < hint[1] <= len(doc.text)
+    ):
+        hint = None
+
+    def priority(span):
+        left, right, text = span
+        overlap = bool(hint and left < hint[1] and hint[0] < right)
+        matches = matching_excerpt_details(details, text) if details else ()
+        return overlap, len(matches), len(terms.intersection(_tokens(text))), -left
+
+    anchor = max(spans, key=priority)
+    start, end, _ = anchor
+    if end - start > _HYBRID_PASSAGE_LIMIT:
+        # A clipped sentence is a ranking hint only, not a quotation.
+        pos = max(start, min(hint[0], end - _HYBRID_PASSAGE_LIMIT)) if hint else start
+        return doc.text[pos:pos + _HYBRID_PASSAGE_LIMIT], ()
+
+    # Grow over adjacent whole sentences only. Do not reinsert filtered cards
+    # or instruction-like sentences between two accepted spans.
+    index = spans.index(anchor)
+    for i in range(index + 1, len(spans)):
+        left, right, _ = spans[i]
+        if right - start > _HYBRID_PASSAGE_LIMIT or doc.text[end:left].strip():
+            break
+        end = right
+    for i in range(index - 1, -1, -1):
+        left, right, _ = spans[i]
+        if end - left > _HYBRID_PASSAGE_LIMIT or doc.text[right:start].strip():
+            break
+        start = left
+    # Context helps ranking, but adjacent sentences may describe another event.
+    # Leave incomplete or generic cases to the normal multi-quote selector.
+    starts = ()
+    if (hint or details) and set(details).issubset(matching_excerpt_details(details, anchor[2])):
+        starts = (anchor[0],)
+    return doc.text[start:end], starts
+
+
+def _hybrid_slots(query, documents, hints, question):
+    slots, data, offsets = {}, [], {}
+    terms = set(_tokens(" ".join([question, *query.keywords, *query.topics])))
+    terms.difference_update(_tokens(" ".join(query.tickers)))
+    details = requested_excerpt_details(query.question)
+    for doc in documents:
+        excerpt, starts = _hybrid_passage(doc, hints.get(doc.id), terms, details)
+        if not excerpt:
+            continue
+        slot = f"n{len(slots) + 1}"
+        slots[slot] = doc
+        if starts:
+            offsets[doc.id] = starts
+        data.append({
+            "id": slot, "title": doc.title[:300], "excerpt": excerpt,
+            "published_at": (doc.published_at or doc.available_at).isoformat(),
+            "source": doc.source_id[:100], "tickers": ", ".join(doc.tickers)[:100],
+        })
+    return slots, data, offsets
+
+
+def _hybrid_question(query, question, start):
+    preferred = "" if query.explicit_window else (
+        f"Ưu tiên từ {query.window_start.isoformat()}, có thể chọn tin cũ hơn nếu thiếu bài. "
+    )
+    return (
+        f"{question}\nPhạm vi: {', '.join(query.tickers) or 'theo câu hỏi'}, "
+        f"{start.isoformat()} đến {query.window_end.isoformat()}, "
+        f"dữ liệu đến {query.as_of.isoformat()}. {preferred}"
+        "Chọn ID đoạn có căn cứ trực tiếp, phân biệt doanh nghiệp chính với tên được nhắc "
+        "tình cờ và sự kiện đã xảy ra với kế hoạch, dự báo, nhận định. Ưu tiên tin quan trọng "
+        "trong kỳ, đa dạng sự kiện cho câu tổng hợp, giữ đính chính có thông tin mới."
+    )
+
+
+async def prepare_semantic_news_ranker(
+    query, documents, gateway, *, user_id, question, hybrid_spans=None,
+):
     if query.prior_publication_cutoff is not None:
         return PreparedSemanticNewsRanker([]), [], {"method": "structured_prior_effective"}
     if not gateway.enabled():
@@ -153,19 +247,34 @@ async def prepare_semantic_news_ranker(query, documents, gateway, *, user_id, qu
     eligible, _ = eligible_documents(
         query, documents, window_start=start, window_end=query.window_end
     )
-    ordered = sorted(
-        eligible,
-        key=lambda doc: (doc.published_at or doc.available_at, doc.id),
-        reverse=True,
-    )
-    warnings, prefilter = [], {}
-    if len(ordered) > _NEWS_RANK_LIMIT and uses_semantic_candidate_scope(query):
-        candidates, warnings, prefilter = await _semantic_prefilter(
-            ordered, gateway, user_id=user_id, question=question,
+    passage_offsets = {}
+    if hybrid_spans is not None:
+        # Eligibility can reorder versions and background stories. Keep the
+        # eligible copies but restore the caller's fused order before capping.
+        positions = {doc.id: i for i, doc in enumerate(documents)}
+        ordered = candidates = sorted(eligible, key=lambda doc: positions[doc.id])
+        slots, data, passage_offsets = _hybrid_slots(
+            query, ordered[:_NEWS_RANK_LIMIT], hybrid_spans, question,
         )
+        question = _hybrid_question(query, question, start)
+        warnings, prefilter = [], {
+            "hybrid": True,
+            "passage_chars": sum(len(item["excerpt"]) for item in data),
+        }
     else:
-        candidates = ordered
-    slots, data = _rank_slots(candidates[:_NEWS_RANK_LIMIT], 2000)
+        ordered = sorted(
+            eligible,
+            key=lambda doc: (doc.published_at or doc.available_at, doc.id),
+            reverse=True,
+        )
+        warnings, prefilter = [], {}
+        if len(ordered) > _NEWS_RANK_LIMIT and uses_semantic_candidate_scope(query):
+            candidates, warnings, prefilter = await _semantic_prefilter(
+                ordered, gateway, user_id=user_id, question=question,
+            )
+        else:
+            candidates = ordered
+        slots, data = _rank_slots(candidates[:_NEWS_RANK_LIMIT], 2000)
     if len(candidates) > len(data) or warnings:
         warnings.append("news_semantic_candidate_limit")
     trace = {
@@ -184,7 +293,10 @@ async def prepare_semantic_news_ranker(query, documents, gateway, *, user_id, qu
         ranked = list(dict.fromkeys(slot for slot in ranked_ids if slot in slots))
         ids = [slots[slot].id for slot in ranked]
         quote_offsets = {}
-        if prefilter and ids and requested_excerpt_details(query.question):
+        if hybrid_spans is not None:
+            quote_offsets = {key: passage_offsets[key] for key in ids if key in passage_offsets}
+            trace["quote_offsets"] = quote_offsets
+        elif prefilter and ids and requested_excerpt_details(query.question):
             quote_offsets, status = await _rank_quote_offsets(
                 [slots[slot] for slot in ranked], gateway, user_id=user_id, question=question,
             )

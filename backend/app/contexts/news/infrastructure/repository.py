@@ -665,6 +665,11 @@ class SqlAlchemyNewsRepository:
                 available_at=source.available_at,
             )
             memberships.append(membership)
+        return self._publish_snapshot(boundary, memberships)
+
+    def _publish_snapshot(
+        self, boundary: datetime, memberships: list[SnapshotNewsDocumentRecord]
+    ) -> str:
         manifest_hash = _snapshot_hash(
             boundary, [_record_manifest_item(row) for row in memberships]
         )
