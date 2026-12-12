@@ -2,24 +2,35 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+from copy import copy
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.contexts.news.application.discovery_policy import (
+    acquisition_policy,
+    assessment,
+    missing_scope,
+    requires_number,
+)
 from app.contexts.news.application.planner import (
-    explicit_web_news_requested,
     news_knowledge_day,
     plan_news_query,
     resolve_news_mode,
 )
 from app.contexts.news.application.service import NewsService
 from app.contexts.news.application.source_status import discovery_outcome, ingestion_progress
-from app.contexts.news.domain.models import NewsDocument, NewsQuery
-from app.contexts.news.infrastructure.llm_ranking import prepare_news_ranker, prepare_semantic_news_ranker
+from app.contexts.news.domain.models import NewsQuery
+from app.contexts.news.infrastructure.discovery_cache import discovery_slot
+from app.contexts.news.infrastructure.llm_ranking import (
+    prepare_news_ranker,
+    prepare_semantic_news_ranker,
+)
 from app.contexts.news.infrastructure.operations_observations import NewsObservationBatch
 from app.contexts.news.infrastructure.providers import LiveNewsCollector
 from app.contexts.news.infrastructure.repository import (
@@ -31,6 +42,7 @@ from app.contexts.news.infrastructure.semantic_retrieval import SafeFallbackRank
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.infrastructure.gemini_text_to_sql import gemini_text_to_sql
 from app.core.config import get_settings
+from app.core.gemini_pool_budget import remaining_budget
 from app.db.models import DatasetSnapshotRecord
 
 logger = logging.getLogger(__name__)
@@ -40,24 +52,6 @@ logger = logging.getLogger(__name__)
 def collector(searxng_url: str, max_articles: int, cache_root: str) -> LiveNewsCollector:
     return LiveNewsCollector(
         searxng_url=searxng_url, max_articles=max_articles, cache_root=cache_root
-    )
-
-
-async def _has_current_saved_answer(
-    query: NewsQuery, documents: list[NewsDocument], refresh_interval: int,
-) -> bool:
-    recent_cutoff = query.as_of - timedelta(seconds=2 * refresh_interval)
-    recent_ids = {
-        document.id for document in documents
-        if recent_cutoff <= document.ingested_at <= query.as_of
-    }
-    if not recent_ids:
-        return False
-    # Confirm the actual request can be answered before deciding to skip discovery.
-    preview = await asyncio.to_thread(NewsService().answer, query, documents)
-    return preview["status"] == "success" and any(
-        evidence.get("source_document_id") in recent_ids
-        for claim in preview["claims"] for evidence in claim["evidence"]
     )
 
 
@@ -100,6 +94,99 @@ def unavailable(request, warning: str, *, stage: str = "news_verification") -> d
         "warnings": [warning],
         "dataset_snapshot_id": request.dataset_snapshot_id or "news-unavailable",
     }
+
+
+def _elapsed(start):
+    return round((monotonic() - start) * 1000)
+
+
+async def _refresh_archive(
+    target,
+    documents,
+    repository,
+    *,
+    artifact_root,
+    settings,
+    refresh,
+    deadline,
+    include_trace,
+    times,
+):
+    """One bounded pass. Only the transaction that persisted accepted articles publishes IDs."""
+    db = repository.session
+    scope = (
+        id(db.get_bind()),
+        str(artifact_root),
+        settings.news_searxng_url,
+        settings.news_max_articles,
+    )
+    async with asyncio.timeout(max(0, deadline - monotonic())):
+        async with discovery_slot(
+            target,
+            scope=scope,
+            refresh=refresh,
+        ) as (cached, published):
+            if cached:
+                documents = repository.load_documents()
+                if not cached.ids.issubset({doc.id for doc in documents}):
+                    cached = None
+                    db.commit()
+            if cached:
+                discovery = discovery_outcome(mode=target.mode, historical=False, attempted=False)
+                discovery["cache_hit"] = True
+                discovery["counts"]["reused"] = len(cached.ids)
+                if cached.status != "complete":
+                    discovery["status"] = cached.status
+                    discovery["warnings"] = list(cached.warnings)
+
+                collected_ids = set(cached.ids)
+            else:
+                since = monotonic()
+                async with NewsObservationBatch(
+                    getattr(settings, "operations_status_dir", None), "live_rss"
+                ):
+                    provider = collector(
+                        settings.news_searxng_url,
+                        settings.news_max_articles,
+                        str(artifact_root),
+                    )
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    if isinstance(provider, LiveNewsCollector):
+                        # Keep the cached collector immutable. Reserve time for
+                        # admission and save even when an engine runs slowly.
+                        provider = copy(provider)
+                        provider.timeout_seconds = min(provider.timeout_seconds, remaining * 0.9)
+                    collected = await provider.collect(target, existing_documents=documents)
+                times["collect"] = _elapsed(since)
+                incoming, provider_warnings = collected
+                ingestion = classify_ingestion(incoming, documents)
+
+                save_start = monotonic()
+                if incoming:
+                    with db.begin_nested():
+                        repository.save_documents(incoming)
+                    ingestion = getattr(repository, "last_save_stats", ingestion)
+                    db.commit()
+                collected_ids = {document.id for document in incoming}
+                stats = getattr(collected, "stats", {})
+                discovery = discovery_outcome(
+                    mode=target.mode,
+                    historical=False,
+                    attempted=True,
+                    warnings=provider_warnings,
+                    counts=ingestion,
+                    collector_stats=stats,
+                )
+                if include_trace:
+                    discovery["shortlist"] = getattr(collected, "shortlist", [])
+                    discovery["search"] = getattr(collected, "search_trace", {})
+                    discovery["collector"] = dict(stats)
+                documents = repository.load_documents()
+                times["save_and_reload"] = _elapsed(save_start)
+                published(collected_ids, discovery)
+    return documents, collected_ids, discovery
 
 
 async def answer_news_request(
@@ -155,146 +242,35 @@ async def answer_news_request(
     repository = SqlAlchemyNewsRepository(db, artifact_root=artifact_root)
     warnings: list[str] = []
     mode = query.mode
-    use_semantic_ranking = settings.news_retrieval == "semantic"
+    pinned = request.dataset_snapshot_id or query.snapshot_id
+    literal = ranking_question or request.question
     historical = bool(
-        request.dataset_snapshot_id or request.context.as_of is not None
+        pinned
+        or request.context.as_of is not None
         or news_knowledge_day(query.question)
+        or news_knowledge_day(literal)
+    )
+    policy = acquisition_policy(
+        query,
+        request,
+        settings,
+        historical=historical,
+        literal=literal,
+        force_refresh=force_refresh,
+    )
+    if policy in {"historical", "archive_only"}:
+        mode = "snapshot"
+    query = query.model_copy(
+        update={"mode": mode, "semantic_ranking": settings.news_retrieval == "semantic"}
     )
     discovery = discovery_outcome(mode=mode, historical=historical, attempted=False)
-    try:
-        documents = repository.load_documents(request.dataset_snapshot_id)
-        previously_saved = {document.id for document in documents} if mode == "live" else set()
-        collected_ids = set()
-        report_progress(
-            "news_storage",
-            "completed",
-            "Đã đọc kho bằng chứng",
-            "Các phiên bản sẽ tiếp tục được lọc theo thời điểm phân tích.",
-            counts={"documents": len(documents)},
-        )
-        use_saved_answer = (
-            mode == "live" and not force_refresh
-            and request.options.news_mode != "live"
-            and not explicit_web_news_requested(request.question)
-            and (use_semantic_ranking or await _has_current_saved_answer(
-                query, documents, settings.news_worker_interval_seconds,
-            ))
-        )
-        if mode == "live" and not use_saved_answer:
-            active_stage = "news_discovery"
-            report_progress(
-                "news_discovery",
-                "running",
-                "Đang tìm và cập nhật tin liên quan",
-                "Tìm qua RSS và tìm kiếm; tái sử dụng bài đã xử lý khi còn mới.",
-            )
-            try:
-                async with NewsObservationBatch(
-                    getattr(settings, "operations_status_dir", None), "live_rss"
-                ):
-                    collected = await asyncio.wait_for(
-                        collector(
-                            settings.news_searxng_url, settings.news_max_articles, str(artifact_root)
-                        ).collect(query, existing_documents=documents),
-                        timeout=settings.news_timeout_seconds,
-                    )
-                incoming, provider_warnings = collected
-                ingestion = classify_ingestion(incoming, documents)
-                warnings.extend(provider_warnings)
-                with db.begin_nested():
-                    repository.save_documents(incoming)
-                collected_ids = {document.id for document in incoming}
-                ingestion = getattr(repository, "last_save_stats", ingestion)
-                discovery = discovery_outcome(
-                    mode=mode,
-                    historical=historical,
-                    attempted=True,
-                    warnings=provider_warnings,
-                    counts=ingestion,
-                    collector_stats=getattr(collected, "stats", {}),
-                )
-                if request.options.include_trace:
-                    discovery["shortlist"] = getattr(collected, "shortlist", [])
-                documents = repository.load_documents()
-                report_progress(
-                    "news_discovery",
-                    "warning" if discovery["status"] in {"partial", "failed"} else "completed",
-                    "Chưa cập nhật được các nguồn bên ngoài"
-                    if discovery["status"] == "failed"
-                    else "Đã cập nhật với một số giới hạn"
-                    if provider_warnings
-                    else "Đã hoàn tất lượt cập nhật",
-                    ingestion_progress(discovery["counts"])
-                    + (
-                        "Một số nguồn hoặc kết quả chưa đủ điều kiện; tiếp tục kiểm tra tin đã lưu."
-                        if provider_warnings
-                        else "Tiếp tục lọc mức liên quan và kiểm tra bằng chứng."
-                    ),
-                    counts={
-                        "documents": len(documents),
-                        "articles": discovery["counts"]["new_urls"],
-                        **discovery["counts"],
-                    },
-                )
-            except (TimeoutError, OSError, ValueError) as exc:
-                warnings.append("news_discovery_unavailable")
-                discovery = discovery_outcome(
-                    mode=mode,
-                    historical=historical,
-                    attempted=True,
-                    warnings=["news_discovery_unavailable"],
-                    failed=True,
-                )
-                logger.warning("News discovery unavailable: %s", type(exc).__name__)
-                report_progress(
-                    "news_discovery",
-                    "warning",
-                    "Tạm chưa cập nhật được tin mới",
-                    "Tiếp tục với bằng chứng hợp lệ đã lưu trong kho.",
-                )
-            # Newly captured articles only become available after quality checks.
-            if planned_query is not None:
-                now = datetime.now(UTC)
-                # Only the source knowledge boundary advances after refresh.
-                # Keep an explicit publication interval and all typed slots.
-                query = planned_query.model_copy(
-                    update={
-                        "as_of": now,
-                        "window_end": planned_query.window_end
-                        if planned_query.explicit_window
-                        else now,
-                    }
-                )
-            else:
-                query = plan_news_query(
-                    request.question,
-                    context_ticker=request.context.ticker,
-                    top_k=request.options.top_k,
-                    mode=mode,
-                    period=request.context.period,
-                )
-        elif use_saved_answer:
-            report_progress(
-                "news_discovery",
-                "completed",
-                "Đã chọn kho tin đã lưu",
-                "Kiểm tra mức liên quan và bằng chứng từ các phiên bản trong kho.",
-            )
-        else:
-            report_progress(
-                "news_discovery",
-                "completed",
-                "Chỉ dùng bộ dữ liệu đã lưu",
-                "Chế độ lịch sử/snapshot không gọi web lấy tin hiện tại.",
-            )
-        active_stage = "news_verification"
-        report_progress(
-            "news_verification",
-            "running",
-            "Đang chọn tin và kiểm tra bằng chứng",
-            "Kiểm tra thời gian, mã/chủ đề, trùng sự kiện và đoạn nguồn chính xác.",
-        )
-        snapshot_id = request.dataset_snapshot_id or repository.freeze_snapshot(
+    started = monotonic()
+    deadline = started + remaining_budget(settings.news_timeout_seconds)
+    times = {}
+
+    async def evaluate(query, documents, warnings, retained=()):
+        since = monotonic()
+        snapshot_id = pinned or repository.freeze_snapshot(
             as_of=query.as_of,
             document_ids=[doc.id for doc in documents if doc.available_at <= query.as_of],
         )
@@ -305,12 +281,18 @@ async def answer_news_request(
         db.commit()
         ranking_trace = None
         fallback_warnings = []
-        if use_semantic_ranking:
-            query = query.model_copy(update={"semantic_ranking": True})
+        if settings.news_retrieval == "semantic":
             answer_ranker, ranking_warnings, ranking_trace = await prepare_semantic_news_ranker(
-                query, documents, gemini_text_to_sql, user_id=user_id,
+                query,
+                documents,
+                gemini_text_to_sql,
+                user_id=user_id,
                 question=ranking_question or request.question,
             )
+            # Preserve previously verified parts of a multi-part request. The
+            # ranker still intersects them with the new eligible snapshot.
+            if retained and ranking_trace.get("status") in {"ranked", "unavailable"}:
+                answer_ranker.ids = list(dict.fromkeys([*answer_ranker.ids, *retained]))
             if ranking_trace["method"] == "gemini_semantic":
                 ranking_trace["model"] = settings.gemini_model
             warnings.extend(ranking_warnings)
@@ -328,15 +310,179 @@ async def answer_news_request(
             answer_ranker = ranker
             if settings.news_llm_ranking and gemini_text_to_sql.enabled():
                 answer_ranker, ranking_warnings = await prepare_news_ranker(
-                    query, documents, ranker, gemini_text_to_sql, user_id=user_id,
+                    query,
+                    documents,
+                    ranker,
+                    gemini_text_to_sql,
+                    user_id=user_id,
                 )
                 warnings.extend(ranking_warnings)
         result = await asyncio.to_thread(
-            NewsService(answer_ranker).answer, query, documents, snapshot_id, warnings,
+            NewsService(answer_ranker).answer,
+            query,
+            documents,
+            snapshot_id,
+            warnings,
             include_trace=request.options.include_trace,
         )
+        result["warnings"] = list(dict.fromkeys([*result["warnings"], *fallback_warnings]))
         if "news_semantic_ranking_unavailable" in warnings:
             result["answer"] = "Tạm thời chưa xếp hạng được các bài trong kho theo câu hỏi này."
+        times["reranking" if "ranking" in times else "ranking"] = _elapsed(since)
+        return result, ranking_trace, documents
+
+    try:
+        documents = repository.load_documents(pinned)
+        times["read_archive"] = _elapsed(started)
+        previously_saved = {doc.id for doc in documents}
+        collected_ids = set()
+        report_progress(
+            "news_storage",
+            "completed",
+            "Đã đọc kho bằng chứng",
+            "Các phiên bản sẽ tiếp tục được lọc theo thời điểm phân tích.",
+            counts={"documents": len(documents)},
+        )
+        result = ranking_trace = None
+        reason, missing = policy, []
+        retained = []
+        before = {doc.id: doc for doc in documents}
+        if policy == "evaluate_archive":
+            if documents:
+                result, ranking_trace, documents = await evaluate(query, documents, [])
+                reason, missing = assessment(query, result, documents, settings)
+                if missing or reason in {"incomplete_coverage", "missing_source", "missing_topic"}:
+                    retained = list(
+                        dict.fromkeys(
+                            item["source_document_id"]
+                            for claim in result["claims"]
+                            for item in claim["evidence"]
+                            if item.get("source_document_id")
+                        )
+                    )
+            else:
+                reason = "empty_archive"
+        archive_trace = {
+            "documents": len(documents),
+            "eligible": (ranking_trace or {}).get("eligible_count", 0 if not documents else None),
+            "verified": len(
+                {
+                    item.get("source_document_id")
+                    for claim in (result or {}).get("claims", [])
+                    for item in claim["evidence"]
+                    if item.get("source_document_id")
+                }
+            ),
+        }
+        if policy == "explicit_refresh" or (
+            policy == "evaluate_archive"
+            and reason not in {"verified_archive", "ranking_unavailable"}
+        ):
+            active_stage = "news_discovery"
+            report_progress(
+                "news_discovery",
+                "running",
+                "Đang tìm và cập nhật tin liên quan",
+                "Tìm qua RSS và tìm kiếm; tái sử dụng bài đã xử lý khi còn mới.",
+            )
+            # Never hold a read transaction or a write lock over network I/O.
+            db.commit()
+            since = monotonic()
+            try:
+                target = missing_scope(query, missing, result)
+                documents, collected_ids, discovery = await _refresh_archive(
+                    target,
+                    documents,
+                    repository,
+                    artifact_root=artifact_root,
+                    settings=settings,
+                    refresh=policy == "explicit_refresh",
+                    deadline=deadline,
+                    include_trace=request.options.include_trace,
+                    times=times,
+                )
+                warnings.extend(discovery["warnings"])
+                report_progress(
+                    "news_discovery",
+                    "warning" if discovery["status"] in {"partial", "failed"} else "completed",
+                    "Chưa cập nhật được các nguồn bên ngoài"
+                    if discovery["status"] == "failed"
+                    else "Đã cập nhật với một số giới hạn"
+                    if warnings
+                    else "Đã hoàn tất lượt cập nhật",
+                    ingestion_progress(discovery["counts"]),
+                    counts={
+                        "documents": len(documents),
+                        "articles": discovery["counts"]["new_urls"],
+                        **discovery["counts"],
+                    },
+                )
+            except (TimeoutError, OSError, ValueError) as exc:
+                db.rollback()
+                warnings.append("news_discovery_unavailable")
+                discovery = discovery_outcome(
+                    mode=mode,
+                    historical=historical,
+                    attempted=True,
+                    warnings=["news_discovery_unavailable"],
+                    failed=True,
+                )
+                discovery["error_type"] = type(exc).__name__
+                logger.warning("News discovery unavailable: %s", type(exc).__name__)
+                report_progress(
+                    "news_discovery",
+                    "warning",
+                    "Tạm chưa cập nhật được tin mới",
+                    "Tiếp tục với bằng chứng hợp lệ đã lưu trong kho.",
+                )
+            times["discovery"] = _elapsed(since)
+            if result is None or {doc.id: doc for doc in documents} != before:
+                now = datetime.now(UTC)
+                query = query.model_copy(
+                    update={
+                        "as_of": now,
+                        "window_end": query.window_end if query.explicit_window else now,
+                    }
+                )
+                result = None
+            else:
+                result["warnings"] = list(dict.fromkeys([*result["warnings"], *warnings]))
+                db.commit()
+        else:
+            report_progress(
+                "news_discovery",
+                "completed",
+                "Đã chọn kho tin đã lưu",
+                "Kiểm tra mức liên quan và bằng chứng từ các phiên bản trong kho.",
+            )
+        active_stage = "news_verification"
+        report_progress(
+            "news_verification",
+            "running",
+            "Đang chọn tin và kiểm tra bằng chứng",
+            "Kiểm tra thời gian, mã/chủ đề, trùng sự kiện và đoạn nguồn chính xác.",
+        )
+        if result is None:
+            result, ranking_trace, documents = await evaluate(query, documents, warnings, retained)
+        if mode == "live" and result["status"] == "success":
+            final_reason, _ = assessment(query, result, documents, settings)
+            if final_reason in {
+                "missing_issuer",
+                "missing_source",
+                "missing_topic",
+                "incomplete_coverage",
+            } or (final_reason == "missing_detail" and requires_number(query.question)):
+                result["status"] = "partial"
+                result["warnings"].append("news_answer_coverage_incomplete")
+            discovery["coverage"] = final_reason
+        discovery["reason"] = reason
+        if request.options.include_trace:
+            if not discovery["attempted"]:
+                discovery["search"] = {"searxng_called": False, "queries": [], "requests": []}
+            discovery["archive"] = archive_trace
+            discovery["timings_ms"] = {**times, "total": _elapsed(started)}
+            discovery["evidence_status"] = result["status"]
+            discovery["missing_tickers"] = missing
         # Internal handoff only: the final model needs the resolved boundary,
         # including a pinned snapshot's date when the client omitted as_of.
         result["_news_query_context"] = {
@@ -365,8 +511,10 @@ async def answer_news_request(
         if request.options.include_trace and ranking_trace is not None:
             result["_news_ranking"] = ranking_trace
         if isinstance(result.get("_news_research"), dict):
-            result["_news_research"]["source_status"] = discovery
-        result["warnings"] = list(dict.fromkeys([*result["warnings"], *fallback_warnings]))
+            # The editor needs coverage, not engine diagnostics or search terms.
+            result["_news_research"]["source_status"] = {
+                key: discovery[key] for key in ("effective_mode", "attempted", "status", "counts")
+            }
         report_progress(
             "news_verification",
             "completed" if selected else "warning",

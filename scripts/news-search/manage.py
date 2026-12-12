@@ -23,7 +23,7 @@ PYTHON = ROOT / 'venv/bin/python'
 CONFIG = ROOT / 'config/settings.yml'
 PID_FILE = ROOT / 'process.json'
 INSTALL_RECEIPT = ROOT / 'receipts/install.json'
-ENGINES = {'duckduckgo', 'google', 'google news'}
+ENGINES = {'duckduckgo', 'bing news'}
 URL = 'http://127.0.0.1:8888'
 
 
@@ -150,11 +150,11 @@ def configure():
     # This internal action runs with the isolated venv interpreter after installing PyYAML.
     import yaml
 
-    base = SCRIPT.parents[2] / 'infra/searxng/settings.yml'
+    base = SCRIPT.parents[2] / 'infra/searxng/news-settings.yml'
     config = yaml.safe_load(base.read_text(encoding='utf-8'))
     keep = config.get('use_default_settings', {}).get('engines', {}).get('keep_only', [])
     if set(keep) != ENGINES or {item['name'] for item in config['engines']} != ENGINES:
-        raise RuntimeError('The repository settings must select exactly the three approved engines.')
+        raise RuntimeError('The repository settings must select exactly the approved engines.')
     if 'json' not in config['search']['formats']:
         raise RuntimeError('The repository settings must enable JSON output.')
     private_secret = ROOT / 'config/secret'

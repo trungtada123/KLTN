@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://app.trungai.io.vn"
     allowed_hosts: str = "localhost,127.0.0.1,app.trungai.io.vn,testserver"
     news_enabled: bool = True
+    news_live_discovery_enabled: bool = True
     news_mode: str = "live"
     news_searxng_url: str = "http://127.0.0.1:8888"
     news_max_articles: int = 16

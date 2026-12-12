@@ -31,9 +31,9 @@ All runtime files stay under `/root/.local/kltn-news-search-20261107` in that di
 identity. Start refuses an occupied port. No process is killed by name or port.
 Stopping the helper retains the isolated installation and receipts.
 
-The runtime settings copy `infra/searxng/settings.yml` and change only the local
+The runtime settings copy `infra/searxng/news-settings.yml` and change only the local
 server settings: `127.0.0.1:8888`, debug disabled and a generated private secret.
-Only DuckDuckGo, Google and Google News remain enabled; JSON stays enabled.
+Only DuckDuckGo and Bing News are enabled; JSON stays enabled.
 TLS verification and search-engine defaults remain intact. The server uses the
 upstream local Flask runner, suitable for this loopback-only helper.
 

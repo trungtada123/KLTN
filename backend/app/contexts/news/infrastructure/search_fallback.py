@@ -16,6 +16,8 @@ import httpx
 from app.contexts.news.application.focus_matching import event_match, subject_match
 from app.contexts.news.application.search_focus import fold_text
 from app.contexts.news.infrastructure.operations_observations import observe_web
+from app.contexts.news.infrastructure.search_requests import safe_expression
+from app.contexts.news.infrastructure.search_trace import trace_request
 from app.contexts.news.infrastructure.sources import (
     canonicalize_url,
     is_article_url,
@@ -53,7 +55,7 @@ class PublicNewsSearch:
         amount = " ".join(focus.amount_literals[:1])
         amount = re.sub(r"\s+(?:đô(?:\s+la)?|dollars?|USD)\s*$", "", amount, flags=re.I)
         literal = " ".join((subjects, amount)).strip()
-        variants = [literal, focus.search_queries[-1] if focus.search_queries else subjects]
+        variants = [literal, subjects]
         return tuple(dict.fromkeys(q[:500] for q in variants if q))[:2]
 
     @staticmethod
@@ -74,17 +76,20 @@ class PublicNewsSearch:
             return targets[0]
         return link if parts.scheme == "https" else None
 
-    async def search(self, focus, sources, *, query_override: str | None = None):
+    async def search(self, focus, sources, *, query_override: str | list[str] | None = None):
         from app.contexts.news.infrastructure.providers import (
             DiscoveryResult,
             _assert_public_dns,
             _bounded_response_body,
         )
 
-        queries = (query_override,) if query_override else self.queries(focus)
+        variants = (query_override,) if isinstance(query_override, str) else query_override
+        queries = list(dict.fromkeys(
+            term for item in (variants or self.queries(focus)) if (term := safe_expression(item))
+        ))
         if not queries or not sources:
             return [], []
-        allowed = {source.id for source in sources}
+        allowed = {source.id for source in sources if source.search_enabled}
         # Subject verification usually needs independent reporting rather than
         # product feeds; query the media domains selected by the existing policy.
         publishers = [s for s in sources if s.source_type == "media" and s.search_enabled]
@@ -95,8 +100,8 @@ class PublicNewsSearch:
         # clause differently and return a whole publisher beat, not the subject.
         specs = [(domain, queries[0]) for domain in domains]
         if len(queries) > 1:
-            # Keep at least two publishers per variant under the four-call cap.
-            specs = [(domain, query) for domain in domains[:2] for query in queries[:2]]
+            # Preserve coverage of each requested issuer under the four-call cap.
+            specs = [(domain, query) for domain in domains[:2] for query in queries]
         specs = specs[:4]
         warnings = []
         try:
@@ -106,24 +111,32 @@ class PublicNewsSearch:
                 trust_env=False, follow_redirects=False, transport=self.transport,
             ) as client:
                 async def one(domain, query):
+                    with trace_request("bing_news_rss", query, [domain]) as entry:
+                        return await request_feed(domain, query, entry)
+
+                async def request_feed(domain, query, entry):
                     url = "https://www.bing.com/news/search?" + urlencode({
                         "q": f"site:{domain} {query}", "format": "RSS",
                     })
                     async with client.stream("GET", url, headers={
                         "Accept": "application/rss+xml", "User-Agent": "FinAgentNewsReader/1.0",
                     }) as response:
+                        entry["http_status"] = response.status_code
                         if response.status_code != 200:
                             raise ValueError("Public discovery unavailable")
                         body = await _bounded_response_body(response, 512*1024)
                     if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
                         raise ValueError("Invalid public discovery XML")
                     tree = ElementTree.fromstring(body)
+                    if tree.tag != "rss" or tree.find("./channel") is None:
+                        raise ValueError("Invalid public discovery RSS")
                     hits = []
-                    for item in tree.findall(".//item")[:20]:
-                        target = self.target(item.findtext("link") or "")
-                        if not target:
-                            continue
+                    raw = tree.findall(".//item")
+                    for item in raw[:20]:
                         try:
+                            target = self.target(item.findtext("link") or "")
+                            if not target:
+                                continue
                             source = source_for_url(target)
                             canonical = canonicalize_url(target, source=source)
                         except ValueError:
@@ -150,14 +163,22 @@ class PublicNewsSearch:
                                 and not subject_match(focus, title+" "+summary)
                             ),
                         ))
+                    entry.update(
+                        raw_urls=len(raw), allowed_urls=len(hits),
+                        status="ok" if hits else ("filtered" if raw else "empty"),
+                    )
                     return hits
-                outcomes = await asyncio.wait_for(asyncio.gather(
-                    *(one(domain, query) for domain, query in specs), return_exceptions=True,
-                ), timeout=self.timeout+0.5)
+                # Preserve successful feeds when another search stalls.
+                outcomes = await asyncio.gather(
+                    *(asyncio.wait_for(one(d, q), timeout=self.timeout) for d, q in specs),
+                    return_exceptions=True,
+                )
             results = {}
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
-                    if isinstance(outcome, (httpx.TimeoutException, TimeoutError, asyncio.CancelledError)):
+                    if isinstance(
+                        outcome, (httpx.TimeoutException, TimeoutError, asyncio.CancelledError)
+                    ):
                         observe_web("public_web", "timeout", "provider_timeout")
                     else:
                         observe_web("public_web", "failed", "provider_failed")

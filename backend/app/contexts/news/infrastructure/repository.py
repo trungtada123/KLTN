@@ -192,15 +192,16 @@ class SqlAlchemyNewsRepository:
                 raise ValueError(f"registered source metadata changed for {source.id}")
         self.session.flush()
 
+    def _lock_writes(self) -> None:
+        """Serialize News writers through commit, including snapshot-only readers."""
+        if self.session.get_bind().dialect.name == "postgresql":
+            self.session.execute(text("SELECT pg_advisory_xact_lock(1278497611, 2)"))
+
     def save_documents(self, documents: Iterable[NewsDocument]) -> list[NewsDocument]:
         """Save immutable source revisions; replaying an identical row is idempotent."""
 
         incoming = list(documents)
-        # Runtime PostgreSQL writers share this transaction-scoped lock. It is
-        # held through the caller's commit, covering source rows, annotations,
-        # instruments and concurrent live-chat/RSS saves without network locks.
-        if self.session.get_bind().dialect.name == "postgresql":
-            self.session.execute(text("SELECT pg_advisory_xact_lock(1278497611, 2)"))
+        self._lock_writes()
         existing = self.session.execute(
             select(SourceDocumentRecord.id, SourceDocumentRecord.canonical_url).where(or_(
                 SourceDocumentRecord.id.in_({document.id for document in incoming}),
@@ -664,6 +665,9 @@ class SqlAlchemyNewsRepository:
             boundary, [_record_manifest_item(row) for row in memberships]
         )
         snapshot_id = f"news-{manifest_hash}"
+        # A chat may freeze without saving articles. Ensure two readers or an
+        # RSS writer cannot allocate the same (slug, max(version) + 1).
+        self._lock_writes()
         existing = self.session.get(DatasetSnapshotRecord, snapshot_id)
         if existing is not None:
             if existing.status != "published" or existing.content_hash != manifest_hash:

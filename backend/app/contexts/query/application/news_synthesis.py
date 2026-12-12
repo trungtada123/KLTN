@@ -32,7 +32,7 @@ from app.contexts.news.application.service import (
     _number_tokens,
     _safe_markdown_text,
 )
-from app.contexts.news.application.source_status import source_status_lines
+from app.contexts.news.application.source_status import source_status_lines, specific_article_supported
 from app.contexts.query.application.progress import report_progress
 from app.contexts.query.infrastructure.gemini_text_to_sql import (
     MAX_NEWS_SYNTHESIS_FACTS,
@@ -731,7 +731,7 @@ def _final_source_status(result: dict, *, question: str | None = None) -> dict:
         and "news_answer_coverage_incomplete" not in result.get("warnings", [])
         and (not isinstance(coverage, dict) or all(coverage.values()))
     )
-    lines = source_status_lines(
+    lines = [] if specific_article_supported(result, question or "") else source_status_lines(
         discovery, question=question, answer_supported=answer_supported,
         answer_has_specific_gap=(
             has_news_evidence and isinstance(coverage, dict)

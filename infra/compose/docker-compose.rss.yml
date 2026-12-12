@@ -41,6 +41,13 @@ services:
     restart: unless-stopped
     stop_grace_period: 20s
 
+  api:
+    environment:
+      NEWS_WORKER_STATE_DIR: /srv/astrofi/news-worker
+      NEWS_WORKER_INTERVAL_SECONDS: ${ASTROFI_RSS_INTERVAL_SECONDS:-1800}
+    volumes:
+      - rss_worker_state:/srv/astrofi/news-worker:ro
+
   admin-api:
     environment:
       NEWS_WORKER_STATE_DIR: /srv/astrofi/news-worker

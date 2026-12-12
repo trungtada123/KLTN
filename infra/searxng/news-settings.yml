@@ -1,0 +1,30 @@
+use_default_settings:
+  engines:
+    keep_only:
+      - bing news
+      - duckduckgo
+
+general:
+  instance_name: FinAgent News Discovery
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  default_lang: vi-VN
+  formats:
+    - html
+    - json
+
+server:
+  bind_address: "0.0.0.0"
+  secret_key: "finagent-local-news-search-change-this-key"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+engines:
+  # Independent web and news indexes. Respect engine suspension on upstream failures.
+  - name: bing news
+    disabled: false
+  - name: duckduckgo
+    disabled: false

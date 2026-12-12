@@ -1,6 +1,14 @@
 # News Agent: vận hành và thực nghiệm
 
-News Agent hiện là một nhánh của `POST /api/v1/query`. Luồng xử lý là lập kế hoạch → discovery tùy chế độ → đọc nguồn → lưu phiên bản → chốt snapshot → truy hồi → nhận định có đoạn nguồn → trace. BM25 là baseline mặc định; các mô hình nâng cao phải qua benchmark trước khi thay cấu hình mặc định.
+News Agent xử lý tin tức trong `POST /api/v1/query`. Với cấu hình mặc định, Gemini Semantic xếp hạng các phiên bản hợp lệ trong kho. Nếu bằng chứng đã đủ, hệ thống dùng luôn kết quả này. Nếu thiếu bài, thiếu nguồn, thiếu số liệu hoặc tin chưa đủ mới, tác vụ được phép truy cập Internet thực hiện tối đa một vòng thu thập. Hệ thống chỉ dùng nội dung đã lưu và kiểm tra lại trên snapshot. Tiêu đề và đoạn giới thiệu của công cụ tìm kiếm chỉ giúp chọn URL để tải.
+
+### Kiểm tra Live Discovery
+
+- Chọn `NEWS_MODE=live` để tự động bổ sung nguồn. Chọn `NEWS_LIVE_DISCOVERY_ENABLED=false` trong môi trường API để chặn mọi lượt cập nhật từ Chat, kể cả khi chọn live. Thiết lập này độc lập với lịch RSS. Yêu cầu chỉ đọc kho, snapshot đã ghim và mốc kiến thức `as_of` luôn chặn tìm web. Ngày đăng của một bài cũ chỉ giới hạn bài được chọn.
+- Overlay News dùng `news-settings.yml` với Bing News và DuckDuckGo. Đặt `ASTROFI_SEARXNG_CONFIG=settings.yml` để dùng lại cấu hình cũ khi dựng dịch vụ. RSS của nhà xuất bản hoạt động độc lập. Khi SearXNG lỗi hoặc thiếu ứng viên phù hợp, hệ thống có thể tìm thêm qua Bing News RSS trong cùng ngân sách thời gian. Không tự động thử lại một engine bị khóa.
+- Xem `sections[]._news_discovery` khi bật trace. `reason` cho biết lý do chọn kho hoặc tìm thêm. `archive`, `search.requests`, `collector`, `counts`, `cited_versions` và `timings_ms` cho biết kết quả từng bước. Trạng thái thu thập có thể là `partial` trong khi câu hỏi cụ thể được trả lời đầy đủ bằng một bài đã xác minh.
+- Các lượt hỏi giống nhau trong cùng tiến trình chia sẻ lượt tìm đang chạy. Biên nhận tìm kiếm thành công được tái sử dụng tối đa 60 giây trong cùng khoảng thời gian truy vấn. Hệ thống đọc lại kho và kiểm tra bằng chứng, không dùng lại câu trả lời. Yêu cầu cập nhật rõ ràng bỏ qua biên nhận cũ.
+
 
 ## Khởi động trên Windows
 

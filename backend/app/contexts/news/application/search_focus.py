@@ -848,7 +848,7 @@ def bind_named_event(
     terms = " ".join(_quote(_display_phrase(phrase, question)) for phrase in anchors)
     return replace(focus, event_anchors=anchors, search_queries=(
         f"{subjects} {terms}".strip(),
-        f"{subjects} {terms} latest announcement".strip(),
+        f"{subjects} {terms}".replace('"', "").strip(),
     ))
 
 
