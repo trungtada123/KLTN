@@ -555,6 +555,9 @@ _DETAIL_PATTERNS = tuple(
 )
 
 TARGET_LABELS = {
+    "news_rate": "tỷ lệ",
+    "news_average_change": "mức thay đổi trung bình",
+    "news_money": "số tiền",
     "loan_amount": "giá trị khoản vay",
     "land_leased_area": "diện tích thuê đất",
     "land_converted_area": "diện tích đất chuyển mục đích",
@@ -619,6 +622,112 @@ TARGET_LABELS = {
 def _fold(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text.casefold().replace("đ", "d"))
     return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
+_UNITS = {
+    _fold(unit): unit for unit in (
+        "khách hàng", "người dùng", "nhân viên", "lao động", "cửa hàng", "chi nhánh",
+        "doanh nghiệp", "đối tác", "hợp đồng", "dự án", "sản phẩm", "thị trường",
+        "phiên", "cổ phiếu", "cổ đông", "nhà máy", "hành khách", "chuyến bay",
+        "người", "xe", "căn hộ", "đơn hàng", "điểm bán",
+    )
+}
+TARGET_LABELS.update({"count_" + key.replace(" ", "_"): "số " + unit for key, unit in _UNITS.items()})
+_COUNT_ASK = re.compile(
+    rf"\b(?:bao nhieu|may|so luong|so) (?:trieu |nghin |ty )?({'|'.join(_UNITS)})\b"
+)
+
+
+def quantity_checks(question: str) -> dict[str, re.Pattern]:
+    """Additional unit checks for semantic excerpts, after specialized targets."""
+    text = _fold(question)
+    if not re.search(r"\b(?:bao nhieu|so luong)\b", text) and "mấy " not in question.casefold():
+        return {}
+    checks = {}
+    for unit in _COUNT_ASK.finditer(text):
+        checks["count_" + unit[1].replace(" ", "_")] = re.compile(
+            rf"\d[\d.,]*\s*(?:(?:nghin|ngan|trieu|ty)\s+)?{unit[1]}\b"
+        )
+    percent = r"\d[\d.,]*\s*(?:%|phan tram\b)"
+    currency = re.search(r"\b(?:usd|vnd|dong)\b", text)
+    money_unit = currency[0] if currency and currency[0] == "usd" else r"(?:dong|vnd)"
+    money = rf"\d[\d.,]*\s*(?:(?:ty|trieu|nghin)\s+)?{money_unit}\b"
+    change = r"\b(?:tang|giam|dieu chinh|thay doi)\b"
+    if re.search(change, text) and re.search(r"\b(?:trung binh|binh quan)\b", text):
+        checks["news_average_change"] = re.compile(
+            rf"{change}[^;!?%\n]{{0,80}}(?:trung binh|binh quan)[^;!?\n]{{0,32}}"
+            rf"(?:{percent}|\d[\d.,]*\s*(?:dong|usd|vnd)\b)"
+        )
+    elif re.search(r"phan tram|%|\bty le\b", text):
+        checks["news_rate"] = re.compile(percent)
+    if re.search(r"\b(?:bao nhieu (?:ty |trieu )?(?:dong|usd|vnd)|so tien)\b", text):
+        checks["news_money"] = re.compile(money if currency else rf"(?:{money}|[\d.,]+\s*(?:ty |trieu )?usd\b)")
+    # Leave mixed questions with additional unrecognized asks to normal synthesis.
+    return checks if len(re.findall(r"\bbao nhieu\b", text)) <= len(checks) <= 3 else {}
+
+
+def quantity_spans(document, spans, question):
+    """Separate future plans from actual results without rewriting source text."""
+    intent = _fold(question)
+    years = set(re.findall(r"\bnam ((?:19|20)\d{2})\b", intent))
+    plan = re.compile(r"\b(?:ke hoach|du kien|se|dat muc tieu|du bao|ky vong|dang ky)\b")
+    wants_plan = bool(plan.search(intent))
+    price = re.search(r"\b(?:tang|giam|dieu chinh|thay doi) gia\b", intent)
+    activity = re.search(r"\b(?:du ban|dang ky mua|dang ky ban)\b", intent)
+    subject = re.search(
+        r"\b(?:gia tri thuong hieu|loi nhuan|doanh thu|sai sot|lai suat|nang suat|chi phi)\b",
+        intent,
+    )
+    year_pattern = re.compile(r"\b(?:19|20)\d{2}\b")
+    result = []
+    for start, end, text in spans:
+        prefix = document.title + " "
+        if text.startswith(prefix) and len(text) > len(prefix):
+            start += len(prefix)
+            text = text[len(prefix):]
+        bounds = [start] + [
+            start + match.start() for match in re.finditer(
+                r"(?:[,;]\s*|\s+(?:và|còn|nhưng|đồng thời)\s+)"
+                r"(?=(?:lên kế hoạch|dự kiến|sẽ|đặt mục tiêu|dự báo|kỳ vọng|năm \d{4})\b)",
+                text, re.I,
+            )
+        ] + [end]
+        for left, right in zip(bounds, bounds[1:]):
+            part = document.text[left:right]
+            left += len(part) - len(part.lstrip())
+            part = document.text[left:right]
+            folded = _fold(part)
+            dates = set(year_pattern.findall(part))
+            if years and dates != years:
+                continue
+            if wants_plan and not plan.search(folded):
+                continue
+            if not wants_plan and plan.search(folded) and (price and not years or "da " in intent):
+                continue
+            if subject and subject[0] not in folded:
+                continue
+            if activity and activity[0] not in folded:
+                continue
+            linked_price = left > start and price and "gia" in _fold(document.text[start:left])
+            if price and not linked_price and not re.search(
+                r"\b(?:tang|giam|dieu chinh|thay doi) gia\b", folded
+            ):
+                continue
+            if "trung binh" in intent and "gia" in intent and re.search(
+                r"\b(?:loi nhuan|doanh thu|nang suat)\b[^;]{0,30}(?:trung binh|binh quan)", folded
+            ):
+                continue
+            if part:
+                connector = re.match(r"(?:(?:[,;]|và|còn|nhưng|đồng thời)\s+)+", part, re.I)
+                if connector:
+                    left += connector.end()
+                result.append((left, right, document.text[left:right]))
+    return result
+
+
+def matching_quantities(checks, quote: str) -> set[str]:
+    text = _fold(quote)
+    return {key for key, pattern in checks.items() if pattern.search(text)}
 
 
 def ownership_transaction_named(text: str) -> bool:

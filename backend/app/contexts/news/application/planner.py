@@ -672,6 +672,18 @@ def news_publication_month(question: str) -> tuple[date, date] | None:
         r"(?:(dau|giua|cuoi) )?thang (\d{1,2})[/-](20\d{2})\b",
         _fold(question),
     )
+    # A digest can put an issuer or topic between "tin" and the month.
+    # Do not infer a publication window from a business event's date.
+    if match is None:
+        text = _fold(question)
+        if (
+            re.search(r"\b(?:tom tat|tong hop|diem tin)\b", text)
+            and re.search(r"\b(?:tin|bai bao)\b", text)
+            and len(re.findall(r"\bthang \d{1,2}[/-]20\d{2}\b", text)) == 1
+        ):
+            match = re.search(
+                r"\btrong (?:(dau|giua|cuoi) )?thang (\d{1,2})[/-](20\d{2})\b", text,
+            )
     if match is None or not 1 <= (month := int(match[2])) <= 12:
         return None
     year = int(match[3])

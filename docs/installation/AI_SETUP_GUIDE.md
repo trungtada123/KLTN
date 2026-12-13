@@ -48,6 +48,29 @@ Expand-Archive -LiteralPath $zip -DestinationPath $data
 
 Những lần sau dùng `./scripts/demo.ps1 start` và `./scripts/demo.ps1 stop`. Stop giữ volume. Nếu dùng thư mục khác, truyền cùng `-DataDir C:/DuLieu` cho mọi lệnh. Đóng ứng dụng đang chiếm cổng 5173, 5174, 8000, 8888, 19090 sau khi hỏi chủ máy. Không thay đổi project khác.
 
+## Cập nhật riêng API cho bản sửa chọn bằng chứng News
+
+Dùng cách này khi máy đã chạy bản demo bằng `scripts/demo.ps1` ở mốc `5d20049` và chỉ nhận thay đổi Python của News, kiểm thử và tài liệu. Nếu có thay đổi khác, xem quy trình cập nhật đầy đủ bên dưới. Mở PowerShell 7 tại thư mục gốc, dùng đúng Project và DataDir đã cài. Giữ các dịch vụ phụ thuộc đang chạy. API sẽ gián đoạn ngắn khi thay container.
+
+```powershell
+$Project = 'astrofi-demo'
+$DataDir = "$HOME/AstroFi-Demo-Data"
+if ((git branch --show-current) -ne 'integration/astrofi-bctc-news-market' -or (git status --porcelain)) { throw 'Kiểm tra nhánh và thay đổi cục bộ' }
+git pull --ff-only origin integration/astrofi-bctc-news-market
+if ($LASTEXITCODE) { throw 'Không thể cập nhật Git' }
+$dc = @('compose','-p',$Project,'--env-file',"$HOME/.$Project/stack.env")
+foreach ($part in 'core','financial','admin','admin-financial','news','rss','news-vector','news-sync','etl','financial-minio','demo') {
+    $dc += @('-f',"infra/compose/docker-compose.$part.yml")
+}
+docker @dc config --quiet
+if ($LASTEXITCODE) { throw 'Kiểm tra cấu hình Compose' }
+docker @dc up -d --build --no-deps --wait api
+if ($LASTEXITCODE) { throw 'Kiểm tra nhật ký API' }
+./scripts/demo.ps1 check -Project $Project -DataDir $DataDir
+```
+
+Không cần nạp lại dump hay dựng lại chỉ mục cho thay đổi này. Với cấu hình riêng, dùng đúng bộ tệp Compose và biến môi trường của máy đó. Mở Chat trong hội thoại mới, thử một câu hỏi số lượng kèm tỷ lệ và một câu tổng hợp theo tháng. Xem cách đối chiếu trong [hướng dẫn News](../news-agent.md).
+
 ## Cập nhật bản đã cài
 
 Áp dụng cho bản demo đã cài bằng `scripts/demo.ps1` với cùng gói dữ liệu. Nếu máy đang chạy cấu hình Compose riêng, xác định đúng project, đường dẫn và volume trước khi cập nhật. Các lệnh này không quản lý project riêng của nhóm.

@@ -78,6 +78,15 @@ Adapter nâng cao hỗ trợ `dense`, `hybrid` (BM25 + dense qua RRF), `hybrid_r
 
 CrossEncoder local-cache và cấu hình được đối chiếu với [Sentence Transformers](https://sbert.net/docs/package_reference/cross_encoder/model.html). Cơ chế lọc ID của Qdrant dựa trên [tài liệu chính thức](https://qdrant.tech/documentation/search/filtering/). Relevance score không phải xác suất tin đúng.
 
+## Kiểm tra bằng chứng cho câu hỏi định lượng
+
+Khi câu hỏi yêu cầu nhiều dữ kiện, kiểm từng ý trong câu trả lời. Ví dụ, một bài có thể công bố số khách hàng và tỷ lệ tăng giá của năm nay nhưng chỉ nêu số khách hàng dự kiến cho năm sau. Trong trường hợp đó, trả số dự kiến và nêu rõ thiếu tỷ lệ riêng cho năm sau. Trạng thái `partial` phù hợp khi chỉ xác minh được một phần.
+
+- Các yêu cầu chuyên biệt trong `coverage_requirements` được ưu tiên. Với câu định lượng được hỗ trợ, News nhận diện tối đa ba nhóm thông tin theo đơn vị, tách mệnh đề kế hoạch và kiểm mốc năm khi có.
+- Sau xếp hạng bài, bước chọn đoạn xét tối đa ba bài đầu và gửi tối đa 32 đoạn, mỗi đoạn tối đa 1.200 ký tự. Gemini chọn ID. Khi chỉ có một ý và một đoạn ứng viên, máy chủ kiểm tra trực tiếp.
+- Máy chủ đối chiếu đoạn nguyên văn, xét các đoạn còn lại cho ý thiếu và giữ chính sách Live hiện có. Nếu bước chọn đoạn gặp lỗi, máy chủ vẫn có thể xét bằng chứng trong bài đã chọn. Lỗi lập kế hoạch trước khi đến News có thể ngăn truy vấn.
+- Với `include_trace`, kiểm `_news_ranking.quote_ranking_status`, `_news_answer_coverage` và `_news_discovery` khi có. Kiểm cả ngày đăng, URL và vị trí ký tự. Với câu tổng hợp theo tháng, đối chiếu khoảng thời gian trong `_news_query_context` theo giờ Việt Nam.
+
 ## Đánh giá có thể tái lập
 
 `data/evaluation/news/cases.template.json` có 60 câu hỏi chờ gắn nhãn, gồm 15 core. Đây là template, không phải gold labels hay số đo thực nghiệm. Gắn mỗi câu với sự kiện/thời gian thật, corpus đã chốt, as-of, qrels grade 0–3, expected abstention, annotator và claim labels. Có 30 development và 30 holdout; cùng sự kiện/thời gian không được qua hai tập. Ít nhất 12/60 case cần hai người gắn nhãn độc lập. Chỉ chuyển sang locked khi đã kiểm duyệt và giải quyết bất đồng.

@@ -16,6 +16,9 @@ from app.contexts.news.application.evidence_coverage import (
     excerpt_detail_position,
     is_offering_term_continuation,
     matching_excerpt_details,
+    matching_quantities,
+    quantity_spans,
+    quantity_checks,
     matching_news_answer_targets,
     requested_excerpt_details,
 )
@@ -390,6 +393,7 @@ def _select_quotes(
     limit: int = 3,
     requested_detail_offsets: set[int] | None = None,
     semantic_offsets: tuple[int, ...] = (),
+    quantities=None,
 ) -> list[tuple[int, int, str]]:
     """Select a few distinct exact source sentences to give synthesis context."""
     if limit < 1:
@@ -493,6 +497,27 @@ def _select_quotes(
         spans = [span for span in spans if "category" in detail_matches.get(span[0], ())]
     if not spans:
         return []
+    if quantities and document.event_status not in {"cancelled", "retracted"}:
+        # Intersect the model's IDs with the eligible immutable source spans.
+        spans = quantity_spans(document, spans, query.question)
+        allowed = {span[0]: span for span in spans}
+        pending = set(quantities)
+        chosen = []
+        # Prefer the chosen IDs. Only fill outstanding items from other eligible spans.
+        fallback = sorted(allowed, key=lambda pos: -len(matching_quantities(quantities, allowed[pos][2])))
+        for offset in dict.fromkeys((*semantic_offsets, *fallback)):
+            span = allowed.get(offset)
+            if not span or requested_event_clause_matches(query.question, span[2]) is False:
+                continue
+            found = matching_quantities(quantities, span[2]) & pending
+            if found:
+                chosen.append(span)
+                pending -= found
+                if requested_detail_offsets is not None:
+                    requested_detail_offsets.add(offset)
+            if not pending or len(chosen) >= limit:
+                break
+        return chosen
     if (
         semantic_passages and semantic_offsets
         and document.event_status not in {"cancelled", "retracted"}
@@ -1588,6 +1613,11 @@ class NewsService:
             () if query.compare_previous or prior_proofs is not None
             else coverage_requirements(query.question)
         )
+        quantities = (
+            quantity_checks(query.question)
+            if query.semantic_ranking and not requirements and not query.compare_previous
+            and prior_proofs is None and query.prior_publication_cutoff is None else {}
+        )
         quote_limit = max(3, len(requirements))
         for ordinal, document in enumerate(retrieval.documents):
             ticker = next(
@@ -1620,6 +1650,7 @@ class NewsService:
                 selected_quotes = _select_quotes(
                     document, query, limit=quote_limit, requested_detail_offsets=detail_offsets,
                     semantic_offsets=quote_offsets.get(document.id, ()),
+                    quantities=quantities,
                 )
             for span_ordinal, selected in enumerate(selected_quotes):
                 claim = _make_claim(
@@ -1681,10 +1712,19 @@ class NewsService:
                 and claim.status != "disputed"
             ]
         news_claims = list(claims)
-        coverage = (
-            _answer_coverage(requirements, news_claims, source_map, query, research_context)
-            if requirements else {}
-        )
+        if quantities:
+            requirements = tuple(quantities)
+            coverage = {key: [] for key in requirements}
+            for claim in news_claims:
+                if claim.id not in detail_claim_ids or claim.status == "disputed":
+                    continue
+                for key in matching_quantities(quantities, claim.evidence[0].quote):
+                    coverage[key].append(claim.id)
+        else:
+            coverage = (
+                _answer_coverage(requirements, news_claims, source_map, query, research_context)
+                if requirements else {}
+            )
         if (
             query.mode in {"saved", "snapshot"} and len(query.tickers) == 1
             and coverage.get("ownership_conditional") and coverage.get("ownership_condition") == []

@@ -5,7 +5,12 @@ from datetime import timedelta
 from itertools import zip_longest
 
 from app.contexts.news.application.evidence_coverage import (
+    TARGET_LABELS,
+    coverage_requirements,
     matching_excerpt_details,
+    matching_quantities,
+    quantity_checks,
+    quantity_spans,
     requested_excerpt_details,
 )
 from app.contexts.news.application.research_intent import needs_supporting_passages
@@ -117,17 +122,36 @@ async def _semantic_prefilter(ordered, gateway, *, user_id, question):
     }
 
 
-async def _rank_quote_offsets(documents, gateway, *, user_id, question):
-    groups = [[(doc, start, text) for start, _, text in source_quote_spans(doc)]
-              for doc in documents[:3]]
+async def _rank_quote_offsets(documents, gateway, *, user_id, question, checks=None):
+    groups = []
+    for doc in documents[:3]:
+        spans = source_quote_spans(doc)
+        if checks:
+            spans = quantity_spans(doc, spans, question)
+        groups.append([(doc, start, text) for start, _, text in spans])
     passages = [
         item for level in zip_longest(*groups) for item in level if item is not None
-    ][:_NEWS_RANK_LIMIT]
+    ]
+    if checks:
+        # Give direct matches a place even late in a long article.
+        passages = [item for item in passages if matching_quantities(checks, item[2])]
+        passages.sort(key=lambda item: -len(matching_quantities(checks, item[2])))
+        question += (
+            "\nChọn ít đoạn nhất đủ trả lời từng ý: "
+            + ", ".join(TARGET_LABELS[key] for key in checks)
+            + ". Đọc nội dung excerpt, không dựa riêng vào title. Ưu tiên đoạn nêu đủ "
+            "các ý cùng sự kiện. Phân biệt số liệu đã thực hiện với kế hoạch tương lai. "
+            "Bỏ qua đoạn chỉ có số liệu khác. Nếu thiếu một ý vẫn chọn đoạn cho ý còn lại."
+        )
+    passages = passages[:_NEWS_RANK_LIMIT]
     if not passages:
         return {}, "no_passages"
+    if checks and len(passages) == 1 and len(checks) == 1:
+        doc, start, _ = passages[0]
+        return {doc.id: (start,)}, "single_candidate"
     slots = {f"p{i}": item for i, item in enumerate(passages, start=1)}
     candidates = [
-        {"id": slot, "title": doc.title, "excerpt": text[:2200],
+        {"id": slot, "title": doc.title[:300], "excerpt": text[:1200 if checks else 2200],
          "published_at": (doc.published_at or doc.available_at).isoformat()}
         for slot, (doc, _, text) in slots.items()
     ]
@@ -306,7 +330,19 @@ async def prepare_semantic_news_ranker(
         ranked = list(dict.fromkeys(slot for slot in ranked_ids if slot in slots))
         ids = [slots[slot].id for slot in ranked]
         quote_offsets = {}
-        if hybrid_spans is not None:
+        checks = quantity_checks(query.question) if (
+            ids and not query.compare_previous and not coverage_requirements(query.question)
+        ) else {}
+        if checks:
+            quote_offsets, status = await _rank_quote_offsets(
+                [slots[slot] for slot in ranked], gateway, user_id=user_id,
+                question=query.question, checks=checks,
+            )
+            trace.update(quote_ranking_status=status, quote_offsets=quote_offsets,
+                         quantity_targets=list(checks))
+            if status == "unavailable":
+                warnings.append("news_semantic_quote_ranking_unavailable")
+        elif hybrid_spans is not None:
             quote_offsets = {key: passage_offsets[key] for key in ids if key in passage_offsets}
             # A title can repeat the question while the explanation is several
             # sentences further down. Select only immutable sentence IDs.
