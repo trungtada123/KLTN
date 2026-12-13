@@ -80,7 +80,7 @@ if($Action -eq 'setup'){
  }
  Invoke-DemoDocker load -i "$dir/minio.tar"
  Invoke-DemoCompose build api frontend financial-etl admin-web
- Invoke-DemoCompose build news-sync
+ Invoke-DemoDocker build --build-arg "BASE_IMAGE=$Project-backend" -t "$Project-news-sync" -f infra/docker/news-sync/Dockerfile .
  Invoke-DemoCompose up -d --wait postgres
  $v=Invoke-DemoCompose exec -T postgres psql -U finagent -Atc "select to_regclass('public.alembic_version')"
  if(!$v){Invoke-DemoCompose run --rm --no-deps market-init alembic upgrade 0025_portfolio_ai_consent}
