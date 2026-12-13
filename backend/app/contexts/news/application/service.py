@@ -33,7 +33,9 @@ from app.contexts.news.application.focus_matching import (
     scoped_topic_passages,
     subject_match,
 )
-from app.contexts.news.application.planner import query_news_focus
+from app.contexts.news.application.planner import (
+    mentioned_quarters, news_saved_reporting_quarter, query_news_focus,
+)
 from app.contexts.news.application.ports import NewsRanker
 from app.contexts.news.application.research_intent import query_news_intent
 from app.contexts.news.domain.models import NewsClaim, NewsDocument, NewsEvidence, NewsQuery
@@ -386,6 +388,52 @@ def _short_article_context(
     return grouped if len(grouped) <= limit else []
 
 
+def _direct_evidence(document, query, spans):
+    """Prefer a sentence answering the question over a generic passage about the event."""
+    question = _fold(query.question).replace("đ", "d")
+    quarter = news_saved_reporting_quarter(query.question)
+    if quarter:
+        target = (quarter[1].month // 3, quarter[1].year)
+        periods = {s[0]: set(mentioned_quarters(s[2])) for s in spans}
+        explicit = [s for s in spans if periods[s[0]] == {target}]
+        # Do not carry a later period's figures into a question about an earlier one.
+        same_title = set(mentioned_quarters(document.title)) == {target}
+        contextual = [
+            s for s in spans if same_title and not periods[s[0]]
+            and not re.search(r"\bquy\s+(?:[1-4]|[iv]+|truoc|sau|tiep)\b", _fold(s[2]))
+        ]
+        spans = explicit + contextual
+        terms = re.findall(r"\b(?:ban giao|san luong|ban duoc|tieu thu|doanh thu|loi nhuan)\b", question)
+        if len(terms) == 1:
+            def matches(span):
+                text = _fold(span[2]).replace("đ", "d")
+                text = re.sub(r"\bquy\s*(?:[1-4]|[iv]+)\s*(?:nam|[/–-])?\s*20\d{2}\b", "", text)
+                return terms[0] in text and re.search(r"\d", text)
+
+            direct = [s for s in explicit if matches(s)] or [s for s in contextual if matches(s)]
+            if direct:
+                return direct
+            # A question asking for a figure needs a metric, not a different
+            # amount from the same quarterly announcement.
+            if "bao nhieu" in question:
+                return []
+    action = re.search(
+        r"\b(gioi thieu|ra mat|trinh lang|cong bo) (?:nhung |cac )?"
+        r"(?:gi|(?:san pham|giai phap|nen tang|cong nghe) nao)\b", question,
+    )
+    if action:
+        direct = [
+            s for s in spans if action[1] in _fold(s[2]).replace("đ", "d")
+            and (not query.tickers or any(
+                passage_matches_ticker(document, s[2], ticker, query.question)
+                for ticker in query.tickers
+            ))
+        ]
+        if direct:
+            return direct
+    return spans
+
+
 def _select_quotes(
     document: NewsDocument,
     query: NewsQuery,
@@ -495,6 +543,12 @@ def _select_quotes(
         spans = [span for span in spans if target_matches.get(span[0])]
     if details == ("category",) and not requirements:
         spans = [span for span in spans if "category" in detail_matches.get(span[0], ())]
+    if (
+        not (requirements or quantities or focus.verification or query.compare_previous)
+        and details in ((), ("amount",))
+        and document.event_status not in {"cancelled", "retracted"}
+    ):
+        spans = _direct_evidence(document, query, spans)
     if not spans:
         return []
     if quantities and document.event_status not in {"cancelled", "retracted"}:

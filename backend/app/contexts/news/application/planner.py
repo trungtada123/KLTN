@@ -60,6 +60,8 @@ for _ticker, _name in _TICKER_NAMES.items():
     _COMPANY_ALIASES[_slug(_name)] = _ticker
 _COMPANY_ALIASES.update(
     {
+        "vietjet": "VJC",
+        "vietjetair": "VJC",
         "fpt corp": "FPT",
         "vien thong fpt": "FOX",
         "fpt digital retail": "FRT",
@@ -376,6 +378,12 @@ def _extract_entities(
         (ticker, span.start(), span.end())
         for ticker, pattern in _COMPANY_ALIAS_PATTERNS
         for span in pattern.finditer(issuer_text)
+        if not (
+            ticker == "VJC" and (
+                re.search(r"\bthai\s+$", issuer_text[:span.start()])
+                or re.match(r"\s+thai(?: lan)?\b", issuer_text[span.end():])
+            )
+        )
     ]
 
     def inside_other_issuer(ticker: str, start: int, end: int) -> bool:
@@ -758,9 +766,17 @@ def _date_bounds(
         end_local = datetime.combine(this_monday, time.min, tzinfo=VIETNAM_TZ)
         return start_local.astimezone(UTC), min(end_local.astimezone(UTC), as_of), True
 
-    if reporting_quarter := news_saved_reporting_quarter(question):
+    if not period_text and (reporting_quarter := news_saved_reporting_quarter(question)):
         start_local = datetime.combine(reporting_quarter[0], time.min, tzinfo=VIETNAM_TZ)
         return min(start_local.astimezone(UTC), as_of), as_of, True
+    if (
+        not period_text and len(quarters := mentioned_quarters(question)) == 1
+        and _PUBLICATION_CUTOFF.search(_slug(question))
+    ):
+        quarter, year = quarters[0]
+        start = datetime(year, quarter * 3 - 2, 1, tzinfo=VIETNAM_TZ)
+        end = datetime(year + (quarter == 4), quarter * 3 % 12 + 1, 1, tzinfo=VIETNAM_TZ)
+        return min(start.astimezone(UTC), as_of), min(end.astimezone(UTC), as_of), True
     if period_text:
         # Unknown explicit period values stay bounded to the default lane but are
         # marked explicit, so retrieval cannot widen a user-selected filter.
@@ -807,6 +823,26 @@ _SAVED_NEWS_PHRASES = (
     r"\b(?:da luu|duoc luu|trong kho(?: tin)?|kho tin|thu vien(?: tin)?|"
     r"saved(?: only)?|stored(?: only)?)\b"
 )
+_QUARTER_LABEL = re.compile(
+    r"\bquy\s*([1-4]|iv|iii|ii|i)\s*(?:[/–-]\s*|nam\s+)?(20\d{2})\b"
+)
+_BUSINESS_METRIC = re.compile(
+    r"\b(?:ban giao|tieu thu|san luong|ban duoc|doanh thu|loi nhuan|ket qua kinh doanh)\b"
+)
+_PUBLICATION_CUTOFF = re.compile(
+    r"\b(?:tinh den|cho den|truoc ngay|den het|dang tai|xuat ban|phat hanh|"
+    r"(?:dang|cong bo|cap nhat) (?:vao |trong )?(?:quy|thang|ngay)|"
+    r"(?:bai bao|tin tuc|tin) (?:trong |cua )?quy)\b"
+)
+
+
+def mentioned_quarters(text: str) -> list[tuple[int, int]]:
+    return [
+        (int(label) if label.isdecimal() else ("i", "ii", "iii", "iv").index(label) + 1, int(year))
+        for label, year in _QUARTER_LABEL.findall(_fold(text))
+    ]
+
+
 _SAVED_REPORTING_QUARTER = re.compile(
     r"\b(?:ket qua(?: kinh doanh)?|bao cao(?: tai chinh)?|bctc|doanh thu|loi nhuan)"
     r"\s+(?:cua\s+)?quy\s+([1-4]|iv|iii|ii|i)\s*(?:[/–-]\s*|nam\s+)?(20\d{2})\b"
@@ -907,14 +943,17 @@ def web_news_before_saved_restriction(question: str) -> tuple[str, ...]:
 def news_saved_reporting_quarter(question: str) -> tuple[date, date] | None:
     """A reporting quarter may be discussed in a story published after it closes."""
     folded = _fold(question)
-    if not re.search(_SAVED_NEWS_PHRASES, _slug(question)) or explicit_web_news_requested(question):
+    slug = _slug(question)
+    periods = mentioned_quarters(question)
+    if (
+        len(periods) != 1 or _PUBLICATION_CUTOFF.search(slug)
+        or _NEWS_PUBLICATION_FRAMING.search(slug) or _NEWS_UPDATE_FRAMING.search(slug)
+    ):
         return None
-    match = _SAVED_REPORTING_QUARTER.search(folded)
-    if not match:
+    saved = re.search(_SAVED_NEWS_PHRASES, slug) and _SAVED_REPORTING_QUARTER.search(folded)
+    if not (_BUSINESS_METRIC.search(slug) or saved):
         return None
-    label, year_text = match.groups()
-    quarter = int(label) if label.isdecimal() else ("i", "ii", "iii", "iv").index(label) + 1
-    year = int(year_text)
+    quarter, year = periods[0]
     month = quarter * 3
     return date(year, month - 2, 1), date(year, month, calendar.monthrange(year, month)[1])
 

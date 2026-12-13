@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
+from app.contexts.news.application.planner import resolve_tickers
 from app.contexts.news.domain.models import NewsQuery, content_sha256
 from app.contexts.news.infrastructure.artifacts import sha256_json, utc
 from app.contexts.news.infrastructure.models import NewsDocumentRecord as News
@@ -331,6 +332,11 @@ class HybridArchive(SqlAlchemyNewsRepository):
             if event and _required_time(event.known_at) > query.as_of:
                 event = None
             doc = _metadata(self.session, source, news, event)
+            # Derive missing issuer metadata from the frozen headline only. Never
+            # rewrite the hashed annotations, or override an existing issuer.
+            if ticker_filter and not doc.tickers:
+                doc = replace(doc, tickers=tuple(resolve_tickers(doc.title)))
+                matches = bool(doc.tickers)
             # A status asserted about another issuer cannot supersede this one.
             if _status_outside_issuer(doc, query):
                 doc = replace(
@@ -459,7 +465,10 @@ class HybridArchive(SqlAlchemyNewsRepository):
                     for column in Source.__table__.columns
                 }
             )
-            documents[source.id] = self._document_from_rows(record, news, event)
+            document = self._document_from_rows(record, news, event)
+            if not document.tickers and (inferred := resolve_tickers(document.title)):
+                document = document.model_copy(update={"tickers": inferred})
+            documents[source.id] = document
         del registry
         return [documents[key] for key in ids]
 
@@ -470,6 +479,10 @@ def _terms(query):
         [*focus.required_phrases, *focus.amount_literals, *focus.event_anchors] if focus else []
     )
     terms = _tokens(" ".join(phrases)) + sorted(_query_terms(query))
+    # Ticker-only planner keywords can erase the event from full-text search.
+    # Recover literal terms within the already filtered issuer snapshot.
+    if not terms and query.tickers and not query.unverified_hints and not query.topics:
+        terms.extend(sorted(_query_terms(query.model_copy(update={"keywords": []}))))
     terms.extend(t for t in _tokens(query.question) if t.isdigit())
     terms.extend(_tokens(" ".join([*query.topics, *query.tickers])))
     return list(dict.fromkeys(t for t in terms if len(t) <= 64))[:48]

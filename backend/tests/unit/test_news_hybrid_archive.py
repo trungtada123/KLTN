@@ -222,3 +222,78 @@ def test_empty_snapshot_stays_empty_and_unicode_offsets_survive_hydration(archiv
     selected = archive.hydrate(full, [saved.id], sources={saved.id: saved.text})[0]
     offset = saved.text.index("Đà Nẵng")
     assert selected.text[offset : offset + 7] == "Đà Nẵng"
+
+
+def test_untagged_issuer_from_headline_preserves_snapshot(archive):
+    from app.contexts.news.application.planner import resolve_tickers
+
+    title = "Vietjet mở đường bay mới"
+    assert resolve_tickers(title) == ["VJC"]
+    assert "VJC" not in resolve_tickers("Thai Vietjet Air mở đường bay mới")
+    assert "VIC" not in resolve_tickers("VinFast bàn giao xe")
+    old = doc("missing", body=title).model_copy(update={"title": title, "tickers": []})
+    explicit = doc("other", ticker="HPG").model_copy(update={"title": title})
+    archive.save_documents([old, explicit])
+    sid = archive.freeze_snapshot(NOW)
+    q = question(tickers=["VJC"], question="Vietjet mở đường bay nào?")
+    assert [item.id for item in archive.candidates(q, sid)] == ["missing"]
+    by_event = q.model_copy(update={"keywords": ["vjc"], "question": "Vietjet mở đường bay nào?"})
+    assert archive.lexical(by_event, sid) == ["missing"]
+    assert archive.hydrate(sid, ["missing"], sources={})[0].tickers == ["VJC"]
+    assert archive.freeze_snapshot(NOW) == sid
+    assert not next(d for d in archive.load_documents(sid) if d.id == "missing").tickers
+
+
+def test_quarterly_metric_versus_publication_date():
+    from app.contexts.news.application.planner import news_saved_reporting_quarter as period
+
+    for prompt in ("Quý III năm 2026 hãng bàn giao bao nhiêu xe?", "Sản lượng quý 3/2026?"):
+        start, end = period(prompt)
+        assert (start.isoformat(), end.isoformat()) == ("2026-07-01", "2026-09-30")
+    for prompt in (
+        "Tin đăng trong quý III/2026 về sản lượng",
+        "Bài công bố quý 3/2026 về doanh thu",
+        "Tính đến cuối quý III/2026 bàn giao bao nhiêu?",
+        "So sánh sản lượng quý II/2026 và quý III/2026",
+    ):
+        assert period(prompt) is None
+
+
+def test_metric_and_action_displace_unrelated_ranked_offsets():
+    from app.contexts.news.application.service import _select_quotes
+
+    for prompt, lead, answer in (
+        ("Quý III năm 2026 hãng bàn giao bao nhiêu xe?",
+         "Quý II/2026, hãng bàn giao 600 xe.", "Quý III/2026, hãng bàn giao 850 xe."),
+        ("FPT giới thiệu gì tại diễn đàn?", "Diễn đàn thúc đẩy hợp tác.",
+         "FPT giới thiệu hệ thống quản lý văn bản điện tử."),
+    ):
+        article = doc("article", body=lead + " " + answer)
+        q = question(question=prompt, tickers=["FPT"] if "FPT" in prompt else [])
+        spans = _select_quotes(article, q, limit=1, semantic_offsets=(0,))
+        assert spans and spans[0][2] == answer
+        assert article.text[spans[0][0]:spans[0][1]] == answer
+
+
+def test_quarter_window_obeys_publication_and_knowledge_cutoffs():
+    from datetime import UTC, datetime
+
+    from app.contexts.news.application.planner import _date_bounds
+
+    now = datetime(2026, 12, 13, tzinfo=UTC)
+    end = datetime(2026, 9, 30, 17, tzinfo=UTC)
+    q = "Quý III năm 2026, hãng bàn giao bao nhiêu xe?"
+    assert _date_bounds(q, None, now)[1] == now
+    assert _date_bounds(q, None, end)[1] == end
+    assert _date_bounds("Tin đăng trong quý 3/2026 về sản lượng", None, now)[1] == end
+    assert _date_bounds("Tính đến cuối quý III/2026 bàn giao bao nhiêu?", None, now)[1] == end
+
+
+def test_late_quarterly_article_cannot_substitute_revenue_for_deliveries():
+    from app.contexts.news.application.service import _select_quotes
+
+    q = question(question="Quý III năm 2026 hãng bàn giao bao nhiêu xe?", tickers=[])
+    article = doc("other-metric", body=(
+        "Quý III/2026, doanh thu đạt 200 tỷ đồng. Quý II/2026 hãng bàn giao 600 xe."
+    ))
+    assert not _select_quotes(article, q, semantic_offsets=(0,))
