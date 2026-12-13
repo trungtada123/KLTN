@@ -1979,6 +1979,17 @@ async def execute_owned_ai_query(
                     synthesis is None and not verified_narrative and close_fallback is None and not market_empty_verified
                     and not _complete_financial_archive_lookup(plan, sections, independent_request)
                 ):
+                    if (
+                        warning == "query_synthesis_unavailable" and complete
+                        and not skipped_requests and len(plan.services) > 1
+                        and all(s["status"] == "complete" and s["answer"].strip() for s in sections)
+                    ):
+                        # Completion of the tasks does not prove cross-source synthesis.
+                        base["warnings"].append("query_sections_preserved")
+                        base["answer"] += (
+                            "\n\nCác phần trên là kết quả riêng của từng nhánh. "
+                            "Hệ thống chưa tổng hợp được câu trả lời chung."
+                        )
                     base["status"] = "partial"
             if synthesis is None and market_conclusion:
                 sections[0]["market_query"]["conclusion"] = market_conclusion

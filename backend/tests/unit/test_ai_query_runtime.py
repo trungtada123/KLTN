@@ -1098,6 +1098,7 @@ def test_explicit_close_and_saved_news_keep_independent_dates_during_provider_ou
 
 
 @pytest.mark.parametrize("services, failure, archive_form", [
+    (("market", "news", "financial"), "editor_outage", None),
     (("market", "news"), "none", None),
     (("financial", "market"), "none", None),
     (("news", "financial"), "none", None),
@@ -1124,6 +1125,8 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(
 
     browser, market, _ = client
     settings = query.get_settings().model_copy(update={"query_mixed_financial_enabled": True})
+    if failure == "editor_outage":
+        settings = settings.model_copy(update={"query_synthesis_enabled": True})
     monkeypatch.setattr(query, "get_settings", lambda: settings)
     report = SimpleNamespace(
         enabled=True, unified_chat_enabled=True, ai_dialogue_enabled=False, _exact=None,
@@ -1196,6 +1199,11 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(
         return result
 
     monkeypatch.setattr(runtime, "interpret_question", interpret)
+    if failure == "editor_outage":
+        async def no_editor(*args, **kwargs):
+            return None, "query_synthesis_unavailable"
+
+        monkeypatch.setattr(runtime, "synthesize_answer", no_editor)
     monkeypatch.setattr(market, "execute", execute_market)
     monkeypatch.setattr(runtime, "FinancialTaskExecutor", make_financial)
     monkeypatch.setattr(news_query, "answer_news_request", find_news)
@@ -1211,7 +1219,11 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(
         assert "ai_query_planner_fallback" in result["warnings"] and handled["market"] == "quote"
     if failure == "finance_unplanned":
         assert sections["financial"]["source_status"] == "not_queried"
+    if failure == "editor_outage":
+        assert "query_sections_preserved" in result["warnings"]
+        assert all(s["answer"] in result["answer"] for s in sections.values())
     if failure == "news_outage":
+        assert "query_sections_preserved" not in result["warnings"]
         assert sections["news"]["status"] == "unavailable"
     if failure == "finance_missing":
         assert sections["financial"]["status"] == "source_limited"
