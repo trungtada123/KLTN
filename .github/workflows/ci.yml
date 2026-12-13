@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, khoa-luan-1, khoa-luan-2]
+    branches: [main, khoa-luan-1, khoa-luan-2, integration/astrofi-bctc-news-market]
 
 jobs:
   structure:

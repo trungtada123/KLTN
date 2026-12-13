@@ -1,5 +1,7 @@
 # Astro Fi
 
+[Chạy bản demo tích hợp trên Windows](docs/installation/AI_SETUP_GUIDE.md) · [Prompt cài đặt cho AI](docs/installation/PROMPT_FOR_AI.md)
+
 ## Dự án làm gì
 
 Astro Fi là hệ thống hỏi đáp về chứng khoán Việt Nam. Chat dùng dữ liệu giá SSI, tin đã lưu hoặc tìm trên web, và báo cáo tài chính để trả lời kèm nguồn. Người dùng có thể kiểm tra phiên giao dịch, mở bài báo gốc hoặc xem đúng trang PDF. Web và Telegram hỗ trợ xem danh mục SSI Cash sau khi người dùng liên kết tài khoản và xác thực.

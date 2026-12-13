@@ -1,0 +1,18 @@
+# Offline market history; Gemini and News discovery still use the network.
+services:
+  api:
+    environment:
+      QUERY_ROUTER_MODE: ai
+      MARKET_QUERY_ENGINE: text_to_sql
+      FINANCIAL_REPORTS_AI_DIALOGUE_ENABLED: "true"
+      LLM_ENABLED: "true"
+      NEWS_ENABLED: "true"
+      NEWS_SEARXNG_URL: http://searxng:8080
+      BCTC_R2_QDRANT_ENDPOINT: http://financial-qdrant:6333
+  financial-qdrant:
+    image: qdrant/qdrant:v1.20.3
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes: [financial_vectors:/qdrant/storage]
+volumes:
+  financial_vectors:
