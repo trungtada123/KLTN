@@ -114,7 +114,7 @@ from app.integrations import financial_ai_dialogue
 from app.integrations.financial_query_tasks import FinancialTaskExecutor, lookup_composition_facts
 from app.integrations.financial_report_selection import fold as fold_financial_text
 from app.integrations.financial_report_selection import has_requested_scope
-from app.integrations.financial_reports import ReportError
+from app.integrations.financial_reports import ReportError, financial_stage
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -176,17 +176,19 @@ async def _write_financial_lookup(reports, task, section, dialogue, deadline):
         if remaining <= 0:
             raise TimeoutError
         async with asyncio.timeout(remaining):
-            passages = await asyncio.to_thread(
-                reports._registered_passages, {"document_id": proof["document_id"]},
-                proof, task.interpreted_question,
-            )
+            with financial_stage("retrieve_passages"):
+                passages = await asyncio.to_thread(
+                    reports._registered_passages, {"document_id": proof["document_id"]},
+                    proof, task.interpreted_question,
+                )
             if passages:
                 report_progress("financial", "running", "AI đang diễn đạt từ ô nguồn đã kiểm")
-                answer = await asyncio.to_thread(
-                    financial_ai_dialogue.write_answer, reports.settings,
-                    dialogue, facts, passages,
-                    timeout=min(remaining, max(0.01, deadline - time.monotonic())),
-                )
+                with financial_stage("compose_lookup"):
+                    answer = await asyncio.to_thread(
+                        financial_ai_dialogue.write_answer, reports.settings,
+                        dialogue, facts, passages,
+                        timeout=min(remaining, max(0.01, deadline - time.monotonic())),
+                    )
             else:
                 answer = None
     except (

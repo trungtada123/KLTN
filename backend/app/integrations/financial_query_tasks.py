@@ -88,7 +88,7 @@ from app.integrations.financial_report_selection import (
     select_report,
 )
 from app.integrations.financial_reported_comparison import answer_reported_comparison_bases
-from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
+from app.integrations.financial_reports import FinancialReports, ReportError, financial_stage, report_wait
 
 _LOCKS: WeakKeyDictionary = WeakKeyDictionary()
 _LOCKS_GUARD = Lock()
@@ -1285,6 +1285,35 @@ def _partial_numeric(task, inputs, explanation, warning):
     return _result(task, status, explanation, warnings=warnings, financial_stop=stop, **financial)
 
 
+def _balance_equity_total(task, candidates, question):
+    """Disambiguate a balance-sheet total and its identically labelled subtotal."""
+    constraints = task.constraints
+    names = {"von chu so huu", "tong von chu so huu", "nguon von chu so huu"}
+    if (
+        len(candidates) != 2 or len(task.metrics) != 1
+        or constraints.row_code or constraints.section_ref or constraints.exclude
+        or not metric_names(task.metrics[0]) & names
+        or re.search(r"\b(?:400|410)\b", question or task.interpreted_question)
+    ):
+        return candidates
+    by_code = {row.get("code"): row for row in candidates}
+    if set(by_code) != {"400", "410"}:
+        return candidates
+    total, subtotal = by_code["400"], by_code["410"]
+    shared = ("heading", "day", "scope", "unit", "page", "table_id", "col")
+    if (
+        all(total.get(key) not in (None, "") and total[key] == subtotal.get(key) for key in shared)
+        and "bang can doi ke toan" in _fold(total["heading"])
+        and all(metric_names(row.get("label", "")) & names for row in candidates)
+        and all(isinstance(row.get("row"), int) and row.get("source_id") for row in candidates)
+        and total["row"] < subtotal["row"] and total["source_id"] != subtotal["source_id"]
+        and _source_amount(total.get("quote")) is not None
+        and _source_amount(total["quote"]) == _source_amount(subtotal.get("quote"))
+    ):
+        return [total]
+    return candidates
+
+
 class FinancialTaskExecutor:
     def __init__(
         self, reports: FinancialReports, owner: str, deadline: float, *, as_of: date | None = None,
@@ -1377,9 +1406,10 @@ class FinancialTaskExecutor:
             latest_lookup = _undated_latest_lookup(task)
             if latest_lookup and (len(task.metrics) == 1 or not task.metrics and task.constraints.row_code):
                 return self._lookup_latest(task, limit, stopped, inputs)
-            document, reason = _bind_document(
-                self.reports, task, self.original_question, as_of=self.as_of,
-            )
+            with financial_stage("bind_document"):
+                document, reason = _bind_document(
+                    self.reports, task, self.original_question, as_of=self.as_of,
+                )
             if document is None:
                 if (
                     reason in {
@@ -1798,16 +1828,19 @@ class FinancialTaskExecutor:
                 financial_stop="insufficient_evidence", warnings=["inventory_collateral_source_unverified"],
             )
         if task.time_scope.date or task.time_scope.start:
-            entry = _registered_entry(self.reports, document)
-            rows = _candidate_rows(self.reports, task, document, entry or {})
-            resolved = task if exact_operand else _reconcile_printed_metric(
-                task, self.original_question, rows,
-            )
-            use_printed_names = exact_operand or resolved is not task or bool(
-                resolved.constraints.section_ref,
-            )
-            task = resolved
-            candidates = preferred_candidates(task, rows, printed_names=use_printed_names)
+            with financial_stage("select_cells"):
+                entry = _registered_entry(self.reports, document)
+                rows = _candidate_rows(self.reports, task, document, entry or {})
+                resolved = task if exact_operand else _reconcile_printed_metric(
+                    task, self.original_question, rows,
+                )
+                use_printed_names = exact_operand or resolved is not task or bool(
+                    resolved.constraints.section_ref,
+                )
+                task = resolved
+                candidates = preferred_candidates(task, rows, printed_names=use_printed_names)
+                if not exact_operand:
+                    candidates = _balance_equity_total(task, candidates, self.original_question)
             if (
                 not exact_operand and not candidates and len(task.metrics) == 1
                 and "vay ngan han" in metric_names(task.metrics[0])

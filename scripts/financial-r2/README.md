@@ -56,6 +56,8 @@ Nếu chạy luân phiên trên cổng mặc định, dừng đúng bản đang 
 
 Mở `http://127.0.0.1:5173/chat`, hoặc cổng `frontend_port` đã đặt. Launcher ở gốc chạy migration cho DB đã cấu hình và bật BCTC mặc định. Dùng `-DisableFinancialReports` trong ca chỉ chạy Thị trường/Tin tức. Khi DB đã đúng revision, `scripts/financial-r2/Start.ps1` cũng có thể khởi động trực tiếp web và API. Mặc định worker nạp model khi có câu hỏi BCTC đầu tiên. Có thể đặt `prewarm: true` trong `machine.json` khi máy có đủ bộ nhớ. Health check xác nhận web gọi được API. Câu hỏi có dữ liệu thật giúp kiểm tra Gemini và worker.
 
+Trước khi đo với worker đã nạp mô hình, chạy `./scripts/financial-r2/Test-Ready.ps1 -ApiPort 8000 -MinimumDocuments 5` từ thư mục gốc cho bộ demo 5 PDF. Dùng cổng API và số tài liệu tương ứng nếu cấu hình khác. Lệnh chỉ đọc danh mục và đợi worker, không gửi câu hỏi. Nếu chạy trực tiếp qua ASGI, cần khởi chạy vòng đời ứng dụng hoặc gọi `reports.prewarm()` trên chính đối tượng phục vụ rồi kiểm tra `reports.catalog()["worker_startup"]`. Đo riêng lần khởi động nguội. Giữ nguyên giới hạn xử lý, ghi riêng lỗi giới hạn lượt gọi và lỗi trả lời.
+
 Để dùng tìm tin mới trên máy này, khởi động thêm helper riêng (đã cài):
 
 ```powershell

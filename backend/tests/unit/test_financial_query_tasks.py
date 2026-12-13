@@ -2285,3 +2285,41 @@ async def test_period_comparison_uses_only_compatible_verified_report_cells(
     else:
         assert result["status"] == "partial"
         assert "calculation" not in result
+
+
+def test_equity_total_only_for_the_same_verified_balance_column():
+    from app.integrations.financial_query_tasks import _balance_equity_total
+
+    request = task(metrics=["Vốn chủ sở hữu"], constraints={"scope": "separate"})
+    total = dict(
+        heading="BẢNG CÂN ĐỐI KẾ TOÁN", label="VỐN CHỦ SỞ HỮU", day="2025-06-30",
+        unit="vnd", scope="separate", page=8, table_id="a", col=4, row=3, code="400",
+        source_id="t1", quote="100.000",
+    )
+    sub = dict(total, code="410", source_id="t2", row=4)
+    assert _balance_equity_total(request, [sub, total], "Vốn chủ sở hữu?") == [total]
+    assert len(_balance_equity_total(request, [sub, total], "Xem mã 410")) == 2
+    for change in (
+        dict(unit="usd"), dict(quote="99.000"), dict(col=2), dict(day="2024-06-30"),
+        dict(table_id="b"), dict(scope="consolidated"), dict(label="Vốn góp"), dict(row=1),
+    ):
+        assert len(_balance_equity_total(request, [dict(sub, **change), total], "")) == 2
+
+
+@pytest.mark.asyncio
+async def test_matching_total_is_published_without_worker_and_rechecks_pdf():
+    reports = Reports()
+    scope = dict(
+        duration_months=None, statement="statement_of_financial_position",
+        heading="Bảng cân đối kế toán riêng", label="Vốn chủ sở hữu",
+    )
+    rows = [cell("total", code="400", row=3, **scope), cell("sub", code="410", row=4, **scope)]
+    reports._exact.documents[reports.document["document_id"]].update(rows=rows, duration_rows=[])
+    reports.answer_registered_cell = lambda owner, document, source_id, **kw: reports.public(source_id)
+    result = await executor(reports)(task(
+        metrics=["Vốn chủ sở hữu"], time_scope={"kind": "date", "date": "2025-06-30"},
+        constraints={"scope": "separate"}, interpreted_question="Vốn chủ sở hữu là bao nhiêu?",
+    ), {})
+    assert result["status"] == "complete"
+    assert result["verified_numeric"]["source_id"] == "total"
+    assert not reports.calls and reports._exact.pdf_reads > 0

@@ -125,6 +125,21 @@ _WORKER_PROGRESS = {
 }
 
 
+@contextmanager
+def financial_stage(stage: str):
+    """Measure both successful and interrupted calls without logging user data."""
+    started = monotonic()
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        logger.info(
+            "financial_stage=%s elapsed_ms=%.1f completed=%s",
+            stage, (monotonic() - started) * 1000, completed,
+        )
+
+
 class ReportError(Exception):
     def __init__(self, status: int, code: str):
         super().__init__(code)
@@ -759,7 +774,8 @@ class FinancialReports:
             return
         self._set_startup("warming")
         try:
-            self._client = self._factory()
+            with financial_stage("startup"):
+                self._client = self._factory()
             self._generation += 1
         except Exception:
             self._set_startup("unavailable")
@@ -824,7 +840,8 @@ class FinancialReports:
             except OSError:
                 raise unavailable() from None
         try:
-            response = getattr(self._client, method)(*args)
+            with financial_stage(f"worker.{method}"):
+                response = getattr(self._client, method)(*args)
             status, payload = response["http_status"], response["payload"]
             if type(status) is not int or not isinstance(payload, dict):
                 raise ValueError
