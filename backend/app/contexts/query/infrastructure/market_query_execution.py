@@ -108,6 +108,59 @@ def _check_calendar_result(draft: MarketQueryDraft, rows: list[dict], window: tu
                 raise ValueError("Market result dates must stay within the requested calendar window.")
 
 
+_TRADED_SHARES = re.compile(
+    r"\b(?:(?:bao nhieu|so luong) (?:co phieu|cp|don vi)(?: [a-z0-9]{3})? "
+    r"(?:duoc |da )?(?:giao dich|khop lenh)|(?:giao dich|khop lenh) "
+    r"(?:duoc )?bao nhieu (?:co phieu|cp|don vi)|khoi luong (?:giao dich|khop lenh)|"
+    r"trading volume|(?:number of |how many )?shares (?:were )?traded)\b"
+)
+_COUNT_GROUPS = re.compile(
+    r"\b(?:(?:bao nhieu|so|dem) (?:luong )?(?:phien|ngay|ma|lan|lenh|doanh nghiep)|"
+    r"(?:how many|number of) (?:sessions|days|tickers|orders))\b"
+)
+
+
+def _check_traded_shares(question: str, prepared) -> None:
+    """Reject a row count masquerading as volume before model review and execution."""
+    text = fold_price_text(question)
+    if (
+        re.search(r"\b(?:bao nhieu|so luong) (?:lenh khop|giao dich khop lenh)\b", text)
+        and "price_bars" in prepared.referenced_tables
+        and prepared.counted_outputs
+    ):
+        raise ValueError(
+            "Bars are not individual executions. Use a verified trade count if available, "
+            "otherwise report insufficient data."
+        )
+    if _COUNT_GROUPS.search(text) or re.search(
+        r"\b(?:tren (?:san|thi truong|hose|hnx|upcom)|toan (?:san|thi truong))\b", text,
+    ):
+        return
+    shares = _TRADED_SHARES.search(text)
+    turnover = re.search(r"\b(?:gia tri (?:giao dich|khop lenh)|trading value)\b", text)
+    if shares and turnover:
+        return  # These may include calculations with different result units.
+    sources = set(prepared.source_columns)
+    if turnover and "price_bars.volume" in sources and sources.issubset({
+        "price_bars.volume", "price_bars.ts", "price_bars.timeframe", "price_bars.adjustment_type",
+        "price_bars.instrument_id", "instruments.ticker", "instruments.currency",
+    }):
+        raise ValueError("Return trading value in currency, not a volume in shares.")
+    if not shares:
+        return
+    if "price_bars.value" in sources and "price_bars.volume" not in sources:
+        raise ValueError("Return price_bars.volume in shares, not monetary turnover.")
+    if not prepared.counted_outputs or any(
+        name not in prepared.counted_outputs and "price_bars.volume" in lineage
+        for name, lineage in prepared.column_lineage.items()
+    ):
+        return
+    raise ValueError(
+        "A count of records or non-null values is not traded shares. Return price_bars.volume "
+        "in shares at the requested granularity, applying the requested aggregation if needed."
+    )
+
+
 def _check_closing_extreme(question: str, sources: tuple[str, ...]) -> None:
     """Check lineage when the question explicitly asks for a closing-price extreme."""
     normalized = fold_price_text(question)
@@ -118,6 +171,46 @@ def _check_closing_extreme(question: str, sources: tuple[str, ...]) -> None:
             "The requested highest or lowest closing price must use price_bars.close for the extreme "
             "price, its trading date and all derived changes. Do not substitute the intraday high or low."
         )
+
+
+def _label_daily_close(result, roles, basis):
+    """Only label direct, verified close columns, never a derived measure."""
+    if not roles or roles.get("measure") != "price_bars.close" or not result["rows"]:
+        return
+    if basis not in {"adjusted", "unadjusted"}:
+        return
+    labels = {"metric": "Giá đóng cửa đã điều chỉnh" if basis == "adjusted" else "Giá đóng cửa gốc",
+              "timeframe": "Khung thời gian", "adjustment": "Cơ sở điều chỉnh giá",
+              "day": "Ngày giao dịch", "currency": "Đơn vị tiền tệ", "ticker": "Mã chứng khoán"}
+    columns = {col["name"]: col for col in result["columns"]}
+    for role, label in labels.items():
+        col = columns.get(roles.get(role))
+        if col is not None:
+            col["description"] = label
+    if roles.get("metric") in columns and all(
+        row.get(roles.get("currency")) == "VND" for row in result["rows"]
+    ):
+        columns[roles["metric"]]["unit"] = "đồng/cổ phiếu"
+
+
+def _check_daily_basis(sql, basis):
+    if basis not in {"adjusted", "unadjusted"}:
+        return
+    from sqlglot import exp, parse_one
+
+    # The server has already filtered the projection. Never let a model
+    # silently make it empty by requiring a conflicting price basis.
+    if "adjustment_type" not in sql.lower():
+        return
+    tree = parse_one(sql, read="postgres")
+    names = {"adjustment_type"}
+    # Track aliases through derived tables or CTEs as well as direct filters.
+    for alias in reversed(list(tree.find_all(exp.Alias))):
+        if any(col.name.lower() in names for col in alias.find_all(exp.Column)):
+            names.add(alias.alias.lower())
+    for condition in tree.find_all(exp.Predicate, exp.Where, exp.Having, exp.Join):
+        if any(col.name.lower() in names for col in condition.find_all(exp.Column)):
+            raise ValueError(f"Remove the adjustment_type predicate. Daily history is already scoped to {basis}.")
 
 
 def _repair_feedback(error):
@@ -248,8 +341,10 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
             allow_cross_join=True, allow_lateral=True,
             history_projection=scoped_history if history_projection else None,
         )
+        _check_daily_basis(draft.sql, catalog.get("daily_price_basis"))
         if prepared.output_columns != tuple(column.name for column in draft.columns):
             raise ValueError("SQL columns disagree with the declared result schema")
+        _check_traded_shares(question, prepared)
         if calendar_window and _note_dates(draft.sql) - permitted_literals:
             raise ValueError(
                 "Use the full requested_calendar_window. The server already restricts observations to that "
@@ -408,6 +503,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                           "interpretation": interpretation,
                           "assumptions": assumptions,
                           "verification": "read_only_sql_execution"}
+                _label_daily_close(result, audit.get("same_session_columns"), catalog.get("daily_price_basis"))
                 if calendar_metadata:
                     result["requested_calendar_window"] = calendar_metadata
                 audit.update(status="COMPLETED", phase="completed", rows=rows, rows_sha256=_hash(rows))

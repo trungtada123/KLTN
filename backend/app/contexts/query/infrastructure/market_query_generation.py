@@ -104,6 +104,9 @@ about which row won, invented explanation columns or text telling the user that
 values are equal. Use data categories only when they are part of the question.
 Write interpretation, assumptions and column descriptions in Vietnamese. Keep
 actual SQL identifiers unchanged; units must describe the resulting quantity.
+Shares traded (including "bao nhiêu cổ phiếu được giao dịch") are price_bars.volume,
+not COUNT of bars, trades or non-null prices. Distinguish volume in shares from
+turnover in currency and counts of distinct trading sessions or instruments.
 Apply dimensional analysis to calculated units: a per-share price multiplied
 by a share volume is a monetary amount (instrument currency), not currency
 times shares. A ratio of like units is dimensionless; multiplying that ratio
@@ -196,6 +199,15 @@ def build_market_query_prompt(*, market_question: str, catalog: Mapping,
                "timezone": "Asia/Ho_Chi_Minh",
                "catalog": public}
     instructions = _INSTRUCTIONS
+    basis = catalog.get("daily_price_basis")
+    if basis in {"adjusted", "unadjusted"}:
+        payload["daily_price_basis"] = basis
+        instructions += (
+            f"\nThe server already restricts price_bars to adjustment_type='{basis}'. "
+            "Do not add any filtering condition on adjustment_type. For daily close "
+            "lookups include the actual adjustment_type column. Never apply another "
+            "dividend or split factor. Describe adjusted prices as giá đã điều chỉnh."
+        )
     if endpoint_contract is not None:
         payload["observed_endpoints"] = {
             "tickers": endpoint_contract.candidates,

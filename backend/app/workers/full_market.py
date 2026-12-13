@@ -324,6 +324,31 @@ async def fetch_history(client, ticker, start, end, observed):
     return ordered, quality
 
 
+async def reconcile_history(client, ticker, old, fetched, metrics, start, end, full):
+    """Use one provider basis across the entire published history."""
+    def prices(b):
+        return b.open, b.high, b.low, b.close
+
+    previous = {b.timestamp: prices(b) for b in old if start <= b.timestamp <= end}
+    overlap = {b.timestamp: prices(b) for b in fetched}
+    common = previous.keys() & overlap.keys()
+    changed = any(previous[k] != overlap[k] for k in common)
+    if not full and previous and (changed or not common):
+        # SSI has already adjusted OHLC. Re-fetch, never multiply a second time.
+        fetched, metrics = await fetch_history(client, ticker, start, end, datetime.now(UTC))
+        confirmed = {b.timestamp: prices(b) for b in fetched}
+        if any(confirmed.get(k) != value for k, value in overlap.items()):
+            raise FullMarketSourceError("history_overlap_inconsistent")
+        metrics["full_reload_reason"] = "prices_revised" if changed else "no_overlap"
+        full = True
+    if full and previous:
+        if not previous.keys() <= {b.timestamp for b in fetched}:
+            raise FullMarketSourceError("history_disappeared")
+        if metrics.get("rejected_count") and (changed or metrics.get("full_reload_reason")):
+            raise FullMarketSourceError("incomplete_repricing")
+    return fetched, metrics, full
+
+
 def merge_history(old, new, start):
     merged = {b.timestamp: b for b in old if b.timestamp >= start}
     for bar in new:
@@ -575,16 +600,18 @@ class FullMarketCollector:
                     fetched, metrics = await fetch_history(
                         self.client, ticker, fetch_start, end, datetime.now(UTC)
                     )
-                    metrics["asset_type"] = self.master[ticker].get("asset_type", "UNKNOWN")
-                    observed = datetime.now(UTC)
-                    fetched = [replace(b, available_at=observed) for b in fetched]
                     old = await asyncio.to_thread(
                         store.old_history, self.engine, ticker, state.get("revision_id")
                     )
-                    if full and not fetched and any(
-                        start <= bar.timestamp <= end for bar in old
-                    ):
+                    if getattr(self.settings, "ssi_v3_adjusted_history", False):
+                        fetched, metrics, full = await reconcile_history(
+                            self.client, ticker, old, fetched, metrics, start, end, full
+                        )
+                    elif full and not fetched and any(start <= b.timestamp <= end for b in old):
                         raise FullMarketSourceError("history_disappeared")
+                    metrics["asset_type"] = self.master[ticker].get("asset_type", "UNKNOWN")
+                    observed = datetime.now(UTC)
+                    fetched = [replace(b, available_at=observed) for b in fetched]
                     metrics["checked_from"] = start.date().isoformat()
                     metrics["classification_basis"] = self.master[ticker].get("classification_basis")
                     bars = merge_history(old, fetched, start)

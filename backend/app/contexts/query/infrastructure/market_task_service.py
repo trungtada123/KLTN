@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -51,6 +52,32 @@ _REFRESH_SECONDS = 20
 _MAX_HISTORY_DAYS = 3660
 
 
+def _adjusted(settings):
+    return getattr(settings, "ssi_v3_adjusted_history", False)
+
+
+def _daily_basis(provider, enabled=True):
+    return "adjusted" if enabled and provider == "ssi-fcdata-v3" else "unadjusted"
+
+
+def _wants_raw(task):
+    from app.contexts.market.application.price_request import fold_price_text
+
+    question = task.interpreted_question.split("\n\nNgữ cảnh yêu cầu Market:")[0].casefold()
+    return task.parameters.adjustment == "unadjusted" or bool(re.search(
+        r"\b(?:gia (?:dong cua |mo cua |giao dich |cao nhat |thap nhat )?(?:goc|thuc te|nguyen ban)|"
+        r"(?:chua|khong) dieu chinh|truoc (?:khi |va sau )?dieu chinh|unadjusted|raw price)\b",
+        fold_price_text(question),
+    ))
+
+
+def _no_raw():
+    return {"status": "source_limited", "reason": "original_price_unavailable",
+            "answer": "Chưa xác minh được giá giao dịch gốc "
+                      "cho yêu cầu này. Hãy hỏi riêng từng mã và ngày phiên.", "claims": [],
+            "source_update": {"mode": "stored", "attempted": False}}
+
+
 def _latest_collector_snapshot(db, slug, boundary):
     return db.scalar(
         select(MarketFullSnapshotRecord)
@@ -73,11 +100,11 @@ def _covers_stock_history(manifest, ticker, start, end):
     )
 
 
-def _collector_history(db, boundary, lookup=None):
+def _collector_history(db, boundary, lookup=None, *, adjusted=False):
     full = _latest_collector_snapshot(db, FULL_SNAPSHOT_SLUG, boundary)
     if (
         lookup is None or lookup.metrics != ["price_bars.close"]
-        or lookup.parameters.adjustment == "adjusted" or lookup.parameters.top_n is not None
+        or lookup.parameters.adjustment == ("unadjusted" if adjusted else "adjusted") or lookup.parameters.top_n is not None
         or lookup.constraints.source_mode not in {"auto", "live"}
     ):
         return full, ()
@@ -225,6 +252,14 @@ def _fresh_history_scope(
     ))
     if revision is None:
         return None
+    # Only an exact, single-basis refresh is eligible, including for replay.
+    bases = set(session.scalars(select(PriceBarRecord.adjustment_type).where(
+        PriceBarRecord.revision_id == revision.id,
+        PriceBarRecord.timeframe == "1D",
+    ).distinct()))
+    if len(bases) != 1:
+        return None
+    basis = bases.pop()
     # A universe supplies instrument identities only. Every requested ticker
     # must be present in the exact SSI revision before we let SQL see it.
     universe_id = session.scalar(
@@ -239,7 +274,7 @@ def _fresh_history_scope(
             InstrumentRecord.ticker.in_(tickers),
             PriceBarRecord.revision_id == revision.id,
             PriceBarRecord.timeframe == "1D",
-            PriceBarRecord.adjustment_type == "unadjusted",
+            PriceBarRecord.adjustment_type == basis,
             PriceBarRecord.ts <= boundary,
             PriceBarRecord.available_at <= boundary,
         )
@@ -259,6 +294,7 @@ def _fresh_history_scope(
     return MarketDataScope(
         as_of=boundary,
         providers=(revision.provider,),
+        adjustment_type=basis,
         revision_ids=(revision.id,),
         feature_build_ids=(feature_build_id,) if feature_build_id else (),
         universe_id=universe_id,
@@ -596,6 +632,12 @@ class MarketTaskService:
         deadline=None,
         collector_lookup=None,
     ):
+        from app.workers.market import _protocol
+        if (self.pinned_scope is None and (_adjusted(self.settings) or getattr(self.settings, "ssi_parquet_enabled", False))
+                and _protocol(self.settings) == "v3"
+                and task.quote_kind not in {"minute_close", "matched_trade"}
+                and _wants_raw(task)):
+            return _no_raw()
         if task.operation == "query" or session_range:
             return await self._execute_question(
                 task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
@@ -650,12 +692,12 @@ class MarketTaskService:
                 snapshot_id is None
                 and (collector_enabled or scoped_dated_close)
                 and requested_metric(task)[0] in {"price_bars", "market_features"}
-                and task.parameters.adjustment != "adjusted"
+                and task.parameters.adjustment != ("unadjusted" if _adjusted(self.settings) else "adjusted")
             ):
                 # Heartbeats can temporarily lose their pointer during backfill.
                 # Publication records, rather than worker state, own history.
                 with Session(self.sync_engine) as current:
-                    candidate, tickers = _collector_history(current, as_of or self.now(), task if as_of is None else None)
+                    candidate, tickers = _collector_history(current, as_of or self.now(), task if as_of is None else None, adjusted=_adjusted(self.settings))
                     if candidate is not None:
                         snapshot_id = candidate.snapshot_id
                 if tickers:
@@ -684,7 +726,7 @@ class MarketTaskService:
                             adjustment_type=(
                                 task.parameters.adjustment
                                 if task.parameters.adjustment != "unspecified"
-                                else "unadjusted"
+                                else _daily_basis(_provider(_protocol(self.settings)), _adjusted(self.settings))
                             ),
                         )
                     )
@@ -773,10 +815,10 @@ class MarketTaskService:
                 if snapshot_id is None:
                     lookup = collector_lookup if (
                         as_of is None and not refresh_requested and not session_range and endpoint_contract is None
-                        and task.parameters.adjustment != "adjusted"
+                        and task.parameters.adjustment != ("unadjusted" if _adjusted(self.settings) else "adjusted")
                         and task.constraints.source_mode in {"auto", "live"}
                     ) else None
-                    candidate, tickers = _collector_history(db, boundary, lookup)
+                    candidate, tickers = _collector_history(db, boundary, lookup, adjusted=_adjusted(self.settings))
                     if candidate is not None:
                         snapshot_id = candidate.snapshot_id
                     if tickers:
@@ -791,13 +833,20 @@ class MarketTaskService:
                     scope = load_market_query_scope(db, snapshot_id, as_of=as_of)
                 elif db.get(MarketFullSnapshotRecord, snapshot_id) is not None:
                     scope = resolve_market_scope(db, providers=["ssi-fcdata-v3"], as_of=boundary,
-                                                  snapshot_id=snapshot_id)
+                                                  snapshot_id=snapshot_id,
+                                                  adjustment_type=_daily_basis("ssi-fcdata-v3", _adjusted(self.settings)))
                 else:
                     return {
                         "status": "source_limited", "reason": "snapshot_universe_pin_required",
                         "answer": "Bộ dữ liệu này chưa cố định universe cho Text-to-SQL.",
                         "source_update": {"mode": "historical", "attempted": False},
                     }
+        basis = getattr(scope, "adjustment_type", None) if _adjusted(self.settings) else None
+        if basis == "adjusted" and _wants_raw(task):
+            return _no_raw()
+        if basis and task.parameters.adjustment == "adjusted" and basis != "adjusted":
+            return {"status": "source_limited", "reason": "adjusted_price_unavailable",
+                    "answer": "Nguồn đang chọn chưa có giá đã điều chỉnh."}
         with Session(self.sync_engine) as db:
             schema = db.scalar(text("SELECT current_schema()"))
         projection_limits = {"tickers": tickers} if tickers else {}
@@ -832,7 +881,7 @@ class MarketTaskService:
             exact_task.update(endpoint_contract=endpoint_contract, deadline=deadline)
         try:
             result = await execute_market_query(question=task.interpreted_question,
-                engine=self.async_engine, projections=projections, catalog=build_data_catalog(),
+                engine=self.async_engine, projections=projections, catalog={**build_data_catalog(), "daily_price_basis": basis},
                 calendar_anchor=calendar_anchor, gateway=self.gateway, user_id=user_id, trace=trace,
                 **exact_task)
         except (GeminiUnavailable, GeminiRateLimitError):
@@ -856,6 +905,8 @@ class MarketTaskService:
             "history_as_of": scope.as_of.isoformat(), "observation_as_of":
                 (scope.as_of if explicit_snapshot else boundary).isoformat(),
             "observations_immutable": explicit_snapshot or bool(tickers)}
+        if basis:
+            result["source_context"]["daily_price_basis"] = basis
         if targeted_history:
             result["source_context"].update(
                 history_revision_id=refresh["revision_id"], provider=refresh["provider"],

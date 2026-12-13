@@ -155,6 +155,9 @@ class Settings(BaseSettings):
     telegram_poll_timeout_seconds: int = Field(default=25, ge=1, le=50)
     telegram_query_timeout_seconds: int = Field(default=90, ge=10, le=180)
     telegram_context_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    ssi_parquet_enabled: bool = False
+    ssi_parquet_read_dsn: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    ssi_v3_adjusted_history: bool = False
     ssi_live_enabled: bool = False
     ssi_fcdata_protocol: str = "v3"
     ssi_fcdata_base_url: str = "https://fc-data.ssi.com.vn"

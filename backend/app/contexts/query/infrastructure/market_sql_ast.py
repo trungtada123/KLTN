@@ -107,6 +107,7 @@ class PreparedMarketSql:
     source_columns: tuple[str, ...]
     qualified_sql: str
     same_session_columns: dict[str, str]
+    counted_outputs: tuple[str, ...] = ()
 
 
 def _default_schema() -> dict[str, dict[str, str]]:
@@ -322,10 +323,18 @@ def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[
     query, scope = _lateral_lineage_scope(query) if has_lateral else (query, build_scope(query))
     graph = lineage(None, query, schema=dict(schema), dialect="postgres", scope=scope)
     columns: dict[str, tuple[str, ...]] = {}
+    counted_outputs = []
     for output, root in graph.items():
         sources = set()
         row_count = False
         for node in root.walk():
+            # Follow projected aliases through CTEs. COUNT(volume) has the same
+            # source as SUM(volume), but it measures rows rather than shares.
+            expression = node.expression.unalias()
+            while isinstance(expression, (exp.Cast, exp.Paren)):
+                expression = expression.this
+            if isinstance(expression, exp.Count) and output not in counted_outputs:
+                counted_outputs.append(output)
             if has_lateral and isinstance(node.expression, exp.Placeholder):
                 raise ValueError(f"Market SQL could not trace a source for output {output[:64]!r}")
             if isinstance(node.expression, exp.Table):
@@ -363,7 +372,7 @@ def _output_lineage(query: exp.Expr, schema: Mapping[str, Any], referenced: set[
         columns[output] = tuple(sorted(sources))
     if not any(columns.values()):
         raise ValueError("Selected outputs need source-column lineage")
-    return tuple(outputs), columns
+    return tuple(outputs), columns, tuple(counted_outputs)
 
 
 def _same_session_columns(query: exp.Expr) -> dict[str, str]:
@@ -514,7 +523,9 @@ def prepare_market_sql(
             allow_partial_qualification=False,
             validate_qualify_columns=True,
         )
-        output_columns, column_lineage = _output_lineage(qualified, physical_schema, referenced)
+        output_columns, column_lineage, counted_outputs = _output_lineage(
+            qualified, physical_schema, referenced,
+        )
     except (SqlglotError, RecursionError) as exc:
         message = "Market SQL has invalid or ambiguous columns"
         # Qualification runs on the model tree and public dictionary BEFORE
@@ -565,5 +576,6 @@ def prepare_market_sql(
             sorted({column for columns in column_lineage.values() for column in columns})
         ),
         qualified_sql=qualified_sql,
+        counted_outputs=counted_outputs,
         same_session_columns=_same_session_columns(qualified),
     )

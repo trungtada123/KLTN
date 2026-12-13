@@ -414,3 +414,59 @@ def test_history_pushdown_requires_direct_ticker_constraint(join, predicate, exp
     result = prepare_market_sql(query, projections, schema=schema, history_projection=scoped)
     assert calls == ([expected] if expected else [])
     assert result == prepare_market_sql(query, projections, schema=schema)
+
+
+@pytest.mark.parametrize("expr", ["COUNT(id)", "COUNT(*)", "COUNT(volume)"])
+def test_share_volume_is_not_a_row_count(expr):
+    from app.contexts.query.infrastructure.market_query_execution import _check_traded_shares
+
+    sql = prepare(f"SELECT {expr} AS n FROM price_bars WHERE volume > 0")
+    with pytest.raises(ValueError, match="traded shares"):
+        _check_traded_shares("Hôm qua có bao nhiêu cổ phiếu ABC được giao dịch?", sql)
+    _check_traded_shares("Có bao nhiêu phiên có khối lượng giao dịch dương?", sql)
+
+
+@pytest.mark.parametrize("expr", ["volume", "AVG(volume)", "SUM(volume)", "COUNT(id) AS n, AVG(volume)"])
+def test_volume_aggregates_remain_valid(expr):
+    from app.contexts.query.infrastructure.market_query_execution import _check_traded_shares
+
+    _check_traded_shares("Khối lượng giao dịch trung bình?", prepare(
+        f"SELECT {expr} AS v FROM price_bars"
+    ))
+
+
+def test_share_volume_and_traded_value_are_not_interchangeable():
+    from app.contexts.query.infrastructure.market_query_execution import _check_traded_shares
+
+    schema = {**SCHEMA, "price_bars": {**SCHEMA["price_bars"], "value": "DECIMAL"}}
+    projections = {"price_bars": "SELECT value, volume FROM raw_bars"}
+    value = prepare_market_sql("SELECT value FROM price_bars", projections, schema=schema)
+    volume = prepare_market_sql("SELECT volume FROM price_bars", projections, schema=schema)
+    _check_traded_shares("Giá trị giao dịch?", value)
+    _check_traded_shares("Khối lượng giao dịch?", volume)
+    with pytest.raises(ValueError, match="currency"):
+        _check_traded_shares("Giá trị giao dịch?", volume)
+    with pytest.raises(ValueError, match="monetary"):
+        _check_traded_shares("Khối lượng giao dịch?", value)
+
+
+def test_count_trades_not_price_bars_and_preserve_breadth():
+    from app.contexts.query.infrastructure.market_query_execution import _check_traded_shares
+
+    with pytest.raises(ValueError, match="individual executions"):
+        _check_traded_shares("Có bao nhiêu giao dịch khớp lệnh?", prepare(
+            "SELECT COUNT(id) AS n FROM price_bars"
+        ))
+    _check_traded_shares("Có bao nhiêu cổ phiếu được giao dịch trên sàn?", prepare(
+        "SELECT COUNT(DISTINCT instrument_id) AS n FROM price_bars"
+    ))
+
+
+def test_share_count_cannot_be_hidden_behind_a_cte_alias():
+    from app.contexts.query.infrastructure.market_query_execution import _check_traded_shares
+
+    query = prepare(
+        "WITH x AS (SELECT COUNT(volume) AS n FROM price_bars) SELECT n AS amount FROM x"
+    )
+    with pytest.raises(ValueError, match="traded shares"):
+        _check_traded_shares("Khối lượng giao dịch?", query)

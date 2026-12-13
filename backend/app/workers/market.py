@@ -783,8 +783,12 @@ def _persist_history(
         }
         for ticker in successful_tickers
     ]
+    from app.core.config import get_settings
+
+    v3_adjusted = provider == _V3_PROVIDER and protocol == "v3" and get_settings().ssi_v3_adjusted_history
     source_hash = _content_hash(
         {
+            **({"daily_basis": "adjusted"} if v3_adjusted else {}),
             "provider": provider,
             "protocol": protocol,
             "history_days": history_days,
@@ -862,7 +866,7 @@ def _persist_history(
                     "volume": bar.volume,
                     "value": bar.value,
                     "timezone": "Asia/Ho_Chi_Minh",
-                    "adjustment_type": "unadjusted",
+                    "adjustment_type": "adjusted" if v3_adjusted else "unadjusted",
                     "available_at": bar.available_at,
                 }
                 if bar_id is not None:

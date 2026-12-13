@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from app.contexts.market.application.data_catalog import build_data_catalog
 from app.contexts.news.application.planner import saved_only_news_requested
+from app.contexts.query.infrastructure.ssi_daily_quote import price_plan, read_external_quote, read_quote
 from app.contexts.query.application.answer_synthesis import (
     market_dated_close_conclusion, market_difference_conclusion, market_intraday_conclusion,
     synthesize_answer,
@@ -543,6 +544,8 @@ def render_market_section(
     task, section: dict, currencies: dict | None = None, asset_types: dict | None = None,
     *, original_question: str | None = None,
 ) -> dict:
+    if section.get("reason") in {"original_price_unavailable", "adjusted_price_unavailable"}:
+        return section
     if "market_query" in section:
         table = section["market_query"]
         rows = table.get("rows", [])
@@ -628,6 +631,13 @@ def render_market_section(
     opening_gap = is_opening_gap(task)
     unit = "%" if task.operation == "return" or opening_gap else metadata.get("unit", "")
     label = (metadata.get("aliases") or [metric])[-1]
+    if task.operation == "quote" and task.aggregation == "none" and metric in {
+        "price_bars.open", "price_bars.high", "price_bars.low", "price_bars.close"
+    }:
+        inputs = [row for item in entities.values() for row in (item.get("inputs") or [])]
+        if inputs and all(row.get("timeframe") == "1D" and row.get("adjustment_type") == "adjusted"
+                          for row in inputs):
+            label += " đã điều chỉnh"
     if opening_gap:
         label = "Mức thay đổi lúc mở cửa so với phiên trước"
     if task.operation == "indicator" and task.parameters.period:
@@ -1083,7 +1093,12 @@ async def execute_owned_ai_query(
         )
         scoped_session_range = session_range_plan is not None
         plan = plan or session_range_plan
-        dated_close_plan = (
+        explicit_prices = (
+            price_plan(request, context, market_service)
+            if plan is None and pending is None and not news_replay
+            and getattr(settings, "ssi_parquet_enabled", False) else None
+        )
+        dated_close_plan = explicit_prices or (
             recover_market_dated_close(request.question, context, as_of=request.context.as_of or clock)
             if plan is None and pending is None and not request.options.force_refresh else None
         )
@@ -1375,6 +1390,19 @@ async def execute_owned_ai_query(
                 collector_lookup = bind_collector_comparison(request.question, context, as_of=clock)
 
         async def market(task, dependencies):
+            if explicit_prices is not None and task.task_id == explicit_prices.tasks[0].task_id:
+                report_progress("market", "running", "Đang đối chiếu giá phiên từ SSI Parquet")
+                read_dsn = getattr(settings, "ssi_parquet_read_dsn", None)
+                if read_dsn:
+                    quote = await asyncio.to_thread(
+                        read_external_quote, read_dsn, task, clock, _format_market_money
+                    )
+                else:
+                    quote = read_quote(db, task, clock, _format_market_money)
+                ok = quote["status"] == "complete"
+                report_progress("market", "completed" if ok else "warning",
+                                "Đã đối chiếu giá phiên" if ok else "Chưa xác minh được giá phiên")
+                return {**quote, "task": task.model_dump(mode="json")}
             if recovered_mixed and task.operation == "query":
                 return {
                     "status": "unavailable", "reason": "market_ai_unavailable",
@@ -1961,6 +1989,19 @@ async def execute_owned_ai_query(
                 sections[0]["market_query"]["narrative"] = verified_narrative
             if verified_narrative and synthesis is None:
                 base["answer"] = verified_narrative
+        if len(sections) == 1 and sections[0].get("service") == "market":
+            section = sections[0]
+            table = section.get("market_query") or {}
+            basis = (table.get("source_context") or {}).get("daily_price_basis")
+            if section.get("reason") in {"original_price_unavailable", "adjusted_price_unavailable"}:
+                base["answer"] = section["answer"]
+            elif (basis == "adjusted" and table.get("rows")
+                  and any(name.startswith("price_bars.") for name in
+                          (section.get("sql_trace") or {}).get("source_columns", ()))):
+                note = "Dữ liệu giá lịch sử do SSI cung cấp đã được điều chỉnh."
+                for item in (base, section):
+                    if item.get("answer") and note not in item["answer"]:
+                        item["answer"] += "\n\n" + note
         if skipped_requests:
             base["status"] = "partial"
             base["warnings"].append("ai_query_planner_partial_fallback")
