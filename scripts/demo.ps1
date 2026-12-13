@@ -104,20 +104,23 @@ if($Action -eq 'setup'){
  $sha=(Get-Content "$dir/release/inventory.json" -Raw|ConvertFrom-Json).bundle_manifest_sha256
  Invoke-DemoCompose run --rm --no-deps -v "${dir}/release:/srv/financial/release:ro" --entrypoint python news-sync -m scripts.prepare_financial_dense_qdrant --release /srv/financial/release/release.json --bundle-manifest-sha256 $sha --url http://financial-qdrant:6333 --output /tmp/vector.json
 }
+$apiPort=Invoke-DemoCompose config --format json | ConvertFrom-Json | ForEach-Object { $_.services.api.ports[0].published }
+$webPort=Invoke-DemoCompose config --format json | ConvertFrom-Json | ForEach-Object { $_.services.frontend.ports[0].published }
 if($Action -in 'setup','start'){
  if(!(Test-Path "$state/restored")){throw 'Run setup first'}
  $services=@('frontend','rss-worker','news-sync','news-seaweed','qdrant','financial-minio','financial-qdrant','searxng','prefect','financial-etl')
  if($Admin){$services+='admin-web'}
  Invoke-DemoCompose up -d --no-build @services
  for($i=0;$i -lt 45;$i++){
-  try{if((Invoke-RestMethod http://127.0.0.1:8000/api/v1/ready -TimeoutSec 4).status -eq 'ready'){break}}catch{}
+  try{if((Invoke-RestMethod "http://127.0.0.1:$apiPort/api/v1/ready" -TimeoutSec 4).status -eq 'ready'){break}}catch{}
   Start-Sleep 2
  }
 }
 Invoke-DemoCompose ps -a
+if(!(Invoke-DemoCompose ps -q api) -or !(Invoke-DemoCompose ps -q frontend)){throw 'Demo API or frontend absent'}
 Read-DemoCounts
 Invoke-DemoCompose exec -T postgres psql -U finagent -c 'select status,count(*) from news_sync group by status'
-Invoke-RestMethod http://127.0.0.1:8000/api/v1/ready
-(Invoke-WebRequest http://127.0.0.1:5173 -UseBasicParsing).StatusCode
+Invoke-RestMethod "http://127.0.0.1:$apiPort/api/v1/ready"
+(Invoke-WebRequest "http://127.0.0.1:$webPort" -UseBasicParsing).StatusCode
 
 } finally {Pop-Location}

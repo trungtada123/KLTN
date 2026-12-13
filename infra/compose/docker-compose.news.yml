@@ -4,7 +4,7 @@ services:
     environment:
       SEARXNG_SETTINGS_PATH: /etc/searxng/settings.yml
     ports:
-      - "127.0.0.1:8888:8080"
+      - "127.0.0.1:${ASTROFI_SEARXNG_PORT:-8888}:8080"
     volumes:
       - ../searxng/${ASTROFI_SEARXNG_CONFIG:-news-settings.yml}:/etc/searxng/settings.yml:ro
     init: true

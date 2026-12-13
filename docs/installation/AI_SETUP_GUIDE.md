@@ -36,3 +36,9 @@ Những lần sau dùng `./scripts/demo.ps1 start` và `./scripts/demo.ps1 stop`
 - News tự đồng bộ từ PostgreSQL sang SeaweedFS và Qdrant. Tin mới cần thời gian lập chỉ mục. Chạy check nhiều lần để xem số complete, pending. API ready chưa chứng minh Hybrid hoạt động. Kiểm trace `_news_ranking.hybrid`, dense, seaweed và fallback. Lỗi vector có thể dùng lại kho PostgreSQL.
 - Mở http://127.0.0.1:5173/chat, thử giá FPT trong tháng 11/2026, mã 110 trong BCTC riêng FPT tại 30/06/2026 (2.655.261.460.729 đồng, trang 8) và tin FPT có trong kho. Kiểm số, kỳ và từng nguồn. Thử restart bằng stop rồi start, kiểm lại. Admin ở 5174 khi bật.
 - Nếu bị gián đoạn, kiểm `docker ps -a --filter name=astrofi-demo` và `docker logs --tail 40 <container>` trên máy, lọc thông tin riêng trước khi gửi log. Chạy setup lại cùng project sau khi sửa lỗi. Khi có dữ liệu lạ, dừng và báo chủ máy. Không xóa volume. Nếu tải model lỗi, kiểm mạng Docker, dung lượng và RAM. Nếu chỉ lỗi tin trực tuyến, kiểm SearXNG và RSS riêng. Nếu API thiếu khóa, cập nhật api.env rồi start. Tránh chia sẻ đầu ra docker compose config có chứa giá trị bí mật.
+
+## Máy có nhiều project
+
+Khi cần chạy song song, tạo project riêng bằng -Project astrofi-demo-check ngay từ config. Thêm ASTROFI_WEB_PORT, ASTROFI_API_PORT, ASTROFI_SEARXNG_PORT, BCTC_MINIO_PORT và ASTROFI_ADMIN_PORT với cổng trống vào stack.env của project. Truyền cùng tên project cho mọi lệnh. Chỉ chạy một stack khi thiếu RAM.
+
+Để dùng lại model trên máy có sẵn cache, đặt BCTC_MODEL_CACHE_TYPE=bind, BCTC_MODEL_CACHE_SOURCE trỏ tới thư mục chứa sentence_transformers và tiktoken, BCTC_DOWNLOAD_MODELS=false. Đặt NEWS_MODEL_CACHE_TYPE=bind, NEWS_MODEL_CACHE_SOURCE trỏ vào thư mục sentence_transformers chứa models--BAAI--bge-m3, NEWS_MODEL_READ_ONLY=true và NEWS_MODEL_DOWNLOAD=false. Dùng đường dẫn tuyệt đối dạng C:/... và kiểm tra đủ snapshot 5617a9f61b028005a4858fdac845db406aefb181.
