@@ -1,7 +1,6 @@
 """Question-led SQL contract; no predefined metric or source-result template."""
 import json
 from datetime import UTC, date, datetime
-from decimal import Decimal
 
 import pytest
 from app.contexts.market.application.data_catalog import build_data_catalog
@@ -33,18 +32,17 @@ class Gateway:
                            ]})
 
 
-def test_prompt_preserves_natural_question_and_all_public_schema_and_samples():
+def test_prompt_preserves_natural_question_and_public_metadata_without_sample_rows():
     catalog = build_data_catalog()
     catalog["tables"]["private_positions"] = {"columns": {"account_no": {}}}
-    prompt = build_market_query_prompt(market_question=QUESTION, catalog=catalog, calendar_anchor=NOW,
-        market_samples={"price_bars": [{"close": Decimal("20400"), "volume": 100,
-                                        "available_at": NOW, "_private_auth": "PRIVATE_SENTINEL"}],
-                        "private_positions": [{"account_no": "PRIVATE_SENTINEL"}]})
+    catalog["tables"]["market_features"]["sample_rows"] = [{"rsi14": "PRIVATE_SENTINEL"}]
+    prompt = build_market_query_prompt(market_question=QUESTION, catalog=catalog, calendar_anchor=NOW)
     body = json.loads(prompt.split("INPUT_DATA_JSON:\n")[1])
     assert body["market_question"] == QUESTION
     assert set(body["catalog"]["tables"]) == {
         "instruments", "price_bars", "quote_events", "market_features", "market_fundamentals", "market_data_revisions"}
-    assert body["market_samples"]["price_bars"] == [{"close": "20400", "volume": 100, "available_at": str(NOW)}]
+    assert "market_samples" not in body
+    assert body["catalog"]["tables"]["market_features"]["columns"]["rsi14"]["unit"] == "index 0..100"
     assert "SENTINEL" not in prompt and "private_positions" not in prompt
     assert "observation_dates_by_ticker" not in prompt
     assert "application_from_source_exact_sql_rows" not in prompt

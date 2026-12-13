@@ -390,3 +390,27 @@ def test_sql_text_and_ast_depth_budgets_are_enforced():
 def test_projection_mapping_cannot_expose_an_additional_table():
     with pytest.raises(ValueError):
         prepare_market_sql("SELECT id FROM users", {"users": "SELECT id FROM raw_users"})
+
+
+@pytest.mark.parametrize(("join", "predicate", "expected"), [
+    ("JOIN", "i.ticker = 'ABC' AND f.rsi14 > 10", ("ABC",)),
+    ("JOIN", "i.ticker IN ('XYZ','ABC')", ("ABC", "XYZ")),
+    ("LEFT JOIN", "i.ticker = 'ABC'", None),
+    ("JOIN", "i.ticker = 'ABC' OR f.rsi14 > 10", None),
+    ("JOIN", "i.ticker <> 'ABC'", None),
+    ("JOIN", "f.rsi14 > 10", None),
+])
+def test_history_pushdown_requires_direct_ticker_constraint(join, predicate, expected):
+    schema = dict(SCHEMA, market_features={"instrument_id": "TEXT", "rsi14": "DECIMAL"})
+    projections = dict(PROJECTIONS, market_features="SELECT instrument_id, rsi14 FROM raw_features")
+    calls = []
+
+    def scoped(symbols):
+        calls.append(symbols)
+        return projections
+
+    query = (f"SELECT f.rsi14 FROM instruments i {join} market_features f "
+             f"ON i.id = f.instrument_id WHERE {predicate}")
+    result = prepare_market_sql(query, projections, schema=schema, history_projection=scoped)
+    assert calls == ([expected] if expected else [])
+    assert result == prepare_market_sql(query, projections, schema=schema)

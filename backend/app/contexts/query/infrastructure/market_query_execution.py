@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta
 from time import monotonic
 
@@ -210,6 +211,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                                trace: dict | None = None, max_rows: int = 500,
                                session_range: QueryTask | None = None,
                                endpoint_contract: MarketReturnWinnerDependency | None = None,
+                               history_projection: Callable[[tuple[str, ...]], Mapping[str, str]] | None = None,
                                deadline: float | None = None):
     """The caller supplies trusted public projections and the assigned question.
 
@@ -236,10 +238,15 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                              "end_inclusive": calendar_window[1].isoformat()}
         permitted_literals = {*calendar_window, calendar_window[1] + timedelta(days=1)}
 
+    def scoped_history(tickers):
+        scoped = history_projection(tickers)
+        return _calendar_market_projections(scoped, calendar_window) if calendar_window else scoped
+
     def prepare(draft):
         prepared = prepare_market_sql(
             draft.sql, public_projections, schema=schema, max_rows=max_rows,
             allow_cross_join=True, allow_lateral=True,
+            history_projection=scoped_history if history_projection else None,
         )
         if prepared.output_columns != tuple(column.name for column in draft.columns):
             raise ValueError("SQL columns disagree with the declared result schema")
@@ -256,13 +263,13 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
     model_attempts = {}
     audit["model_attempts"] = model_attempts
 
-    async def generate(phase, *, samples, previous_draft=None, feedback=None):
+    async def generate(phase, *, previous_draft=None, feedback=None):
         attempts = []
         model_attempts[phase] = attempts
         try:
             draft = await generate_market_query(
                 market_question=question, catalog=catalog, calendar_anchor=calendar_anchor,
-                market_samples=samples, gateway=gateway, user_id=user_id,
+                gateway=gateway, user_id=user_id,
                 previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
                 review=phase == "review", endpoint_contract=endpoint_contract,
             )
@@ -301,18 +308,9 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     return await _session_range_result(
                         connection, session_range, public_projections, calendar_anchor, audit,
                     )
-                samples = {}
-                audit["phase"] = "sampling_public_market"
-                report_progress("market", "running", "Đang đọc schema và mẫu dữ liệu thị trường")
-                # Samples explain public market data, not preselected answer operands.
-                for table, columns in schema.items():
-                    selected = ", ".join('"' + column.replace('"', '""') + '"' for column in columns)
-                    samples[table] = await _bounded_rows(
-                        connection, f"SELECT {selected} FROM ({public_projections[table]}) AS sample LIMIT 3",
-                        cap=3, byte_cap=100000)
                 audit["phase"] = "generating_sql"
                 report_progress("market", "running", "AI đang sinh SQL từ câu hỏi và schema")
-                draft = await generate("generation", samples=samples)
+                draft = await generate("generation")
                 audit["initial_sql"] = draft.sql
                 try:
                     prepared = prepare(draft)
@@ -324,7 +322,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                     audit["initial_validation_feedback"] = feedback
                 audit["phase"] = "reviewing_sql"
                 report_progress("market", "running", "AI đang rà soát SQL theo yêu cầu")
-                reviewed = await generate("review", samples=samples, previous_draft=draft, feedback=feedback)
+                reviewed = await generate("review", previous_draft=draft, feedback=feedback)
                 audit["model_review"] = {"performed": True, "sql_changed": reviewed.sql != draft.sql}
                 if reviewed != draft:
                     prepared = None
@@ -377,7 +375,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                                       if provisional is not None and deadline is not None else None)
                     try:
                         async with asyncio.timeout(repair_timeout):
-                            draft = await generate("repair", samples=samples, previous_draft=draft, feedback=feedback)
+                            draft = await generate("repair", previous_draft=draft, feedback=feedback)
                     except (TimeoutError, ValueError, GeminiUnavailable, GeminiRateLimitError) as exc:
                         if provisional is None:
                             raise

@@ -8,7 +8,7 @@ Database read-only transactions and execution timeouts remain the caller's duty.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 import re
@@ -431,6 +431,51 @@ def _same_session_columns(query: exp.Expr) -> dict[str, str]:
     return columns if {"ticker", "day", "metric"} <= columns.keys() else {}
 
 
+def _history_tickers(query: exp.Expression) -> tuple[str, ...]:
+    """Only narrow a direct inner join whose WHERE already requires these tickers."""
+    if not isinstance(query, exp.Select) or len(list(query.find_all(exp.Select))) != 1:
+        return ()
+    joins = query.args.get("joins") or []
+    source = query.args.get("from_")
+    where = query.args.get("where")
+    if len(joins) != 1 or not source or not where:
+        return ()
+    join = joins[0]
+    if join.side or join.kind not in ("", "INNER") or not join.args.get("on"):
+        return ()
+    tables = (source.this, join.this)
+    if not all(isinstance(t, exp.Table) and not t.alias_column_names for t in tables):
+        return ()
+    names = {t.name: t.alias_or_name for t in tables}
+    if set(names) not in ({"instruments", "market_features"}, {"instruments", "price_bars"}):
+        return ()
+    inst = names.pop("instruments")
+    history = next(iter(names.values()))
+    def terms(node):
+        return node.flatten() if isinstance(node, exp.And) else (node,)
+
+    if not any(
+        isinstance(term, exp.EQ) and isinstance(term.left, exp.Column)
+        and isinstance(term.right, exp.Column)
+        and {(c.table, c.name) for c in (term.left, term.right)}
+        == {(inst, "id"), (history, "instrument_id")}
+        for term in terms(join.args["on"])
+    ):
+        return ()
+    for term in terms(where.this):
+        if isinstance(term, exp.EQ):
+            column, values = term.left, [term.right]
+        elif isinstance(term, exp.In) and not term.args.get("query"):
+            column, values = term.this, term.expressions
+        else:
+            continue
+        if (isinstance(column, exp.Column) and (column.table, column.name) == (inst, "ticker")
+                and values and all(isinstance(v, exp.Literal) and v.is_string
+                                   and re.fullmatch(r"[A-Z0-9]{1,16}", v.this) for v in values)):
+            return tuple(sorted({v.this for v in values}))
+    return ()
+
+
 def prepare_market_sql(
     sql: str,
     projections: Mapping[str, str],
@@ -439,6 +484,7 @@ def prepare_market_sql(
     schema: Mapping[str, Any] | None = None,
     allow_cross_join: bool = False,
     allow_lateral: bool = False,
+    history_projection: Callable[[tuple[str, ...]], Mapping[str, str]] | None = None,
 ) -> PreparedMarketSql:
     """Validate actual model SQL and substitute trusted scoped relation queries.
 
@@ -483,6 +529,8 @@ def prepare_market_sql(
             message += ": Unknown column: " + missing.group(1)
         raise ValueError(message) from exc
     qualified_sql = qualified.sql(dialect="postgres")
+    if history_projection and (tickers := _history_tickers(qualified)):
+        projections = history_projection(tickers)
     trusted = {}
     for name in referenced:
         projection = projections[name]

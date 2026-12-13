@@ -822,6 +822,12 @@ class MarketTaskService:
             refresh.update(mode="fixed_source_replay" if explicit_snapshot else "collector_cache", attempted=False)
         calendar_anchor = scope.as_of if explicit_snapshot else boundary
         exact_task = {"session_range": task} if session_range else {}
+        if not tickers and not session_range:
+            # Preserve the publication pin and all prior bars for indicator validation.
+            def scoped_history(symbols):
+                return build_market_projection_sql(scope, schema=schema, tickers=symbols)
+
+            exact_task["history_projection"] = scoped_history
         if endpoint_contract is not None:
             exact_task.update(endpoint_contract=endpoint_contract, deadline=deadline)
         try:

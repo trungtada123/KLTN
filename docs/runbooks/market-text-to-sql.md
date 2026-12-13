@@ -12,8 +12,8 @@ có thể chứa nhiều chỉ tiêu và lọc/xếp hạng toàn thị trườn
 
 Model SQL nhận sáu bảng Market công khai (instruments, price_bars, quote_events,
 market_features, market_fundamentals, market_data_revisions), đầy đủ cột/kiểu/join/
-đơn vị/metric semantics, tối
-đa ba sample mỗi bảng và calendar_anchor. Không ép một metric, không chọn trước
+đơn vị, ý nghĩa chỉ tiêu và calendar_anchor. Hệ thống không truy vấn các dòng mẫu
+trước khi sinh, rà soát hoặc sửa SQL. Không ép một metric, không chọn trước
 ngày toán hạng và không bắt SQL chỉ lấy inputs cho Python. AI tự tạo SELECT/CTE,
 join, window, aggregate và công thức; một lượt model rà lại candidate theo câu hỏi.
 Các cột Market như available_at, provider và revision được cung cấp khi bảng có
