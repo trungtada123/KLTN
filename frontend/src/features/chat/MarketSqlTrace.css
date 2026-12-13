@@ -1,0 +1,38 @@
+.market-sql-trace {
+  min-width: 0;
+  max-width: 100%;
+  margin-block: .75rem;
+  font-size: .9rem;
+}
+.market-sql-trace summary, .market-statement-head, .market-statement button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+.market-sql-trace summary, .market-statement button {
+  cursor: pointer;
+  color: var(--brand);
+  font-weight: 600;
+}
+.market-sql-trace summary::after { content: "+"; }
+.market-sql-trace[open] summary::after { content: "−"; }
+.market-statement-head { justify-content: space-between; margin-top: .75rem; }
+.market-statement button {
+  padding: .35rem .6rem;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: .5rem;
+}
+.market-sql-trace .market-statement pre {
+  max-height: 20rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 1rem;
+  background: #142236;
+  color: #e2f2ff;
+  border-radius: .65rem;
+  font: 13px/1.6 Consolas, monospace;
+}
+.market-sql-trace pre code { color: inherit; background: transparent; white-space: inherit; }

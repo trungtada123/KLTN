@@ -28,9 +28,10 @@ from sqlalchemy.orm import Session
 class GeminiRateLimitError(RuntimeError):
     def __init__(
         self, message: str = "", *, reason: str = "local_admission_limit",
-        provider_status_codes: tuple[int, ...] = (),
+        provider_status_codes: tuple[int, ...] = (), retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
+        self.retry_after = retry_after
         self.reason = reason
         self.provider_status_codes = provider_status_codes
         self.status_code = 429 if 429 in provider_status_codes else None
@@ -510,7 +511,7 @@ class GeminiTextToSql:
             settings.llm_enabled and (settings.gemini_api_key.strip() or pool_requested(settings))
         )
 
-    def _allow(self, user_id: str, calls: int = 3) -> None:
+    def _allow(self, user_id: str, calls: int = 3, *, headroom: int = 0) -> None:
         settings = get_settings()
         state = self._states.setdefault(user_id, _RateState(deque(), deque()))
         global_state = self._states.setdefault("__global__", _RateState(deque(), deque()))
@@ -526,24 +527,44 @@ class GeminiTextToSql:
         # flow passes calls=1 because routing and data selection are local.
         use_pool = bool(pool_requested(settings))
         minute_limit = settings.gemini_requests_per_minute
-        if minute_limit > 0 and (
-            len(state.minute) + calls > minute_limit
-            or (not use_pool and len(global_state.minute) + calls > minute_limit)
-        ):
-            raise GeminiRateLimitError(
-                f"Gemini rate limit: tối đa {minute_limit} request/phút"
-            )
         if len(state.day) + calls > settings.gemini_requests_per_day or (
             not use_pool and len(global_state.day) + calls > settings.gemini_requests_per_day
         ):
             raise GeminiRateLimitError(
                 f"Gemini rate limit: tối đa {settings.gemini_requests_per_day} request/ngày"
             )
+        if minute_limit > 0:
+            queues = (state.minute,) if use_pool else (state.minute, global_state.minute)
+            # Wait for space for a potential repair without billing an unused call.
+            needed = max(calls, min(calls + headroom, minute_limit))
+            if any(len(queue) + needed > minute_limit for queue in queues):
+                # The whole batch must fit in both rolling windows.
+                delay = None if calls > minute_limit else max(
+                    queue[len(queue) + needed - minute_limit - 1] + 60 - now
+                    for queue in queues if len(queue) + needed > minute_limit
+                )
+                raise GeminiRateLimitError(
+                    f"Gemini rate limit: tối đa {minute_limit} request/phút",
+                    retry_after=delay,
+                )
         state.minute.extend([now] * calls)
         state.day.extend([now] * calls)
         if user_id != "__global__" and not use_pool:
             global_state.minute.extend([now] * calls)
             global_state.day.extend([now] * calls)
+
+    async def reserve_market_calls(self, user_id: str, calls: int) -> None:
+        """Wait only for local minute slots, within the enclosing turn deadline."""
+        deadline = time.monotonic() + remaining_budget(60)
+        while True:
+            try:
+                self._allow(user_id, calls=calls, headroom=1 if calls == 2 else 0)
+                return
+            except GeminiRateLimitError as exc:
+                delay = exc.retry_after
+                if delay is None or time.monotonic() + delay + 1 >= deadline:
+                    raise
+                await asyncio.sleep(delay + 0.01)
 
     def reset_for_tests(self) -> None:
         """Clear in-memory counters for tests or an administrative restart."""

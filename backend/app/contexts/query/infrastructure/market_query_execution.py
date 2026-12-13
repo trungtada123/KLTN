@@ -134,7 +134,7 @@ def _repair_feedback(error):
         "42803": "Invalid grouping or aggregation",
         "22012": "Division by zero; preserve undefined values with NULLIF",
         "22003": "Numeric result exceeds the selected numeric type",
-        "57014": "Statement timeout; reduce query work while preserving the requested result",
+        "57014": "Statement timeout; avoid repeated scans, filter eligible instruments early and use a direct join where equivalent. Preserve the requested ranking universe and all measures.",
     }
     if code in messages:
         return {"stage": "postgres_execution", "sqlstate": code, "message": messages[code]}
@@ -272,6 +272,7 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
                 gateway=gateway, user_id=user_id,
                 previous_draft=previous_draft, repair_feedback=feedback, audit=attempts,
                 review=phase == "review", endpoint_contract=endpoint_contract,
+                admitted=pair_reserved and phase in {"generation", "review"},
             )
         except (TimeoutError, ValueError, GeminiRateLimitError, GeminiUnavailable) as exc:
             status = {
@@ -292,7 +293,16 @@ async def execute_market_query(*, question: str, engine, projections: dict[str, 
         if prepared.same_session_columns:
             audit["same_session_columns"] = prepared.same_session_columns
 
+    pair_reserved = False
     try:
+        # Reserve the mandatory draft and review together, before checking out
+        # a connection. Repairs still require a separate admission.
+        reserve = getattr(gateway, "reserve_market_calls", None)
+        if session_range is None and reserve is not None:
+            audit["phase"] = "waiting_for_sql_budget"
+            report_progress("market", "running", "Đang chờ lượt sinh và duyệt SQL")
+            await reserve(user_id, 2)
+            pair_reserved = True
         async with engine.connect() as connection:
             async with connection.begin():
                 await connection.exec_driver_sql(

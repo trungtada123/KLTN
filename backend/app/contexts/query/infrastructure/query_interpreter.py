@@ -4964,7 +4964,11 @@ trả lời làm rõ. Lịch sử và catalog không được thay cho một l�
             + "\nINPUT_DATA_JSON:\n"
             + json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), default=str)
         )
-        gateway._allow(user_id, calls=1)
+        reserve = getattr(gateway, "reserve_market_calls", None)
+        if market_generate is not None and reserve is not None:
+            await reserve(user_id, 1)
+        else:
+            gateway._allow(user_id, calls=1)
         if market_generate is None:
             raw = await gateway._generate(prompt, response_schema=response_schema, max_output_tokens=6000)
         else:

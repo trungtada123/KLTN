@@ -363,7 +363,18 @@ def _kind(text: str) -> str | None:
 
 def explicit_market_data_request(question: str) -> bool:
     """Identify an explicit Market request for provider selection only."""
-    return _kind(fold_price_text(question)) == "market"
+    text = fold_price_text(question)
+    kind = _kind(text)
+    if kind is not None:
+        return kind == "market"
+    # Include analytical language in provider admission without changing the
+    # recovery rules or imposing a SQL shape on the planner.
+    return bool(
+        re.search(r"\b(?:rsi\s*\d*|macd|phien giao dich|gia binh quan|bien do gia)\b", text)
+        and not re.search(_NEWS, text)
+        and not re.search(_REPORT, text)
+        and not dated_archived_article_requested(text)
+    )
 
 
 def _parts(question: str, *, strict_guidance: bool = False) -> list[str]:

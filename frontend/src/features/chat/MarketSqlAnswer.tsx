@@ -1,3 +1,4 @@
+import { MarketSqlTrace } from "./MarketSqlTrace";
 import { ChevronDown } from "lucide-react";
 
 import type { QuerySection } from "../../types/api";
@@ -336,6 +337,7 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
       {figures}
       {hasMissingData && <p className="market-answer-note">Dấu — cho biết cột chưa có dữ liệu.</p>}
     </>}
+    <MarketSqlTrace section={section} />
     <details className="chat-trace-details market-answer-sources">
       <summary><span>Cách tính và nguồn dữ liệu</span><ChevronDown size={15} aria-hidden="true" /></summary>
       {savedExplanation && !narrative && !comparison && !longSessionSeries && <div className="market-answer-explanation">

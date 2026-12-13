@@ -1,3 +1,4 @@
+import { MarketSqlTrace } from "../chat/MarketSqlTrace";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import {
@@ -90,6 +91,7 @@ export function EvidencePage() {
         <MarkdownAnswer text={answer} />
       </section>
 
+      {result.sections?.map(section => <MarketSqlTrace key={section.task_id} section={section} />)}
       <section className="panel concept-evidence-claims" aria-label="Nhận định và bằng chứng">
         <div className="panel-heading">
           <h2>

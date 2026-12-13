@@ -12,7 +12,9 @@ from sqlalchemy import select
 
 from app.contexts.news.infrastructure.models import SourceDocumentRecord
 from app.contexts.news.infrastructure.providers import (
+    ArticleUnavailable,
     DiscoveryResult,
+    PublisherCooldown,
     LiveNewsCollector,
     NewsProviderError,
     _BoundedSourceFetcher,
@@ -92,12 +94,26 @@ async def _discover_archive(fetcher, path: Path, state: dict) -> None:
         source: {url: date.fromisoformat(day) for url, day in progress["candidates"].items()}
         for source, progress in discovery.items()
     }
-    state["discovered"] = {source: len(items) for source, items in by_source.items()}
+    counts = state.setdefault("discovered", {})
+    for source, items in by_source.items():
+        counts[source] = counts.get(source, 0) + len(items)
     state["index_errors"] = {
         source: ",".join(sorted(set(progress["errors"])))
         for source, progress in discovery.items() if progress["errors"]
     }
     state["pending"] = order_candidates(by_source)
+    # VnExpress pagination stops at the first network error. Retry that page,
+    # keeping already processed pages and other publishers out of the next scan.
+    vn = discovery["vnexpress"]
+    attempts = state.get("index_retries", 0)
+    if attempts < 2 and state["index_errors"].get("vnexpress") in {
+        "ReadTimeout", "ConnectTimeout", "ConnectError", "RemoteProtocolError", "PublisherCooldown",
+    }:
+        state["index_retries"] = attempts + 1
+        for progress in discovery.values():
+            progress["candidates"] = {}
+        vn.update(complete=False, errors=[])
+        state["resume_index"] = discovery
     del state["discovery"]
     _checkpoint(path, state)
 
@@ -110,6 +126,11 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
     async with _BoundedSourceFetcher(
         timeout_seconds=5, max_concurrent=4, fetch_cache=collector.fetch_cache,
     ) as fetcher:
+        # Bulk scans share the publisher's quota with RSS and interactive requests.
+        fetcher.request_interval = 1.5
+        if not state.get("pending") and "resume_index" in state:
+            state["discovery"] = state.pop("resume_index")
+            _checkpoint(path, state)
         if not state.get("pending") and "discovery" not in state:
             state = {
                 "version": CHECKPOINT_VERSION,
@@ -141,7 +162,20 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
                     SourceDocumentRecord.published_at.between(start, end),
                 )).all())
         queue = [url for url in pending if url not in known]
-        batch = queue[:max_articles]
+        # Keep paused publishers in the checkpoint without blocking the other feeds.
+        paused = state.setdefault("paused_until", {})
+        events = state.setdefault("provider_events", {})
+
+        def ready(url):
+            source = source_for_url(url).id
+            return source not in paused or datetime.fromisoformat(paused[source]) <= now
+
+        # Discovery and article downloads share a subprocess deadline. Persist
+        # the queue first and start downloads in the next pass after a long scan.
+        if (datetime.now(UTC) - now).total_seconds() > 20:
+            batch = []
+        else:
+            batch = [url for url in queue if ready(url)][:max_articles]
         pending_urls = set(queue)
         retry_urls = set(state["retry"])
         new_retries = set()
@@ -162,8 +196,20 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
                     if task not in completed:
                         continue
                     result = task.result()
-                    pending_urls.remove(url)
                     if isinstance(result, Exception):
+                        source = source_for_url(url).id
+                        event = f"{source}_{type(result).__name__}"
+                        events[event] = events.get(event, 0) + 1
+                        if isinstance(result, PublisherCooldown):
+                            # No usable HTTP attempt. Preserve the URL and retry budget.
+                            retry_at = fetcher._publisher_retry_at(source)
+                            if retry_at:
+                                paused[source] = retry_at.isoformat()
+                            continue
+                    pending_urls.remove(url)
+                    if isinstance(result, ArticleUnavailable):
+                        state["rejected"] += 1
+                    elif isinstance(result, Exception):
                         if url in retry_urls:
                             state["failed"] += 1
                         else:
@@ -190,21 +236,42 @@ async def refresh_archive(*, directory, artifact_root, factory, max_articles) ->
             for task in waiting:
                 task.cancel()
             await asyncio.gather(*downloads, return_exceptions=True)
+    next_delay = CONTINUE_SECONDS
+    if state["pending"] and not any(ready(url) for url in state["pending"]):
+        resume = min(datetime.fromisoformat(paused[source_for_url(url).id])
+                     for url in state["pending"])
+        next_delay = max(CONTINUE_SECONDS, int((resume - datetime.now(UTC)).total_seconds()) + 1)
     incomplete = bool(state["index_errors"] or state["failed"])
+    if not state["pending"]:
+        next_delay = RETRY_SECONDS if incomplete else SWEEP_INTERVAL_SECONDS
+        if not state["failed"] and state["index_errors"]:
+            # Avoid rescanning a blocked publisher before Retry-After expires.
+            waits = []
+            for source, error in state["index_errors"].items():
+                if error != "PublisherCooldown":
+                    waits.append(RETRY_SECONDS)
+                    continue
+                until = fetcher._publisher_retry_at(source)
+                waits.append(int((until - datetime.now(UTC)).total_seconds()) + 1
+                             if until else RETRY_SECONDS)
+            next_delay = max(CONTINUE_SECONDS, min(waits))
+    resume_index = state.get("resume_index")
+    if resume_index and not state["pending"] and state["index_errors"]["vnexpress"] != "PublisherCooldown":
+        next_delay = 30 * state["index_retries"]
     return {
-        "status": "in_progress" if state["pending"] else ("partial" if incomplete else "ok"),
+        "status": "in_progress" if state["pending"] or resume_index else ("partial" if incomplete else "ok"),
+        "resume_page": resume_index["vnexpress"]["next_page"] if resume_index else None,
         "indexed_at": state["indexed_at"],
         "window_start": state["window_start"],
         "discovered": state["discovered"],
         "index_errors": state["index_errors"],
         "pending": len(state["pending"]),
+        "provider_events": events,
+        "deferred": sum(not ready(url) for url in state["pending"]),
         "failed": state["failed"],
         "rejected": state["rejected"],
         "saved_this_pass": saved,
         "saved": state["saved"],
         "already_saved": state["already_saved"],
-        "next_pass_seconds": (
-            CONTINUE_SECONDS if state["pending"] else
-            RETRY_SECONDS if incomplete else SWEEP_INTERVAL_SECONDS
-        ),
+        "next_pass_seconds": next_delay,
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import calendar
 import json
 import re
@@ -112,12 +113,21 @@ def parse_cafef(body: bytes, first_day: date, last_day: date) -> dict[str, date]
     }
 
 
+async def _read_index(fetcher, url, source):
+    try:
+        return await fetcher.get(url, source, max_bytes=MAX_INDEX_BYTES)
+    except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError):
+        # Retry transport failures once. Never retry a publisher pause here.
+        await asyncio.sleep(1)
+        return await fetcher.get(url, source, max_bytes=MAX_INDEX_BYTES)
+
+
 async def discover_vnexpress(fetcher, start: datetime, end: datetime, *, next_page, save_page):
     source = SOURCE_BY_ID["vnexpress"]
     for page in range(next_page, VNEXPRESS_PAGE_LIMIT + 1):
         url = "https://vnexpress.net/kinh-doanh" + (f"-p{page}" if page > 1 else "")
         try:
-            fetched = await fetcher.get(url, source, max_bytes=MAX_INDEX_BYTES)
+            fetched = await _read_index(fetcher, url, source)
             items = parse_vnexpress(fetched.body)
         except (httpx.HTTPError, NewsProviderError, etree.LxmlError, ValueError) as error:
             return type(error).__name__
@@ -138,7 +148,7 @@ async def discover_cafef(fetcher, start: datetime, end: datetime, *, next_page, 
     sitemaps = list(cafef_sitemaps(first_day, last_day).items())
     for url, (block_start, block_end) in sitemaps[next_page - 1:]:
         try:
-            fetched = await fetcher.get(url, SOURCE_BY_ID["cafef"], max_bytes=MAX_INDEX_BYTES)
+            fetched = await _read_index(fetcher, url, SOURCE_BY_ID["cafef"])
             candidates = parse_cafef(fetched.body, block_start, block_end)
         except (httpx.HTTPError, NewsProviderError, etree.LxmlError, ValueError) as error:
             save_page({}, type(error).__name__)

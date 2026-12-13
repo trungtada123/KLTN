@@ -2,7 +2,26 @@
 
 Dùng nhánh `integration/astrofi-bctc-news-market`, Windows x64, PowerShell 7, Git và Docker Desktop chạy Linux containers với Compose v2.24.6 trở lên. Không cần cài Python trên máy chủ. Máy kiểm tra có 5,79 GiB RAM cho Docker, dễ chậm khi tạo chỉ mục. Nên cấp 10–12 GiB nếu máy cho phép và dự trù 25 GiB đĩa trống cho lần dựng mới. Đây là dự toán. Cần Internet để tải image, model, gọi Gemini và tìm tin mới.
 
+## Chọn cách chạy
+
+- **Máy mới** cần mã nguồn, gói dữ liệu do nhóm gửi riêng và khóa Gemini của người dùng. Thực hiện phần [Lần đầu](#lần-đầu).
+- **Máy đã cài bản demo** cần dựng lại image sau khi cập nhật mã. Dùng phần [Cập nhật bản đã cài](#cập-nhật-bản-đã-cài).
+- **Mở lại bản đã cài cùng phiên bản** dùng `./scripts/demo.ps1 start` rồi `./scripts/demo.ps1 check`. Khi nghỉ dùng `./scripts/demo.ps1 stop` để giữ dữ liệu.
+
+Các lệnh bên dưới dành cho project mặc định `astrofi-demo`. Nếu đã chọn `-Project`, `-DataDir` hoặc `-Admin`, giữ nguyên các tùy chọn của lần cài trước. Các bảng điều khiển dữ liệu Adminer, MinIO Console và Qdrant Dashboard trên máy phát triển thuộc cấu hình riêng. Script demo không mở các trang này. Admin Astro Fi là ứng dụng khác, tùy chọn ở cổng 5174.
+
 ## Lần đầu
+
+Trong PowerShell 7, chọn thư mục cha còn đủ dung lượng. Nếu đã clone đúng nhánh, mở thư mục gốc của repo và bỏ qua hai lệnh đầu.
+
+```powershell
+git clone --branch integration/astrofi-bctc-news-market --single-branch https://github.com/trungtada123/KLTN.git AstroFi
+Set-Location AstroFi
+git branch --show-current
+git rev-parse HEAD
+```
+
+Đối chiếu SHA với commit mà nhóm bàn giao. Mã `4684b96` trên gói dữ liệu chỉ định phiên bản đóng gói dữ liệu. Giữ mã nguồn ở đầu nhánh tích hợp.
 
 1. Nhận riêng `AstroFi-Demo-Data.zip` từ nhóm. Chỉ dùng gói tin cậy vì gói chứa mã worker, image MinIO và bản sao PostgreSQL. Không đưa dữ liệu hay file cấu hình riêng lên Git. Đặt ZIP trong Downloads. Dùng đường dẫn ngắn nếu Windows giới hạn độ dài tên tệp. Mở PowerShell 7 mới ở thư mục repo.
 
@@ -28,6 +47,45 @@ Expand-Archive -LiteralPath $zip -DestinationPath $data
 ```
 
 Những lần sau dùng `./scripts/demo.ps1 start` và `./scripts/demo.ps1 stop`. Stop giữ volume. Nếu dùng thư mục khác, truyền cùng `-DataDir C:/DuLieu` cho mọi lệnh. Đóng ứng dụng đang chiếm cổng 5173, 5174, 8000, 8888, 19090 sau khi hỏi chủ máy. Không thay đổi project khác.
+
+## Cập nhật bản đã cài
+
+Áp dụng cho bản demo đã cài bằng `scripts/demo.ps1` với cùng gói dữ liệu. Nếu máy đang chạy cấu hình Compose riêng, xác định đúng project, đường dẫn và volume trước khi cập nhật. Các lệnh này không quản lý project riêng của nhóm.
+
+Kiểm tra `git status` trước. Dừng nếu sai nhánh hoặc còn thay đổi cục bộ. Giữ thư mục dữ liệu đã giải nén, thư mục cấu hình và các volume. Lệnh `start` dùng image sẵn có nên cần chạy `setup` để dựng mã mới.
+
+```powershell
+if ((git branch --show-current) -ne 'integration/astrofi-bctc-news-market') { throw 'Sai nhánh' }
+if (git status --porcelain) { throw 'Còn thay đổi cục bộ' }
+git pull --ff-only origin integration/astrofi-bctc-news-market
+if ($LASTEXITCODE -ne 0) { throw 'Kiểm tra lịch sử Git trước khi tiếp tục' }
+git rev-parse HEAD
+./scripts/demo.ps1 setup
+./scripts/demo.ps1 check
+```
+
+Script kiểm manifest, dựng image và kiểm số dòng trước khi khôi phục PostgreSQL. Chỉ khi cả ba bảng giá, chỉ báo và tin đều trống và phiên bản schema phù hợp thì script mới nạp dump. Với bản đã nạp, giữ tệp `restored` do script tạo. Nếu báo `Unknown database`, xác minh lại project và dữ liệu với chủ máy. Không tự tạo dấu `restored` hoặc xóa volume.
+
+## Kiểm tra sau khi chạy
+
+| Vị trí | Cách kiểm tra |
+|---|---|
+| Web và API | Mở [Chat](http://127.0.0.1:5173/chat) và đăng ký hoặc đăng nhập tài khoản thử. Lệnh `check` cần báo API `ready` và Web HTTP 200. |
+| Market | Hỏi “Trong tháng 11/2026, giá cao nhất của FPT là bao nhiêu và vào ngày nào?”. Với truy vấn SQL hoàn tất có lưu dấu vết, mở **Xem SQL thị trường** trong Chat hoặc trang bằng chứng. Đối chiếu bằng **SQL đã thực thi trên PostgreSQL**. Khi chờ hạn mức Gemini, tránh gửi liên tiếp cùng một câu. |
+| BCTC | Hỏi “Theo báo cáo tài chính riêng của FPT, chỉ tiêu mã 110 tại ngày 30/06/2026 là bao nhiêu?”. Kiểm tra số tiền và mở nguồn theo hướng dẫn bên dưới. |
+| News | Chọn một bài trong thư viện, hỏi lại bằng từ đồng nghĩa kèm tên doanh nghiệp và khoảng ngày đăng. Đối chiếu tiêu đề, nội dung và đường dẫn. Kiểm tra trạng thái đồng bộ trước khi đánh giá tìm kiếm vector. |
+
+RSS tự chạy mỗi 30 phút theo cấu hình mặc định. Nút **Thu RSS ngay** trên Admin xếp yêu cầu cho worker. Nút **Làm mới** ở thư viện chỉ đọc lại kho. Để xem nhật ký gần nhất, thay tên project nếu cần.
+
+```powershell
+docker ps -a --filter "label=com.docker.compose.project=astrofi-demo"
+docker logs --tail 12 astrofi-demo-rss-worker-1
+docker logs --tail 5 astrofi-demo-news-sync-1
+```
+
+- `cycle_completed` là lượt RSS. `archive_pass_completed` là lượt quét bù 30 ngày. Xem `status`, `provider_events`, `index_errors` và `next_pass_seconds` nếu có.
+- Khi nguồn giới hạn tần suất, worker giữ bài đang chờ và tôn trọng thời điểm được thử lại. `deferred` là số URL tạm hoãn. Lỗi trang danh sách VnExpress có thể có `resume_page`. Tránh khởi động lại liên tục. Liên kết bài trả 404 hoặc 410 được bỏ qua tạm thời trong RSS.
+- `partial` cho biết lượt thu chưa đầy đủ. Các bài đã lưu vẫn có thể dùng. Kiểm tra lại sau lượt kế tiếp. `news_sync` cho biết tiến độ đồng bộ sang SeaweedFS và Qdrant, tách biệt với trạng thái thu bài.
 
 ## Dữ liệu và kiểm tra
 

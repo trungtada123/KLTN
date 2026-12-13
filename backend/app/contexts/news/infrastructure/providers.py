@@ -87,6 +87,7 @@ MAX_REFERENCE_URLS = 2
 MAX_REFERENCE_DEPTH = 2
 RSS_CACHE_SECONDS = 300
 ARTICLE_CACHE_SECONDS = 300
+MISSING_ARTICLE_CACHE_SECONDS = 6 * 3600
 ARTICLE_INGESTION_RULES_VERSION = "news-v7-contextual-issuer-labels"
 _USER_AGENT = "FinAgentNewsReader/1.0 (+https://finagent.local/news-ingestion)"
 _SUPPORTED_TICKERS = frozenset(row[0] for row in UNIVERSE)
@@ -95,6 +96,10 @@ _PUBLISHER_REQUEST_INTERVAL = 0.25
 
 class NewsProviderError(RuntimeError):
     """A source failed or violated the bounded fetch policy."""
+
+
+class ArticleUnavailable(NewsProviderError):
+    """Publisher returned 404 or 410 for an article URL."""
 
 
 class PublisherCooldown(NewsProviderError):
@@ -790,6 +795,7 @@ class _BoundedSourceFetcher:
         self._robots: dict[str, tuple[float, RobotFileParser | None, bool]] = {}
         self._robots_locks: dict[str, asyncio.Lock] = {}
         self.fetch_cache = fetch_cache
+        self.request_interval = _PUBLISHER_REQUEST_INTERVAL
         self._cooldowns: dict[str, datetime] = {}
         self._client: httpx.AsyncClient | None = None
 
@@ -880,7 +886,7 @@ class _BoundedSourceFetcher:
                 retry_at = self._publisher_retry_at(source_id)
                 if retry_at is not None and retry_at > datetime.now(UTC):
                     raise PublisherCooldown("publisher requested a pause")
-                pace.next_start = loop.time() + _PUBLISHER_REQUEST_INTERVAL
+                pace.next_start = loop.time() + self.request_interval
                 yield
 
     async def _raw_get(
@@ -938,6 +944,8 @@ class _BoundedSourceFetcher:
                         if response.status_code == 429 or (response.status_code == 503 and retry_after):
                             self._pause_publisher(source.id, retry_after)
                             raise PublisherCooldown(f"publisher returned HTTP {response.status_code}")
+                        if response.status_code in (404, 410) and robots_checked:
+                            raise ArticleUnavailable(f"publisher returned HTTP {response.status_code}")
                         raise NewsProviderError(f"publisher returned HTTP {response.status_code}")
                     body = await self._read_response(response, max_bytes)
                     return _Fetched(
@@ -1753,6 +1761,8 @@ class LiveNewsCollector:
                 dns_resolver=self.dns_resolver,
                 fetch_cache=self.fetch_cache,
             ) as fetcher:
+                if self.scheduled_rss:
+                    fetcher.request_interval = max(fetcher.request_interval, 1.0)
                 feed_tasks = [
                     asyncio.create_task(self._feed_candidates(fetcher, source, feed_url))
                     for source, feed_url in feeds
@@ -1790,10 +1800,12 @@ class LiveNewsCollector:
                     try:
                         outcome = task.result()
                     except PublisherCooldown:
+                        _collection_stat("feed_deferred_" + source.id)
                         _collection_stat("discovery_failures")
                         warnings.append(f"RSS discovery failed for {source.name} (publisher rate limit).")
                         continue
-                    except Exception:
+                    except Exception as error:
+                        _collection_stat(f"feed_error_{source.id}_{type(error).__name__}")
                         _collection_stat("discovery_failures")
                         warnings.append(f"RSS discovery failed for {source.name}.")
                         continue
@@ -2019,6 +2031,11 @@ class LiveNewsCollector:
         warm: list[NewsDocument] = []
         fetchable: list[DiscoveryResult] = []
         for item in ranked:
+            if self.scheduled_rss:
+                missing = self.fetch_cache.get("article_unavailable", item.url)
+                if missing and self._cache_record_is_fresh(missing, MISSING_ARTICLE_CACHE_SECONDS):
+                    _collection_stat("skip_missing_" + item.source_id)
+                    continue
             saved = self._fresh_existing_article(item, existing_documents)
             if saved is None:
                 fetchable.append(item)
@@ -2062,7 +2079,16 @@ class LiveNewsCollector:
                 continue
             try:
                 document = task.result()
+            except ArticleUnavailable:
+                if self.scheduled_rss:
+                    _collection_stat("missing_" + item.source_id)
+                    _collection_stat("rejected_articles")
+                    continue
+                _collection_stat("article_failures")
+                warnings.append(f"Article retrieval failed for {item.source_id}: ArticleUnavailable.")
+                continue
             except Exception as error:
+                _collection_stat(f"article_error_{item.source_id}_{type(error).__name__}")
                 _collection_stat("article_failures")
                 warnings.append(
                     f"Article retrieval failed for {item.source_id}: {type(error).__name__}."
@@ -2216,14 +2242,23 @@ class LiveNewsCollector:
             _RSS_CACHE[feed_url] = (now, results)
             return results
 
-        try:
-            fetched = await fetcher.get(
+        async def read_feed():
+            return await fetcher.get(
                 feed_url,
                 source,
                 max_bytes=MAX_RSS_BYTES,
                 if_none_match=record.etag if record else None,
                 if_modified_since=record.last_modified if record else None,
             )
+        try:
+            try:
+                fetched = await read_feed()
+            except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ConnectError):
+                if not self.scheduled_rss:
+                    raise
+                _collection_stat("feed_retry_" + source.id)
+                await asyncio.sleep(0.5)
+                fetched = await read_feed()
             if fetched.status_code == 304:
                 if record is None:
                     raise NewsProviderError("publisher returned 304 without a saved RSS feed")
@@ -2449,10 +2484,21 @@ class LiveNewsCollector:
                 fetched = await _fetch_article_once(
                     fetcher, canonical_url, source, record if can_reuse_validator else None,
                 )
-            except (httpx.RemoteProtocolError, httpx.ReadTimeout):
-                if attempt:
+            except ArticleUnavailable:
+                if self.scheduled_rss:
+                    self.fetch_cache.put(
+                        "article_unavailable", result.url, payload={}, etag=None,
+                        last_modified=None, checked_at=datetime.now(UTC),
+                    )
+                raise
+            except (httpx.RemoteProtocolError, httpx.TimeoutException, httpx.ConnectError) as exc:
+                if attempt or (not self.scheduled_rss and not isinstance(
+                    exc, (httpx.RemoteProtocolError, httpx.ReadTimeout)
+                )):
                     raise
                 _collection_stat("article_retries")
+                if self.scheduled_rss:
+                    await asyncio.sleep(0.5)
             else:
                 break
         if fetched.status_code == 304:

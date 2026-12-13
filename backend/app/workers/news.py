@@ -117,6 +117,11 @@ async def refresh_news(*, settings=None, factory=None, collector=None) -> dict:
                 **repo.last_save_stats,
                 "reused_cached": stats.get("reused_cached", 0),
                 "rejected_articles": stats.get("rejected_articles", 0),
+                "provider_events": {
+                    key: value for key, value in stats.items()
+                    if key.startswith(("feed_error_", "feed_retry_", "feed_deferred_", "article_error_",
+                                       "missing_", "skip_missing_"))
+                },
                 "article_requests": stats.get("article_requests", 0),
                 "article_failures": stats.get("article_failures", 0),
                 "discovery_failures": stats.get("discovery_failures", 0),
@@ -199,6 +204,7 @@ def append_cycle(directory: Path, record: dict) -> None:
         "saved_versions",
         "reused_cached",
         "rejected_articles",
+        "provider_events",
         "article_requests",
         "article_failures",
         "discovery_failures",
