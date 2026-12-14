@@ -170,3 +170,31 @@ async def test_executor_cannot_relabel_its_task_or_domain():
     )
     assert result["sections"][0]["task_id"] == "market_task"
     assert result["sections"][0]["service"] == "market"
+
+
+@pytest.mark.asyncio
+async def test_financial_budget_does_not_extend_market():
+    async def execute(t, _deps):
+        await asyncio.sleep(0.06)
+        return {"status": "complete"}
+
+    now = time.monotonic()
+    outcome = await execute_query_plan(
+        plan([task("m"), task("f", "financial")]),
+        {"financial": execute, "market": execute},
+        deadline=now + 0.02, financial_deadline=now + 1,
+    )
+    assert outcome["sections"][0]["reason"] == "request_deadline"
+    assert outcome["sections"][1]["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_expired_financial_budget_does_not_start_work():
+    async def execute(t, _deps):
+        return {"status": "complete"}
+
+    outcome = await execute_query_plan(
+        plan([task("f", "financial")]), {"financial": execute},
+        deadline=time.monotonic() + 1, financial_deadline=time.monotonic() - 1,
+    )
+    assert outcome["sections"][0]["reason"] == "request_deadline"

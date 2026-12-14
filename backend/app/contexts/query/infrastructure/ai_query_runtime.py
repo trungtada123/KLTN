@@ -1372,6 +1372,11 @@ async def execute_owned_ai_query(
             settings.query_synthesis_enabled and "market" in plan.services and not standalone_market_query
         ) else 0.0
         execution_deadline = deadline - reserve
+        # Count planning, dependency waits and synthesis against the same financial
+        # turn. Do not give an unrelated Market or News task extra time.
+        financial_deadline = None
+        if "financial" in plan.services and reports is not None and reports.unified_chat_enabled:
+            financial_deadline = started + settings.financial_reports_answer_wait_seconds
         market_traces = {}
         endpoint_contracts = {
             task.entity_dependency.source_task_id: task.entity_dependency
@@ -1639,7 +1644,8 @@ async def execute_owned_ai_query(
                 ZoneInfo("Asia/Ho_Chi_Minh"),
             ).date()
             financial_executor = FinancialTaskExecutor(
-                reports, owner, execution_deadline, as_of=financial_as_of,
+                reports, owner, financial_deadline if financial_deadline is not None else execution_deadline,
+                as_of=financial_as_of,
                 defer_scalar_composition=compose_scalar,
                 original_question=financial_question,
             )
@@ -1685,8 +1691,20 @@ async def execute_owned_ai_query(
                     }
                 return await financial_executor(task, dependencies)
 
-            executors["financial"] = financial
-        outcome = await execute_query_plan(plan, executors, deadline=execution_deadline)
+            async def timed_financial(task, dependencies):
+                budget = _deadline.set(financial_deadline)
+                try:
+                    return await financial(task, dependencies)
+                finally:
+                    _deadline.reset(budget)
+
+            executors["financial"] = timed_financial
+        outcome = await execute_query_plan(
+            plan, executors, deadline=execution_deadline, financial_deadline=financial_deadline,
+        )
+        if financial_deadline is not None:
+            deadline = financial_deadline
+            _deadline.set(deadline)
         sections = outcome["sections"]
         has_market_dependencies = any(task.entity_dependency for task in plan.tasks)
         market_by_id = {section["task_id"]: section for section in sections if section["service"] == "market"}

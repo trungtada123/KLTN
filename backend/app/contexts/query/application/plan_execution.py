@@ -17,11 +17,12 @@ async def execute_query_plan(
     executors: Mapping[str, TaskExecutor],
     *,
     deadline: float,
+    financial_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Preserve usable sections when another domain needs clarification/fails.
 
-    The caller supplies authenticated, domain-specific executors and one shared
-    monotonic deadline. This function grants no document, DB or credential
+    All financial tasks share one absolute cutoff, including time waiting for
+    dependencies. Other tasks keep the original monotonic deadline. This function grants no document, DB or credential
     rights and retries no task. It never calls legacy question classifiers.
     """
     owned: dict[str, asyncio.Task] = {}
@@ -33,7 +34,12 @@ async def execute_query_plan(
         if executor is None:
             return {"status": "unavailable", "reason": "service_not_enabled"}
         try:
-            remaining = deadline - time.monotonic()
+            cutoff = (
+                financial_deadline
+                if task.service == "financial" and financial_deadline is not None
+                else deadline
+            )
+            remaining = cutoff - time.monotonic()
             if remaining <= 0:
                 return {"status": "unavailable", "reason": "request_deadline"}
             async with asyncio.timeout(remaining):

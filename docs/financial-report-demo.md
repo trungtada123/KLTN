@@ -26,10 +26,12 @@ Với cấu hình đã kiểm, chạy backend và worker trong WSL, còn trình 
 có thể chạy trên Windows. Chế độ demo có thể nạp BGE ở nền trước khi hỏi.
 Trong lúc worker đang nạp hoặc đang xử lý, các cuộc trò chuyện khác vẫn dùng được
 luồng giá và tin tức. Câu hỏi không được tự gửi lại khi mất kết nối hoặc bị lỗi.
-Chat chờ tối đa 45 giây cho một lượt BCTC. Có thể chỉnh giới hạn bằng
-`FINANCIAL_REPORTS_ANSWER_WAIT_SECONDS`. Worker có thể hoàn tất tác vụ nền sau
-khi hết thời gian chờ hoặc khi người dùng dừng. Trong lúc đó, lượt BCTC mới sẽ
-nhận thông báo đang bận. Thông báo được giữ khi tải lại lịch sử.
+Chat trả kết quả ngay khi xử lý xong. Thời gian chờ BCTC mặc định là 300 giây
+(5 phút), có thể đặt ngắn hơn bằng `FINANCIAL_REPORTS_ANSWER_WAIT_SECONDS`.
+Các tác vụ BCTC trong cùng một kế hoạch dùng chung hạn chờ, kể cả khi chờ
+worker khởi động hoặc hoàn tất lượt trước. Market và News giữ hạn xử lý riêng.
+Khi người dùng dừng hoặc hết thời gian chờ, worker có thể tiếp tục hoàn tất
+thao tác đang chạy. Chat không tự gửi lại yêu cầu.
 
 Để dùng số token đầu vào do Gemini báo về cho các lượt đã hoàn tất, chạy
 `python -B scripts/stage_financial_worker_usage.py /catalog-goc /catalog-demo-moi`

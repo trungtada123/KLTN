@@ -118,6 +118,7 @@ from app.integrations.financial_report_selection import (
     fold,
     report_period_label_dates,
 )
+from app.core.gemini_pool_budget import _deadline
 from app.integrations.financial_reports import FinancialReports, ReportError, report_wait
 
 router = APIRouter(
@@ -1095,7 +1096,9 @@ async def _execute_financial(
     report_progress("financial", "running", "Đang kiểm tra báo cáo tài chính")
     wait_seconds = reports.settings.financial_reports_answer_wait_seconds
     stopped = Event()
-    wait_token = report_wait.set((time.monotonic() + wait_seconds, stopped))
+    limit = time.monotonic() + wait_seconds
+    budget_token = _deadline.set(limit)
+    wait_token = report_wait.set((limit, stopped))
     try:
         # An in-flight IPC call keeps its slot. When it returns, a stopped
         # request may not start another worker phase.
@@ -1154,6 +1157,7 @@ async def _execute_financial(
     finally:
         stopped.set()
         report_wait.reset(wait_token)
+        _deadline.reset(budget_token)
     financial_status = financial["status"]
     if financial_status == "temporarily_unavailable":
         report_progress("financial", "warning", "Chưa thể hoàn tất yêu cầu báo cáo tài chính")

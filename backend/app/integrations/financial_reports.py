@@ -801,13 +801,25 @@ class FinancialReports:
     @contextmanager
     def _operation(self) -> Iterator[None]:
         self._enabled()
-        if not self._work.acquire(blocking=False):
+        waiting = report_wait.get()
+        acquired = self._work.acquire(blocking=False)
+        # Give Chat time to wait for prewarm / an earlier turn. Leave a small
+        # margin to report BUSY before the outer timeout. No worker consumed
+        # the user's clarification in this case, so it is safe to retry.
+        while waiting and not acquired:
+            _ensure_waiting()
+            remaining = waiting[0] - monotonic() - 0.1
+            if remaining <= 0:
+                break
+            acquired = self._work.acquire(timeout=min(0.25, remaining))
+        if not acquired:
             with self._state:
                 warming = self._startup_state == "warming"
             if warming:
                 raise ReportError(429, "FINANCIAL_REPORT_WORKER_WARMING")
             raise ReportError(429, "FINANCIAL_REPORT_WORKER_BUSY")
         try:
+            _ensure_waiting()
             yield
         finally:
             self._work.release()

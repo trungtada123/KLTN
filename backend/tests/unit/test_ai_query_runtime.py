@@ -1170,8 +1170,12 @@ def test_mixed_sources_preserve_dates_sources_and_independent_results(
         handled["market"] = task.operation
         return await original_market(task, **kwargs)
 
-    def make_financial(*_args, **_kwargs):
+    def make_financial(_reports, _owner, deadline, **_kwargs):
         async def execute(task, dependencies):
+            # The factory also runs for plans without BCTC. Only active
+            # financial tasks get the full five-minute budget.
+            assert 295 < deadline - runtime.time.monotonic() <= 300
+            assert runtime._deadline.get() == deadline
             assert not dependencies
             assert task.entities[0].ticker == "AAA"
             assert task.constraints.scope == "separate" and task.time_scope.date == date(2025, 6, 30)

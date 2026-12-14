@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     financial_reports_worker_cpu_threads: int | None = Field(default=None, gt=0)
     financial_reports_explicit_fast_path: bool = False
     financial_reports_targeted_retry: bool = False
-    financial_reports_answer_wait_seconds: float = Field(default=45, gt=0, le=180)
+    financial_reports_answer_wait_seconds: float = Field(default=300, gt=0, le=300)
     financial_reports_bundle: Path | None = None
     financial_reports_exact_index: Path | None = None
     financial_reports_exact_index_sha256: str = ""

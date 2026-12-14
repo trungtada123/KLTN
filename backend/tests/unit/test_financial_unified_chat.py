@@ -405,6 +405,8 @@ def test_temporary_clarification_failure_can_retry_the_same_choice(unified, monk
     option = {"turn_id": pending["turn_id"], "revision": pending["revision"], "option_id": "period"}
     options = {"financial_followup": option}
 
+    # Hold the worker beyond a short chat deadline, then retry after it is free.
+    reports.settings.financial_reports_answer_wait_seconds = 0.25
     with reports._work:
         failure = ask(client, conversation, "Cuối kỳ", options=options).json()
     assert failure["status"] == "partial"
@@ -638,3 +640,22 @@ def test_verified_period_options_do_not_need_worker_interpretation(unified, monk
     answer = reply.json()["financial"]
     assert answer["status"] == "draft" and answer["revision"] == 2
     assert answer["turn_id"] == pending["turn_id"] and not worker.calls
+
+
+def test_chat_waits_for_busy_worker_within_financial_budget(unified):
+    import time
+    from app.integrations.financial_reports import report_wait
+
+    _, _, reports, _, _ = unified
+    token = report_wait.set((time.monotonic() + 1, Event()))
+    reports._work.acquire()
+    from threading import Timer
+    release = Timer(0.04, reports._work.release)
+    release.start()
+    try:
+        with reports._operation():
+            assert reports._work.locked()
+    finally:
+        report_wait.reset(token)
+        release.join()
+    assert not reports._work.locked()
