@@ -77,6 +77,29 @@ const dailySeries: QuerySection = {
 };
 
 describe("plan results", () => {
+  it("keeps original and adjusted SSI prices distinct, with their precision and evidence", () => {
+    const claims = ["Giá đóng cửa gốc: **72.400 đồng/cổ phiếu**.",
+      "Giá đóng cửa đã điều chỉnh: **64.337,9161 đồng/cổ phiếu**."].map(statement => ({
+      statement, ticker: "FPT", source: "SSI FCData V3 Parquet",
+    }));
+    const section: QuerySection = {
+      task_id: "price", service: "market", status: "complete", claims, warnings: [],
+      answer: ["**FPT · phiên 09/09/2026**", ...claims.map(c => c.statement),
+        "Nguồn: SSI FCData V3 · Parquet ngày (1D)."].join("\n\n"),
+    };
+    const render = (s: QuerySection) => renderResult({ ...base, status: "success", sections: [s] });
+    const html = render(section);
+    expect(html).toContain("market-quote-session");
+    expect(html).toContain("Phiên 09/09/2026");
+    expect(html).toContain("72.400");
+    expect(html).toContain("64.337,9161");
+    expect(html).toContain("Bằng chứng");
+    const annotated = render({ ...section, answer: section.answer + "\n\nDữ liệu đang cập nhật." });
+    expect(annotated).not.toContain("market-quote-session");
+    expect(annotated).toContain("Dữ liệu đang cập nhật.");
+    expect(render({ ...section, claims: claims.slice(0, 1) })).not.toContain("market-quote-session");
+  });
+
   it("labels simulated market data without marking cached SSI as simulated", () => {
     const market: QuerySection = {
       task_id: "market-a", service: "market", status: "complete",

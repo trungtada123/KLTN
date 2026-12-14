@@ -1,8 +1,38 @@
 import { MarketSqlTrace } from "./MarketSqlTrace";
-import { ChevronDown } from "lucide-react";
+import { ChartNoAxesCombined, ChevronDown, Database } from "lucide-react";
 
-import type { QuerySection } from "../../types/api";
+import type { QueryClaim, QuerySection } from "../../types/api";
 import { hasSimulatedMarketClaims } from "../news/newsPresentation";
+
+// Reuse the server's formatted amount verbatim. If an answer includes any
+// other prose, keep the full Markdown instead of dropping qualifications.
+export function dailyPriceCard(answer: string, claims: QueryClaim[]) {
+  if (!claims.length || claims.length > 2) return null;
+  const [heading = "", ...lines] = answer.trim().split(/\r?\n\s*\r?\n/);
+  const session = /^\*\*([A-Z0-9]+) · phiên (\d{2}\/\d{2}\/\d{4})\*\*$/.exec(heading);
+  const source = lines.pop();
+  if (!session || source !== "Nguồn: SSI FCData V3 · Parquet ngày (1D)." || lines.length !== claims.length) return null;
+  const prices = [];
+  for (const [index, statement] of lines.entries()) {
+    const claim = claims[index];
+    const match = /^(Giá (?:mở cửa|cao nhất|thấp nhất|đóng cửa) (?:gốc|đã điều chỉnh)): \*\*([\d.,]+) (đồng\/cổ phiếu)\*\*\.$/.exec(statement);
+    if (!match || !claim || claim.ticker !== session[1] || claim.source !== "SSI FCData V3 Parquet"
+      || claim.statement !== statement) return null;
+    prices.push({ label: match[1], amount: match[2], unit: match[3] });
+  }
+  return <div className="market-quote">
+    <div className="market-quote-session">
+      <strong>{session[1]}</strong><span>Phiên {session[2]}</span>
+    </div>
+    <dl className="market-answer-facts">
+      {prices.map(({ label, amount, unit }, index) => <div key={index}>
+        <dt>{label}</dt>
+        <dd>{amount}<small>{unit}</small></dd>
+      </div>)}
+    </dl>
+    <p className="market-quote-source"><Database size={14} aria-hidden="true" />{source}</p>
+  </div>;
+}
 
 type MarketQuery = NonNullable<QuerySection["market_query"]>;
 type Column = MarketQuery["columns"][number];
@@ -279,7 +309,8 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
         const value = firstRow[column.name];
         return <div key={column.name}>
           <dt title={column.description || column.name}>{labelFor(column, index)}</dt>
-          <dd title={value == null ? undefined : String(value)}>
+          <dd title={value == null ? undefined : String(value)}
+            className={isSigned(column) ? priceTone(finiteNumber(value)) : undefined}>
             {displayCell(value, column, isSigned(column))}
             {value != null && unit && unit !== "%" && <small>{unit}</small>}
           </dd>
@@ -314,10 +345,13 @@ export function MarketSqlAnswer({ section, traceId, comparison, conclusion, save
       </table>}
     </div>;
   return <section className="chat-answer market-sql-answer" aria-label={sectionTitle ?? "Kết quả thị trường"}>
-    {comparison && !collapseData ? <header className="market-answer-heading">
-      <h3>{title}</h3>
-      <p>Giá đóng cửa · {comparison.unit}</p>
-    </header> : <h3 className="chat-answer-kicker">{collapseData && !simulated && !sectionTitle ? "Thị trường" : title}</h3>}
+    <div className="market-sql-heading">
+      <ChartNoAxesCombined size={19} aria-hidden="true" />
+      {comparison && !collapseData ? <header className="market-answer-heading">
+        <h3>{title}</h3>
+        <p>Giá đóng cửa · {comparison.unit}</p>
+      </header> : <h3 className="chat-answer-kicker">{collapseData && !simulated && !sectionTitle ? "Thị trường" : title}</h3>}
+    </div>
     {comparison && simulated && !collapseData && <p className="muted">Dữ liệu thị trường mô phỏng</p>}
     {(section.status !== "complete" || !query.rows.length) && <p>{section.answer}</p>}
     {showNarrative && <div className="market-answer-narrative">

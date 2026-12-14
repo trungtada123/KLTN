@@ -41,7 +41,7 @@ import { ClaimEvidence } from "../news/ClaimEvidence";
 import { newsWarningLabel, primaryQueryIssue, sectionWarnings } from "../news/newsWarnings";
 import { chatWarnings, finalSynthesisMode, hasSimulatedMarketClaims, newsAnswerText, newsAnswerWarnings, newsProcessingWarnings, processingWarnings, uniqueNewsCounts } from "../news/newsPresentation";
 import { MarkdownAnswer, type VerifiedCitationTarget } from "./AnswerMarkdown";
-import { MarketSqlAnswer, marketCloseComparison } from "./MarketSqlAnswer";
+import { dailyPriceCard, MarketSqlAnswer, marketCloseComparison } from "./MarketSqlAnswer";
 import { useAuth } from "../auth/AuthSession";
 
 export { MarkdownAnswer } from "./AnswerMarkdown";
@@ -281,6 +281,7 @@ function AssistantAnswer({ result, service, question, section, title }: {
   const answer = result.status !== "success" && claims.length === 0
     ? queryProgressLabel(readableAnswer)
     : readableAnswer;
+  const quote = service === "market" && status === "success" ? dailyPriceCard(answer, claims) : null;
   const sourceTotal = sourceCount(claims);
   const showEvidenceInfo = !sourceNotQueried && status !== "unavailable" && status !== "error";
 
@@ -322,7 +323,7 @@ function AssistantAnswer({ result, service, question, section, title }: {
       <div className="chat-answer-heading">
         <span className="chat-answer-mark"><Sparkles size={16} /></span>
         <div>
-          <p className="chat-answer-kicker">{title || "Astro Fi · Kết quả nghiên cứu"}</p>
+          <p className="chat-answer-kicker">{title || (quote ? "Thị trường" : "Astro Fi · Kết quả nghiên cứu")}</p>
           <span className={`chat-result-pill ${statusLabel === "Hoàn thành" ? "is-success" : "is-partial"}`}>
             {statusLabel === "Hoàn thành" ? <CheckCircle2 size={13} /> : <TriangleAlert size={13} />} {statusLabel}
           </span>
@@ -339,7 +340,7 @@ function AssistantAnswer({ result, service, question, section, title }: {
         </div>
       )}
 
-      <MarkdownAnswer text={answer} citationClaims={claims} onCitation={openEvidence} />
+      {quote ?? <MarkdownAnswer text={answer} citationClaims={claims} onCitation={openEvidence} />}
 
       {isNews && warningLabels.length > 0 && (
         <div className="news-answer-notes" role="note" aria-label="Lưu ý về kết quả">
