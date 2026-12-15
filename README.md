@@ -6,9 +6,19 @@
 
 Astro Fi là hệ thống hỏi đáp về chứng khoán Việt Nam. Chat dùng dữ liệu giá SSI, tin đã lưu hoặc tìm trên web, và báo cáo tài chính để trả lời kèm nguồn. Người dùng có thể kiểm tra phiên giao dịch, mở bài báo gốc hoặc xem đúng trang PDF. Web và Telegram hỗ trợ xem danh mục SSI Cash sau khi người dùng liên kết tài khoản và xác thực.
 
-![Sơ đồ kiến trúc tổng quát Astro Fi](docs/architecture/system-architecture.gif)
+## Kiến trúc tổng thể
 
-Web và Telegram gọi API. API điều phối truy vấn giữa ba nhánh Thị trường, Tin tức và BCTC. Mỗi nhánh có luồng nạp riêng. Admin theo dõi tiến độ, lỗi và lịch chạy. Thiết lập bên dưới dùng xếp hạng tin theo ngữ nghĩa.
+Web và Telegram gửi câu hỏi đến API. Bộ điều phối chọn một hoặc nhiều nhánh xử lý, sau đó tổng hợp kết quả kèm nguồn để người dùng kiểm tra.
+
+[![Luồng hỏi đáp Astro Fi qua ba nhánh Tin tức, Báo cáo tài chính và Thị trường](docs/architecture/system-architecture.png)](docs/architecture/system-architecture.png)
+
+[Mở sơ đồ ở kích thước gốc (4.100 × 2.450)](docs/architecture/system-architecture.png)
+
+- **Tin tức** mặc định tìm trong kho bài báo. [Bản demo](scripts/demo.ps1) bật tìm kiếm kết hợp từ khóa và vector. Ở chế độ Live, hệ thống có thể tìm thêm tin khi cần.
+- **Báo cáo tài chính** dùng FAISS và BM25 để tìm đoạn thuyết minh. Nhãn *Qdrant (Proposed)* trong hình chỉ phương án mở rộng. [Chế độ đối chiếu](scripts/financial-r2/README.md) so sánh kết quả Qdrant với FAISS.
+- **Thị trường** kiểm tra câu lệnh SQL trước khi truy vấn PostgreSQL ở chế độ chỉ đọc. Nhóm có thể bật [dữ liệu giá gốc và giá điều chỉnh từ SSI Parquet](backend/scripts/market_parquet/README.md) khi đã chuẩn bị dữ liệu.
+
+Admin theo dõi tiến độ nạp dữ liệu, lịch chạy và lỗi của từng nhánh.
 
 Các bước dưới đây dùng PowerShell trên Windows. Chạy lệnh từ thư mục chứa `README.md`.
 
