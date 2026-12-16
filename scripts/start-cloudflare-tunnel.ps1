@@ -70,7 +70,7 @@ if ($configureDns) {
   & $cloudflared tunnel route dns $tunnel.id $Hostname
   if ($LASTEXITCODE -ne 0) { throw "Cannot configure DNS for $Hostname." }
 }
-Write-Host "FinAgent public URL: https://$Hostname"
+Write-Host "Astro Fi public URL: https://$Hostname"
 Write-Host "Starting Cloudflare Tunnel. Keep this window open."
 & $cloudflared tunnel --config $configPath run $tunnel.id
 

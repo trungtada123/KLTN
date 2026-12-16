@@ -39,4 +39,4 @@ foreach ($context in $contextRoots) {
   }
 }
 
-Write-Host "FinAgent structure check passed."
+Write-Host "Astro Fi structure check passed."

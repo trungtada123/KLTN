@@ -1,41 +1,16 @@
-# Contributing to FinAgent
+# Đóng góp cho Astro Fi
 
-## Branches
+Tạo nhánh riêng từ `main` cho từng thay đổi. Khi mở pull request, mô tả phạm vi, cách kiểm thử và cách khôi phục nếu thay đổi ảnh hưởng đến dữ liệu hoặc triển khai. Xem [CODEOWNERS](CODEOWNERS) để biết người phụ trách từng phần.
 
-Use `main` only for reviewed, reproducible work. Create short-lived branches:
+## Khi sửa mã nguồn
 
-```text
-feature/<context>-<short-name>
-fix/<context>-<short-name>
-research/<topic>-<short-name>
-```
+- Giữ logic nghiệp vụ trong tầng ứng dụng hoặc miền. Các mô-đun trao đổi qua giao diện đã khai báo. Frontend gọi API qua `frontend/src/api`.
+- Khi đổi cấu trúc yêu cầu hoặc phản hồi, cập nhật [đặc tả API](contracts/README.md) cùng backend và frontend. Ghi lại quyết định kiến trúc quan trọng trong [ADR](docs/architecture/adr/).
+- Khi đổi cấu trúc cơ sở dữ liệu, tạo migration Alembic. Giữ nguyên các phiên bản dữ liệu đã công bố.
+- Không đưa khóa API, tệp `.env` hoặc dữ liệu riêng lên Git. Lưu kết quả chạy cục bộ trong `artifacts/` hoặc `experiments/runs/`. Khi công bố kết quả, lưu kèm danh mục dữ liệu, mã commit, phiên bản mô hình và prompt, seed và mã kiểm tra toàn vẹn.
 
-Examples: `feature/market-query-contract`, `feature/financial-table-parser`.
+## Kiểm tra trước khi gửi
 
-## Ownership boundaries
+Chạy các lệnh kiểm tra tương ứng với phần đã sửa theo [README](README.md). Xem [hướng dẫn kiểm thử](scripts/qa/README.md) và [cấu hình CI](.github/workflows/ci.yml) để đối chiếu môi trường.
 
-- Member A owns `market`, `portfolio`, `backtesting` and database/PIT integration.
-- Member B owns `financial`, `news`, evaluation annotation and `frontend`.
-- Both members review `contracts`, `query`, `evidence`, migrations and final experiments.
-- A context may depend on `shared` and declared ports, but must not import another context's infrastructure module.
-- API routers map DTOs only; business rules belong to application/domain code.
-- Frontend features call `frontend/src/api`; they must not build URLs or database assumptions locally.
-
-## Change rules
-
-1. Add or update an ADR for a new dependency, service, or cross-context contract.
-2. Change API schemas in `contracts/` first, then update backend and frontend together.
-3. Add an Alembic migration for schema changes. Never edit a published snapshot in place.
-4. Keep fixtures small and synthetic/ licensed. Create `artifacts/` or `experiments/runs/` locally when needed. Git ignores generated results there. Keep the manifest, commit, model and prompt versions, seed and checksums with each published run. See [News evaluation cases](data/evaluation/news/).
-5. A pull request must state owner, acceptance test, data snapshot, and rollback/cut-scope plan.
-
-## Local checks
-
-```powershell
-./scripts/check_structure.ps1
-uv run --project backend pytest
-pnpm --dir frontend lint
-pnpm --dir frontend test
-```
-
-The full Docker/Qdrant/MinIO suite runs in CI or before a release. Do not make a provider key a prerequisite for unit tests.
+Dùng dữ liệu mẫu nhỏ có quyền chia sẻ, chẳng hạn [bộ câu hỏi News](data/evaluation/news/). Kiểm thử đơn vị nên chạy được khi chưa cấu hình khóa API.

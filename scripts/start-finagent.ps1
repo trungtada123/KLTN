@@ -69,7 +69,7 @@ function Stop-ManagedBackend([int]$ListenerId) {
       $listener.CommandLine -notmatch $apiCommand -or $launcher.CommandLine -notmatch $apiCommand -or
       ($ListenerId -ne $launcherId -and $listener.ParentProcessId -ne $launcherId)) { return $false }
 
-  Write-Host "[WARN] Restarting FinAgent backend (PID $ListenerId)." -ForegroundColor Yellow
+  Write-Host "[WARN] Restarting Astro Fi backend (PID $ListenerId)." -ForegroundColor Yellow
   Stop-Process -Id $ListenerId -Force -ErrorAction Stop
   for ($attempt = 0; $attempt -lt 20; $attempt++) {
     if (-not (Get-Listener $BackendPort)) { return $true }
@@ -119,7 +119,7 @@ function Post-Json([string]$Url, [hashtable]$Headers = @{}, [int]$TimeoutSeconds
   }
 }
 
-Write-Host "FinAgent startup" -ForegroundColor Cyan
+Write-Host "Astro Fi startup" -ForegroundColor Cyan
 Write-Host "Root: $repoRoot"
 
 if (-not (Test-Path -LiteralPath $python)) {
@@ -244,4 +244,4 @@ if ($SkipTunnel) {
   }
 }
 Write-Host "Backend health: $backendHealth" -ForegroundColor DarkCyan
-Write-Host "Services run in the background. Keep this computer running while using FinAgent."
+Write-Host "Services run in the background. Keep this computer running while using Astro Fi."

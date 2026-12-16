@@ -54,7 +54,7 @@ if (-not $report.token_format_valid -or -not $report.allowlist_valid -or -not $r
   throw 'Telegram requires a valid local token, web URL, state path and optional numeric allowlist. Use -CheckOnly.'
 }
 try { Invoke-WebRequest -Uri "http://127.0.0.1:$($report.backend_port)/api/v1/health" -UseBasicParsing -TimeoutSec 3 | Out-Null }
-catch { throw 'Backend is not available. Start FinAgent first.' }
+catch { throw 'Backend is not available. Start Astro Fi first.' }
 New-Item -ItemType Directory -Path $runtime -Force | Out-Null
 if (Test-Path -LiteralPath $pidFile) {
   $workerId = 0
