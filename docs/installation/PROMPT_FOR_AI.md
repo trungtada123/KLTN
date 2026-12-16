@@ -1,6 +1,6 @@
 # Bàn giao Astro Fi cho máy thành viên
 
-Hãy trực tiếp cài đặt và kiểm tra Astro Fi trên máy này bằng PowerShell 7 và Docker Desktop. Giữ nguyên `main`. Dùng nhánh `integration/astrofi-bctc-news-market` của https://github.com/trungtada123/KLTN.git.
+Hãy trực tiếp cài đặt và kiểm tra Astro Fi trên máy này bằng PowerShell 7 và Docker Desktop. Dùng nhánh `main` của https://github.com/trungtada123/KLTN.git.
 
 1. Kiểm tra thư mục hiện tại, trạng thái Git, project Docker, cổng và dung lượng. Máy mới thì clone đúng nhánh với `--single-branch`. Máy đã có bản demo thì giữ dữ liệu, kiểm tra thay đổi chưa commit và chỉ cập nhật bằng `git pull --ff-only` trên đúng nhánh. Báo SHA đang dùng.
 2. Đọc [AI_SETUP_GUIDE.md](AI_SETUP_GUIDE.md) và [scripts/demo.ps1](../../scripts/demo.ps1). Phân biệt cài mới, dựng lại bản đã có và mở lại cùng phiên bản. Dùng đúng tên project và thư mục dữ liệu xuyên suốt. Không tự dừng project khác.
