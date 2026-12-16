@@ -119,13 +119,32 @@ if($Action -in 'setup','start'){
  $services=@('frontend','rss-worker','news-sync','news-seaweed','qdrant','financial-minio','financial-qdrant','searxng','prefect','financial-etl')
  if($Admin){$services+='admin-web'}
  Invoke-DemoCompose up -d --no-build @services
- for($i=0;$i -lt 45;$i++){
-  try{if((Invoke-RestMethod "http://127.0.0.1:$apiPort/api/v1/ready" -TimeoutSec 4).status -eq 'ready'){break}}catch{}
-  Start-Sleep 2
- }
 }
 Invoke-DemoCompose ps -a
-if(!(Invoke-DemoCompose ps -q api) -or !(Invoke-DemoCompose ps -q frontend)){throw 'Demo API or frontend absent'}
+$required=@('postgres','api','frontend','rss-worker','news-sync','news-seaweed','qdrant','financial-minio','financial-qdrant','searxng','prefect','financial-etl')
+if($Admin){$required+=@('admin-api','admin-web')}
+$limit=if($Action -eq 'check'){1}else{120}
+$probeKey=[guid]::NewGuid().ToString('N')
+for($i=0;$i -lt $limit;$i++){
+ $running=@(Invoke-DemoCompose ps --status running --services)
+ $missing=@($required|Where-Object {$_ -notin $running})
+ $reason="Waiting for services $($missing -join ', ')"
+ if(!$missing.Count){
+  try {
+   $url="http://127.0.0.1:$webPort/api/v1"
+   $reason='Web proxy or API unavailable'
+   $ready=Invoke-RestMethod "$url/ready" -TimeoutSec 5
+   $reason='Financial worker is still warming up or no report is ready'
+   $reports=Invoke-RestMethod "$url/financial-reports" -TimeoutSec 6 -Headers @{'X-Conversation-Key'=$probeKey}
+   if($ready.status -eq 'ready' -and $reports.worker_startup -eq 'ready' -and @($reports.documents|Where-Object status -eq 'ready').Count){
+    $reason=$null
+    break
+   }
+  }catch{ Write-Verbose $reason }
+ }
+ if($i+1 -lt $limit){Start-Sleep 3}
+}
+if($reason){throw "$reason. Inspect compose logs and run check again. Do not re-import data."}
 Read-DemoCounts
 Invoke-DemoCompose exec -T postgres psql -U finagent -c 'select status,count(*) from news_sync group by status'
 Invoke-RestMethod "http://127.0.0.1:$apiPort/api/v1/ready"

@@ -106,3 +106,13 @@ docker logs --tail 5 astrofi-demo-news-sync-1
 Khi cần chạy song song, tạo project riêng bằng -Project astrofi-demo-check ngay từ config. Thêm ASTROFI_WEB_PORT, ASTROFI_API_PORT, ASTROFI_SEARXNG_PORT, BCTC_MINIO_PORT và ASTROFI_ADMIN_PORT với cổng trống vào stack.env của project. Truyền cùng tên project cho mọi lệnh. Chỉ chạy một stack khi thiếu RAM.
 
 Để dùng lại model trên máy có sẵn cache, đặt BCTC_MODEL_CACHE_TYPE=bind, BCTC_MODEL_CACHE_SOURCE trỏ tới thư mục chứa sentence_transformers và tiktoken, BCTC_DOWNLOAD_MODELS=false. Đặt NEWS_MODEL_CACHE_TYPE=bind, NEWS_MODEL_CACHE_SOURCE trỏ vào thư mục sentence_transformers chứa models--BAAI--bge-m3, NEWS_MODEL_READ_ONLY=true và NEWS_MODEL_DOWNLOAD=false. Dùng đường dẫn tuyệt đối dạng C:/... và kiểm tra đủ snapshot 5617a9f61b028005a4858fdac845db406aefb181.
+
+
+## Kiểm tra sau khi khởi động
+
+Dùng một địa chỉ [Web Chat](http://127.0.0.1:5173/chat) cho cả bốn chức năng. API đi qua đường dẫn `/api/v1` trên cùng máy chủ. Cổng quản trị 5174 chỉ cần khi bật `-Admin`. Dùng nhất quán một tên máy chủ trong trình duyệt để giữ phiên.
+
+- Chạy `./scripts/demo.ps1 start` rồi `./scripts/demo.ps1 check`. Thêm `-Admin` cho cả hai lệnh nếu cần kiểm tra quản trị. Script kiểm tra danh sách dịch vụ, API qua Web và ít nhất một PDF sẵn sàng. Khi tải mô hình lần đầu mất nhiều thời gian, xem nhật ký và chạy lại `check`. Không nhập lại dữ liệu để xử lý lỗi chờ.
+- Với News, kiểm tra trạng thái đồng bộ. Thử phân biệt “tin về hội nghị G20” với “tin về cổ phiếu G20”. Kho mẫu có thể chưa chứa sự kiện mới. Kiểm tra bài, thời gian và nguồn trước khi đánh giá câu trả lời.
+- Gói demo chỉ chứa dữ liệu mẫu. Để tra giá gốc và điều chỉnh qua SSI V3, cần kho đã nạp có `market_ssi.ssi_daily_latest` và `market_ssi.ssi_files`. Đặt `SSI_PARQUET_ENABLED=true` trong tệp API riêng khi kho sẵn sàng. Nếu dùng PostgreSQL riêng, đặt thêm `SSI_PARQUET_READ_DSN` cho tài khoản chỉ đọc, sử dụng địa chỉ mà container truy cập được. Tạo lại API sau khi đổi biến môi trường. Không đưa DSN lên Git.
+- Để thử giả định danh mục, đăng nhập, chọn tiểu khoản SSI có vị thế và cho phép dùng danh mục. Câu hỏi về giá mục tiêu chỉ mô phỏng lãi lỗ. Không gửi mật khẩu, mã xác thực hoặc số tài khoản trong Chat.
