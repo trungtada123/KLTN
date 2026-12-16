@@ -64,6 +64,7 @@ from app.contexts.portfolio.application.chat import (
     portfolio_reply,
     run_portfolio_analysis,
 )
+from app.contexts.portfolio.application.chat_scenario import parse_scenario, simulate
 from app.contexts.portfolio.application.chat_synthesis import (
     portfolio_model_context,
     synthesize_portfolio_chat,
@@ -1624,6 +1625,58 @@ async def _execute_portfolio_chat(request, vault, db, reports, owner, turn_id, h
     private = {"status": "clarify", "answer": ""}
     context = None
 
+    async def read_selected_portfolio():
+        session_id = vault.latest_authenticated_session_id(user_id, ProviderService.TRADING)
+        private["source"] = "live" if session_id else "saved"
+        async with asyncio.timeout(12):
+            source = await _analysis_overview(
+                PortfolioAnalysisRequest(
+                    source="live" if session_id else "saved",
+                    session_id=session_id,
+                    account_no=account,
+                ),
+                Response(), vault, user_id,
+            )
+        private["as_of"] = source["snapshot"].get("as_of")
+        return source
+
+    def mark_unavailable():
+        private.update(
+            status="unavailable",
+            answer=("Chưa đọc được tiểu khoản đã chọn. Bạn kiểm tra tại Kết nối SSI."
+                    if private.get("source") == "live"
+                    else "Phiên SSI đã hết hạn và tiểu khoản này chưa có bản lưu."),
+        )
+
+    def private_response():
+        return QueryResponse(
+            trace_id=f"aq_{uuid4().hex}",
+            status="success" if private["status"] == "complete" else "partial",
+            answer="\n\n".join(filter(None, (private.get("insight"), private["answer"]))),
+            claims=[], warnings=[], dataset_snapshot_id="not_queried", owner_scoped=True,
+            portfolio=private,
+        )
+
+    # A bounded hypothetical never sends private numbers to planning or synthesis.
+    try:
+        scenario = parse_scenario(request.question)
+    except ValueError as exc:
+        private["answer"] = str(exc)
+        return private_response()
+    if scenario is not None:
+        report_progress("portfolio_plan", "completed", "Đã xác định kịch bản giá", agents=["portfolio"])
+        private["plan"] = {"intents": ["price_scenario"], "ticker": scenario.ticker,
+                           "scope": "ticker", "news_days": 0, "status": "ready"}
+        report_progress("portfolio", "running", "Đang mô phỏng trên danh mục đã chọn")
+        try:
+            source = await read_selected_portfolio()
+            private["status"], private["answer"] = simulate(source, scenario)
+        except (HTTPException, TimeoutError):
+            mark_unavailable()
+        report_progress("portfolio", "completed" if private["status"] == "complete" else "warning",
+                        "Đã xử lý kịch bản giá")
+        return private_response()
+
     async def add_insight(public_answer=""):
         if not context or not portfolio_ai_allowed(db, user_id):
             return
@@ -1677,21 +1730,9 @@ async def _execute_portfolio_chat(request, vault, db, reports, owner, turn_id, h
         if spec.uses_portfolio:
             report_progress("portfolio", "running", "Đang đọc danh mục SSI")
             try:
-                session_id = vault.latest_authenticated_session_id(user_id, ProviderService.TRADING)
-                async with asyncio.timeout(12):
-                    source = await _analysis_overview(
-                        PortfolioAnalysisRequest(
-                            source="live" if session_id else "saved",
-                            session_id=session_id,
-                            account_no=account,
-                        ),
-                        Response(), vault, user_id,
-                    )
+                source = await read_selected_portfolio()
                 analysis = analyze_portfolio(source)
                 snapshot = source["snapshot"]
-                private.update(
-                    source="live" if session_id else "saved", as_of=snapshot.get("as_of"),
-                )
                 if spec.top_holding:
                     ticker = (analysis.get("top_holding") or {}).get("ticker")
                     if not (
@@ -1722,13 +1763,7 @@ async def _execute_portfolio_chat(request, vault, db, reports, owner, turn_id, h
                         else "warning", "Đã kiểm tra tin theo các mã đang nắm", agents=["news"],
                     )
             except (HTTPException, TimeoutError):
-                private.update(
-                    status="unavailable",
-                    answer=(
-                        "Chưa đọc được tiểu khoản đã chọn. Bạn kiểm tra tại Kết nối SSI."
-                        if session_id else "Phiên SSI đã hết hạn và tiểu khoản này chưa có bản lưu."
-                    ),
-                )
+                mark_unavailable()
                 if spec.all_holdings_news:
                     private["news"] = {"status": "unavailable", "items": []}
                 if spec.top_holding:
@@ -1793,13 +1828,7 @@ async def _execute_portfolio_chat(request, vault, db, reports, owner, turn_id, h
             "Để hỏi riêng về thị trường, tin tức hoặc báo cáo tài chính, hãy tắt tùy chọn Danh mục."
         )
     await add_insight()
-    return QueryResponse(
-        trace_id=f"aq_{uuid4().hex}",
-        status="success" if private["status"] == "complete" else "partial",
-        answer="\n\n".join(filter(None, (private.get("insight"), private["answer"]))),
-        claims=[], warnings=[], dataset_snapshot_id="not_queried", owner_scoped=True,
-        portfolio=private,
-    )
+    return private_response()
 
 
 @router.post("", response_model=QueryResponse, response_model_exclude_none=True)
