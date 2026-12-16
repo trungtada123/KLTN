@@ -534,6 +534,7 @@ class MarketTaskService:
         audit_sink: dict | None = None,
         endpoint_contract: MarketReturnWinnerDependency | None = None,
         collector_lookup: QueryTask | None = None,
+        ssi_window=None,
     ) -> dict:
         if as_of is not None and as_of.tzinfo is None:
             raise ValueError("Market knowledge boundary must be timezone-aware")
@@ -558,6 +559,7 @@ class MarketTaskService:
                     endpoint_contract,
                     time.monotonic() + budget if endpoint_contract is not None else None,
                     collector_lookup,
+                    ssi_window,
                 )
         except TimeoutError:
             if refresh.get("mode") in {"not_started", "refresh_in_progress"}:
@@ -631,8 +633,18 @@ class MarketTaskService:
         endpoint_contract=None,
         deadline=None,
         collector_lookup=None,
+        ssi_window=None,
     ):
         from app.workers.market import _protocol
+        if ssi_window:
+            if (self.pinned_scope is not None or snapshot_id or as_of or session_range
+                    or endpoint_contract or task.constraints.refresh or task.operation != "query"
+                    or not getattr(self.settings, "ssi_parquet_enabled", False)):
+                raise ValueError("Cannot override a pinned Market source")
+            return await self._execute_question(
+                task, user_id, None, None, refresh, trace, None, False, ssi_window=ssi_window,
+            )
+
         if (self.pinned_scope is None and (_adjusted(self.settings) or getattr(self.settings, "ssi_parquet_enabled", False))
                 and _protocol(self.settings) == "v3"
                 and task.quote_kind not in {"minute_close", "matched_trade"}
@@ -767,7 +779,7 @@ class MarketTaskService:
 
     async def _execute_question(
         self, task, user_id, as_of, snapshot_id, refresh, trace, fallback_close, session_range,
-        endpoint_contract=None, deadline=None, collector_lookup=None,
+        endpoint_contract=None, deadline=None, collector_lookup=None, ssi_window=None,
     ):
         """Use a bounded SSI refresh or the public scope for generated SQL."""
         explicit_snapshot = snapshot_id is not None or self.pinned_scope is not None
@@ -842,9 +854,12 @@ class MarketTaskService:
                         "source_update": {"mode": "historical", "attempted": False},
                     }
         basis = getattr(scope, "adjustment_type", None) if _adjusted(self.settings) else None
-        if basis == "adjusted" and _wants_raw(task):
+        if ssi_window:
+            basis = ssi_window.basis
+            tickers = (ssi_window.ticker,)
+        elif basis == "adjusted" and _wants_raw(task):
             return _no_raw()
-        if basis and task.parameters.adjustment == "adjusted" and basis != "adjusted":
+        if not ssi_window and basis and task.parameters.adjustment == "adjusted" and basis != "adjusted":
             return {"status": "source_limited", "reason": "adjusted_price_unavailable",
                     "answer": "Nguồn đang chọn chưa có giá đã điều chỉnh."}
         with Session(self.sync_engine) as db:
@@ -860,6 +875,18 @@ class MarketTaskService:
                 end=datetime.combine(reconciled_day, wall_time.max, VN),
             )
         projections = build_market_projection_sql(scope, schema=schema, **projection_limits)
+        catalog = {**build_data_catalog(), "daily_price_basis": basis}
+        dataset = scope.snapshot_id or "market-observation"
+        if ssi_window:
+            from app.contexts.query.infrastructure.ssi_price_window import bind_prices, load_prices
+
+            prices = await asyncio.to_thread(load_prices, self.settings, self.sync_engine, ssi_window, boundary)
+            if not prices:
+                return {"status": "source_limited", "reason": "ssi_parquet_missing_session",
+                        "answer": "Kho SSI chưa có giá cho khoảng thời gian được hỏi."}
+            projections, catalog = bind_prices(ssi_window, prices, projections, catalog)
+            dataset = "ssi-parquet-" + prices[0]["sha256"]
+            refresh.update(mode="stored", attempted=False)
         if not explicit_snapshot and not tickers:
             # Historical bars retain the publication pin. Live observation tables
             # use the request cutoff, and are explicitly reported separately.
@@ -881,7 +908,7 @@ class MarketTaskService:
             exact_task.update(endpoint_contract=endpoint_contract, deadline=deadline)
         try:
             result = await execute_market_query(question=task.interpreted_question,
-                engine=self.async_engine, projections=projections, catalog={**build_data_catalog(), "daily_price_basis": basis},
+                engine=self.async_engine, projections=projections, catalog=catalog,
                 calendar_anchor=calendar_anchor, gateway=self.gateway, user_id=user_id, trace=trace,
                 **exact_task)
         except (GeminiUnavailable, GeminiRateLimitError):
@@ -907,6 +934,9 @@ class MarketTaskService:
             "observations_immutable": explicit_snapshot or bool(tickers)}
         if basis:
             result["source_context"]["daily_price_basis"] = basis
+        if ssi_window:
+            result["source_context"].update(history_snapshot_id=dataset, history_as_of=boundary.isoformat(),
+                                            tickers=list(tickers), universe_snapshot_id=scope.snapshot_id)
         if targeted_history:
             result["source_context"].update(
                 history_revision_id=refresh["revision_id"], provider=refresh["provider"],
@@ -922,4 +952,4 @@ class MarketTaskService:
         return {"status": "complete" if complete else "source_limited",
                 "market_query": result, "claims": [],
                 "sql_trace": trace, "source_update": refresh,
-                "dataset_snapshot_id": scope.snapshot_id or "market-observation"}
+                "dataset_snapshot_id": dataset}

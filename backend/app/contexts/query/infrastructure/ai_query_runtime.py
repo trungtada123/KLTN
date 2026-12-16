@@ -1430,6 +1430,14 @@ async def execute_owned_ai_query(
                 recovery["endpoint_contract"] = endpoint_contracts[task.task_id]
             if task.operation == "query" and collector_lookup and not scoped_session_range:
                 recovery["collector_lookup"] = collector_lookup
+            if (getattr(settings, "ssi_parquet_enabled", False)
+                    and not getattr(market_service, "pinned_scope", None)
+                    and not scoped_session_range and task.task_id not in endpoint_contracts):
+                from app.contexts.query.infrastructure.ssi_price_window import price_window
+
+                window = price_window(request, plan, task, context, clock)
+                if window:
+                    recovery["ssi_window"] = window
             response = await market_service.execute(
                 task,
                 user_id=user_id,

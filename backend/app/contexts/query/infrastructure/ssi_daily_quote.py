@@ -125,20 +125,24 @@ def _unavailable():
     }
 
 
+def external_engine(dsn):
+    url = make_url(dsn.get_secret_value())
+    if url.drivername not in {"postgresql", "postgresql+psycopg"} or not url.database:
+        raise ValueError("Invalid SSI database")
+    return create_engine(
+        url.set(drivername="postgresql+psycopg"),
+        poolclass=NullPool,
+        connect_args={
+            "connect_timeout": 4,
+            "options": "-c default_transaction_read_only=on -c statement_timeout=5000",
+        },
+    )
+
+
 def read_external_quote(dsn, task, clock, format_price):
     """Read the dedicated SSI database without sharing the conversation session."""
     try:
-        url = make_url(dsn.get_secret_value())
-        if url.drivername not in {"postgresql", "postgresql+psycopg"} or not url.database:
-            return _unavailable()
-        engine = create_engine(
-            url.set(drivername="postgresql+psycopg"),
-            poolclass=NullPool,
-            connect_args={
-                "connect_timeout": 4,
-                "options": "-c default_transaction_read_only=on -c statement_timeout=5000",
-            },
-        )
+        engine = external_engine(dsn)
         try:
             with Session(engine) as session:
                 return read_quote(session, task, clock, format_price)
