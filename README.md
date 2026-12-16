@@ -488,7 +488,7 @@ Admin chạy riêng. Dùng `.\Admin.ps1 -Local` để thiết lập mật khẩu
 |---|---|
 | `backend/` | API FastAPI, nghiệp vụ theo miền, migration Alembic và worker |
 | `frontend/`, `admin-frontend/` | Giao diện Web và giao diện quản trị |
-| `contracts/` | Hợp đồng API và lược đồ JSON |
+| [`contracts/`](contracts/README.md) | Hợp đồng API và lược đồ JSON |
 | `data/` | Dữ liệu mẫu, manifest và bộ câu đánh giá News |
 | `infra/` | Cấu hình Docker Compose, image và SearxNG |
 | `scripts/` | Công cụ thiết lập, vận hành và kiểm thử |

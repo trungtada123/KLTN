@@ -80,7 +80,7 @@ Snapshot giữ cutoff quan sát; chỉ báo được tính từ các prefix lị
 - `GET /api/v1/market/snapshots`
 - `GET /api/v1/market/snapshots/{id}/history/{ticker}`
 
-Hợp đồng: [market-etl-v1](../../contracts/market-etl-v1.md).
+Hợp đồng: [Market ETL và API snapshot](../../contracts/README.md#market-etl-and-snapshot-api-v1).
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\qa\Verify.ps1

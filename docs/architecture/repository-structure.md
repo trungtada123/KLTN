@@ -19,7 +19,6 @@ frontend/src/
   components/          reusable presentation without domain calculations
 contracts/             versioned API/JSON schemas
 data/                  fixtures, dataset manifests and evaluation cases
-experiments/            notes for local research inputs and outputs
 docs/                   decisions and reproducibility instructions
 infra/                  deploy/runtime configuration only
 ```

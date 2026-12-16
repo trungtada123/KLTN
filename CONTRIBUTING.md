@@ -26,7 +26,7 @@ Examples: `feature/market-query-contract`, `feature/financial-table-parser`.
 1. Add or update an ADR for a new dependency, service, or cross-context contract.
 2. Change API schemas in `contracts/` first, then update backend and frontend together.
 3. Add an Alembic migration for schema changes. Never edit a published snapshot in place.
-4. Keep fixtures small and synthetic/ licensed. Put generated runs under ignored `artifacts/` or `experiments/runs/`.
+4. Keep fixtures small and synthetic/ licensed. Create `artifacts/` or `experiments/runs/` locally when needed. Git ignores generated results there. Keep the manifest, commit, model and prompt versions, seed and checksums with each published run. See [News evaluation cases](data/evaluation/news/).
 5. A pull request must state owner, acceptance test, data snapshot, and rollback/cut-scope plan.
 
 ## Local checks
