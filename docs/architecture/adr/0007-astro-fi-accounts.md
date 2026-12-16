@@ -20,6 +20,6 @@ Kết nối SSI và bản chụp của tài khoản sử dụng cùng `users.id`
 
 ## Triển khai
 
-Bật `ACCOUNT_AUTH_ENABLED=true` sau khi mã được điều chỉnh đúng phương án mới, migration và kho SSI riêng sẵn sàng, đồng thời các ca nghiệm thu đạt. Truy cập khách vẫn dùng các trang công khai kể cả khi chưa có tài khoản. Dùng nguồn và câu hỏi kiểm đã ghi trong [kế hoạch nghiệm thu](../../planning/ke_hoach_dang_nhap_lich_su_chat_va_ssi.md). OTP của SSI vẫn là bước riêng theo yêu cầu của nhà cung cấp.
+Bật `ACCOUNT_AUTH_ENABLED=true` sau khi mã được điều chỉnh đúng phương án mới, migration và kho SSI riêng sẵn sàng, đồng thời các ca nghiệm thu đạt. Truy cập khách vẫn dùng các trang công khai kể cả khi chưa có tài khoản. Dùng nguồn và câu hỏi kiểm đã ghi trong [kế hoạch nghiệm thu](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/planning/ke_hoach_dang_nhap_lich_su_chat_va_ssi.md). OTP của SSI vẫn là bước riêng theo yêu cầu của nhà cung cấp.
 
 [Runbook tài khoản](../../runbooks/astrofi-accounts.md) mô tả cấu hình, migration, sao lưu, khởi động trên 5173 và quay lui. Các bằng chứng HTTP SSI dùng token giả lập chỉ kiểm kho và quyền của Astro Fi; nghiệm thu SSI thật vẫn cần chủ tài khoản.

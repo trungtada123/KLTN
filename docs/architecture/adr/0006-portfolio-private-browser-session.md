@@ -1,6 +1,6 @@
 # Phiên riêng và phân tích Danh mục SSI
 
-Ngày 17/11/2026. Phạm vi áp dụng là chức năng Danh mục trong [kế hoạch triển khai](../../planning/ke_hoach_phan_tich_danh_muc_ssi.md).
+Ngày 17/11/2026. Phạm vi áp dụng là chức năng Danh mục trong [kế hoạch triển khai](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/planning/ke_hoach_phan_tich_danh_muc_ssi.md).
 
 ## Bối cảnh
 

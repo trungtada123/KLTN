@@ -39,9 +39,9 @@ ETL pilot. The same Python commands can run manually. The API and report worker
 have no runtime dependency on Prefect. A run downloads and verifies the PDF,
 builds the catalog and its exact-cell index, then verifies that pair on an
 isolated web instance. The pilot updates its last verified release only after
-the web checks pass. See the [ETL plan](../../planning/ke_hoach_etl_bctc_cafef.md).
+the web checks pass. See the [ETL plan](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/planning/ke_hoach_etl_bctc_cafef.md).
 
 In unified chat, the AI planner identifies the report request and its scope.
 Search uses the registered PDF, and numeric claims use verified source cells.
 Related PDF excerpts can accompany a partial answer as references. See the
-[financial Q&A plan](../../planning/ke_hoach_sua_hoi_dap_bctc.md).
+[financial Q&A plan](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/planning/ke_hoach_sua_hoi_dap_bctc.md).

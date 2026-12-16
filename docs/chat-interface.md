@@ -21,6 +21,6 @@ The history drawer supports selecting, creating and deleting conversations, plus
 
 Follow-ups reuse bounded structured entity/topic/time/mode context, never an old assistant answer as new evidence. Explicit current controls override inherited controls. For example, FPT news followed by “Còn VCB thì sao?” preserves the task and time window while replacing the issuer. Ambiguous references ask for clarification. Queries still retrieve and validate evidence for the resolved request.
 
-See [the implementation and acceptance report](research/news-chat-priorities-20261008.md) for API details, restart/browser checks and remaining limits.
+See [the implementation and acceptance report](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/research/news-chat-priorities-20261008.md) for API details, restart/browser checks and remaining limits.
 
 Verification: streaming snapshot result matches persisted trace; invalid snapshot terminates its storage stage; provider warnings terminate discovery as a warning; context isolation and cancellation are covered by backend tests. Frontend tests cover fragmented UTF-8 SSE, server errors, unchanged request options and operation completion. Public-domain checks confirmed progress arriving before the result through Cloudflare. Desktop and mobile views were inspected with real News queries.

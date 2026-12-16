@@ -96,7 +96,7 @@ Probe độc lập: `probe_question_led_market_sql.py --question "..."`, có tù
 đối chiếu các ví dụ đã chụp với API snapshot, không thay HTTP/browser check.
 
 Các script reasoning typed cũ kiểm claim một metric, không phù hợp verifier bảng
-SQL mới. Xem [nhật ký triển khai](../research/question-led-market-sql-20261117.md)
+SQL mới. Xem [nhật ký triển khai](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/research/question-led-market-sql-20261117.md)
 cho ca lỗi và phần còn đang nghiệm thu.
 
 Đối chiếu lại công thức/followup từ receipt đã lưu, không gọi model mới:

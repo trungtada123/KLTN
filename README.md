@@ -1,6 +1,6 @@
 # Astro Fi
 
-[Mục lục tài liệu](docs/README.md) · [Chạy bản demo tích hợp trên Windows](docs/installation/AI_SETUP_GUIDE.md) · [Prompt cài đặt cho AI](docs/installation/PROMPT_FOR_AI.md)
+[Mục lục tài liệu](docs/README.md) · [Chạy bản demo tích hợp trên Windows](docs/installation/AI_SETUP_GUIDE.md)
 
 ## Dự án làm gì
 

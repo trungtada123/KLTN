@@ -10,7 +10,7 @@ Hai website/API được thử riêng trong phép kiểm này: public 5177/8014 
 Kiểm giao diện responsive, sáng/tối, bàn phím và các thao tác đọc dữ liệu:
 `node scripts/qa/check_workspace_ui.mjs`. Cần ứng dụng và Chrome như hướng dẫn
 bên dưới. Ảnh và báo cáo lưu tại `artifacts/qa/workspace-ui`; xem
-[ghi chú thiết kế](../../docs/research/interface-ergonomics-20261114.md).
+[ghi chú thiết kế](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/research/interface-ergonomics-20261114.md).
 
 Các bộ test ghi bằng chứng dưới `artifacts/qa/` (Git bỏ qua). Không sửa `.env`,
 không gửi Telegram, không tạo phiên Trading/OTP hay giao dịch. Bộ live/browser

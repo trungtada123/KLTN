@@ -2,7 +2,7 @@
 
 ## Bản R2 đã ghép vào repo chính
 
-Trên máy đã chuẩn bị, chạy `scripts/financial-r2/Start.ps1` từ repo và mở `http://127.0.0.1:5173/chat`. Đây là source trong `D:\KLTN`, không phải ứng dụng đóng gói chạy cổng 18913. Hướng dẫn môi trường, dừng và tắt BCTC ở [runtime R2](../scripts/financial-r2/README.md). Catalog R2 có SAWACO, ACB, HPG và SHS; PDF và chỉ mục được kiểm manifest khi khởi động.
+Trên máy đã chuẩn bị, chạy `scripts/financial-r2/Start.ps1` từ repo và mở `http://127.0.0.1:5173/chat`. Hướng dẫn môi trường, dừng và tắt BCTC ở [runtime R2](../scripts/financial-r2/README.md). Catalog R2 có SAWACO, ACB, HPG và SHS; PDF và chỉ mục được kiểm manifest khi khởi động.
 
 ## Cách sử dụng
 

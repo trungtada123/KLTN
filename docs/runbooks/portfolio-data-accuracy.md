@@ -1,6 +1,6 @@
 # Đối soát Danh mục SSI
 
-Hợp đồng và mẫu SSI được nghiên cứu trong [báo cáo chuyên gia](../research/portfolio-ssi-contract-audit.md). Số SSI cung cấp và số ứng dụng tính có nguồn riêng; chênh lệch không được xóa bằng cách điều chỉnh từng vị thế.
+Hợp đồng và mẫu SSI được nghiên cứu trong [báo cáo chuyên gia](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/research/portfolio-ssi-contract-audit.md). Số SSI cung cấp và số ứng dụng tính có nguồn riêng; chênh lệch không được xóa bằng cách điều chỉnh từng vị thế.
 
 ## Tài khoản và nguồn
 

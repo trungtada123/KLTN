@@ -44,7 +44,7 @@ Lệnh cần thông tin SSI FCData hợp lệ và kết thúc sau lượt đồn
 .venv/bin/python -m app.workers --news --once
 ```
 
-Kho mới chỉ có những bài thu được trên máy nhận. Nếu cần kiểm câu hỏi lịch sử cụ thể, dùng [hướng dẫn nạp dữ liệu tin lịch sử](../../docs/news-completion-20261108.md) và cấu hình đường dẫn theo bản clone.
+Kho mới chỉ có những bài thu được trên máy nhận. Nếu cần kiểm câu hỏi lịch sử cụ thể, dùng [hướng dẫn nạp dữ liệu tin lịch sử](../../docs/runbooks/news-history.md) và cấu hình đường dẫn theo bản clone.
 
 ## Khởi động và dừng
 

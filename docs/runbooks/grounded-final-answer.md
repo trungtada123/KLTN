@@ -23,17 +23,3 @@ Model là tùy chọn. Khi thiếu bằng chứng, model tắt, lỗi, hết ng�
 Từ thư mục backend, bật `LLM_ENABLED=true` chỉ cho tiến trình kiểm thử rồi chạy runner với `--corpus ../artifacts/evaluations/news-core-20261008/corpus.json --output ../artifacts/evaluations/llm-telegram-20261008/real-model-smoke.json`. Báo cáo không chứa khóa. Dùng `--limit 1` để kiểm tra một câu trước.
 
 Các cảnh báo `news_final_synthesis_llm`, `news_synthesis_cache_hit`, `news_final_synthesis_rules`, `news_final_synthesis_unavailable` và `news_final_synthesis_rejected` phân biệt chế độ trả lời. Không báo “đã dùng model” nếu thực tế đã fallback. Các category từ chối phục vụ chẩn đoán mà không ghi nội dung model vào log.
-
-
-## Bản kiểm chứng 09/10/2026
-
-Bộ tổng hợp `news-final-v7` tính cả hướng dẫn cố định trong ngân sách đầu vào.
-Projection model bỏ provenance chỉ phục vụ audit và đoạn lặp; claim, lexeme số/ngày,
-trạng thái, mốc thời gian và coverage giữ nguyên. Cache vẫn gắn với bằng chứng
-canonical đầy đủ. Reviewer kiểm tra các fact thực sự được dẫn sau validator coverage.
-
-`check_grounded_llm.py` mặc định chạy 4 case, gồm câu hỏi 8 bài và câu phải từ chối
-vì thiếu bằng chứng. `check_shared_query_live.py --output <path>` dùng hội thoại
-thử riêng để kiểm tra News + SSI, follow-up, trace, replay và isolation; không gửi
-Telegram và không đọc lịch sử người dùng khác. Xem kết quả, thời gian đo và giới hạn
-trong [báo cáo 09/10](../../artifacts/evaluations/llm-telegram-20261009/results.md).

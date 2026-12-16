@@ -1,7 +1,5 @@
 # SSC Ingestion
 
-Implementation status is tracked in `docs/planning/implementation-status.md`.
-
 ## P0a
 
 Import only a manifest produced by the frozen SSC adapter after its PDF checks pass. The importer verifies SHA-256, size, PDF markers and workspace-relative paths before copying the file into the FinAgent content-addressed filesystem store.
