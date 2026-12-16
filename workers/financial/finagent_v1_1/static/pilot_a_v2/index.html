@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>FinAgent · Pilot A · Nguồn trên PDF</title>
+  <link rel="stylesheet" href="/assets/pilot_a_v2/style.css">
+  <script defer src="/assets/vendor/lucide.js"></script>
+  <script defer src="/assets/pilot_a_v2/app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <a class="brand" href="/" aria-label="FinAgent"><span class="brand-mark" aria-hidden="true">f<span>.</span></span><span>FinAgent<small>RESEARCH COPILOT</small></span></a>
+    <div class="header-middle"><span class="pilot-label">PILOT A</span><span class="header-description">Đọc nguồn. Đặt câu hỏi. Rà soát.</span></div>
+    <div class="header-actions"><span class="draft-badge"><span></span>Bản nháp · cần người rà soát</span><button id="logout-button" class="icon-button" type="button" title="Kết thúc phiên" aria-label="Kết thúc phiên" hidden><i data-lucide="log-out"></i></button></div>
+  </header>
+
+  <main id="login-view" class="login-view">
+    <section class="login-story">
+      <span class="eyebrow">TỪ CÂU HỎI ĐẾN BẰNG CHỨNG</span>
+      <h1>Mỗi nhận định,<br>một nguồn để kiểm tra.</h1>
+      <p>Hỏi trên báo cáo SAW, ACB hoặc HPG. Đối chiếu bản nháp với trích dẫn, bảng số liệu và trang PDF gốc.</p>
+      <div class="story-flow"><span><i data-lucide="message-square-text"></i>Câu hỏi</span><i data-lucide="arrow-right"></i><span><i data-lucide="files"></i>5 ngữ cảnh</span><i data-lucide="arrow-right"></i><span><i data-lucide="clipboard-check"></i>Rà soát</span></div>
+      <div class="story-note"><i data-lucide="scan-text"></i><div><strong>Nguồn luôn ở bên cạnh</strong><p>Mở trích dẫn và PDF ngay trong không gian phân tích.</p></div></div>
+    </section>
+    <form id="login-form" class="login-card" autocomplete="off">
+      <span class="login-icon"><i data-lucide="key-round"></i></span>
+      <h2>Mở phiên làm việc</h2><p class="muted">Dùng mã truy cập được cấp cho phiên pilot.</p>
+      <label for="access-token">Mã truy cập</label>
+      <input id="access-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required maxlength="4096" placeholder="Dán mã truy cập của bạn">
+      <p id="login-error" class="error-text" role="alert" hidden></p>
+      <button id="login-button" class="primary-button" type="submit">Vào không gian phân tích<i data-lucide="arrow-right"></i></button>
+      <p class="private-note"><i data-lucide="lock-keyhole"></i>Mã chỉ dùng trong phiên đang mở.</p>
+    </form>
+  </main>
+
+  <div id="workbench" class="workbench" hidden>
+    <div class="workspace-bar">
+      <div class="workspace-title"><span class="workspace-icon"><i data-lucide="panels-top-left"></i></span><div><h1>Không gian phân tích</h1><p id="session-label">Phiên làm việc</p></div></div>
+      <div class="document-control"><label for="document-select">TÀI LIỆU ĐANG ĐỌC</label><select id="document-select" aria-label="Tài liệu đang đọc"></select></div>
+      <button id="drafts-button" class="secondary-button" type="button"><i data-lucide="history"></i>Các bản nháp</button>
+    </div>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <div class="workspace-grid">
+      <main class="analysis-panel">
+        <form id="question-form" class="question-card">
+          <div class="section-line"><span class="eyebrow">BẮT ĐẦU TỪ MỘT CÂU HỎI</span><span id="question-count" class="subtle small">0 / 4000</span></div>
+          <label class="sr-only" for="question">Câu hỏi về tài liệu</label>
+          <textarea id="question" required maxlength="4000" rows="3" placeholder="Bạn muốn tìm hiểu điều gì trong báo cáo này?"></textarea>
+          <div class="question-footer"><span><i data-lucide="file-check-2"></i><span id="document-caption">Chỉ sử dụng tài liệu đã chọn</span></span><button id="answer-button" class="primary-button" type="submit">Tạo bản nháp<i data-lucide="arrow-up-right"></i></button></div>
+        </form>
+
+        <div id="answer-loading" class="answer-loading" role="status" hidden><span class="spinner"></span><div><strong>Đang đọc nguồn và soạn bản nháp</strong><p>Giữ nguyên câu hỏi để đối chiếu khi kết quả sẵn sàng.</p></div></div>
+        <section id="answer-empty" class="answer-empty">
+          <span class="empty-icon"><i data-lucide="sparkles"></i></span><h2>Đặt câu hỏi. Giữ nguồn trong tầm mắt.</h2><p>Bản nháp sẽ đi cùng các nhận định và Source ID để bạn lần lại bằng chứng.</p>
+          <div class="suggestions"><button type="button" data-question="Doanh thu thuần được báo cáo là bao nhiêu?">Doanh thu thuần là bao nhiêu?<i data-lucide="arrow-up-right"></i></button><button type="button" data-question="Báo cáo trình bày những thông tin nào về lợi nhuận?">Thông tin về lợi nhuận<i data-lucide="arrow-up-right"></i></button></div>
+          <div class="empty-foot"><span>01 · Hỏi tài liệu</span><span>02 · Đối chiếu nguồn</span><span>03 · Rà soát độc lập</span></div>
+        </section>
+
+        <section id="answer-section" class="answer-card" hidden>
+          <div class="section-line answer-heading"><div><span class="eyebrow">CÂU TRẢ LỜI ĐỀ XUẤT</span><h2>Bản nháp từ Candidate A</h2></div><span id="answer-status" class="status-pill">Cần rà soát</span></div>
+          <p id="answered-question" class="answered-question"></p>
+          <div id="model-status" class="model-status"></div>
+          <div id="answer-text" class="answer-text"></div>
+          <div id="answer-warning" class="inline-warning" hidden></div>
+          <div id="claims" class="claims"></div>
+          <div class="draft-footnote"><i data-lucide="info"></i>Bản nháp chưa được xác nhận về nội dung. Người rà soát cần đối chiếu với nguồn trước khi sử dụng.</div>
+          <div class="review-callout"><div><strong id="review-state-label">Chờ rà soát độc lập</strong><p>Giữ nguyên câu trả lời gốc, lưu chỉnh sửa thành ghi chú riêng.</p></div><button id="open-review-button" class="secondary-button" type="button"><i data-lucide="clipboard-pen-line"></i>Rà soát bản nháp</button></div>
+        </section>
+
+        <section id="review-section" class="review-card" hidden>
+          <div class="section-line"><div><span class="eyebrow">NGƯỜI RÀ SOÁT</span><h2>Đối chiếu &amp; ghi nhận</h2></div><button id="close-review-button" class="icon-button" type="button" aria-label="Đóng rà soát"><i data-lucide="x"></i></button></div>
+          <p id="review-state" class="muted small"></p>
+          <form id="review-login-form" class="review-login" autocomplete="off"><label for="review-token">Mã của người rà soát độc lập</label><div class="input-action"><input id="review-token" type="password" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="Dán mã của người rà soát" required><button id="review-login-button" class="secondary-button" type="submit">Kết nối</button></div></form>
+          <div id="reviewer-identity" class="reviewer-identity" hidden><i data-lucide="user-check"></i><span id="reviewer-name"></span><button id="reviewer-logout" class="text-button" type="button">Đổi người rà soát</button></div>
+          <p id="review-restriction" class="inline-warning"></p>
+          <form id="review-form" class="review-form"><label for="corrected-text">Đề xuất chỉnh sửa <span class="muted">(tùy chọn)</span></label><textarea id="corrected-text" rows="4" maxlength="8000" placeholder="Nội dung chỉnh sửa của người rà soát; câu trả lời gốc vẫn được giữ nguyên."></textarea><label for="review-comment">Nhận xét đối chiếu nguồn</label><textarea id="review-comment" rows="2" maxlength="4000" placeholder="Ghi rõ nhận định, Source ID hoặc trang cần kiểm tra."></textarea><div class="review-buttons"><button id="comment-button" class="secondary-button" type="button">Lưu ghi chú</button><button id="changes-button" class="secondary-button" type="button">Yêu cầu chỉnh sửa</button><button id="reject-button" class="danger-button" type="button">Từ chối</button><button id="confirm-button" class="primary-button" type="submit">Xác nhận bản nháp</button></div></form>
+          <div class="history-heading"><h3>Lịch sử rà soát</h3><span class="subtle small">Nội dung gốc được lưu riêng</span></div><div id="review-events" class="review-events"></div>
+        </section>
+        <section id="drafts-section" class="drafts-card" hidden><div class="section-line"><h2>Các bản nháp đã lưu</h2><button id="close-drafts" class="icon-button" type="button" aria-label="Đóng danh sách bản nháp"><i data-lucide="x"></i></button></div><div id="draft-list" class="draft-list"></div></section>
+      </main>
+
+      <aside class="source-panel" aria-label="Nguồn đối chiếu">
+        <div class="source-tabs" role="tablist" aria-label="Loại nguồn"><button id="sources-tab" class="source-tab active" type="button" role="tab" aria-selected="true" aria-controls="sources-view"><i data-lucide="layers-2"></i>Ngữ cảnh Top 5<span id="top5-count">0</span></button><button id="pdf-tab" class="source-tab" type="button" role="tab" aria-selected="false" aria-controls="pdf-view"><i data-lucide="file-text"></i>PDF gốc</button></div>
+        <section id="sources-view" role="tabpanel" aria-labelledby="sources-tab"><div class="sources-intro"><div><h2>Bằng chứng từ tài liệu</h2><p>5 ngữ cảnh Candidate A dùng để soạn câu trả lời.</p></div><span class="source-dot"></span></div><div id="sources-empty" class="sources-empty"><i data-lucide="file-search"></i><h3>Nguồn sẽ xuất hiện tại đây</h3><p>Sau khi đặt câu hỏi, chọn Source ID để đọc toàn bộ trích dẫn hoặc mở trang PDF.</p><button id="open-pdf-empty" class="secondary-button" type="button"><i data-lucide="book-open"></i>Mở PDF gốc</button></div><div id="source-focus" class="source-focus" hidden></div><div id="top5-list" class="top5-list"></div></section>
+        <section id="pdf-view" role="tabpanel" aria-labelledby="pdf-tab" hidden>
+          <div class="pdf-toolbar"><button id="pdf-prev" class="icon-button" type="button" aria-label="Trang PDF trước" disabled><i data-lucide="chevron-left"></i></button><label for="pdf-page">Trang</label><input id="pdf-page" type="number" min="1" max="10000" value="1"><span id="pdf-page-count" class="muted small"></span><button id="pdf-next" class="icon-button" type="button" aria-label="Trang PDF sau" disabled><i data-lucide="chevron-right"></i></button><button id="pdf-go" class="icon-button" type="button" aria-label="Đến trang PDF"><i data-lucide="arrow-right"></i></button><span id="pdf-document-name" class="muted small"></span><button id="pdf-open" class="icon-button" type="button" title="Mở PDF gốc trong tab mới" aria-label="Mở PDF gốc trong tab mới"><i data-lucide="external-link"></i></button></div>
+          <div class="pdf-tools"><label for="pdf-zoom">Thu phóng</label><select id="pdf-zoom" aria-label="Thu phóng PDF"><option value="100">Vừa chiều rộng</option><option value="125">125%</option><option value="150">150%</option><option value="200">200%</option></select><span class="highlight-key"><span></span>Vùng nguồn đang chọn</span></div>
+          <div id="pdf-locator" class="pdf-locator" hidden></div>
+          <details id="pdf-selected-source" class="pdf-selected-source" hidden><summary id="pdf-selected-label">Trích dẫn đang chọn</summary><blockquote id="pdf-selected-quote" class="source-quote"></blockquote></details>
+          <div id="pdf-empty" class="pdf-empty"><i data-lucide="file-text"></i><p>Mở trích dẫn để thấy vùng nguồn trên trang PDF.</p><button id="pdf-load" class="secondary-button" type="button">Mở trang PDF</button></div>
+          <div id="pdf-viewport" class="pdf-viewport" hidden><div id="pdf-page-surface" class="pdf-page-surface"><img id="pdf-image" alt="Trang PDF nguồn đã đăng ký" draggable="false"><div id="pdf-overlays" class="pdf-overlays" aria-label="Vùng nguồn được tô màu"></div></div></div>
+          <p id="pdf-status" class="pdf-status" role="status"></p>
+        </section>
+        <div class="source-panel-footer"><i data-lucide="link-2"></i>Trích dẫn và số liệu cần được người rà soát đối chiếu.</div>
+      </aside>
+    </div>
+  </div>
+</body>
+</html>

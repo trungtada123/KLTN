@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools==75.6.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "finagent-copilot"
+version = "1.1.0.dev1"
+description = "Versioned financial facts and fail-closed analyst copilot"
+requires-python = ">=3.11,<3.12"
+dependencies = []
+
+[project.scripts]
+finagent-copilot = "finagent_v11.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+cache_dir = ".runtime_cache/pytest_cache"
+addopts = "--capture=sys --basetemp=.runtime_cache/pytest_tmp"

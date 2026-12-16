@@ -1,5 +1,7 @@
 # Astro Fi
 
+[FinAgent — mã nguồn, thuật toán và cách dựng gói BCTC](workers/financial/README.md)
+
 [Mục lục tài liệu](docs/README.md) · [Chạy bản demo tích hợp trên Windows](docs/installation/AI_SETUP_GUIDE.md)
 
 ## Dự án làm gì

@@ -1,0 +1,8 @@
+setuptools==75.6.0
+wheel==0.45.1
+rank-bm25==0.2.2
+fastapi==0.143.0
+uvicorn==0.54.0
+httpx==0.28.1
+pytest==9.1.1
+python-dotenv==1.2.1

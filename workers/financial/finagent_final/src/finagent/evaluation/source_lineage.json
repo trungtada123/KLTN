@@ -1,0 +1,362 @@
+{
+  "raw.normalize_text": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 159,
+    "line_end": 191,
+    "historical_source_sha256": "da7bc5069ee71e52f730222b06b5df00f265b32ec33a41d3eec1def9933f87ca",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.compact_numeric_text": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 194,
+    "line_end": 208,
+    "historical_source_sha256": "c1e9910cd0b8e0eba9f58093ed1579750d10aa741a3f12f3db383dbaa2b046a9",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.page_matches": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 215,
+    "line_end": 236,
+    "historical_source_sha256": "a380b96889f58f643eda5cc94360dfe39b9bd5311805fe7025c308615d267c19",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.matches_table_evidence": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 243,
+    "line_end": 365,
+    "historical_source_sha256": "7e81a8c184bc92a9ac91f6fe8ff7e9b7bc280959279c1944bcf49e8219113184",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.matches_text_evidence": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 372,
+    "line_end": 403,
+    "historical_source_sha256": "982c112a7525627b755ff39db891bd074e41abbd1f9a2866600feeb932b57f01",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.matches_evidence": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 410,
+    "line_end": 436,
+    "historical_source_sha256": "b5b702503dfe38f6eb48734d9071ec9bdbf49c2fdf0d028e0eed1f5d8a277881",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.matched_evidence_indices": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 443,
+    "line_end": 465,
+    "historical_source_sha256": "a22a52dc2fcf19f6c09b95ce1e345cb55903e98b2ead7b040fa4a6877de4c00e",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.evaluate_question": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 539,
+    "line_end": 850,
+    "historical_source_sha256": "0b6d704a027402b9879e5bd18bdf215a776e06add8076628d7a7822abb38d2d6",
+    "classification": "EVALUATION_ONLY"
+  },
+  "raw.coverage_at": {
+    "source_notebook": "phase_6.ipynb",
+    "cell_index": 2,
+    "line_start": 634,
+    "line_end": 683,
+    "historical_source_sha256": "b5ddd02fa4e5f22e16dd2a1afd561a9ab34ea9df785cfd61b02cdd290cf4280f",
+    "classification": "EVALUATION_ONLY"
+  },
+  "gold_targets.normalize_numeric": {
+    "source_notebook": "phase_5.ipynb",
+    "cell_index": 0,
+    "line_start": 142,
+    "line_end": 188,
+    "historical_source_sha256": "f1d113d874a91902048702468f387237535cccf88bd41825be7bcb5e17928e6a",
+    "classification": "EVALUATION_ONLY"
+  },
+  "gold_targets.clean_cell_value": {
+    "source_notebook": "phase_5.ipynb",
+    "cell_index": 0,
+    "line_start": 191,
+    "line_end": 196,
+    "historical_source_sha256": "ca80461969998f7c00bc6ffe351c5801fafde5b4e463590beb0b2cda6c88414b",
+    "classification": "EVALUATION_ONLY"
+  },
+  "gold_targets.find_gold_cell": {
+    "source_notebook": "phase_5.ipynb",
+    "cell_index": 0,
+    "line_start": 503,
+    "line_end": 565,
+    "historical_source_sha256": "08bfd6cefdff69d0dd91407bfdaa44e8eb79772ebc7558a9a76569d017fb04c5",
+    "classification": "EVALUATION_ONLY"
+  },
+  "gold_targets.get_row_label": {
+    "source_notebook": "phase_5.ipynb",
+    "cell_index": 0,
+    "line_start": 572,
+    "line_end": 627,
+    "historical_source_sha256": "fdc3d601333077149b1fdce71a7b0b3c135e23ecc63dd90d142433bc4b38f331",
+    "classification": "EVALUATION_ONLY"
+  },
+  "gold_targets.build_evidence_target": {
+    "source_notebook": "phase_5.ipynb",
+    "cell_index": 0,
+    "line_start": 634,
+    "line_end": 782,
+    "historical_source_sha256": "0a93441ee2fb42b56a9e6551aecc9a6bcac3886eeba3901c1cb5eeff33c7661b",
+    "classification": "EVALUATION_ONLY"
+  },
+  "atomic.gold_row_keys": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 6,
+    "line_start": 3085,
+    "line_end": 3117,
+    "historical_source_sha256": "1326de4ca25a176c1b3e029ea41f62f8956d4d36c2d88ba2ea2209c388f15bb9",
+    "classification": "EVALUATION_ONLY"
+  },
+  "atomic.evaluate_record": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 6,
+    "line_start": 3124,
+    "line_end": 3384,
+    "historical_source_sha256": "87a8633a54b6e59d924889165f742b93932a348c4745337f62545e39752819a6",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.fold_text": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 512,
+    "line_end": 556,
+    "historical_source_sha256": "040d76409b44d524384a44d80dfacce812bdcc1ca675ea8d523806ca30ed019a",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.parse_decimal": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 563,
+    "line_end": 874,
+    "historical_source_sha256": "47cf710433f69fd3ea86eafd80b715572bd6b918dc9d6aca4e43e9863d0fb23a",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.recursive_get_first": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 3697,
+    "line_end": 3754,
+    "historical_source_sha256": "f37dfdaf55e46134dccf9559d2ac9c4f55743a952fa3b8759e33ca6f5010e988",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.normalize_operation": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 3828,
+    "line_end": 3854,
+    "historical_source_sha256": "44cbf54908549249fed75ece802bfacd29fc336b21b26eae455c18cef05f1fc0",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.trace_inputs": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 3861,
+    "line_end": 3884,
+    "historical_source_sha256": "67e8756310f214a769dd67cdfe802c2875f01ac99f1c2c446d769b648e6557f6",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.input_source_unit_id": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 3887,
+    "line_end": 3916,
+    "historical_source_sha256": "28652cb793319d98f9378a1995d847a96bdd2c3a9db820c787399398594d2cb8",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.gold_evidence_ids_from_trace": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 3919,
+    "line_end": 3946,
+    "historical_source_sha256": "e44f96db41c6e53c002ef8e895fe6bafb4c7eb3d40e0691b92ed44fbffef946e",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.normalize_gold_role": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 3953,
+    "line_end": 4084,
+    "historical_source_sha256": "43ca539257ce682d5bbd839bfc00bcd153d0b1dc0603ede7b54ee41d55e39c87",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.gold_role_map": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4087,
+    "line_end": 4151,
+    "historical_source_sha256": "6f64fd1376c2a5dcacf25a7316505558f1e6407972e82b6afd0bbe66e0044d2e",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.gold_operation": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4158,
+    "line_end": 4208,
+    "historical_source_sha256": "025ea0d2f67d1c1002fc4856ebc79555e29f143ff1c6b4631d1734b1eacf9b6e",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.expected_result_from_trace": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4215,
+    "line_end": 4299,
+    "historical_source_sha256": "d036635c9bb94054baa7e92aea720c5f6f87097c8a15fab4c96abdfcc8385e62",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.numeric_close": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4453,
+    "line_end": 4507,
+    "historical_source_sha256": "c9bcdb2da7ab23348372ac878c411fd7c8726b6ea1fbb289fd09a724e806085d",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.predicted_role_map": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4514,
+    "line_end": 4534,
+    "historical_source_sha256": "c30b654c9f45836d023866a812904685f35cddb41660f9fd9e9047d7e5a207e5",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.predicted_operand_set": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4537,
+    "line_end": 4554,
+    "historical_source_sha256": "fdd43d34e4dc92a969f51b2fcaaa688e063971e889b041111d264062be8db803",
+    "classification": "EVALUATION_ONLY"
+  },
+  "calculation.evaluate_plan": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 10,
+    "line_start": 4561,
+    "line_end": 4794,
+    "historical_source_sha256": "f2dfd3aa460acb40c88829f3d5d31ec929893852d91bf5a1577173cd47fd9bbd",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.normalize_text": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 339,
+    "line_end": 361,
+    "historical_source_sha256": "eef628d8f26cd2fd2e67a3537b0f6f2e2e60d10bb3ae33b51e1710a238a036ed",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.normalize_compare_text": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 364,
+    "line_end": 381,
+    "historical_source_sha256": "aa2d687278388fb3c7739b4b70a84d22138e7ab21ebcdcd48dc64a47682ff50b",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.parse_number_token": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 1796,
+    "line_end": 1929,
+    "historical_source_sha256": "085d7c7f4212cfbb9a22fbd736bc1d7f1dbcf4310d8f1a0bfb55ec1dec06c2aa",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.numeric_atoms": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 1932,
+    "line_end": 1947,
+    "historical_source_sha256": "02658cf4809fbd75c6466b4e50363839ecdc079aa2a4e206020be682e8965620",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.numeric_gold_match": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 1950,
+    "line_end": 1970,
+    "historical_source_sha256": "d13e4fa237a4bc35a9da52e4d4120ba18d4be3c291b2d59e3adc6fb33d6f666c",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.token_list": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 1977,
+    "line_end": 1985,
+    "historical_source_sha256": "2401e83b85a6139d38680230858738b5ddb2db1d34f2a1469f9339e8fec3d10b",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.token_f1": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 1988,
+    "line_end": 2079,
+    "historical_source_sha256": "e6afa0f321dd876f9de29b0a6531d24bd29e15526ae7671aa2459ef3a236f1eb",
+    "classification": "EVALUATION_ONLY"
+  },
+  "answer.is_abstention": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 20,
+    "line_start": 2096,
+    "line_end": 2109,
+    "historical_source_sha256": "024cc30260cf5911a3b32cdac6f6cafb51a490143b286ed578bf7be77fc9bf30",
+    "classification": "EVALUATION_ONLY"
+  },
+  "layered.normalize_id_list": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 17,
+    "line_start": 234,
+    "line_end": 302,
+    "historical_source_sha256": "71c4294b9303b6d2559e72d26242b266211a221268c16841067e34e43ee0018d",
+    "classification": "EVALUATION_ONLY"
+  },
+  "layered.row_qa_id": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 17,
+    "line_start": 305,
+    "line_end": 315,
+    "historical_source_sha256": "2602e1f7bd9beedd60cbc33b1fbe637c60634b2d58cff75821f7f2f5a28b4014",
+    "classification": "EVALUATION_ONLY"
+  },
+  "layered.set_metrics": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 17,
+    "line_start": 845,
+    "line_end": 938,
+    "historical_source_sha256": "1c2f28386d8a13d62a62b74cccdde8df9c50964f41116338be515891d1b9aac7",
+    "classification": "EVALUATION_ONLY"
+  },
+  "layered.candidate_has_grounding": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 17,
+    "line_start": 798,
+    "line_end": 838,
+    "historical_source_sha256": "82b5082d31d22c9c462c58ee179e0c2b05384842b51b9ebbf5530e8eeaa2e1db",
+    "classification": "EVALUATION_ONLY"
+  },
+  "layered.evaluate_layered": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 17,
+    "line_start": 1099,
+    "line_end": 1717,
+    "historical_source_sha256": "a9c8336e9358afc163d3e450a0c340d92d916371f01fa90e60e840aeb2984a14",
+    "classification": "EVALUATION_ONLY_INLINE_LOOP_TO_PURE_FUNCTION"
+  },
+  "benchmark.evaluate_calculation": {
+    "source_notebook": "phase_9.ipynb",
+    "cell_index": 14,
+    "line_start": 4532,
+    "line_end": 4729,
+    "historical_source_sha256": "4b51b4e83a33b202444c22f874089c4cf9b2e0a0de416af81bd27e780333e449",
+    "classification": "EVALUATION_ONLY_INLINE_LOOP_TO_PURE_FUNCTION"
+  }
+}

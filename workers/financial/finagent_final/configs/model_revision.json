@@ -1,0 +1,9 @@
+{
+  "model_name": "BAAI/bge-m3",
+  "model_revision": "5617a9f61b028005a4858fdac845db406aefb181",
+  "historical_model_revision": "UNKNOWN_NOT_PINNED",
+  "classification": "FORWARD_RUNTIME_PIN_NOT_HISTORICAL_FACT",
+  "authority": "HuggingFace model_info observed before first fresh final DEV model load",
+  "chosen_before_heldout_inference": true,
+  "cleanup_runtime_does_not_remove_this_lock": true
+}

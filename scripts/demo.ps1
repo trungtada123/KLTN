@@ -10,7 +10,7 @@ $DataDir=(Resolve-Path -LiteralPath $DataDir).Path
 Push-Location $root
 try {
 if ($PSVersionTable.PSVersion.Major -lt 7){throw 'Use PowerShell 7'}
-foreach($key in 'ASTROFI_DATABASE_URL','ASTROFI_POSTGRES_PASSWORD','ASTROFI_API_ENV_FILE','BCTC_RELEASE_DIR','COMPOSE_FILE','NEWS_VECTOR_URL'){
+foreach($key in 'ASTROFI_DATABASE_URL','ASTROFI_POSTGRES_PASSWORD','ASTROFI_API_ENV_FILE','BCTC_RELEASE_DIR','BCTC_ETL_BUILD_DIR','BCTC_R2_WORKER_DIR','COMPOSE_FILE','NEWS_VECTOR_URL'){
  if([Environment]::GetEnvironmentVariable($key)){throw "Use a clean shell without $key"}
 }
 function Invoke-DemoDocker {
@@ -59,6 +59,14 @@ BCTC_PDF_CACHE_DIR=$local/cache
 }
 if (!(Test-Path $envFile)){throw 'Run config first'}
 if (!((Get-Content $envFile) -contains "BCTC_RELEASE_DIR=$dir/release")){throw 'Reuse original DataDir'}
+if ($Action -in 'setup','start','check') {
+ foreach ($entry in "BCTC_RELEASE_DIR=$dir/release","BCTC_R2_WORKER_DIR=$dir/worker","BCTC_ETL_BUILD_DIR=$dir/build") {
+  $name=($entry -split '=')[0]
+  $lines=@(Get-Content $envFile | Where-Object { $_ -match "^$name=" })
+  if ($lines.Count -ne 1 -or $lines[0] -cne $entry) { throw "Unexpected $name in stack.env" }
+ }
+ & "$PSScriptRoot/financial-r2/Package-Demo.ps1" -Action verify -DataDir $dir
+}
 $dc=@('compose','-p',$Project,'--env-file',$envFile)
 foreach($part in 'core','financial','admin','admin-financial','news','rss','news-vector','news-sync','etl','financial-minio','demo'){
  $dc+=@('-f',"infra/compose/docker-compose.$part.yml")

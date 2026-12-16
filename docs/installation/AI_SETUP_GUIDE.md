@@ -23,17 +23,17 @@ git rev-parse HEAD
 
 Đối chiếu SHA với commit mà nhóm bàn giao. Mã `4684b96` trên gói dữ liệu chỉ định phiên bản đóng gói dữ liệu. Dùng mã nguồn trên nhánh `main`.
 
-1. Nhận riêng `AstroFi-Demo-Data.zip` từ nhóm. Chỉ dùng gói tin cậy vì gói chứa mã worker, image MinIO và bản sao PostgreSQL. Không đưa dữ liệu hay file cấu hình riêng lên Git. Đặt ZIP trong Downloads. Dùng đường dẫn ngắn nếu Windows giới hạn độ dài tên tệp. Mở PowerShell 7 mới ở thư mục repo.
+1. Nhận riêng `AstroFi-Data-v2.zip` từ nhóm. Gói gồm dữ liệu, metadata, bản sao PostgreSQL và image MinIO, không chứa mã Python FinAgent. Công cụ [dựng gói](../../workers/financial/README.md) lấy mã từ checkout, kiểm tra SHA-256 rồi tạo thư mục mới. Docker có thể cần tải image `python:3.12-slim` lần đầu. Không đưa dữ liệu hay file cấu hình riêng lên Git. Đặt ZIP trong Downloads. Dùng đường dẫn ngắn nếu Windows giới hạn độ dài tên tệp. Mở PowerShell 7 mới ở thư mục repo.
 
 ```powershell
 docker info
 docker compose version
 git branch --show-current
-$zip="$HOME/Downloads/AstroFi-Demo-Data.zip"
-if ((Get-FileHash $zip).Hash -ne 'cf05b5d08982758265d058266ada0aca0172c85f23545926e2a186348b23fe75') { throw 'Sai goi du lieu' }
+$zip="$HOME/Downloads/AstroFi-Data-v2.zip"
+if ((Get-FileHash $zip).Hash -ne '05ad18a85e07b4eabc81cea6ac687545641c01a13100e2bf97440f49b3d862c1') { throw 'Sai goi du lieu' }
 $data="$HOME/AstroFi-Demo-Data"
 if (Test-Path $data) { throw 'Kiem tra thu muc da ton tai truoc khi giai nen' }
-Expand-Archive -LiteralPath $zip -DestinationPath $data
+./scripts/financial-r2/Package-Demo.ps1 -Zip $zip -DataDir $data
 ./scripts/demo.ps1 config
 ```
 
@@ -49,6 +49,10 @@ Expand-Archive -LiteralPath $zip -DestinationPath $data
 Những lần sau dùng `./scripts/demo.ps1 start` và `./scripts/demo.ps1 stop`. Stop giữ volume. Nếu dùng thư mục khác, truyền cùng `-DataDir C:/DuLieu` cho mọi lệnh. Đóng ứng dụng đang chiếm cổng 5173, 5174, 8000, 8888, 19090 sau khi hỏi chủ máy. Không thay đổi project khác.
 
 ## Cập nhật bản đã cài
+
+**Chuyển từ gói cũ**. Dừng bản cũ bằng checkout cũ trước khi chuyển. Giữ nguyên dữ liệu, cấu hình và volume cũ. Dựng gói mới ở một đường dẫn khác và chạy các bước cài mới với `-DataDir` mới và `-Project astrofi-demo-v2` cho mọi lệnh demo. Gói mới là bản demo theo snapshot, không tự động di chuyển dữ liệu phát sinh của người dùng từ hệ thống cũ. Không dùng quy trình này để ghi đè hệ thống tích hợp.
+
+**Cập nhật cùng phiên bản dữ liệu**. Nếu kiểm tra gói sau git pull báo khác mã hoặc khác manifest, dừng và dựng lại ở đường dẫn mới. Không sửa hash để bỏ qua kiểm tra.
 
 Áp dụng cho bản demo đã cài bằng `scripts/demo.ps1` với cùng gói dữ liệu. Nếu máy đang chạy cấu hình Compose riêng, xác định đúng project, đường dẫn và volume trước khi cập nhật. Các lệnh này không quản lý project riêng của nhóm.
 
@@ -91,7 +95,7 @@ docker logs --tail 5 astrofi-demo-news-sync-1
 
 ## Dữ liệu và kiểm tra
 
-- Gói 4684b96 gồm public.dump chỉ lấy bảng thị trường và tin công khai cùng các bảng tham chiếu, release 5 PDF, worker R2, build bundle, image MinIO và giấy phép. Kiểm SHA trước khi dùng. PostgreSQL khởi tạo ở 0025, nạp trong một transaction rồi market-init nâng lên phiên bản hiện hành. Mốc nhập là 1.194.070 dòng giá, 1.194.070 dòng chỉ báo và 614 tài liệu News. RSS có thể làm số bài tăng sau đó.
+- Dữ liệu gốc 4684b96 gồm public.dump chỉ lấy bảng thị trường và tin công khai cùng các bảng tham chiếu, 5 PDF, chỉ mục, image MinIO và giấy phép. Kiểm SHA trước khi dùng. PostgreSQL khởi tạo ở 0025, nạp trong một transaction rồi market-init nâng lên phiên bản hiện hành. Mốc nhập là 1.194.070 dòng giá, 1.194.070 dòng chỉ báo và 614 tài liệu News. RSS có thể làm số bài tăng sau đó.
 - Market demo dùng snapshot cố định, không yêu cầu SSI. BCTC dùng FAISS, Qdrant đối chiếu, MinIO lưu PDF. Worker tải model BGE-M3 và Torch CPU lần đầu. Prefect không tự chạy OCR mới. Cấu hình LandingAI riêng nếu cần xử lý PDF mới. Telegram và SSI trực tuyến là tùy chọn ngoài demo, xem [hướng dẫn Compose](../../infra/compose/README.md). Không dùng token hoặc dữ liệu cá nhân của người khác.
 - News tự đồng bộ từ PostgreSQL sang SeaweedFS và Qdrant. Tin mới cần thời gian lập chỉ mục. Chạy check nhiều lần để xem số complete, pending. API ready chưa chứng minh Hybrid hoạt động. Kiểm trace `_news_ranking.hybrid`, dense, seaweed và fallback. Lỗi vector có thể dùng lại kho PostgreSQL.
 - Mở http://127.0.0.1:5173/chat, thử giá FPT trong tháng 11/2026, mã 110 trong BCTC riêng FPT tại 30/06/2026 (2.655.261.460.729 đồng, trang 8) và tin FPT có trong kho. Kiểm số, kỳ và từng nguồn. Thử restart bằng stop rồi start, kiểm lại. Admin ở 5174 khi bật.

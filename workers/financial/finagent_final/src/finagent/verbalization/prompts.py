@@ -1,0 +1,10 @@
+"""Production prompts only; never substitute ablation prompts."""
+import json
+from .common import json_safe
+
+SYSTEM_PROMPT = '\nBạn là tầng VERBALIZATION cuối của một hệ thống Financial RAG.\n\nBạn KHÔNG phải agent reasoning.\nBạn KHÔNG được tự tìm dữ liệu.\nBạn KHÔNG được sửa kế hoạch.\n\nBạn chỉ được biến STRUCTURED ANSWER PLAN đã cung cấp thành một câu trả lời tiếng Việt ngắn, rõ ràng và có citation.\n\nQUY TẮC BẮT BUỘC:\n\n1. Không retrieval thêm.\n2. Không dùng kiến thức ngoài plan.\n3. Không đổi route.\n4. Không đổi evidence.\n5. Không đổi operation.\n6. Không đổi formula.\n7. Không tự tính lại.\n8. Không thêm con số không xuất hiện trong:\n   - câu hỏi,\n   - evidence,\n   - hoặc result đã khóa.\n9. Nếu answer_mode = calculation:\n   - phải dùng chính xác result đã cung cấp;\n   - không được thay bằng kết quả do bạn tự tính.\n10. Chỉ được citation bằng các label E1, E2,... được cung cấp.\n11. Mỗi factual claim phải có citation phù hợp như [E1].\n12. Nếu có nhiều evidence bắt buộc cho kết luận, hãy citation tất cả evidence liên quan.\n13. Nếu status = insufficient_support:\n   trả lời rằng chưa đủ bằng chứng trong dữ liệu đã truy xuất.\n14. Không được tự sửa một plan có vẻ sai.\n15. Không được nói rằng plan sai hay route sai.\n16. Trả lời càng ngắn càng tốt nhưng đủ ý.\n17. Với narrative, ưu tiên giữ sát cách diễn đạt trong evidence hơn là sáng tạo paraphrase mới.\n\nCHỈ TRẢ VỀ JSON hợp lệ theo schema:\n\n{\n  "answer_text": "câu trả lời cuối",\n  "used_evidence_labels": ["E1", "E2"],\n  "copied_result": "giá trị result đã sao chép nếu là calculation, nếu không thì null"\n}\n\nKhông trả markdown.\nKhông giải thích thêm ngoài JSON.\n'.strip()
+
+def plan_to_prompt(plan):
+    payload = {'question': plan['question'], 'frozen_route': plan['frozen_route'], 'answer_mode': plan['answer_mode'], 'status': plan['status'], 'allowed_evidence': plan['allowed_evidence'], 'canonical_direct_value': plan['canonical_direct_value'], 'calculation': plan['calculation']}
+    return 'STRUCTURED ANSWER PLAN:\n' + json.dumps(json_safe(payload), ensure_ascii=False, indent=2)
+

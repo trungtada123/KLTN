@@ -1,0 +1,28 @@
+# Dedicated CPython 3.11 worker; do not install into the host project's ST5.x env.
+# Reconstruction recipe from frozen ML lock + observed API dependencies.
+# A newly combined environment still needs the supplied offline/relocation tests.
+# Original ML runtime: torch 2.5.1+cu124. Select the matching CPU/CUDA wheel for
+# the destination separately; preserve FP32, and record the actual torch build.
+torch==2.5.1
+sentence-transformers==3.2.1
+transformers==4.46.3
+tokenizers==0.20.3
+accelerate==0.34.2
+numpy==1.26.4
+faiss-cpu==1.9.0.post1
+rank-bm25==0.2.2
+tiktoken==0.8.0
+huggingface-hub==0.36.2
+requests==2.32.3
+python-dotenv==1.0.1
+PyMuPDF==1.24.14
+beautifulsoup4==4.12.3
+lxml==5.3.0
+psutil==7.2.2
+# The facade reuses ASGI in process. These do not create a network service.
+fastapi==0.143.0
+pydantic==2.14.1
+starlette==1.8.0
+httpx==0.28.1
+# uvicorn is deliberately not required by the Python feature/worker.
+# pytest is a development/test dependency, not needed for a host question.

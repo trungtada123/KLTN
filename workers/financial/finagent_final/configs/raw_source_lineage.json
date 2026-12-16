@@ -1,0 +1,29 @@
+{
+  "original_bundle_sha256": "34e730821337062e7593b290ec9609283006649443fc3fa7f5cb79f70e477072",
+  "source_section_hashes": {
+    "phase5_corpus": "d221fa71e963336d50df8a32a25593910d4443b76c20361726fe63ccc242d000",
+    "phase5_query": "dfb2744c0d6342bddf7b1bde01e52f2dd05ed845cc0dc972efa1c260b2111636",
+    "phase6_tokenizer": "f65bb0d50ff305474e71e470446e232b445de6d0d807a91495c039c914df4a1e",
+    "phase6_bm25_build": "163803813d9b5819a33e5420ff4a8ba36650594db4b4ecd0beb9e856d7fe918e",
+    "phase6_retrieval_functions": "c892008c7ece01ae988e67300bd75c84fbb098bf954ba25abd0114239fddd86c",
+    "phase6_prediction_loop": "f892f640d6d0c0f342b9e948a37ae66b5dc56714583b078f408f46d67f2547ec"
+  },
+  "modules": {
+    "tokenizer.py": {
+      "sha256": "c26fb3f1e107c917c0033928bf664f5be541e08fcb26820fc0603639ccd487e9",
+      "classification": "AST_EQUIVALENT_EXACT_FUNCTIONS_WITH_EXPLICIT_BOUNDARIES"
+    },
+    "scoring.py": {
+      "sha256": "2f4c3333e330fb928f2fe6c0567f1e2c823e74cdbe5c109b329640ba52eefcb8",
+      "classification": "AST_EQUIVALENT_EXACT_FUNCTIONS_WITH_EXPLICIT_BOUNDARIES"
+    },
+    "embedding.py": {
+      "sha256": "a5dd2fcfd84ea599555f68473404f732ac12f3698feadb566b20e234a73c3029",
+      "classification": "AST_EQUIVALENT_EXACT_FUNCTIONS_WITH_EXPLICIT_BOUNDARIES"
+    },
+    "raw_loop.py": {
+      "sha256": "2636ba5aa8ab142303daa3c40f106b82e1964a037aae6e516ad11ba64e9052c8",
+      "classification": "AST_EQUIVALENT_EXACT_FUNCTIONS_WITH_EXPLICIT_BOUNDARIES"
+    }
+  }
+}

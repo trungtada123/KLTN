@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools==75.6.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "finagent-final"
+version = "1.0.0"
+description = "Frozen FinAgent v1 reconstruction with isolated local regression"
+requires-python = ">=3.11,<3.12"
+dependencies = []
+
+[project.scripts]
+finagent = "finagent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+cache_dir = ".runtime_cache/pytest_cache"
+addopts = "--basetemp=.runtime_cache/pytest_tmp"

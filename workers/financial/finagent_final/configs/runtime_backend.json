@@ -1,0 +1,15 @@
+{
+  "backend": "wsl",
+  "distribution": "FinAgentFinalV1",
+  "linux_project_root": "/mnt/d/experiments/finagent_final",
+  "python": "3.11.14",
+  "device_environment": "CUDA_IF_AVAILABLE_ELSE_CPU_EXACT_HISTORICAL_POLICY",
+  "torch_build": "cu124",
+  "reason": "Native Windows fresh BGE encode has observed VCRUNTIME140.dll 0xc0000005 crash and model-load MemoryError; no algorithm/batch/precision workaround.",
+  "existing_user_ubuntu_or_docker_modified": false,
+  "distribution_storage": ".runtime_cache/wsl_distro",
+  "windows_environment_preserved": ".runtime_cache/windows_venv_preserved",
+  "linux_dependency_lock": "requirements.cuda.lock",
+  "cpu_dependency_lock_preserved": "requirements.linux.lock",
+  "original_windows_dependency_lock": "requirements.lock"
+}

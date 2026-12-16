@@ -1,0 +1,307 @@
+{
+  "authority": "HUMAN_FORWARD_FREEZE_DECISION_NOT_HISTORICAL_FACT",
+  "functions": {
+    "common.json_safe": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "beabec9854f7f692b94232a991e2cdd1cfd1448cbbfd85c3d5b42a8bcfa82c21",
+      "line_start": 359,
+      "line_end": 472,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "common.sha256_object": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "7479fba11dc2e7a77d567a230edea619abfec7fcffe934a6e533b83a19b39d5d",
+      "line_start": 490,
+      "line_end": 511,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "common.normalize_text": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "6be1c54d7115af2a06b5b4f3fbccd9aaf701225dc8f7490a1d5898a115682a7b",
+      "line_start": 671,
+      "line_end": 711,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "plans.evidence_text": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "1c86914201b8a30e47a4e8c323bc648e58ad2836977ea3467162baaf1107cd75",
+      "line_start": 745,
+      "line_end": 979,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "plans.build_plan": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "c4d734675414cc42fa22999ca474b2c7ed9148871fd45e12755899136ff83a6a",
+      "line_start": 1020,
+      "line_end": 1320,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "prompts.plan_to_prompt": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "e46e0a1a049b91b61ef6607af0bfdb56a55f7e18b8093e13571e71ff510906c4",
+      "line_start": 1855,
+      "line_end": 1909,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.parse_json_response": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "cec6b7ee315304da07e5bd3e285f9868229611aa5a9928982b0489667c51c37a",
+      "line_start": 2272,
+      "line_end": 2348,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.deterministic_abstention": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "8443e218fc325f1bcbbdc25043e75a53583c2fa8ae59a4fedbf975cfea42e208",
+      "line_start": 2355,
+      "line_end": 2372,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.list_available_gemini_models": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "b7f39178ff73f183988d94b5167e513eea0640019462293bec6308858e7ff00e",
+      "line_start": 1577,
+      "line_end": 1686,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.build_gemini_url": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "509bfe33fd557b272e8549c169423152233125c870ac553a4b72260935a1461b",
+      "line_start": 1917,
+      "line_end": 1924,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.extract_gemini_text": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "78ce069713ded7bd912dab317ad65f03c557a7dc56f0a680bd6c527b88d0705a",
+      "line_start": 1928,
+      "line_end": 1989,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.call_gemini_model": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "afcf90b735931f6ccbb8c2680ca2916ce7ef6d3027cef8e76f09b5fb56527e51",
+      "line_start": 1993,
+      "line_end": 2177,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "production.call_llm": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "2ed913c1330147d47e9aa2a6ecb158659e9d11ae266cb9640f8cbb9ad99dd8e7",
+      "line_start": 2185,
+      "line_end": 2265,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "diagnostics.citation_labels_from_text": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "074ea0e641ff6c433459dd7ce84c76adb8173468ed1538482321b7699f928c5a",
+      "line_start": 2740,
+      "line_end": 2749,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "diagnostics.parse_number_token": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "4406269bf851b8cf647c43d9ab6692bb851535da3dc7df97616eb8b3506485f8",
+      "line_start": 2761,
+      "line_end": 3024,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "diagnostics.numeric_atoms": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "ca19a60773495c5092f603cdf4a1507debd19715219767fbb45c478457566c29",
+      "line_start": 3027,
+      "line_end": 3053,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "diagnostics.allowed_numbers_for_plan": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "f938800df8a32abcd7282bfa201d439fcdfad943ace99f47f44b0d2a4ec266ee",
+      "line_start": 3060,
+      "line_end": 3128,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "diagnostics.same_number": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 18,
+      "historical_source_sha256": "0be4325758f272f9da3349681bba7b92f7af24567ed93a0f00b14ddf5391b004",
+      "line_start": 3135,
+      "line_end": 3178,
+      "contract_classification": "HUMAN_FORWARD_FREEZE_DECISION",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.json_safe": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "d8297e697865305becfaa6f89445a77879d37f4a4edc628c1967bcc86621a770",
+      "line_start": 215,
+      "line_end": 251,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.normalize_text": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "eef628d8f26cd2fd2e67a3537b0f6f2e2e60d10bb3ae33b51e1710a238a036ed",
+      "line_start": 339,
+      "line_end": 361,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.ranked_candidate_ids": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "f81a010547aae704b290db59a8ea749cb1b043bbf5edc523a3dad09ae10e8a4a",
+      "line_start": 497,
+      "line_end": 555,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.render_candidate": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "99c275031520f2841fb344ea72e994ccafcdb2da2d8c56dc14691a0389e89149",
+      "line_start": 562,
+      "line_end": 733,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.prompt_s0": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "090e4a6c21290cde54d662b6075408b49f28e6cfeff5b456f628ef9b49249bac",
+      "line_start": 1289,
+      "line_end": 1297,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.prompt_s1": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "410ce138a1419eedc57753c6c2d39e08ec707c4cda394a5b0c57c19cee5c319b",
+      "line_start": 1300,
+      "line_end": 1320,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.prompt_s2": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "3346a91d663c0bb5f68bb3aed1900beb4c6970f449efbe0f5744ccaf1670a14f",
+      "line_start": 1323,
+      "line_end": 1374,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.list_models": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "74e84212b5d1efd51e05e0079e02afe1ef90a23acc3308d51260eb1751e8bfd7",
+      "line_start": 824,
+      "line_end": 881,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.gemini_url": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "aefb958b8ca022f374b67c388749963ca8f3662f98bd62fddc635e4b4f782bd6",
+      "line_start": 928,
+      "line_end": 933,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.extract_text": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "6a817e3a0ce41b89488de71dd8841a5835b171b7dbd38adb305bca6e3196ce34",
+      "line_start": 936,
+      "line_end": 973,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.parse_json_response": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "b0d2aeb0bb1f297d8f973f3e7cff71c34acf14a64ba736e1ec3f0295a653f691",
+      "line_start": 976,
+      "line_end": 1023,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.call_gemini": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "d34e4eae1fdd78acb93c3f5f6a745db34ed9d7d7ba30d8c57aae3e24c3263d83",
+      "line_start": 1026,
+      "line_end": 1201,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    },
+    "ablation.run_strategy": {
+      "source_notebook": "phase_9.ipynb",
+      "cell_index": 20,
+      "historical_source_sha256": "0e049a0144e4f34ab21fed02a633fb966333a767ba10a2d51f8eea0029636b47",
+      "line_start": 1381,
+      "line_end": 1474,
+      "contract_classification": "SEPARATE_ABLATION_FORWARD_FREEZE",
+      "binding_adaptation": "Notebook globals made explicit; formatting AST-unparse only"
+    }
+  },
+  "prompt_hashes": {
+    "production_verbalizer": {
+      "system_prompt_sha256": "0349e44399adb4c0f9e8dd0f3fbe670254ef3a23dd000fce63aada806281f479",
+      "user_prompt_function_source_sha256": "e46e0a1a049b91b61ef6607af0bfdb56a55f7e18b8093e13571e71ff510906c4",
+      "contract_bundle_sha256": "b38ce1462a0f7e13e3f5b97d9b94ad0164b40ed12d8242b7f53acabbe73d0a03"
+    },
+    "ablation_s0": {
+      "system_prompt_sha256": "93f24a9df514fa0f6647472846818eb20dd798012a6fc236f37ec523bd1ffacc",
+      "user_prompt_function_source_sha256": "090e4a6c21290cde54d662b6075408b49f28e6cfeff5b456f628ef9b49249bac",
+      "contract_bundle_sha256": "c83fbd0b7912371301d400b7ceae719219d6c99cef5401b06984398f3ec319c2"
+    },
+    "ablation_s1": {
+      "system_prompt_sha256": "519f7e53a69ab855d9110e7a304297d62ef047f425cbc00e7d481004d3e45cb2",
+      "user_prompt_function_source_sha256": "410ce138a1419eedc57753c6c2d39e08ec707c4cda394a5b0c57c19cee5c319b",
+      "contract_bundle_sha256": "e4e9fdf4502cf7b643c87deee7e6016f08cb6f38eb4cd955b91c986ea23d5731"
+    },
+    "ablation_s2": {
+      "system_prompt_sha256": "9a3dc9a5e8fd503f64ce5c69494fbae85f61c575e78e59d0dd5f7cf98260f8ec",
+      "user_prompt_function_source_sha256": "3346a91d663c0bb5f68bb3aed1900beb4c6970f449efbe0f5744ccaf1670a14f",
+      "contract_bundle_sha256": "87d9446eccb4ba871f309a9ca1b29e78e127b41e0ccf510e751925c91e8f17cf"
+    }
+  },
+  "guard": "DIAGNOSTIC_ONLY_POST_PERSISTENCE"
+}

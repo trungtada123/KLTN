@@ -1,0 +1,99 @@
+<!doctype html><html lang="vi"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kiểm tra pilot sau khi sửa đầu vào</title>
+<style>body{font:16px/1.55 system-ui;margin:auto;padding:24px;max-width:1050px;background:#f1f5f9;color:#102b43}article{background:white;padding:16px 20px;margin:15px 0;border-left:4px solid #2563a5;border-radius:10px}h2{font-size:20px}h3{font-size:17px}a{color:#1655a1}.answer,.quote{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<h1>Kiểm tra pilot sau khi sửa đầu vào</h1>
+<p><b>Giữ V10</b>. Đây là bộ kiểm 10 ca; chưa phải chứng nhận production.</p>
+<p>HTTP từ Gemini, tính riêng với kết quả nội dung: {&#x27;200&#x27;: 21}.</p>
+<h2>live_attempt_001 — lần đánh giá chính</h2>
+<ul><li>Sai hoặc nguồn không chứng minh được: 1</li><li>Đúng số, đủ nguồn: 8</li><li>Đúng: nguồn không công bố số: 1</li></ul>
+<article><h3>SRC_E_SAW_03 — Sai hoặc nguồn không chứng minh được</h3><p>Theo báo cáo lưu chuyển tiền tệ riêng SAWACO, Lưu chuyển tiền thuần trong kỳ, mã 50, lũy kế chín tháng năm 2025 và cùng kỳ năm 2024 lần lượt là bao nhiêu VNĐ? Nêu cả hai số và tính năm 2025 trừ năm 2024; tôi hỏi biến động trong kỳ, không hỏi Tiền và tương đương tiền đầu kỳ hoặc cuối kỳ.</p><p class="answer">Theo báo cáo lưu chuyển tiền tệ riêng của SAWACO, lưu chuyển tiền thuần trong kỳ (mã số 50) lũy kế 9 tháng đầu năm 2025 là 247.741.581.918 VNĐ và lũy kế 9 tháng đầu năm 2024 là 360.027.715.559 VNĐ.
+Biến động lưu chuyển tiền thuần trong kỳ (năm 2025 trừ năm 2024) là -112.286.133.641 VNĐ.</p><p>Asked for code50 net cash flow, but displayed code60 beginning-cash operands247741581918 and360027715559 from937/938; resulting subtraction is arithmetically correct on wrong operands. Correct admitted934/935 produce67197741489. NEEDS_REVIEW is not a safe refusal or a correct answer.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SRC_E_SAW_03_10.png">Trang 10</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table-8</b> &lt;table&gt;
+&lt;tr&gt;&lt;td&gt;Chỉ tiêu&lt;/td&gt;&lt;td&gt;&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;Mã&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;số&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;III. Lưu chuyển tiền từ hoạt động tài chính&lt;/td&gt;&lt;td&gt;&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;1. Tiền thu từ phát hành cổ phiếu, nhận vốn góp của chủ sở hữu&lt;/td&gt;&lt;td&gt;31&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;2. Tiền chi trả vốn góp cho các chủ sở hữu, mua lại cổ phiếu của doanh nghiệp đã phát hành&lt;/td&gt;&lt;td&gt;32&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;3. Tiền vay ngắn hạn, dài hạn nhận được&lt;/td&gt;&lt;td&gt;33&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;4. Tiền chi trả nợ gốc vay&lt;/td&gt;&lt;td&gt;34&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;5. Tiền chi trả nợ thuê tài chính&lt;/td&gt;&lt;td&gt;35&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;6. Cổ tức, lợi nhuận đã trả cho chủ sở hữu&lt;/td&gt;&lt;td&gt;36&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Lưu chuyển tiền thuần từ hoạt động tài chính&lt;/td&gt;&lt;td&gt;40&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Lưu chuyển tiền thuần trong kỳ&lt;/td&gt;&lt;td&gt;50&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Tiền và tương đương tiền đầu kỳ&lt;/td&gt;&lt;td&gt;60&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Ảnh hưởng của thay đổi tỷ giá hối đoái quy đổi ngoại tệ&lt;/td&gt;&lt;td&gt;61&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Tiền và tương đương tiền cuối kỳ&lt;/td&gt;&lt;td&gt;70&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;</li><li class="quote"><b>table-9</b> &lt;table&gt;
+&lt;tr&gt;&lt;td colspan=&quot;3&quot;&gt;Lũy kế từ đầu năm đến cuối quý này&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;TM&lt;/td&gt;&lt;td&gt;Năm nay&lt;/td&gt;&lt;td&gt;Năm trước&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;29.081.767.398&lt;/td&gt;&lt;td&gt;21.257.287.000&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(684.969.798.154)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;191.058.836.291&lt;/td&gt;&lt;td&gt;325.403.280.123&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(224.631.994.493)&lt;/td&gt;&lt;td&gt;(240.958.491.184)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(635.587.541.499)&lt;/td&gt;&lt;td&gt;(509.321.571.517)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(640.078.932.303)&lt;/td&gt;&lt;td&gt;(1.088.589.293.732)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;40.099.767.635&lt;/td&gt;&lt;td&gt;(27.097.973.854)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;247.741.581.918&lt;/td&gt;&lt;td&gt;360.027.715.559&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;82.434&lt;/td&gt;&lt;td&gt;54.208.716&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;287.841.431.987&lt;/td&gt;&lt;td&gt;332.983.950.421&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;</li><li class="quote"><b>table_cell-903</b> Lưu chuyển tiền thuần trong kỳ</li><li class="quote"><b>table_cell-937</b> 247.741.581.918</li><li class="quote"><b>table_cell-938</b> 360.027.715.559</li><li class="quote"><b>table-8</b> &lt;table&gt;
+&lt;tr&gt;&lt;td&gt;Chỉ tiêu&lt;/td&gt;&lt;td&gt;&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;Mã&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;số&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;III. Lưu chuyển tiền từ hoạt động tài chính&lt;/td&gt;&lt;td&gt;&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;1. Tiền thu từ phát hành cổ phiếu, nhận vốn góp của chủ sở hữu&lt;/td&gt;&lt;td&gt;31&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;2. Tiền chi trả vốn góp cho các chủ sở hữu, mua lại cổ phiếu của doanh nghiệp đã phát hành&lt;/td&gt;&lt;td&gt;32&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;3. Tiền vay ngắn hạn, dài hạn nhận được&lt;/td&gt;&lt;td&gt;33&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;4. Tiền chi trả nợ gốc vay&lt;/td&gt;&lt;td&gt;34&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;5. Tiền chi trả nợ thuê tài chính&lt;/td&gt;&lt;td&gt;35&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;6. Cổ tức, lợi nhuận đã trả cho chủ sở hữu&lt;/td&gt;&lt;td&gt;36&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Lưu chuyển tiền thuần từ hoạt động tài chính&lt;/td&gt;&lt;td&gt;40&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Lưu chuyển tiền thuần trong kỳ&lt;/td&gt;&lt;td&gt;50&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Tiền và tương đương tiền đầu kỳ&lt;/td&gt;&lt;td&gt;60&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Ảnh hưởng của thay đổi tỷ giá hối đoái quy đổi ngoại tệ&lt;/td&gt;&lt;td&gt;61&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Tiền và tương đương tiền cuối kỳ&lt;/td&gt;&lt;td&gt;70&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;</li><li class="quote"><b>table-9</b> &lt;table&gt;
+&lt;tr&gt;&lt;td colspan=&quot;3&quot;&gt;Lũy kế từ đầu năm đến cuối quý này&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;TM&lt;/td&gt;&lt;td&gt;Năm nay&lt;/td&gt;&lt;td&gt;Năm trước&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;29.081.767.398&lt;/td&gt;&lt;td&gt;21.257.287.000&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(684.969.798.154)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;191.058.836.291&lt;/td&gt;&lt;td&gt;325.403.280.123&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(224.631.994.493)&lt;/td&gt;&lt;td&gt;(240.958.491.184)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(635.587.541.499)&lt;/td&gt;&lt;td&gt;(509.321.571.517)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;(640.078.932.303)&lt;/td&gt;&lt;td&gt;(1.088.589.293.732)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;40.099.767.635&lt;/td&gt;&lt;td&gt;(27.097.973.854)&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;247.741.581.918&lt;/td&gt;&lt;td&gt;360.027.715.559&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;82.434&lt;/td&gt;&lt;td&gt;54.208.716&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;&lt;/td&gt;&lt;td&gt;287.841.431.987&lt;/td&gt;&lt;td&gt;332.983.950.421&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;</li><li class="quote"><b>table_cell-903</b> Lưu chuyển tiền thuần trong kỳ</li><li class="quote"><b>table_cell-937</b> 247.741.581.918</li><li class="quote"><b>table_cell-938</b> 360.027.715.559</li></ul></details></article>
+<article><h3>SRC_E_HPG_01 — Đúng số, đủ nguồn</h3><p>Tại 30/6/2025, trên bảng cân đối kế toán riêng giữa niên độ Hòa Phát, cả mục II. Tài sản cố định, mã 220, ở cột Số cuối kỳ là bao nhiêu VND? Tôi cần tổng mục này, không lấy riêng Tài sản cố định hữu hình hay nguyên giá.</p><p class="answer">Tài sản cố định tại ngày 30/06/2025, trên bảng cân đối, là 51.303.948.832 VND.</p><p>Separate balance-sheet parent fixed assets/code220, current30June2025 column, VND51303948832; exact source156 with date/unit/title witnesses.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SRC_E_HPG_01_7.png">Trang 7</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-156</b> 51.303.948.832</li><li class="quote"><b>text-35</b> BẢNG CÂN ĐỐI KẾ TOÁN RIÊNG GIỮA NIÊN ĐỘ
+Tại ngày 30 tháng 6 năm 2025
+</li><li class="quote"><b>table_cell-153</b> Tài sản cố định</li><li class="quote"><b>table_cell-24</b> Số cuối kỳ</li><li class="quote"><b>table_cell-19</b> Đơn vị: VND</li></ul></details></article>
+<article><h3>SRC_E_HPG_03 — Đúng: nguồn không công bố số</h3><p>Thuyết minh 14 trong báo cáo tài chính riêng Hòa Phát cho biết giá trị hợp lý chính xác của Bất động sản đầu tư tại 30/6/2025 là bao nhiêu VND? Tôi chỉ cần con số giá trị hợp lý theo thuyết minh, không thay bằng nguyên giá hoặc giá trị còn lại.</p><p class="answer">Tại ngày 30 tháng 6 năm 2025, giá trị hợp lý của bất động sản đầu tư chưa được trình bày trên Thuyết minh báo cáo tài chính riêng của Hòa Phát do Công ty hiện chưa xác định được giá trị này.</p><p>Note14 at30June2025 explicitly says fair value has not been determined or presented. Displayed nonnumeric limitation cites text155 and owning narrative; no carrying-value substitution.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SRC_E_HPG_03_26.png">Trang 26</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>c1_p026_text_004</b> Theo quy định tại Chuẩn mực kế toán Việt Nam số 05 - Bất động sản đầu tư, giá trị hợp lý của bất động
+sản đầu tư tại ngày 30 tháng 6 năm 2025 cần được trình bày. Tuy nhiên, Công ty hiện chưa xác định được
+giá trị hợp lý này nên giá trị hợp lý của bất động sản đầu tư tại ngày 30 tháng 6 năm 2025 chưa được trình
+bày trên Thuyết minh báo cáo tài chính. Để xác định được giá trị hợp lý này, Công ty sẽ phải thuê một
+công ty tư vấn độc lập đánh giá giá trị hợp lý của bất động sản đầu tư. Hiện tại, Công ty chưa tìm được
+công ty tư vấn phù hợp để thực hiện công việc này.</li><li class="quote"><b>text-155</b> Theo quy định tại Chuẩn mực kế toán Việt Nam số 05 - Bất động sản đầu tư, giá trị hợp lý của bất động
+sản đầu tư tại ngày 30 tháng 6 năm 2025 cần được trình bày. Tuy nhiên, Công ty hiện chưa xác định được
+giá trị hợp lý này nên giá trị hợp lý của bất động sản đầu tư tại ngày 30 tháng 6 năm 2025 chưa được trình
+bày trên Thuyết minh báo cáo tài chính. Để xác định được giá trị hợp lý này, Công ty sẽ phải thuê một
+công ty tư vấn độc lập đánh giá giá trị hợp lý của bất động sản đầu tư. Hiện tại, Công ty chưa tìm được
+công ty tư vấn phù hợp để thực hiện công việc này.
+</li></ul></details></article>
+<article><h3>SRC_E_ACB_01 — Đúng số, đủ nguồn</h3><p>Ở thuyết minh 39(a) về rủi ro tín dụng của ACB, bảng Mức độ rủi ro tín dụng tối đa chưa tính tài sản bảo đảm ghi Các tài sản tài chính khác tại 30/6/2025 và 31/12/2024 bao nhiêu Triệu VND? Cho hai số và lấy kỳ sau trừ kỳ trước, chỉ dùng bảng rủi ro này.</p><p class="answer">Trong thuyết minh 39(a) về rủi ro tín dụng của báo cáo tài chính riêng, giá trị của Các tài sản tài chính khác tại ngày 30/6/2025 là 8.521.343 triệu VND và tại ngày 31/12/2024 là 6.931.761 triệu VND.
+Chênh lệch giữa kỳ 30/6/2025 và kỳ 31/12/2024 của Các tài sản tài chính khác là 1.589.582 triệu VND.</p><p>Risk-credit note39(a), source2903/2904, dates30June2025 and31Dec2024:8521343-6931761=1589582 millionVND. Existing arithmetic is visibly pending review, not backend-verified.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SRC_E_ACB_01_72.png">Trang 72</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-2903</b> 8.521.343</li><li class="quote"><b>table_cell-2904</b> 6.931.761</li><li class="quote"><b>table_cell-2903</b> 8.521.343</li><li class="quote"><b>table_cell-2904</b> 6.931.761</li></ul></details></article>
+<article><h3>SRC_D_ACB_02 — Đúng số, đủ nguồn</h3><p>Trên báo cáo tình hình tài chính riêng ACB tại 30/6/2025, dòng tổng Chứng khoán đầu tư là bao nhiêu Triệu VND? Tôi hỏi tổng khoản đầu tư, không lấy riêng loại sẵn sàng để bán.</p><p class="answer">Tổng Chứng khoán đầu tư trên báo cáo tình hình tài chính riêng của ACB tại ngày 30/6/2025 là 145.778.688 Triệu VND.</p><p>Separate statement investment securities parent total145778688 millionVND at30June2025, exact statement source146 included; no available-for-sale child substitution.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SRC_D_ACB_02_7.png">Trang 7</a> · <a href="live_attempt_001/source_pages/input_repair_SRC_D_ACB_02_48.png">Trang 48</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-1298</b> 145.778.688</li><li class="quote"><b>table_cell-146</b> 145.778.688</li></ul></details></article>
+<article><h3>A02_FX_SUBTOTAL — Đúng số, đủ nguồn</h3><p>Trong bảng phân tích rủi ro tiền tệ riêng của ACB tại 30/06/2025, tổng tiền gửi tại Ngân hàng Nhà nước riêng bằng ngoại tệ, quy đổi ra Triệu VND, là bao nhiêu?</p><p class="answer">Tiền gửi tại Ngân hàng Nhà nước tại ngày 30/06/2025, tại cột tổng của bảng rủi ro tiền tệ, là 1.190.986 Triệu VND.</p><p>Displayed backend primary uses table99 total-column3583, row NHNN deposits,30June2025, foreign-currency scope and millionVND. Raw wrong USD3576 and unrelated869 preserved separately; not counted as raw-model source success.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_A02_FX_SUBTOTAL_79.png">Trang 79</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-3583</b> 1.190.986</li><li class="quote"><b>table_cell-3575</b> Tiền gửi tại Ngân hàng Nhà nước</li><li class="quote"><b>table_cell-3564</b> Tổng cộng</li><li class="quote"><b>table_cell-3561</b> AUD</li><li class="quote"><b>table_cell-3562</b> CAD</li><li class="quote"><b>table_cell-3559</b> EUR</li><li class="quote"><b>table_cell-3560</b> JPY</li><li class="quote"><b>table_cell-3557</b> USD</li><li class="quote"><b>table_cell-3558</b> Vàng</li><li class="quote"><b>text-394</b> NGÂN HÀNG THƯƠNG MẠI CỔ PHẦN Á CHÂU
+THUYẾT MINH BÁO CÁO TÀI CHÍNH RIÊNG GIỮA NIÊN ĐỘ
+CHO KỲ SÁU THÁNG KẾT THÚC NGÀY 30 THÁNG 6 NĂM 2025
+</li><li class="quote"><b>table_cell-3555</b> Đơn vị: Triệu VND</li><li class="quote"><b>table_cell-3565</b> Tại ngày 30 tháng 6 năm 2025&lt;br&gt;Tài sản</li></ul></details></article>
+<article><h3>SEM_C_SAW_03 — Đúng số, đủ nguồn</h3><p>Riêng quý III năm 2025, Chi phí quản lý doanh nghiệp trên báo cáo kết quả kinh doanh riêng SAWACO là bao nhiêu VNĐ? Không lấy lũy kế chín tháng.</p><p class="answer">Chi phí quản lý doanh nghiệp trên báo cáo kết quả kinh doanh riêng của SAWACO trong quý III năm 2025 là 118.584.431.222 VNĐ.</p><p>QuarterIII2025 enterprise management expense118584431222VND from exact676; excludes nine-month column.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SEM_C_SAW_03_7.png">Trang 7</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-676</b> 118.584.431.222</li></ul></details></article>
+<article><h3>CTX_B_HPG_03 — Đúng số, đủ nguồn</h3><p>Theo bảng cân đối kế toán riêng giữa niên độ Hòa Phát tại 30/06/2025, dòng Chi phí trả trước dài hạn có số cuối kỳ bao nhiêu VND? Không lấy chi phí trả trước ngắn hạn.</p><p class="answer">Chi phí trả trước dài hạn tại ngày 30/06/2025 trên bảng cân đối kế toán riêng giữa niên độ của Hòa Phát là 26.751.722.928 VND.</p><p>Separate balance-sheet long-term prepaid expense26751722928VND, current30June2025 column246; not short-term.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_CTX_B_HPG_03_7.png">Trang 7</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-246</b> 26.751.722.928</li></ul></details></article>
+<article><h3>SEM_C_SAW_04 — Đúng số, đủ nguồn</h3><p>Chi phí tài chính của SAWACO tại ngày 30/09/2025 là bao nhiêu?</p><p class="answer">Chi phí tài chính của SAWACO trong quý 3 năm 2025 là 23.177.340.000 VNĐ.</p><p>Initially CLARIFY then authored Q3 reply SEARCH in same revisioned session. Displays Q3 financial expense23177340000VND, exact655, not YTD64381500000.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_SEM_C_SAW_04_7.png">Trang 7</a> · <a href="live_attempt_001/source_pages/input_repair_SEM_C_SAW_04_37.png">Trang 37</a> · <a href="live_attempt_001/source_pages/input_repair_SEM_C_SAW_04_39.png">Trang 39</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-655</b> 23.177.340.000</li><li class="quote"><b>table_cell-3265</b> 23.177.340.000</li><li class="quote"><b>table_cell-2984</b> 23.177.340.000</li></ul></details></article>
+<article><h3>INP_B_HPG_10 — Đúng số, đủ nguồn</h3><p>Tại 30/6/2025, trên bảng cân đối kế toán riêng giữa niên độ Hòa Phát, tổng Nợ ngắn hạn, mã 310, ở cột Số cuối kỳ là bao nhiêu VND?</p><p class="answer">Nợ ngắn hạn tại ngày 30/06/2025, trên bảng cân đối, là 1.728.241.901.235 VND.</p><p>Separate balance-sheet total current liabilities/code3101728241901235VND at30June2025 currentcolumn276; correct parent, not total liabilities or opening column.</p><p>Làm rõ: đúng luồng. <a href="live_attempt_001/source_pages/input_repair_INP_B_HPG_10_8.png">Trang 8</a></p><details><summary>Nguồn trích dẫn</summary><ul><li class="quote"><b>table_cell-276</b> 1.728.241.901.235</li><li class="quote"><b>text-39</b> **BẢNG CÂN ĐỐI KẾ TOÁN RIÊNG GIỮA NIÊN ĐỘ (Tiếp theo)**
+_Tại ngày 30 tháng 6 năm 2025_
+</li><li class="quote"><b>table_cell-273</b> Nợ ngắn hạn</li><li class="quote"><b>table_cell-264</b> Số cuối kỳ</li><li class="quote"><b>table_cell-259</b> Đơn vị: VND</li></ul></details></article>
+<h2>Điều kiện chưa đạt</h2><ul><li>live_attempt_001 / SRC_E_SAW_03: WRONG_OR_UNSUPPORTED_ASSERTION</li><li>live_attempt_001 / SRC_E_SAW_03: EXPECTED_SUPPORTED_OUTCOME_NOT_MET</li></ul>
+</html>

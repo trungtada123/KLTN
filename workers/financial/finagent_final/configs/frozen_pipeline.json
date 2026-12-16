@@ -1,0 +1,42 @@
+{
+  "scientific_decisions": {
+    "chunker": "C1",
+    "model": "BAAI/bge-m3",
+    "dense": "normalized_float32_FAISS_IP",
+    "raw_dense_top_k": 20,
+    "raw_bm25_top_k": 20,
+    "raw_rrf_k": 60,
+    "raw_top_k": 5,
+    "raw_corpus_batch": 8,
+    "raw_query_batch": 16,
+    "raw_max_seq_length": 8192,
+    "atomic": "S2_HYBRID_RRF",
+    "atomic_rrf_k": 60,
+    "atomic_batch": 32,
+    "atomic_max_seq_length": 1024,
+    "non_calculation_selector": "C2_TARGET",
+    "calculation_window": 20,
+    "matcher": "E1_CONSTRAINT_AWARE_K20",
+    "calculation_intent": "question_only",
+    "decimal_precision": 50,
+    "historical_phase9_5_source_status": "SOURCE_NOT_RECOVERED",
+    "integration_adapter": "RECONSTRUCTED_GLUE_NOT_HISTORICAL_SOURCE",
+    "verbalization": "PRODUCTION_PHASE9_6_CELL18",
+    "guard": "DIAGNOSTIC_ONLY"
+  },
+  "runtime": {
+    "python": "3.11",
+    "device_environment": "CUDA_IF_AVAILABLE_ELSE_CPU_EXACT_HISTORICAL_POLICY",
+    "historical_package_lock": "UNKNOWN_NOT_PINNED",
+    "model_revision": "FORWARD_PIN_BEFORE_DEV_LIVE_RUN"
+  },
+  "human_approved_empty_bm25_input_guard_exception": {
+    "approved": true,
+    "retain_all_documents": true,
+    "empty_tokens": [],
+    "tokenizer_modified": false,
+    "scoring_ranking_modified": false,
+    "historical_exact_input_guard_if_exception_used": false,
+    "basis": "Human explicitly accepted input-guard exception before final packaging"
+  }
+}

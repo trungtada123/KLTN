@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="data:,">
+  <title>FinAgent | Phân tích tài liệu</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/vendor/lucide.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><i data-lucide="chart-no-axes-combined" aria-hidden="true"></i><strong>FinAgent</strong><span class="version">v1.1</span></div>
+    <div class="header-status"><span class="mode-tag">SHADOW</span><span id="connection-status">Chưa kết nối</span></div>
+    <button id="logout-button" class="icon-button" title="Đăng xuất" aria-label="Đăng xuất" hidden><i data-lucide="log-out"></i></button>
+  </header>
+
+  <div id="login-view" class="login-view">
+    <form id="login-form" class="login-form" autocomplete="off">
+      <h1>Phiên phân tích</h1>
+      <label for="access-token">Mã truy cập</label>
+      <div class="token-control"><input id="access-token" type="password" required minlength="24" maxlength="4096" autocomplete="off" spellcheck="false"><button id="toggle-token" class="icon-button" type="button" title="Hiện mã truy cập" aria-label="Hiện mã truy cập"><i data-lucide="eye"></i></button></div>
+      <p id="login-error" class="error-text" role="alert" hidden></p>
+      <button id="login-button" class="primary-button" type="submit"><i data-lucide="log-in"></i><span>Kết nối</span></button>
+    </form>
+  </div>
+
+  <div id="workbench" class="workbench" hidden>
+    <aside class="sidebar">
+      <div class="sidebar-section">
+        <h2>Tài liệu</h2>
+        <label class="sr-only" for="document-select">Tài liệu nguồn</label>
+        <select id="document-select"></select>
+        <div id="document-meta" class="muted small"></div>
+      </div>
+      <nav class="workspace-nav" aria-label="Không gian làm việc">
+        <button class="nav-button active" id="analysis-tab" type="button"><i data-lucide="table-properties"></i>Phân tích</button>
+        <button class="nav-button" id="reviews-tab" type="button"><i data-lucide="clipboard-check"></i>Rà soát<span id="review-count" class="count"></span></button>
+      </nav>
+      <section class="sidebar-section review-list-section" id="review-list-section" hidden>
+        <div class="section-line"><h2>Bản nháp</h2><button id="refresh-reviews" class="icon-button" title="Tải lại danh sách" aria-label="Tải lại danh sách"><i data-lucide="refresh-cw"></i></button></div>
+        <div id="review-list" class="review-list"></div>
+      </section>
+      <div class="session-info"><i data-lucide="user-round"></i><div><strong id="principal-name"></strong><span id="principal-role" class="muted small"></span></div></div>
+    </aside>
+
+    <main class="main-panel">
+      <div id="notice" class="notice" role="status" hidden></div>
+      <section id="analysis-view" class="analysis-view">
+        <form id="question-form" class="question-section">
+          <div class="section-line"><h1>Phân tích tài liệu</h1><span id="question-count" class="muted small">0 / 4000</span></div>
+          <label class="sr-only" for="question">Câu hỏi</label>
+          <textarea id="question" rows="3" maxlength="4000" placeholder="Nhập câu hỏi hoặc chỉ tiêu cần tra cứu..." required></textarea>
+          <div class="question-actions"><button id="search-button" class="secondary-button" type="button"><i data-lucide="search"></i>Tra cứu nguồn</button><button id="answer-button" class="primary-button" type="submit"><i data-lucide="send"></i>Tạo bản nháp</button><label id="manual-plan-control" class="checkbox-control" hidden><input id="manual-plan" type="checkbox">Kế hoạch đã rà soát</label></div>
+          <div id="plan-editor" class="plan-editor" hidden>
+            <div class="plan-top"><label>Tác vụ<select id="plan-task"><option value="lookup">Tra cứu</option><option value="comparison">So sánh hai kỳ</option><option value="calculation">Tính toán</option></select></label><label id="operation-control" hidden>Phép tính<select id="plan-operation"><option value="difference">Chênh lệch</option><option value="sum">Tổng</option><option value="growth_rate">Tăng trưởng (%)</option><option value="ratio">Tỷ số</option><option value="ratio_percentage">Tỷ lệ (%)</option><option value="share_percentage">Tỷ trọng (%)</option><option value="margin">Biên lợi nhuận (%)</option><option value="average">Trung bình</option></select></label><button id="add-operand" class="icon-button" type="button" title="Thêm thành phần" aria-label="Thêm thành phần" hidden><i data-lucide="plus"></i></button></div>
+            <div id="operand-editor"></div>
+          </div>
+        </form>
+
+        <section id="answer-section" class="answer-section" hidden>
+          <div class="section-line"><h2>Bản nháp trả lời</h2><span id="answer-status" class="status-tag"></span></div>
+          <p id="answer-text" class="answer-text"></p>
+          <div id="answer-reasons"></div>
+          <div id="calculation-line" class="calculation-line" hidden></div>
+          <div id="bindings-wrap" class="table-scroll" hidden><table class="data-table"><thead><tr><th>Vai trò</th><th>Chỉ tiêu</th><th>Kỳ</th><th class="numeric">Giá trị</th><th>Đơn vị</th></tr></thead><tbody id="bindings-body"></tbody></table></div>
+          <div id="citations" class="citations"></div>
+          <div id="draft-review-line" class="draft-review-line" hidden><span>Chờ người rà soát độc lập</span><button id="open-created-review" class="text-button" type="button">Mở bản rà soát<i data-lucide="arrow-right"></i></button></div>
+        </section>
+
+        <section class="facts-section">
+          <div class="section-line"><h2>Dữ kiện nguồn</h2><div class="facts-tools"><span id="search-count" class="muted small"></span><label class="sr-only" for="max-results">Số kết quả</label><select id="max-results"><option value="10">10 kết quả</option><option value="20">20 kết quả</option></select></div></div>
+          <div id="facts-empty" class="empty-state"><i data-lucide="table-2"></i><p>Chưa có kết quả tra cứu</p></div>
+          <div id="facts-table-wrap" class="table-scroll" hidden><table class="data-table facts-table"><thead><tr><th class="rank-col">#</th><th>Chỉ tiêu / bảng</th><th>Kỳ</th><th class="numeric">Giá trị</th><th>Đơn vị</th><th class="page-col">Trang</th></tr></thead><tbody id="facts-body"></tbody></table></div>
+          <div id="fact-detail" class="fact-detail" hidden></div>
+        </section>
+      </section>
+
+      <section id="review-view" class="review-view" hidden>
+        <div class="section-line"><h1>Rà soát bản nháp</h1><span id="review-status" class="status-tag"></span></div>
+        <div id="review-empty" class="empty-state"><i data-lucide="clipboard-list"></i><p>Chọn một bản nháp để rà soát</p></div>
+        <div id="review-content" hidden>
+          <div id="review-meta" class="review-meta"></div><h2 id="review-question" class="review-question"></h2>
+          <p id="review-answer" class="answer-text"></p><div id="review-reasons"></div><div id="review-citations" class="citations"></div>
+          <details class="trace-details"><summary>Kế hoạch và trace</summary><pre id="review-trace"></pre></details>
+          <form id="review-form" class="review-form" hidden><label for="review-comment">Nhận xét</label><textarea id="review-comment" rows="3" maxlength="4000"></textarea><div class="review-actions"><button class="secondary-button" id="comment-button" type="button"><i data-lucide="message-square"></i>Ghi nhận xét</button><button class="danger-button" id="reject-button" type="button"><i data-lucide="x"></i>Từ chối</button><button class="primary-button" id="accept-button" type="submit"><i data-lucide="check"></i>Chấp nhận bản nháp</button></div></form>
+          <div id="review-restriction" class="muted small"></div><h2 class="history-heading">Lịch sử rà soát</h2><div id="review-events" class="review-events"></div>
+        </div>
+      </section>
+    </main>
+
+    <section class="pdf-panel" aria-label="Tài liệu PDF nguồn">
+      <div class="pdf-toolbar"><h2><i data-lucide="file-text"></i>Tài liệu gốc</h2><div class="pdf-actions"><label class="sr-only" for="pdf-page">Trang PDF</label><input id="pdf-page" type="number" min="1" max="10000" value="1" aria-label="Trang PDF"><button id="pdf-go" class="icon-button" title="Đến trang" aria-label="Đến trang"><i data-lucide="corner-down-right"></i></button><button id="pdf-open" class="icon-button" title="Mở PDF trong tab mới" aria-label="Mở PDF trong tab mới" disabled><i data-lucide="external-link"></i></button><button id="pdf-load" class="icon-button" title="Tải tài liệu nguồn" aria-label="Tải tài liệu nguồn"><i data-lucide="refresh-cw"></i></button></div></div>
+      <div id="pdf-empty" class="pdf-empty"><i data-lucide="file-search"></i><p>Tài liệu nguồn chưa mở</p><button id="pdf-load-empty" class="secondary-button">Mở tài liệu</button></div>
+      <iframe id="pdf-frame" title="Báo cáo PDF nguồn" referrerpolicy="no-referrer" hidden></iframe>
+      <div id="pdf-status" class="pdf-status muted small"></div>
+    </section>
+  </div>
+
+  <template id="operand-template"><fieldset class="operand-row"><legend></legend><div class="operand-fields"><label>Vai trò<select data-field="role"></select></label><label class="metric-field">Chỉ tiêu<input data-field="metric" type="text" maxlength="500" required></label><label>Kết thúc kỳ<input data-field="period_end" type="date" required></label><label>Đơn vị<input data-field="unit" type="text" maxlength="100"></label><label>Loại kỳ<select data-field="period_kind"><option value="unknown">Chưa xác định</option><option value="instant">Thời điểm</option><option value="duration">Giai đoạn</option></select></label><label>Bắt đầu kỳ<input data-field="period_start" type="date"></label><label>Phạm vi<select data-field="scope"><option value="unknown">Chưa xác định</option><option value="separate">Riêng</option><option value="consolidated">Hợp nhất</option></select></label><label>Cơ sở<select data-field="basis"><option value="as_reported">Theo báo cáo</option><option value="gross">Gross</option><option value="net">Net</option><option value="unknown">Chưa xác định</option></select></label><label>Dấu / chi phí<select data-field="sign_convention"><option value="as_reported">Theo báo cáo</option><option value="positive_expense">Chi phí dương</option></select></label><label class="table-hint-field">Bảng / thuyết minh<input data-field="table_hint" type="text" maxlength="500"></label></div></fieldset></template>
+</body>
+</html>

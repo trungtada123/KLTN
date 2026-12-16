@@ -6,3 +6,9 @@
 *.jpeg binary
 *.pdf binary
 *.parquet binary
+
+# Frozen research exports are verified byte-for-byte on Windows and Linux.
+workers/financial/** -text
+workers/financial/test_package_demo.py text eol=lf
+workers/financial/README.md text eol=lf
+workers/financial/package_demo.py text eol=lf
