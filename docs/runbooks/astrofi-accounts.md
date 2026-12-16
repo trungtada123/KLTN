@@ -125,4 +125,4 @@ Trong checkout phát triển, `.runtime/auth-acceptance/` giữ bằng chứng c
 
 Chỉ chốt nghiệm thu sau khi kiểm đủ [kế hoạch](../planning/ke_hoach_dang_nhap_lich_su_chat_va_ssi.md), gồm lượt Cash thật với chủ tài khoản và hồi quy trên bản đã tích hợp thay đổi Thị trường thống nhất với bạn cùng nhóm. Chưa có bằng chứng hai mục đó thì giữ trạng thái chờ nghiệm thu, không merge chỉ vì kiểm thử tự động đã xanh.
 
-[Biên bản bản dùng hằng ngày 18/11/2026](../acceptance/astrofi-accounts-20261118.md) ghi commit, phạm vi kiểm và hai cổng nghiệm thu còn chờ.
+[Biên bản bản dùng hằng ngày 18/11/2026](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance/astrofi-accounts-20261118.md) ghi commit, phạm vi kiểm và hai cổng nghiệm thu còn chờ.

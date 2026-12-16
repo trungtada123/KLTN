@@ -18,4 +18,4 @@ Phân tích dùng lại bản chụp của bộ tính hiện có. Câu hỏi g�
 
 ## Nghiệm thu
 
-Kiểm A/B truy cập chéo, cookie giả, hết phiên, đăng xuất phát lại cookie, phản hồi xác thực đến muộn, đổi credential và dữ liệu sau đổi tiểu khoản. Phép tính dùng dữ liệu giả lập có đáp án và các ca thiếu giá/giá vốn. Mở dữ liệu SSI thật cần đối soát nguồn và đơn vị với chủ tài khoản. [Biên bản kiểm](../../acceptance/portfolio-analysis-20261117.md)
+Kiểm A/B truy cập chéo, cookie giả, hết phiên, đăng xuất phát lại cookie, phản hồi xác thực đến muộn, đổi credential và dữ liệu sau đổi tiểu khoản. Phép tính dùng dữ liệu giả lập có đáp án và các ca thiếu giá/giá vốn. Mở dữ liệu SSI thật cần đối soát nguồn và đơn vị với chủ tài khoản. [Biên bản kiểm](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance/portfolio-analysis-20261117.md)

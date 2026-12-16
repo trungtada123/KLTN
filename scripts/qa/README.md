@@ -57,7 +57,7 @@ thời lớn, khởi động lại toàn máy và toàn bộ kho báo cáo. Các
 mô hình có thể thay đổi theo quota/nguồn; xem response và warnings trong report.
 
 Luồng toàn thị trường hiện chỉ lấy `Stock` trên HOSE/HNX/UPCOM:
-[nghiệm thu cổ phiếu](../../docs/research/stocks-market-acceptance-20261114.md).
+[nghiệm thu cổ phiếu](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/research/stocks-market-acceptance-20261114.md).
 Kiểm UI bằng `node scripts/qa/check_full_market_browser.mjs`; kiểm dữ liệu nguồn
 bằng host Python WSL với `scripts/qa/verify_full_market.py`. Script này đọc dữ
 liệu, đối chiếu toàn tập mã, manifest/hash và số dòng revision.

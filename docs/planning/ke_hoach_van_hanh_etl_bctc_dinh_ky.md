@@ -254,7 +254,7 @@ Chạy lại deployment Pilot PMS sau bản sửa. Lượt `0de7ef0d-ad62-4776-9
 
 ## 12. Nghiệm thu trước khi commit ngày 16/11/2026
 
-[Biên bản và nguồn đối chiếu từng câu](../acceptance/bctc-etl-recurring-20261116.json) giữ SHA của PDF, catalog, chỉ mục, mã trace, vị trí nguồn và thời gian phản hồi. Tệp đầy đủ của lượt thử nằm tại `D:/experiments/astrofi-etl-commit-acceptance-20261116`.
+[Biên bản và nguồn đối chiếu từng câu](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance/bctc-etl-recurring-20261116.json) giữ SHA của PDF, catalog, chỉ mục, mã trace, vị trí nguồn và thời gian phản hồi. Tệp đầy đủ của lượt thử nằm tại `D:/experiments/astrofi-etl-commit-acceptance-20261116`.
 
 | Phần kiểm | Kết quả đã quan sát |
 | --- | --- |

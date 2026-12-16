@@ -23,6 +23,6 @@
 
 ## Hồ sơ theo phiên bản
 
-Các [kế hoạch](planning/), [nghiên cứu](research/), [bản thiết kế](design/) và [biên bản nghiệm thu](acceptance/) ghi lại từng giai đoạn. Khi trích dẫn kết quả, hãy kiểm tra ngày, phiên bản và cấu hình đi kèm. Khi cài mới, dùng hướng dẫn ở đầu trang.
+Các [kế hoạch](planning/), [nghiên cứu](research/), [bản thiết kế](design/) và [biên bản nghiệm thu](https://github.com/trungtada123/KLTN/tree/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance) ghi lại từng giai đoạn. Khi trích dẫn kết quả, hãy kiểm tra ngày, phiên bản và cấu hình đi kèm. Khi cài mới, dùng hướng dẫn ở đầu trang.
 
 Các quyết định kiến trúc được lưu trong [hồ sơ kiến trúc chung](architecture/adr/) và [hồ sơ dữ liệu thị trường](adr/).

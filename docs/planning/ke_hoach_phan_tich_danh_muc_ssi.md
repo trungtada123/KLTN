@@ -73,4 +73,4 @@ Lưu báo cáo nghiệm thu gồm phiên bản commit, nguồn và thời gian d
 
 ## Kết quả triển khai
 
-Bản triển khai và các giới hạn được ghi trong [biên bản nghiệm thu ngày 17/11/2026](../acceptance/portfolio-analysis-20261117.md), [runbook](../runbooks/portfolio-analysis.md) và [quyết định về phiên riêng](../architecture/adr/0006-portfolio-private-browser-session.md). Định danh ban đầu là phiên trình duyệt có chữ ký và registry máy chủ. Lượt đối soát SSI thật cùng chủ tài khoản vẫn là điều kiện nghiệm thu riêng trước khi gộp bản đã kiểm vào `main`.
+Bản triển khai và các giới hạn được ghi trong [biên bản nghiệm thu ngày 17/11/2026](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance/portfolio-analysis-20261117.md), [runbook](../runbooks/portfolio-analysis.md) và [quyết định về phiên riêng](../architecture/adr/0006-portfolio-private-browser-session.md). Định danh ban đầu là phiên trình duyệt có chữ ký và registry máy chủ. Lượt đối soát SSI thật cùng chủ tài khoản vẫn là điều kiện nghiệm thu riêng trước khi gộp bản đã kiểm vào `main`.

@@ -69,4 +69,4 @@ Liên kết còn bảo thủ: dự án chỉ có tên tự do, bài bị cắt m
 
 Chưa thêm dự đoán giá, chiến lược tin tức, Telegram alert hoặc thu thập định kỳ. Các phần đó là việc riêng sau mốc này.
 
-Trên máy này, mở `D:\experiments\news_evolution_20261108\index.html` hoặc `report.md` để xem bảng từng ca, baseline, các lỗi trung gian, khóa outputs, source ledger và log. [Review rút gọn trong repo](acceptance/news-research-20261108.json) giữ kết quả và giới hạn cùng source.
+Trên máy này, mở `D:\experiments\news_evolution_20261108\index.html` hoặc `report.md` để xem bảng từng ca, baseline, các lỗi trung gian, khóa outputs, source ledger và log. [Review rút gọn trong lịch sử Git](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance/news-research-20261108.json) giữ kết quả và giới hạn cùng source.

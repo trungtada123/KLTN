@@ -107,4 +107,4 @@ tùy chọn cũ, không cần chạy cùng collector tự động.
 Bằng chứng trên máy: `artifacts/qa/etl-release-final/`,
 `artifacts/qa/market-etl-postgres/`, `artifacts/qa/market-etl-browser/`.
 
-Kết quả nghiệm thu: [phần 1 và 2](../research/market-etl-acceptance-20261114.md).
+Kết quả nghiệm thu: [phần 1 và 2](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/research/market-etl-acceptance-20261114.md).

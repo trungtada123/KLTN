@@ -56,6 +56,6 @@ Các câu để kiểm lại:
 
 ## Hồ sơ nghiệm thu
 
-[Ma trận 24 ca và quyết định](acceptance/r2-reliability-20261107.json) được lưu cùng source. Trên máy chạy, dữ liệu thô, khóa SHA-256, giao thức, log kiểm thử và ảnh ở `D:\experiments\r2_reliability_20261107`; mở `index.html` hoặc `report.md`. Dữ liệu thô không chứa khóa phiên của người dùng và không được ghi đè bằng kết quả chấm.
+[Ma trận 24 ca và quyết định](https://github.com/trungtada123/KLTN/blob/3a6946e6a158b2d5d8bf9257ef2bbd5a86af7040/docs/acceptance/r2-reliability-20261107.json) được lưu trong lịch sử Git. Trên máy chạy, dữ liệu thô, khóa SHA-256, giao thức, log kiểm thử và ảnh ở `D:\experiments\r2_reliability_20261107`; mở `index.html` hoặc `report.md`. Dữ liệu thô không chứa khóa phiên của người dùng và không được ghi đè bằng kết quả chấm.
 
 Kết thúc chu kỳ ở phạm vi trên, không tiếp tục tăng TopK, đổi embedding/model hoặc sửa riêng từng câu. ETL PDF mới, FPT, Telegram và các dịch vụ giao dịch không nằm trong đợt này.
