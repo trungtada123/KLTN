@@ -1403,6 +1403,13 @@ def eligible_documents(
     ):
         warnings.append("ongoing_item_without_exact_effectiveness_quote_excluded")
     selected = [*recent, *background]
+    # Apply only after version and event resolution, including PostgreSQL fallback.
+    if query.literal_symbols:
+        patterns = [re.compile(rf"\b{re.escape(t)}\b", re.I) for t in query.literal_symbols]
+        selected = [
+            doc for doc in selected
+            if all(pattern.search(doc.title) or pattern.search(doc.text) for pattern in patterns)
+        ]
     if any(document.id in terminal_assertions for document in selected):
         warnings.append("event_cancellation_or_retraction_applied_as_of")
     if any(document.id in conflicted_assertions for document in selected):

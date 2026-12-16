@@ -12,6 +12,7 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.contexts.news.application.topic_scope import ambiguous_symbol, topic_scope
 from app.contexts.news.application.discovery_policy import (
     acquisition_policy,
     assessment,
@@ -246,6 +247,8 @@ async def answer_news_request(
     mode = query.mode
     pinned = request.dataset_snapshot_id or query.snapshot_id
     literal = ranking_question or request.question
+    original_scope = query
+    query = topic_scope(query, literal)
     historical = bool(
         pinned
         or request.context.as_of is not None
@@ -268,10 +271,10 @@ async def answer_news_request(
     retrieval_mode = getattr(settings, "news_retrieval_mode", "legacy")
     event_start = None
     if retrieval_mode == "hybrid" and not historical and query.semantic_ranking:
-        widened = event_window(query, literal)
+        widened = event_window(original_scope, literal)
         if widened.window_start < query.window_start:
             event_start = widened.window_start
-            query = widened
+            query = query.model_copy(update={"window_start": event_start})
     if retrieval_mode != "legacy" and not supports(query):
         retrieval_mode = "legacy"
     legacy_archive = repository
@@ -292,7 +295,8 @@ async def answer_news_request(
                 retained=retained,
             )
 
-    async def evaluate(query, documents, warnings, retained=()):
+    async def evaluate(documents, warnings, retained=()):
+        nonlocal query
         since = monotonic()
         snapshot_id = pinned or repository.freeze_snapshot(
             as_of=query.as_of,
@@ -302,6 +306,8 @@ async def answer_news_request(
         if retrieval_mode == "hybrid":
             db.commit()
             try:
+                if ambiguous_symbol(query, literal) and not repository.candidates(query, snapshot_id):
+                    query = topic_scope(query, literal, empty_issuer=True)
                 documents, hints, diagnostics = await shortlist(
                     repository, query, snapshot_id, retained
                 )
@@ -312,6 +318,12 @@ async def answer_news_request(
                 logger.info("News hybrid fallback: %s", type(exc).__name__)
         if hints is None:
             documents = legacy_archive.load_documents(snapshot_id)
+            if ambiguous_symbol(query, literal):
+                from app.contexts.news.infrastructure.retrieval import eligible_documents
+
+                candidates, _ = eligible_documents(query, documents)
+                if not candidates:
+                    query = topic_scope(query, literal, empty_issuer=True)
         # Publish the frozen input before any asynchronous ranking. Holding a
         # snapshot/upsert lock across that await can block a second request's
         # synchronous PostgreSQL call and stall the event loop for both turns.
@@ -393,7 +405,7 @@ async def answer_news_request(
         before = {doc.id: doc for doc in documents}
         if policy == "evaluate_archive":
             if documents:
-                result, ranking_trace, documents = await evaluate(query, documents, [])
+                result, ranking_trace, documents = await evaluate(documents, [])
                 reason, missing = assessment(query, result, documents, settings)
                 if missing or reason in {"incomplete_coverage", "missing_source", "missing_topic"}:
                     retained = list(
@@ -513,7 +525,7 @@ async def answer_news_request(
             "Kiểm tra thời gian, mã/chủ đề, trùng sự kiện và đoạn nguồn chính xác.",
         )
         if result is None:
-            result, ranking_trace, documents = await evaluate(query, documents, warnings, retained)
+            result, ranking_trace, documents = await evaluate(documents, warnings, retained)
         if mode == "live" and result["status"] == "success":
             final_reason, _ = assessment(query, result, documents, settings)
             if final_reason in {

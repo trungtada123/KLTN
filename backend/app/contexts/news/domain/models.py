@@ -301,6 +301,7 @@ class NewsQuery(BaseModel):
     compare_previous: bool = False
     unverified_hints: list[str] = Field(default_factory=list)
     search_focus: NewsQueryFocus | None = None
+    literal_symbols: tuple[str, ...] = Field(default=(), exclude=True)
     semantic_ranking: bool = False
 
     @field_validator("as_of", "window_start", "window_end", mode="after")

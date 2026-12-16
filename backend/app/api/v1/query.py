@@ -31,6 +31,7 @@ from app.api.v1.financial_reports import Identity, conversation_report_owner
 from app.api.v1.market import provider as market_provider
 from app.api.v1.news_query import answer_news_request
 from app.api.v1.portfolio import PortfolioAnalysisRequest, _analysis_overview
+from app.contexts.news.application.topic_scope import public_symbol_news
 from app.contexts.identity.application.credential_vault import ProviderService
 from app.contexts.identity.application.portfolio_ai_consent import portfolio_ai_allowed
 from app.contexts.market.application.price_request import parse_price_request
@@ -1866,6 +1867,12 @@ async def query(
                 403, "Bạn cần đồng ý chia sẻ mã và tỷ trọng với Gemini trước.",
                 headers=OWNED_TRACE_HEADERS,
             )
+        if public_symbol_news(request.question):
+            # Public request only, after account and consent checks. Do not pass holdings.
+            use_portfolio = False
+            request = request.model_copy(update={
+                "options": request.options.model_copy(update={"portfolio_account": None}),
+            })
     if http_response is not None and (
         request.conversation_id is not None
         or ai_enabled or financial_enabled or account_id is not None
